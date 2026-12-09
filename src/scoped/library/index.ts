@@ -1,8 +1,9 @@
+import { validReferenceName } from '../../workflows/reference-name.js';
 /** Workflow packages are immutable after import; the display name is never used as a directory name. */
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync, readdirSync } from 'node:fs';
 import { mkdir, readdir, writeFile, lstat, realpath } from 'node:fs/promises';
-import { basename, isAbsolute, join, relative, sep } from 'node:path';
+import { isAbsolute, join, relative, sep } from 'node:path';
 import { applyOverrides, inspectWorkflow, MAX_GRAPH_BYTES, normalizeWorkflow, record, validateWorkflow, type ObjectInfo, type ValidationResult, type ValidationOptions, type WorkflowGraph, type WorkflowParameter } from './graph.js';
 export * from './graph.js';
 export interface ImportWorkflow {
@@ -33,8 +34,6 @@ export interface WorkflowDetail extends WorkflowSummary {
     referenceNames: string[];
 }
 const idPattern = /^wf_[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
-const referencePattern = /^[A-Za-z0-9_\u3400-\u9fff][A-Za-z0-9_\u3400-\u9fff .-]{0,66}\.(?:md|txt)$/i;
-function validReferenceName(n: string) { return referencePattern.test(n) && !/[ .]$/.test(n) && !/^\s|^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(n) && basename(n) === n; }
 function boundedText(v: unknown, name: string, max: number, nonempty = false): string {
     if (typeof v !== 'string' || v.length > max || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(v) || (nonempty && !v.trim()))
         throw Error(name + ' 格式无效或超出长度限制。');

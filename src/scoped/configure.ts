@@ -1,3 +1,5 @@
+import { PluginStore } from "../store/store.js";
+import { configureDirectories } from "../merged/directory-policy.js";
 import { setNativeNodeTrust } from "../merged/node-policy.js";
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -5,7 +7,7 @@ import { withOperator, digest, newTicket, validHostId } from "./service/operator
 import { configureShared, createNativeBindTicket } from "./service/classic-route.js";
 import { fresh } from "./service/common.js";
 const usage =
-  "node dist/scoped/configure.mjs --session <会话键> [--bind-current | --new-project <宿主配置的项目ID> | --disable-notifications] [--output-dir <本地目录>] [--models-dir <本地目录>] [--workflows-dir <本地目录>] [--trust-node <审核过的本机自定义节点类> | --untrust-node <类名>] [--revoke-output-dir] [--revoke-models-dir] [--revoke-workflows-dir]；本机自定义节点：--trust-device-node <类名> | --untrust-device-node <类名> [--device-url <本机端点>]；创建本机视图恢复码：--new-view-code；默认 Studio：不加 --session，使用 --bind-current | --new-project <项目ID> | --disable-notifications";
+  "node dist/scoped/configure.mjs --session <会话键> [--bind-current | --new-project <宿主配置的项目ID> | --disable-notifications] [--output-dir <本地目录>] [--models-dir <本地目录>] [--workflows-dir <本地目录>] [--trust-node <审核过的本机自定义节点类> | --untrust-node <类名>] [--revoke-output-dir] [--revoke-models-dir] [--revoke-workflows-dir]；本机自定义节点：--trust-device-node <类名> | --untrust-device-node <类名> [--device-url <本机端点>]；创建本机视图恢复码：--new-view-code；默认 Studio 本机用途目录：不加 --session，使用相同的 --output-dir / --models-dir / --workflows-dir 或 --revoke-*-dir。默认 Studio 通知：不加 --session，使用 --bind-current | --new-project <项目ID> | --disable-notifications";
 async function main() {
   const argv = process.argv.slice(2);
   if (argv.length === 1 && argv[0] === "--new-view-code") {
@@ -13,6 +15,19 @@ async function main() {
       JSON.stringify({ viewCode: fresh(), hint: "可选的本机视图恢复码。妥善保管；不要公开或记录到日志。" }),
     );
     return;
+  }
+  if (!argv.includes("--session") && /^--(?:revoke-)?(?:workflows|models|output)-dir$/.test(argv[0]??"")) {
+    const entries: Partial<Record<"workflows"|"models"|"output",string|null>> = {};
+    for(let i=0;i<argv.length;i++){
+      const m=/^--(revoke-)?(workflows|models|output)-dir$/.exec(argv[i]); if(!m) throw Error(usage);
+      const k=m[2] as keyof typeof entries;
+      if(Object.hasOwn(entries,k)) throw Error("同一用途不能重复授权。");
+      if(m[1]) entries[k]=null;
+      else if(argv[i+1]&&!argv[i+1].startsWith("--")) entries[k]=argv[++i];
+      else throw Error(usage);
+    }
+    configureDirectories(new PluginStore(),entries);
+    console.log(JSON.stringify({ok:true,updated:Object.keys(entries)})); return;
   }
   if (
     !argv.includes("--session") &&

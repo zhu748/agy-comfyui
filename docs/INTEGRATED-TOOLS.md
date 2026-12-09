@@ -1,4 +1,4 @@
-# 一套 Studio、工具和已有数据（0.2.0）
+# 一套 Studio、工具和已有数据（0.2.1）
 
 插件和 MCP 服务仍叫 `agy-comfyui / comfyui`。日常操作只使用 GitHub 项目原有的 **ComfyUI Studio**：全屏和侧栏打开同一个面板，对话任务卡是同一任务的简版视图。没有另一个工作室、平行的工具目录，也不需要复制工作流。
 
@@ -13,3 +13,5 @@
 普通 MCP 客户端用 `tools/list` 读取当前工具的唯一规范；原 GitHub 工具名和必填字段保持，新增功能就地补充。兼容层只为以前直接编写的程序接受原有已授权调用，没有第二个可发现的开启工作室工具。只加载 `ui://agy-comfyui/studio.html` 和 `ui://agy-comfyui/inline-card.html` 两个资源；不支持交互组件的客户端仍可调用工具。宿主会话绑定的正式 Hook 工具名为 `mcp_agy-comfyui_comfyui_comfyui_bind_chat`。默认不启动额外 AI 对话。
 
 验证：`tests/integration-mcp-bridge.test.mjs` 通过发布配置的真实 SDK stdio 入口验证一个工具列表、两个资源、无重复 UI/名称、原始必填参数、原 ID 直接恢复、两类任务同列表、同一键不重复提交、解除关联和跨客户端不可见。服务端采用本地 HTTP + WebSocket ComfyUI Mock，不代表生产 Windows GPU 或真实宿主聊天实测。
+
+极少数情况下，GitHub 的标题 slug 与另一份旧库的 UUID 碰巧相同：使用列表返回的完整 `native:wf_…` 或 `legacy:wf_…`。两条记录都可直接运行；不带来源的歧义 ID 明确拒绝。常规 ID 和磁盘数据不改名。

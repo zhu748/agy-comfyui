@@ -1,20 +1,36 @@
+import { validReferenceName } from './reference-name.js';
 import fs from "node:fs";
 import path from "node:path";
 import type { WorkflowRecord } from "../shared/types.js";
 import { assertPathAuthorized, atomicWriteFile, atomicWriteJson, sanitizeSlug } from "../config/paths.js";
 
-function validateSafeRelativeSkillPath(relPath: string): string {
-  if (!relPath || relPath.includes("\0")) {
-    throw new Error("SecurityError: Invalid empty or NUL-byte skill file path.");
-  }
-  const normalized = relPath.replace(/\\/g, "/").replace(/^\/+/, "");
-  if (path.isAbsolute(relPath) || normalized.startsWith("../") || normalized.includes("/../") || normalized === "..") {
-    throw new Error(`SecurityError: Path traversal refused for skill file "${relPath}".`);
-  }
-  if (!/^[a-zA-Z0-9._/-]+$/.test(normalized)) {
-    throw new Error(`SecurityError: Unsupported characters in skill file path "${relPath}".`);
-  }
+/** Native GitHub packs support nested paths; legacy imports also admit safe CJK/spaces in a reference basename. */
+export function validateSafeRelativeSkillPath(relPath: string): string {
+  const fail=()=>{throw Error("SecurityError: Invalid workflow skill file path.");};
+  if(typeof relPath!=="string" || !relPath || relPath.length>512) return fail();
+  const normalized=relPath.replace(/\\/g,"/");
+  const parts=normalized.split("/");
+  if(parts.some(p=>!p || p==="." || p===".." || p.length>180 || /[. ]$/.test(p) || /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(p))) return fail();
+  if(!parts.every(p=>/^[a-z0-9._-]+$/i.test(p)) && !(parts.length===2 && parts[0]==="references" && validReferenceName(parts[1]))) return fail();
   return normalized;
+}
+
+export function validateSkillReferenceImports(notes?: string, references?: Record<string,string>): void {
+  const textOk=(s:unknown,max:number)=>typeof s==="string" && s.length<=max && !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(s);
+  if(notes!==undefined && !textOk(notes,16384)) throw Error("工作流备注格式无效或超过 16384 字符。");
+  if(references===undefined)return;
+  if(!references || typeof references!=="object" || Array.isArray(references) || Object.keys(references).length>16)throw Error("工作流参考资料最多 16 项。");
+  const names=new Set(["parameters.md","parameters.json","notes.md"]);
+  for(const [n,v] of Object.entries(references)){
+    if(!validReferenceName(n) || names.has(n.toLowerCase()) || !textOk(v,8192))throw Error("参考文件名或正文无效、重复或保留。");
+    names.add(n.toLowerCase());
+  }
+}
+
+export function writeWorkflowReferenceImports(skillsRootDir:string,workflowId:string,notes?:string,references?:Record<string,string>):void {
+  validateSkillReferenceImports(notes,references);
+  if(notes!==undefined && notes.length)writeSkillPackFile(skillsRootDir,workflowId,"references/notes.md",notes);
+  for(const [n,body] of Object.entries(references??{}))writeSkillPackFile(skillsRootDir,workflowId,"references/"+n,body);
 }
 
 export function getWorkflowSkillDir(skillsRootDir: string, workflowId: string): string {

@@ -1,3 +1,4 @@
+import { captureNativeNoticePlan } from "../scoped/service/classic-route.js";
 import { assertNativeNodePolicy } from "../merged/node-policy.js";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
@@ -151,12 +152,216 @@ export class JobManager extends EventEmitter {
     run();
   }
 
+  private identityEpoch = 0;
+  private early = new Map<
+    string,
+    { at: number; endpoint: string; events: Array<[string, any]> }
+  >();
+  private ackTimers = new Map<string, NodeJS.Timeout>();
+  private matching = new Map<string, Promise<void>>();
+  private rememberEarly(type: string, ev: any) {
+    const pid = ev?.promptId,
+      endpoint = this.client.getBaseUrl();
+    if (typeof pid !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(pid)) return;
+    const known = this.store.getJobByPromptId(pid, endpoint);
+    if (known) {
+      // Our cryptographically chosen prompt UUID on the very same client socket is
+      // positive evidence even if /prompt's HTTP response is subsequently lost.
+      if (
+        known.pendingPromptAck &&
+        !isTerminal(known.status) &&
+        known.clientId === this.ws.getClientId()
+      )
+        this.store.acknowledgePrompt(known, pid);
+      return;
+    }
+    if (
+      !this.store
+        .listJobs()
+        .some(
+          (j) =>
+            j.pendingPromptAck &&
+            !isTerminal(j.status) &&
+            j.clientId === this.ws.getClientId() &&
+            this.current(j),
+        )
+    )
+      return;
+    const slot = this.early.get(pid) ?? {
+      at: Date.now(),
+      endpoint,
+      events: [],
+    };
+    if (slot.endpoint !== endpoint) return;
+    slot.at = Date.now();
+    // No media/graph bytes or unbounded trace in the early-event cache.
+    if (
+      type === "execution_start" ||
+      type === "executing" ||
+      type === "progress" ||
+      type === "execution_success" ||
+      type === "execution_interrupted"
+    ) {
+      slot.events.push([type, ev]);
+      if (slot.events.length > 12) slot.events.shift();
+    }
+    this.early.set(pid, slot);
+    while (this.early.size > 12)
+      this.early.delete(this.early.keys().next().value!);
+  }
+  private replayEarly(j: ComfyJob) {
+    const slot = this.early.get(j.promptId);
+    if (!slot || slot.endpoint !== j.comfyUrl || Date.now() - slot.at > 125000)
+      return;
+    this.early.delete(j.promptId);
+    for (const [type, ev] of slot.events) this.ws.emit(type, ev);
+    if (this.externalExecution?.promptId === j.promptId)
+      this.externalExecution = null;
+  }
+  private verifyAck(j: ComfyJob): Promise<void> {
+    if (!j.pendingPromptAck || !this.current(j) || isTerminal(j.status))
+      return Promise.resolve();
+    const old = this.matching.get(j.id);
+    if (old) return old;
+    const task = this.matchAck(j).finally(() => this.matching.delete(j.id));
+    this.matching.set(j.id, task);
+    return task;
+  }
+  private async matchAck(j: ComfyJob) {
+    // Only use device rows that name BOTH the original local reservation and client.
+    // A neighboring job's time, position, name, or identical graph is not proof.
+    const matches = (row: any, pid: string) =>
+      Array.isArray(row) &&
+      row[1] === pid &&
+      typeof pid === "string" &&
+      row[3]?.agy_job_id === j.id &&
+      row[3]?.client_id === j.clientId;
+    const epoch = this.identityEpoch;
+    const candidates = new Set<string>();
+    try {
+      const q = await this.client.getQueue();
+      if (!this.current(j)) return;
+      for (const row of [
+        ...(q.queue_running || []),
+        ...(q.queue_pending || []),
+      ])
+        if (matches(row, row?.[1])) candidates.add(row[1]);
+    } catch {
+      /* queue can be empty/offline even though exact history was written */
+    }
+    if (!this.current(j)) return;
+    if (!candidates.size) {
+      const ids = [...this.early]
+        .filter(
+          ([, s]) => s.endpoint === j.comfyUrl && Date.now() - s.at < 125000,
+        )
+        .slice(-8);
+      await Promise.all(
+        ids.map(async ([pid]) => {
+          try {
+            const h = (await this.client.getHistory(pid))?.[pid];
+            if (matches(h?.prompt, pid)) candidates.add(pid);
+          } catch {
+            /* no proof */
+          }
+        }),
+      );
+    }
+    if (
+      candidates.size !== 1 ||
+      !this.current(j) ||
+      epoch !== this.identityEpoch
+    )
+      return;
+    const live = this.store.acknowledgePrompt(j, [...candidates][0]);
+    if (!live) return;
+    const timer = this.ackTimers.get(j.id);
+    if (timer) {
+      clearTimeout(timer);
+      this.ackTimers.delete(j.id);
+    }
+    this.replayEarly(live);
+    this.emit("job_updated", this.store.getJob(j.id) || live);
+  }
+  private watchMissingAck(job: ComfyJob) {
+    if (
+      !job.pendingPromptAck ||
+      job.pendingAckSearchStoppedAt ||
+      !this.current(job) ||
+      this.ackTimers.has(job.id) ||
+      this.matching.has(job.id)
+    )
+      return;
+    const epoch = this.identityEpoch;
+    const tick = async (attempt: number) => {
+      if (epoch !== this.identityEpoch) return;
+      const live = this.store.getJob(job.id);
+      if (
+        !live?.pendingPromptAck ||
+        isTerminal(live.status) ||
+        !this.current(live)
+      )
+        return;
+      await this.verifyAck(live);
+      if (epoch !== this.identityEpoch || !this.current(live)) return;
+      // The original client-minted UUID may have completed while this process was
+      // closed. Probe only that exact record; never scan the device's history.
+      await this.reconcileSingleJob(job.id, true);
+      const last = this.store.getJob(job.id);
+      if (
+        !last ||
+        !this.current(last) ||
+        epoch !== this.identityEpoch ||
+        !last.pendingPromptAck ||
+        last.pendingAckSearchStoppedAt ||
+        isTerminal(last.status)
+      )
+        return;
+      if (
+        !(Date.now() - Date.parse(last.createdAt) < JobManager.historyWindowMs)
+      ) {
+        this.persistAndNotify(
+          {
+            ...last,
+            status: "unresolved",
+            pendingAckSearchStoppedAt: new Date().toISOString(),
+            progress: {
+              ...last.progress,
+              isDeterminate: false,
+              percent: null,
+              label:
+                "设备未确认本次提交，后台查找已停止；请在原设备按此任务 ID 核实，勿重新提交。",
+            },
+          },
+          {
+            revision: last.revision ?? 0,
+            promptId: last.promptId,
+            comfyUrl: last.comfyUrl,
+          },
+        );
+        const now = this.store.getJob(last.id);
+        if (now?.status === "unresolved") this.resolveWaiters(now);
+        return;
+      }
+      schedule(attempt + 1);
+    };
+    const schedule = (n: number) => {
+      const delay = [0, 150, 450, 1100, 2500, 5000, 10000][Math.min(n, 6)];
+      const t = setTimeout(() => {
+        this.ackTimers.delete(job.id);
+        void tick(n).catch(() => {});
+      }, delay);
+      t.unref();
+      this.ackTimers.set(job.id, t);
+    };
+    schedule(0);
+  }
   private current(job: ComfyJob): boolean {
     return !job.comfyUrl || job.comfyUrl === this.client.getBaseUrl();
   }
   private find(promptId: string) {
     this.store.syncIfModifiedExternally();
-    const job = this.store.getJobByPromptId(promptId);
+    const job = this.store.getJobByPromptId(promptId, this.client.getBaseUrl());
     return job && this.current(job) ? job : undefined;
   }
   private externalExecution:
@@ -223,8 +428,21 @@ export class JobManager extends EventEmitter {
   private bindWsEvents(): void {
     if (this.boundHandlers) return;
     this.boundHandlers = true;
+    for (const name of [
+      "execution_start",
+      "executing",
+      "progress",
+      "execution_success",
+      "execution_error",
+      "execution_interrupted",
+    ])
+      this.ws.on(name, (ev) => this.rememberEarly(name, ev));
     const stopRecoveries = () => {
       for (const id of this.recoveries.keys()) this.clearRecovery(id);
+      for (const t of this.ackTimers.values()) clearTimeout(t);
+      this.ackTimers.clear();
+      this.early.clear();
+      this.identityEpoch++;
     };
     this.ws.on("stopped", stopRecoveries);
     this.ws.on("endpoint_changing", stopRecoveries);
@@ -541,11 +759,26 @@ export class JobManager extends EventEmitter {
     }
     const totalNodes = Object.keys(opts.prompt).length;
 
+    this.store.syncIfModifiedExternally();
+    const submittedAt = new Date().toISOString();
+    const noticePlan = await captureNativeNoticePlan(
+      this.store.getSettings().notifyMode,
+      this.store.getNotificationEpoch(),
+      opts.conversationId,
+      submittedAt,
+      opts.studioScope,
+    );
+    if (this.client.getBaseUrl() !== comfyUrl)
+      throw new Error(
+        "ComfyUI endpoint changed before submission; no prompt was sent.",
+      );
     const job: ComfyJob = {
       id: jobId,
+      ...(noticePlan ? { noticePlan } : {}),
       comfyUrl,
       promptId,
       clientId,
+      pendingPromptAck: true,
       conversationId: opts.conversationId,
       studioScope: opts.studioScope,
       workflowId: opts.workflowId,
@@ -561,7 +794,7 @@ export class JobManager extends EventEmitter {
       paramsUsed: opts.paramsUsed,
       promptGraph: opts.prompt,
       outputs: [],
-      createdAt: new Date().toISOString(),
+      createdAt: submittedAt,
       requeuedFromJobId: opts.requeuedFromJobId,
     };
 
@@ -581,32 +814,32 @@ export class JobManager extends EventEmitter {
         },
       });
       // Never replace a WS terminal/progress update with the original queued POST snapshot.
-      const latest = this.store.getJob(job.id) || job;
-      if (res.prompt_id !== promptId) {
-        latest.promptId = res.prompt_id;
-        this.store.saveJob(latest);
-        await this.reconcileSingleJob(job.id);
-      }
+      const latest = this.store.acknowledgePrompt(job, res.prompt_id);
+      if (!latest)
+        throw Error("设备返回的任务 ID 无法唯一关联；请按插件任务 ID 核实。");
+      this.replayEarly(latest);
+      if (res.prompt_id !== promptId) await this.reconcileSingleJob(job.id);
       // ComfyUI's `number` is a monotonically assigned queue key, not the current position.
       return this.store.getJob(job.id) || latest;
     } catch (err: any) {
       const live = this.store.getJob(job.id) || job;
-      if (isTerminal(live.status)) return live;
-      if (err?.status >= 400 && err?.status < 500) {
+      if (isTerminal(live.status) || !live.pendingPromptAck) return live;
+      if ([400, 401, 403, 404, 405, 413, 415, 422].includes(err?.status)) {
         this.finalizeError(live, { message: err.message });
         throw err;
       }
       // Network failures can happen after a successful POST. Preserve the ID for
       // recovery/wait and never re-submit automatically or report definite failure.
       if (live.status === "queued") {
+        live.status = "unresolved";
         live.progress = {
           ...live.progress,
-          label: "提交回执不确定，请按本任务 ID 恢复，勿重复提交",
+          label: "提交回执不确定，正在核对设备任务 ID；请勿重新提交。",
         };
         this.persistAndNotify(live);
       }
-      void this.reconcileSingleJob(live.id);
-      return live;
+      this.watchMissingAck(live);
+      return this.store.getJob(job.id) || live;
     }
   }
 
@@ -615,13 +848,14 @@ export class JobManager extends EventEmitter {
     options: WaitJobOptions = {},
   ): Promise<ComfyJob> {
     this.store.syncIfModifiedExternally();
-    const existing = this.store.getJob(jobId);
+    let existing = this.store.getJob(jobId);
     if (!existing) {
       throw new Error(`Job "${jobId}" not found.`);
     }
     if (existing.status === "unresolved") {
       await this.reconcileSingleJob(jobId);
-      return this.store.getJob(jobId) || existing;
+      existing = this.store.getJob(jobId) || existing;
+      if (existing.status === "unresolved") return existing;
     }
     if (existing.historySignalAt) this.recoverEnd(existing);
     if (isTerminal(existing.status)) {
@@ -773,11 +1007,18 @@ export class JobManager extends EventEmitter {
   async retryJob(
     jobId: string,
     overrideConversationId?: string,
+    options: { reservedJobId?: string; studioScope?: string } = {},
   ): Promise<ComfyJob> {
     const prev = this.store.getJob(jobId);
     if (!prev) {
       throw new Error(`Job "${jobId}" not found.`);
     }
+    if (
+      prev.studioScope &&
+      options.studioScope &&
+      prev.studioScope !== options.studioScope
+    )
+      throw Error("当前工作室无权重试此任务。");
     if (!isTerminal(prev.status))
       throw new Error(
         "Cannot retry a non-terminal job: wait for confirmation or cancel it first.",
@@ -795,7 +1036,8 @@ export class JobManager extends EventEmitter {
       workflowName: prev.workflowName,
       mode: prev.mode,
       conversationId: overrideConversationId || prev.conversationId,
-      studioScope: prev.studioScope,
+      studioScope: prev.studioScope ?? options.studioScope,
+      reservedJobId: options.reservedJobId,
       paramsUsed: prev.paramsUsed,
       requeuedFromJobId: prev.id,
     });
@@ -814,6 +1056,8 @@ export class JobManager extends EventEmitter {
       // job receives at most one check on explicit recovery, never a new timer loop.
       const jobs = this.store.listJobs().filter((j) => this.current(j));
       for (const job of jobs) {
+        if (job.pendingPromptAck && !isTerminal(job.status))
+          this.watchMissingAck(job);
         if (job.status === "unresolved" && options.includeUnresolved)
           await this.reconcileSingleJob(job.id);
         else if (job.historySignalAt && !isTerminal(job.status))
@@ -903,7 +1147,18 @@ export class JobManager extends EventEmitter {
     }
   }
 
-  async reconcileSingleJob(jobId: string): Promise<void> {
+  async reconcileSingleJob(
+    jobId: string,
+    ackAlreadyChecked = false,
+  ): Promise<void> {
+    this.store.syncIfModifiedExternally();
+    const before = this.store.getJob(jobId);
+    if (
+      !ackAlreadyChecked &&
+      before?.pendingPromptAck &&
+      !isTerminal(before.status)
+    )
+      await this.verifyAck(before);
     const job = this.store.getJob(jobId);
     if (!job) return;
     if (isTerminal(job.status)) {
@@ -916,6 +1171,14 @@ export class JobManager extends EventEmitter {
       const history = await this.client.getHistory(job.promptId);
       const entry = history?.[job.promptId];
       if (!entry) return;
+      const row = entry.prompt;
+      const meta = Array.isArray(row) ? row[3] : undefined;
+      if (
+        (Array.isArray(row) && row[1] && row[1] !== job.promptId) ||
+        (meta?.agy_job_id && meta.agy_job_id !== job.id) ||
+        (meta?.client_id && meta.client_id !== job.clientId)
+      )
+        return;
 
       const statusStr = String(entry?.status?.status_str || "");
       if (!this.current(job)) return;
@@ -1125,6 +1388,13 @@ export class JobManager extends EventEmitter {
     assets: AssetRecord[] = [],
   ): void {
     this.clearRecovery(job.id);
+    const ackTimer = this.ackTimers.get(job.id);
+    if (ackTimer) {
+      clearTimeout(ackTimer);
+      this.ackTimers.delete(job.id);
+    }
+    delete job.pendingPromptAck;
+    delete job.pendingAckSearchStoppedAt;
     const actual = this.store.finishJob(job, assets);
     this.emit("job_updated", actual);
     this.resolveWaiters(actual);
@@ -1163,18 +1433,18 @@ export function extractMediaRefsFromOutputMap(
   outputs: Record<string, any>,
 ): ComfyMediaRef[] {
   const results: ComfyMediaRef[] = [];
-  const seen = new Set<string>();
+  const seen = new Map<string, number>();
 
   for (const [nodeId, nodeOut] of Object.entries(outputs || {})) {
     if (!nodeOut || typeof nodeOut !== "object") continue;
+    // Keep the original stable order/IDs for standard outputs, then discover typed
+    // media in extension-specific collections (e.g. "files"/"results").
+    const first = ["images", "gifs", "videos", "audio", "audios"];
     for (const field of [
-      "images",
-      "gifs",
-      "videos",
-      "audio",
-      "audios",
-    ] as const) {
-      const items = (nodeOut as Record<string, unknown>)[field];
+      ...first,
+      ...Object.keys(nodeOut).filter((k) => !first.includes(k)),
+    ]) {
+      const items = nodeOut[field];
       if (!Array.isArray(items)) continue;
       for (const item of items) {
         if (
@@ -1189,9 +1459,22 @@ export function extractMediaRefsFromOutputMap(
           continue;
         const type = ((item as any).type || "output") as ComfyMediaRef["type"];
         if (!["temp", "output", "input"].includes(type)) continue;
-        const key = `${type}/${subfolder}/${filename}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
+        if (guessMediaKind(filename) === "unknown") continue;
+        const key = JSON.stringify([
+          type,
+          subfolder.replace(/\\/g, "/"),
+          filename,
+        ]);
+        const ix = seen.get(key);
+        if (ix !== undefined) {
+          const old = results[ix];
+          if (old.nodeId !== nodeId) {
+            old.nodeIds ??= [old.nodeId!];
+            if (!old.nodeIds.includes(nodeId)) old.nodeIds.push(nodeId);
+          }
+          continue;
+        }
+        seen.set(key, results.length);
         results.push({
           filename,
           subfolder: subfolder.replace(/\\/g, "/"),

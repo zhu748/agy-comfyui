@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { randomUUID } from "node:crypto";
 import locks from "proper-lockfile";
 import { performance } from "node:perf_hooks";
 import path from "node:path";
@@ -138,6 +139,16 @@ export class PluginStore {
       for (const j of Object.values(this.state.jobs)) {
         // Historical entries predate endpoint affinity; associate with the saved endpoint once.
         j.comfyUrl ??= this.state.settings.comfyUrl.replace(/\/+$/, "");
+        // 0.2.0 recorded a lost HTTP acknowledgement as queued with a distinctive
+        // label. Never reinterpret other historical queued work as unacknowledged.
+        if (
+          j.status === "queued" &&
+          j.pendingPromptAck === undefined &&
+          j.progress?.label === "提交回执不确定，请按本任务 ID 恢复，勿重复提交"
+        ) {
+          j.pendingPromptAck = true;
+          j.status = "unresolved";
+        }
       }
       this.stamp = stamp;
       logger.setDebug(this.state.settings.debugLogging);
@@ -177,6 +188,10 @@ export class PluginStore {
     return { ...this.state.settings };
   }
 
+  getNotificationEpoch(): string {
+    return this.state.notificationEpoch || "pre-0.2.1";
+  }
+
   updateSettings(patch: Partial<PluginSettings>): PluginSettings {
     return this.change(() => {
       const next: PluginSettings = {
@@ -186,6 +201,8 @@ export class PluginStore {
           ? patch.extraAllowedDirs
           : this.state.settings.extraAllowedDirs,
       };
+      if (next.notifyMode !== this.state.settings.notifyMode)
+        this.state.notificationEpoch = randomUUID();
       this.state.settings = next;
       logger.setDebug(next.debugLogging);
       this.save();
@@ -203,12 +220,8 @@ export class PluginStore {
       process.cwd(),
       ...this.state.settings.extraAllowedDirs,
     ];
-    if (this.state.settings.comfyOutputDir)
-      dirs.push(this.state.settings.comfyOutputDir);
-    if (this.state.settings.comfyWorkflowsDir)
-      dirs.push(this.state.settings.comfyWorkflowsDir);
-    if (this.state.settings.comfyModelsDir)
-      dirs.push(this.state.settings.comfyModelsDir);
+    // Device model/workflow/output directories have separate, narrow purpose grants.
+    // Never append those fields to generic media/file authorization roots.
     return Array.from(
       new Set(dirs.filter(Boolean).map((d) => path.resolve(d))),
     );
@@ -320,8 +333,46 @@ export class PluginStore {
       : undefined;
   }
 
-  getJobByPromptId(promptId: string): ComfyJob | undefined {
-    return Object.values(this.state.jobs).find((j) => j.promptId === promptId);
+  getJobByPromptId(promptId: string, endpoint?: string): ComfyJob | undefined {
+    return Object.values(this.state.jobs).find(
+      (j) => j.promptId === promptId && (!endpoint || j.comfyUrl === endpoint),
+    );
+  }
+
+  /** Adopt the prompt ID acknowledged by this request or proven by the original queue/history
+   * marker + client id. Never steal another run's identity, including across two live writers. */
+  acknowledgePrompt(job: ComfyJob, pid: string): ComfyJob | undefined {
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(pid)) return undefined;
+    return this.change(() => {
+      const current = this.state.jobs[job.id];
+      if (
+        !current ||
+        current.clientId !== job.clientId ||
+        current.comfyUrl !== job.comfyUrl ||
+        (!current.pendingPromptAck && current.promptId !== pid) ||
+        Object.values(this.state.jobs).some(
+          (j) =>
+            j.id !== current.id &&
+            j.comfyUrl === current.comfyUrl &&
+            j.promptId === pid,
+        )
+      )
+        return undefined;
+      if (!current.pendingPromptAck && current.promptId === pid) return current;
+      current.promptId = pid;
+      delete current.pendingPromptAck;
+      delete current.pendingAckSearchStoppedAt;
+      if (current.status === "unresolved" && !current.historySignalAt) {
+        current.status = "queued";
+        current.progress = {
+          ...current.progress,
+          label: "已找回提交，正在确认执行状态…",
+        };
+      }
+      current.revision = (current.revision ?? 0) + 1;
+      this.save();
+      return current;
+    });
   }
 
   saveJob(
@@ -349,6 +400,10 @@ export class PluginStore {
           this.save();
         }
         return false;
+      }
+      if (current && !current.pendingPromptAck && job.pendingPromptAck) {
+        delete job.pendingPromptAck;
+        job.promptId = current.promptId;
       }
       job.revision = (current?.revision ?? 0) + 1;
       if (current?.notifiedAgent) job.notifiedAgent = true;
@@ -507,7 +562,7 @@ export class PluginStore {
       this.state.jobs[job.id] = job;
       for (const asset of assets) this.state.assets[asset.id] = asset;
       if (
-        job.status !== "canceled" &&
+        (job.status !== "canceled" || !!job.noticePlan) &&
         !job.notifiedAgent &&
         !this.state.pendingWakeups.some((w) => w.jobId === job.id)
       )
@@ -516,7 +571,7 @@ export class PluginStore {
           promptId: job.promptId,
           conversationId: job.conversationId,
           workflowName: job.workflowName,
-          status: job.status as "completed" | "failed",
+          status: job.status,
           createdAt: job.completedAt || new Date().toISOString(),
         });
       this.save();
@@ -525,7 +580,10 @@ export class PluginStore {
   }
 
   /** At-most-once attempt, not proof of delivery. Persist before external notification. */
-  claimAgentNotice(jobId: string): boolean {
+  claimAgentNotice(
+    jobId: string,
+    expectedPlan?: ComfyJob["noticePlan"],
+  ): boolean {
     return this.change(() => {
       const job = this.state.jobs[jobId];
       if (
@@ -534,9 +592,33 @@ export class PluginStore {
         !["completed", "failed", "canceled"].includes(job.status)
       )
         return false;
+      if (
+        expectedPlan &&
+        (this.state.settings.notifyMode !== expectedPlan.mode ||
+          this.getNotificationEpoch() !== expectedPlan.epoch ||
+          job.noticePlan?.bindingTag !== expectedPlan.bindingTag ||
+          job.noticePlan.epoch !== expectedPlan.epoch)
+      )
+        return false;
       job.notifiedAgent = true;
+      job.notificationDelivery = {
+        status: "attempted",
+        at: new Date().toISOString(),
+      };
       this.save();
       return true;
+    });
+  }
+
+  recordAgentDelivery(
+    jobId: string,
+    outcome: NonNullable<ComfyJob["notificationDelivery"]>,
+  ): void {
+    this.change(() => {
+      const job = this.state.jobs[jobId];
+      if (job?.notificationDelivery?.status !== "attempted") return;
+      job.notificationDelivery = outcome;
+      this.save();
     });
   }
 

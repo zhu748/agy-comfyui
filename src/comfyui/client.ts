@@ -341,11 +341,24 @@ export class ComfyClient {
       (item) => item?.[1] === promptId,
     );
     if (runningMatch) {
-      await this.requestJson("/interrupt", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt_id: promptId }),
-      });
+      // Older /interrupt handlers may ignore the JSON PID and interrupt whichever
+      // job is running when they receive it. Never use that route for a scoped cancel.
+      const r = await this.requestRaw(
+        "/api/jobs/" + encodeURIComponent(promptId) + "/cancel",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        },
+        10000,
+        false,
+      );
+      await r.body?.cancel();
+      if (!r.ok)
+        throw new ComfyClientError(
+          `设备未确认单任务取消（HTTP ${r.status}）；未调用全局中断。`,
+          r.status,
+        );
       return { action: "interrupted_running" };
     }
 
@@ -456,6 +469,78 @@ export class ComfyClient {
     };
   }
 
+  /** Retrieve a bounded range from the original Comfy output, never buffer an oversized video. */
+  async viewOutputRange(ref: ComfyMediaRef, offset = 0, limit = 384 * 1024) {
+    if (
+      !safePart(ref.filename) ||
+      !safeSub(ref.subfolder || "") ||
+      ref.type !== "output" ||
+      !Number.isSafeInteger(offset) ||
+      offset < 0 ||
+      !Number.isInteger(limit) ||
+      limit < 1 ||
+      limit > 384 * 1024 ||
+      !Number.isSafeInteger(offset + limit)
+    )
+      throw Error("无效的本机输出或分片。");
+    const p = new URLSearchParams({
+      filename: ref.filename,
+      subfolder: ref.subfolder || "",
+      type: "output",
+    });
+    const res = await this.requestRaw(
+      "/view?" + p.toString(),
+      { headers: { Range: `bytes=${offset}-${offset + limit - 1}` } },
+      15000,
+    );
+    if (res.status === 206) {
+      const m = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(
+        res.headers.get("content-range") || "",
+      );
+      const start = Number(m?.[1]),
+        end = Number(m?.[2]),
+        total = Number(m?.[3]);
+      if (
+        !m ||
+        !Number.isSafeInteger(total) ||
+        !Number.isSafeInteger(end) ||
+        start !== offset ||
+        end !== Math.min(total - 1, offset + limit - 1) ||
+        end < start
+      ) {
+        await res.body?.cancel();
+        throw Error("设备没有返回所请求的媒体分片。");
+      }
+      const b = await readBounded(res, end - start + 1);
+      if (b.length !== end - start + 1)
+        throw Error("设备返回的媒体分片不完整。");
+      return {
+        data: b.toString("base64"),
+        mime: guessMimeType(ref.filename),
+        filename: ref.filename,
+        total,
+        offset,
+        nextOffset: end + 1 < total ? end + 1 : undefined,
+      };
+    }
+    if (res.status === 200) {
+      // Older devices may ignore ranges. Permit a small complete response only.
+      const b = await readBounded(res, 4 * 1024 * 1024);
+      if (offset >= b.length) throw Error("媒体分片范围已经变化。");
+      const end = Math.min(b.length, offset + limit);
+      return {
+        data: b.subarray(offset, end).toString("base64"),
+        mime: guessMimeType(ref.filename),
+        filename: ref.filename,
+        total: b.length,
+        offset,
+        nextOffset: end < b.length ? end : undefined,
+      };
+    }
+    await res.body?.cancel();
+    throw Error("设备输出不再可读，或不支持指定分片。");
+  }
+
   async viewMedia(
     ref: ComfyMediaRef,
   ): Promise<{ buffer: Buffer; mimeType: string }> {
@@ -488,7 +573,8 @@ export class ComfyClient {
       mimeType:
         headerMime &&
         /^(?:image|audio|video)\/[a-zA-Z0-9.+-]+$/.test(headerMime) &&
-        headerMime !== "image/svg+xml"
+        headerMime !== "image/svg+xml" &&
+        headerMime.split("/")[0] === guessMimeType(ref.filename).split("/")[0]
           ? headerMime
           : guessMimeType(ref.filename),
     };

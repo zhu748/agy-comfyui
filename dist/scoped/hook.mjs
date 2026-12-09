@@ -1136,7 +1136,12 @@ async function checkNativeTicket(ticket) {
   return { ok: !0, pendingHostHook: !0 };
 }
 async function acceptNativeTicket(ticket, conversationId) {
-  return validHostId(conversationId) ? locked(async () => (await checkNativeTicket(ticket), await atomic(file(), { mode: "conversation", id: conversationId, sinceMs: Date.now() }), !0)) : !1;
+  return validHostId(conversationId) ? locked(async () => (await checkNativeTicket(ticket), await atomic(file(), {
+    mode: "conversation",
+    id: conversationId,
+    revision: fresh(),
+    sinceMs: Date.now()
+  }), !0)) : !1;
 }
 
 // src/scoped/hook.ts

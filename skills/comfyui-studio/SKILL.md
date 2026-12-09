@@ -9,6 +9,8 @@ description: 使用 agy-comfyui 插件操作本地 Windows ComfyUI Desktop 生�
 
 
 
+如果 `find_submission` 返回多个来源候选，或工作流列表为相同原始 ID 给出带 `native:` / `legacy:` 的完整 ID，先确定要操作哪一项；不要猜。重试也属于一次新的用户意图，应使用稳定的 `idempotencyKey`。选中资产时只操作具体 jobId 和 outputId。配置通知不影响先前未授权或已撤销的作业。
+
 # ComfyUI Studio 使用技能包
 
 本技能指导 Agent 高效、安全地协同 `agy-comfyui` 插件完成本地 AI 媒体生成，消除传统 HTTP 90 秒轮询延迟。

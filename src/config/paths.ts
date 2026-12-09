@@ -1,3 +1,4 @@
+import { mediaMime } from "../scoped/engine/transport.js";
 import fs from "node:fs";
 import { dataHome } from "../scoped/service/common.js";
 import os from "node:os";
@@ -225,24 +226,9 @@ export function getExtensionForMime(mimeType: string): string {
 }
 
 export function guessMimeType(filename: string): string {
-  const ext = path.extname(filename).toLowerCase();
-  const map: Record<string, string> = {
-    ".png": "image/png",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".webp": "image/webp",
-    ".gif": "image/gif",
-    ".bmp": "image/bmp",
-    ".mp4": "video/mp4",
-    ".webm": "video/webm",
-    ".mov": "video/quicktime",
-    ".wav": "audio/wav",
-    ".mp3": "audio/mpeg",
-    ".flac": "audio/flac",
-    ".ogg": "audio/ogg",
-    ".json": "application/json",
-  };
-  return map[ext] || "application/octet-stream";
+  return path.extname(filename).toLowerCase() === ".json"
+    ? "application/json"
+    : mediaMime(filename);
 }
 
 export function guessMediaKind(

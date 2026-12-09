@@ -2,7 +2,8 @@
 import { promises as fs } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
-import { atomic, dataHome } from "./common.js";
+import type { NativeNoticePlan } from "../../shared/types.js";
+import { atomic, dataHome, fresh } from "./common.js";
 import locks from "proper-lockfile";
 import { newTicket, digest, validHostId } from "./operator.js";
 
@@ -11,6 +12,7 @@ type Route = {
   mode: "conversation" | "project" | "off";
   id?: string;
   sinceMs: number;
+  revision?: string;
   ticketHash?: string;
   expires?: number;
 };
@@ -39,13 +41,16 @@ async function locked<T>(op: () => Promise<T>) {
 }
 export async function configureShared(mode: Route["mode"], id?: string) {
   if (mode !== "off" && !validHostId(id)) throw Error("无效的宿主会话或项目 ID。");
-  await locked(() => atomic(file(), { mode, ...(mode === "off" ? {} : { id }), sinceMs: Date.now() }));
+  await locked(() =>
+    atomic(file(), { mode, ...(mode === "off" ? {} : { id }), revision: fresh(), sinceMs: Date.now() }),
+  );
 }
 export async function createNativeBindTicket() {
   const ticket = newTicket();
   await locked(() =>
     atomic(file(), {
       mode: "off",
+      revision: fresh(),
       sinceMs: Date.now(),
       ticketHash: digest(ticket),
       expires: Date.now() + 300_000,
@@ -74,7 +79,12 @@ export async function acceptNativeTicket(ticket: unknown, conversationId: unknow
   if (!validHostId(conversationId)) return false;
   return locked(async () => {
     await checkNativeTicket(ticket);
-    await atomic(file(), { mode: "conversation", id: conversationId, sinceMs: Date.now() });
+    await atomic(file(), {
+      mode: "conversation",
+      id: conversationId,
+      revision: fresh(),
+      sinceMs: Date.now(),
+    });
     return true;
   });
 }
@@ -90,19 +100,34 @@ export async function watcherProjectAllowed(id: string) {
     return false;
   }
 }
-export async function permittedShared(mode: string, conversation: unknown, createdAt: string) {
+// A persisted older operator binding is still valid for NEW submissions; lack of a per-job
+// plan never grants permission to send retroactively for existing or imported records.
+export async function captureNativeNoticePlan(
+  mode: string,
+  epoch: string,
+  conversation: unknown,
+  createdAt: string,
+  scope?: string,
+): Promise<NativeNoticePlan | undefined> {
+  if (mode !== "sidecar_send_message" && mode !== "sidecar_new_conversation") return;
   try {
-    const s = await fs.lstat(file());
-    if (!s.isFile() || s.size > 4096) return false;
-    const r: Route = JSON.parse(await fs.readFile(file(), "utf8"));
-    const t = Date.parse(createdAt);
-    if (!Number.isFinite(t) || !Number.isFinite(r.sinceMs) || t < r.sinceMs || !validHostId(r.id))
-      return false;
-    if (mode === "sidecar_send_message") return r.mode === "conversation" && r.id === conversation;
-    if (mode === "sidecar_new_conversation")
-      return r.mode === "project" && (await watcherProjectAllowed(r.id));
-    return false;
+    const r = await readRoute(),
+      t = Date.parse(createdAt);
+    if (!r || !Number.isFinite(t) || !Number.isFinite(r.sinceMs) || t < r.sinceMs || !validHostId(r.id))
+      return;
+    if (mode === "sidecar_send_message" && (r.mode !== "conversation" || r.id !== conversation)) return;
+    if (
+      mode === "sidecar_new_conversation" &&
+      (r.mode !== "project" || !scope || !(await watcherProjectAllowed(r.id)))
+    )
+      return;
+    const bindingTag = digest(JSON.stringify([r.mode, r.id, r.sinceMs, r.revision || "v020"]));
+    return { mode, epoch, bindingTag };
   } catch {
-    return false;
+    return;
   }
+}
+export async function permittedShared(mode: string, conversation: unknown, createdAt: string) {
+  // Existing helper for inspecting the operator's current route; NOT per-job authorization.
+  return !!(await captureNativeNoticePlan(mode, "inspection", conversation, createdAt, "inspection"));
 }

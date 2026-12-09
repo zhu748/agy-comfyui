@@ -1,3 +1,7 @@
+import { deviceOutputFile } from "./directory-policy.js";
+import { ComfyClient } from "../comfyui/client.js";
+import { assertAllowedComfyUrl } from "../comfyui/discovery.js";
+import { extractMediaRefsFromOutputMap } from "../jobs/job-manager.js";
 // Project-owned MCP capabilities for an existing native job. Receipts contain no
 // Studio session key, MCP credentials, file path, prompt, or mutation capability.
 import { createHash, randomBytes } from "node:crypto";
@@ -224,7 +228,42 @@ export async function getNativeMedia(
   scope: NativeScope,
   opts: { outputId: string; offset?: number; limit?: number },
 ) {
-  return readArchive(store, ownJob(store, jobId, scope), opts.outputId, opts);
+  const j = ownJob(store, jobId, scope),
+    o = visible(store, j).find((x) => x.id === opts.outputId);
+  if (!o) throw Error("未找到此任务的媒体。");
+  if (o.localPath) {
+    try {
+      return await readArchive(store, j, opts.outputId, opts);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+    }
+  }
+  // If archiving failed temporarily or exceeded its memory budget, the original
+  // local output remains readable. Do not probe another device, arbitrary URLs, input or temp files.
+  const selected = store.getSettings().comfyUrl;
+  if (
+    !j.comfyUrl ||
+    o.type !== "output" ||
+    assertAllowedComfyUrl(j.comfyUrl, false) !==
+      assertAllowedComfyUrl(selected, false)
+  )
+    throw Error("请先连接生成此媒体的原本机设备。");
+  const client = new ComfyClient(j.comfyUrl),
+    entry = (await client.getHistory(j.promptId))?.[j.promptId];
+  const tuple = entry?.prompt,
+    metadata = Array.isArray(tuple) ? tuple[3] : undefined;
+  if (
+    (metadata?.agy_job_id && metadata.agy_job_id !== j.id) ||
+    (metadata?.client_id && metadata.client_id !== j.clientId) ||
+    !extractMediaRefsFromOutputMap(entry?.outputs || {}).some(
+      (r) =>
+        r.type === o.type &&
+        r.filename === o.filename &&
+        r.subfolder === o.subfolder,
+    )
+  )
+    throw Error("原设备的历史未确认此任务输出。");
+  return client.viewOutputRange(o, opts.offset, opts.limit);
 }
 export async function nativeOutputPath(
   store: PluginStore,
@@ -232,10 +271,19 @@ export async function nativeOutputPath(
   scope: NativeScope,
   opts: { outputId: string },
 ) {
-  const j = ownJob(store, jobId, scope),
-    { candidate } = rawOutput(store, j, opts.outputId);
-  if (!(await fs.lstat(candidate)).isFile()) throw Error("归档文件不存在。");
-  return { path: candidate };
+  const j = ownJob(store, jobId, scope), o=visible(store,j).find(x=>x.id===opts.outputId);
+  if(!o) throw Error("未找到此任务的本机输出。");
+  if(o.localPath){
+    const {candidate}=rawOutput(store,j,opts.outputId);
+    try{if(!(await fs.lstat(candidate)).isFile())throw Error("不是普通归档文件。");
+      return {path:candidate};
+    }catch(e){if((e as NodeJS.ErrnoException).code!=="ENOENT")throw e;}
+  }
+  // Directory grant is for locating an owned, known formal output only; no
+  // arbitrary pathname argument, media read, temp/input, upload, or removal.
+  if(!j.comfyUrl || assertAllowedComfyUrl(j.comfyUrl,false)!==assertAllowedComfyUrl(store.getSettings().comfyUrl,false))
+    throw Error("请先连接生成此输出的原本机设备。");
+  return {path:deviceOutputFile(store,o)};
 }
 export function forgetNativeAsset(
   store: PluginStore,

@@ -118,8 +118,13 @@ test('release 单工作台真实链路：显式恢复旧档、与 GitHub 工作�
     assert.equal(await card.locator('img').evaluate(im=>im.naturalWidth),1);
     if(process.env.AGY_UI_CAPTURE_PATH)await page.screenshot({path:process.env.AGY_UI_CAPTURE_PATH});
     const start=Date.now();sim.finish(post.id);await card.locator('.pill.completed').waitFor();const finishMs=Date.now()-start;
+    await card.getByRole('button',{name:'任务详情'}).click();
+    const detail=f.getByRole('dialog',{name:'任务详情'});
+    await detail.getByRole('button',{name:'查看 result.png',exact:true}).click();
+    await f.locator('.modal-card img').evaluate(im=>im.decode());
+    await f.locator('.modal-card').getByRole('button',{name:'✕',exact:true}).click();
+    await f.getByRole('button',{name:'关闭任务详情'}).click();
     await f.getByRole('button',{name:/生成资产/}).click();
-    const output=f.locator('.asset-card, .card').filter({hasText:'output.png'}).first();
     const open=f.locator('.asset-grid img, img.asset-thumb, .gallery img, .asset-card img, .card img').first();
     await open.waitFor();await open.click();
     await f.locator('.modal-card img').evaluate(im=>im.decode());

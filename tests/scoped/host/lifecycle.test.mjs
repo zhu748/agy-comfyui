@@ -170,10 +170,42 @@ async function installedHandshake(installed, env, cwd, operation) {
           graph,
         });
         assert.ok(workflow?.id);
-        return { sessionKey: key, workflowId: workflow.id };
+        let native;
+        if (mcpServers.comfyui && operation.nativeUrl) {
+          await call("connect", { url: operation.nativeUrl, autoDetect: false });
+          const { workflow: w } = await call("import_workflow", {
+            name: "Native 0.2.0 retained template",
+            workflowJson: graph,
+          });
+          const { job: j } = await call("run_workflow", {
+            workflowId: w.id,
+            mode: "async",
+            idempotencyKey: "upgrade-native-retained",
+          });
+          const { job: done } = await call("wait_job", { jobId: j.id, timeoutSec: 10 });
+          assert.equal(done.status, "completed");
+          const { receipt } = await call("create_receipt", { jobId: j.id });
+          assert.match(receipt, /^[0-9a-f]{48}$/);
+          native = { workflowId: w.id, jobId: j.id, promptId: done.promptId, receipt };
+        }
+        return { sessionKey: key, workflowId: workflow.id, native };
       }
       if (mcpServers.comfyui) {
         const pre = await call("list_workflows", {});
+        if (operation.studio.native) {
+          const n = operation.studio.native;
+          assert.ok(
+            pre.workflows.some((w) => w.id === n.workflowId && w.name === "Native 0.2.0 retained template"),
+          );
+          const { job } = await call("get_job", { jobId: n.jobId });
+          assert.equal(job.status, "completed");
+          assert.equal(job.promptId, n.promptId);
+          const { job: one } = await call("read_completion", { receipt: n.receipt });
+          assert.equal(one.id, n.jobId);
+          const outputs = await call("get_outputs", { jobId: n.jobId, includeImageBlocks: false });
+          assert.ok(outputs.assets.some((a) => a.kind === "image" && a.filename === "old-native-0001.png"));
+        }
+
         assert.ok(
           !pre.workflows.some((w) => w.name === "Upgrade retained local template"),
           "No legacy disclosure before explicit link",
@@ -291,13 +323,20 @@ test("actual official agy + packaged Windows management entrypoints in an isolat
   }));
 
 const legacyHashes = {
+  "0.2.0": "b8ec6af7e700bb7a961befd8f196d3c89dca1b2636da32b1c8b996dfbde198d9",
   "0.1.0": "1f8f4c3f4331dd236061ab621c8852f5e8e7e5def8a4709d05a1be28ac8d088b",
   "0.1.1": "5aa1ae8b0d0e36b035dd01ee08f8a4395d98f462d25d6b78d802a3d20ce50c91",
 };
 const sha = (b) => createHash("sha256").update(b).digest("hex");
-for (const legacyVersion of ["0.1.0", "0.1.1"]) {
+for (const legacyVersion of ["0.1.0", "0.1.1", "0.2.0"]) {
   const envOld =
-    legacyVersion === "0.1.0" ? process.env.AGY_TEST_PREVIOUS_ZIP : process.env.AGY_TEST_PREVIOUS_011_ZIP;
+    process.env[
+      legacyVersion === "0.1.0"
+        ? "AGY_TEST_PREVIOUS_ZIP"
+        : legacyVersion === "0.1.1"
+          ? "AGY_TEST_PREVIOUS_011_ZIP"
+          : "AGY_TEST_PREVIOUS_020_ZIP"
+    ];
   const legacySha = legacyHashes[legacyVersion];
   test(
     "actual " +
@@ -307,7 +346,11 @@ for (const legacyVersion of ["0.1.0", "0.1.1"]) {
       skip: envOld
         ? false
         : "set " +
-          (legacyVersion === "0.1.0" ? "AGY_TEST_PREVIOUS_ZIP" : "AGY_TEST_PREVIOUS_011_ZIP") +
+          (legacyVersion === "0.1.0"
+            ? "AGY_TEST_PREVIOUS_ZIP"
+            : legacyVersion === "0.1.1"
+              ? "AGY_TEST_PREVIOUS_011_ZIP"
+              : "AGY_TEST_PREVIOUS_020_ZIP") +
           " to the published " +
           legacyVersion +
           " install ZIP; optionally AGY_TEST_RELEASE_ZIP to the exact new install ZIP",
@@ -407,10 +450,38 @@ for (const legacyVersion of ["0.1.0", "0.1.1"]) {
           integrity: "verified",
           hostEnabled: "not-read",
         });
-        const studio = await installedHandshake(installed, env, cwd, {
-          version: legacyVersion,
-          create: true,
-        });
+        const oldComfy =
+          legacyVersion === "0.2.0"
+            ? await mock({
+                objectInfo: smokeInfo,
+                onSubmit(s, id) {
+                  s.media.set("old-native-0001.png", smokePNG(128, 96));
+                  setTimeout(
+                    () =>
+                      s.finish(id, {
+                        outputs: {
+                          2: {
+                            images: [
+                              { filename: "old-native-0001.png", subfolder: "agy-studio", type: "output" },
+                            ],
+                          },
+                        },
+                      }),
+                    50,
+                  );
+                },
+              })
+            : undefined;
+        let studio;
+        try {
+          studio = await installedHandshake(installed, env, cwd, {
+            version: legacyVersion,
+            create: true,
+            nativeUrl: oldComfy?.base,
+          });
+        } finally {
+          await oldComfy?.stop();
+        }
         // Independently validate the replacement while a verified, working old install is still in place.
         check(wrapper(newDir, "Install", "-ValidateBundle", "-WithSidecar"));
         check(wrapper(newDir, "Install", "-ValidateBundle"));
@@ -430,7 +501,9 @@ for (const legacyVersion of ["0.1.0", "0.1.1"]) {
         // This simulates stale dist/ from a legitimate previous build, not a tampered old ZIP.
         const newServer = path.join(newDir, "dist", "mcp-server.mjs");
         const correctBinary = await fs.readFile(newServer);
-        const oldBinary = await fs.readFile(path.join(oldDir, "dist", "server.mjs"));
+        const oldBinary = await fs.readFile(
+          path.join(oldDir, "dist", legacyVersion === "0.2.0" ? "mcp-server.mjs" : "server.mjs"),
+        );
         const sumsPath = path.join(newDir, "SHA256SUMS.txt");
         const correctSums = await fs.readFile(sumsPath, "utf8");
         await fs.unlink(sumsPath);
@@ -462,7 +535,7 @@ for (const legacyVersion of ["0.1.0", "0.1.1"]) {
         await assert.rejects(
           fs.access(path.join(installed, "sidecars", "comfyui-watcher", "sidecar.json")),
         );
-        deny(wrapper(oldDir, "Uninstall"), /Not a managed|Not a recognized/);
+        deny(wrapper(oldDir, "Uninstall"), /Not a managed|Not a recognized|matching original/);
         assert.equal(await version(), currentMeta.version);
         await unchanged();
         await installedHandshake(installed, env, cwd, { version: currentMeta.version, studio });

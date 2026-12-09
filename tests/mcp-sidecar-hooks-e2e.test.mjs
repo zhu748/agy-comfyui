@@ -249,7 +249,7 @@ describe("MCP Stdio Server, MCP Apps Resources, Sidecar AgentAPI & Hooks E2E", (
       const previous = process.env.AGY_COMFY_HOME;
       process.env.AGY_COMFY_HOME=path.join(tmpRoot, "shared-operator");
       try {
-      assert.equal((await sidecar.handleTerminalJob(fakeJob2)).reason, "local_route_required");
+      assert.equal((await sidecar.handleTerminalJob(fakeJob2)).reason, "not_armed_at_submission");
       const local = await execFileAsync(process.execPath, [path.join(repoRoot,"dist/scoped/configure.mjs"), "--bind-current"]);
       const ticket = JSON.parse(local.stdout).ticket;
       await new Promise((resolve,reject)=>{
@@ -260,7 +260,10 @@ describe("MCP Stdio Server, MCP Apps Resources, Sidecar AgentAPI & Hooks E2E", (
         p.stdin.end(JSON.stringify({hookEventName:"PostToolUse",conversationId:"conv-xyz",workspacePaths:[],
           toolCall:{name:"mcp_agy-comfyui_comfyui_comfyui_bind_chat",args:{ticket}}}));
       });
-      fakeJob2.createdAt=new Date(Date.now()+1).toISOString();
+      assert.equal((await sidecar.handleTerminalJob(fakeJob2)).reason,"not_armed_at_submission"); // binding never retroactively arms a job
+      fakeJob2.id="job-sc-3";fakeJob2.promptId="p-sc-3";fakeJob2.createdAt=new Date().toISOString();
+      const {captureNativeNoticePlan}=await import("../.test-dist/scoped/service/classic-route.js");
+      fakeJob2.noticePlan=await captureNativeNoticePlan("sidecar_send_message",sidecar.store.getNotificationEpoch(),"conv-xyz",fakeJob2.createdAt);
       sidecar.store.saveJob(fakeJob2);
       const rOptIn = await sidecar.handleTerminalJob(fakeJob2);
       assert.equal(rOptIn.dispatched, true);
@@ -275,7 +278,8 @@ describe("MCP Stdio Server, MCP Apps Resources, Sidecar AgentAPI & Hooks E2E", (
       assert.equal(logLines[0][0], "send-message");
       assert.ok(!logLines[0].join(" ").includes("FLUX Test"));
       assert.equal(logLines[0][1], "conv-xyz");
-      assert.ok(logLines[0][2].includes("job-sc-2"));
+      assert.ok(logLines[0][2].includes("job-sc-3"));
+      assert.equal(sidecar.store.getJob(fakeJob2.id).notificationDelivery.status,"accepted");
       assert.match(logLines[0][2],/只读回执：[0-9a-f]{48}/, "approved terminal receiver gets a single-job receipt");
       } finally { if(previous===undefined) delete process.env.AGY_COMFY_HOME; else process.env.AGY_COMFY_HOME=previous; }
     } finally {

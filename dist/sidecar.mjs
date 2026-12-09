@@ -3874,7 +3874,7 @@ var require_websocket = __commonJS({
     var net = __require("net");
     var querystring = __require("querystring");
     var tls = __require("tls");
-    var { randomBytes: randomBytes5, createHash: createHash7 } = __require("crypto");
+    var { randomBytes: randomBytes6, createHash: createHash8 } = __require("crypto");
     var { Duplex, Readable } = __require("stream");
     var { URL: URL2 } = __require("url");
     var PerMessageDeflate2 = require_permessage_deflate();
@@ -4428,7 +4428,7 @@ var require_websocket = __commonJS({
         }
       }
       const defaultPort = isSecure ? 443 : 80;
-      const key = randomBytes5(16).toString("base64");
+      const key = randomBytes6(16).toString("base64");
       const request = isSecure ? https.request : http2.request;
       const protocolSet = /* @__PURE__ */ new Set();
       let perMessageDeflate;
@@ -4571,7 +4571,7 @@ var require_websocket = __commonJS({
           abortHandshake(websocket, socket, "Invalid Upgrade header");
           return;
         }
-        const digest2 = createHash7("sha1").update(key + GUID).digest("base64");
+        const digest2 = createHash8("sha1").update(key + GUID).digest("base64");
         if (res.headers["sec-websocket-accept"] !== digest2) {
           abortHandshake(websocket, socket, "Invalid Sec-WebSocket-Accept header");
           return;
@@ -4956,7 +4956,7 @@ var require_websocket_server = __commonJS({
     var EventEmitter5 = __require("events");
     var http2 = __require("http");
     var { Duplex } = __require("stream");
-    var { createHash: createHash7 } = __require("crypto");
+    var { createHash: createHash8 } = __require("crypto");
     var extension2 = require_extension();
     var PerMessageDeflate2 = require_permessage_deflate();
     var subprotocol2 = require_subprotocol();
@@ -5266,7 +5266,7 @@ var require_websocket_server = __commonJS({
           );
         }
         if (this._state > RUNNING) return abortHandshake(socket, 503);
-        const digest2 = createHash7("sha1").update(key + GUID).digest("base64");
+        const digest2 = createHash8("sha1").update(key + GUID).digest("base64");
         const headers = [
           "HTTP/1.1 101 Switching Protocols",
           "Upgrade: websocket",
@@ -5353,10 +5353,207 @@ var require_websocket_server = __commonJS({
   }
 });
 
-// src/merged/receipts.ts
-import { createHash as createHash2, randomBytes as randomBytes2 } from "node:crypto";
-import { constants, promises as fs3 } from "node:fs";
-import path3 from "node:path";
+// src/scoped/engine/transport.ts
+import { createHash } from "node:crypto";
+function loopbackBase(input) {
+  if (typeof input !== "string" || input.length > 250 || !/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]{1,5})?\/?$/i.test(input))
+    throw Error("Use an HTTP loopback URL (127.0.0.1, localhost or [::1]) with an optional port.");
+  const u = new URL(input);
+  if (!u.port && /:0(?:\/|$)/.test(input) || u.port === "0") throw Error("Bad port.");
+  if (u.hostname === "localhost") u.hostname = "127.0.0.1";
+  return u.origin;
+}
+var isObj = (x) => !!x && typeof x === "object" && !Array.isArray(x);
+function safePart(s) {
+  return typeof s === "string" && s.length > 0 && s.length <= 240 && !/[<>:"/\\|?*\x00-\x1f\x7f]/.test(s) && !/[. ]$/.test(s) && s !== "." && s !== ".." && !/^\s/.test(s) && !/^(con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/i.test(s);
+}
+function safeSub(s) {
+  return typeof s === "string" && (s === "" || s.length < 1100 && s.split("/").length <= 16 && s.split("/").every(safePart));
+}
+var mimes = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  webp: "image/webp",
+  gif: "image/gif",
+  avif: "image/avif",
+  bmp: "image/bmp",
+  mp4: "video/mp4",
+  webm: "video/webm",
+  mov: "video/quicktime",
+  mkv: "video/x-matroska",
+  avi: "video/x-msvideo",
+  m4v: "video/mp4",
+  wav: "audio/wav",
+  flac: "audio/flac",
+  ogg: "audio/ogg",
+  opus: "audio/ogg",
+  mp3: "audio/mpeg",
+  m4a: "audio/mp4",
+  aac: "audio/aac"
+};
+var mediaMime = (n) => mimes[n.toLowerCase().split(".").pop() ?? ""] ?? "application/octet-stream";
+function outputs(nodeId, data) {
+  if (!isObj(data)) return [];
+  const out = [];
+  for (const vals of Object.values(data)) {
+    if (!Array.isArray(vals)) continue;
+    for (const v of vals.slice(0, 256)) {
+      if (!isObj(v) || !safePart(v.filename) || v.type !== "output" && v.type !== "temp") continue;
+      const subfolder = typeof v.subfolder === "string" ? v.subfolder.replaceAll("\\", "/") : v.subfolder ?? "";
+      if (!safeSub(subfolder)) continue;
+      const mime = mediaMime(v.filename);
+      if (mime === "application/octet-stream") continue;
+      const kind = mime.split("/")[0];
+      const id = createHash("sha256").update(JSON.stringify([nodeId, v.filename, subfolder, v.type])).digest("hex").slice(0, 24);
+      if (!out.some((x) => x.id === id))
+        out.push({ id, filename: v.filename, subfolder, type: v.type, nodeId, kind, mime });
+      if (out.length >= 256) return out;
+    }
+  }
+  return out;
+}
+var HttpError = class extends Error {
+  constructor(httpStatus, path13, detail = "") {
+    super("ComfyUI HTTP " + httpStatus + " " + path13 + (detail ? ": " + detail : ""));
+    this.httpStatus = httpStatus;
+    this.path = path13;
+  }
+};
+function safeError(value) {
+  return String(value ?? "").replace(/[A-Za-z]:[\\/][^\s]+/g, "[path]").replace(/(?:bearer\s+|(?:api[_-]?key|token|secret|password)\s*[:=]\s*)[^\s,;}]+/gi, "[redacted]").replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 400);
+}
+async function fetchBytes(base, path13, init, cap, timeoutMs) {
+  if (!path13.startsWith("/") || path13.startsWith("//")) throw Error("Invalid Comfy route.");
+  const u = new URL(path13, base);
+  if (u.origin !== base) throw Error("Nonlocal route.");
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
+  const res = await fetch(u, { ...init, redirect: "error", credentials: "omit", signal });
+  if (!res.ok) {
+    let msg = "";
+    if (res.status === 400 && path13 === "/prompt") {
+      try {
+        const b = await capped(res, 64 * 1024);
+        const v = JSON.parse(b.toString("utf8"));
+        const issues = isObj(v.node_errors) ? Object.keys(v.node_errors).slice(0, 12).map(safeError) : [];
+        msg = safeError(v?.error?.message || v?.error?.type || "Invalid workflow") + (issues.length ? " (nodes: " + issues.join(", ") + ")" : "");
+      } catch {
+      }
+    } else {
+      await res.body?.cancel().catch(() => {
+      });
+    }
+    throw new HttpError(res.status, path13.split("?")[0], msg);
+  }
+  return {
+    buffer: await capped(res, cap),
+    type: (res.headers.get("content-type") ?? "").split(";")[0]
+  };
+}
+async function capped(res, cap) {
+  if (Number(res.headers.get("content-length")) > cap) {
+    await res.body?.cancel().catch(() => {
+    });
+    throw Error("Comfy response exceeds size limit.");
+  }
+  if (!res.body) return Buffer.alloc(0);
+  const reader = res.body.getReader(), chunks = [];
+  let n = 0;
+  try {
+    for (; ; ) {
+      const r = await reader.read();
+      if (r.done) break;
+      n += r.value.length;
+      if (n > cap) {
+        await reader.cancel();
+        throw Error("Comfy response exceeds size limit.");
+      }
+      chunks.push(Buffer.from(r.value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, n);
+}
+async function json(base, path13, init = {}, timeoutMs = 1e4, cap = 16 * 1024 * 1024) {
+  const { buffer } = await fetchBytes(base, path13, init, cap, timeoutMs);
+  if (!buffer.length) return null;
+  try {
+    return JSON.parse(buffer.toString("utf8"));
+  } catch {
+    throw Error("ComfyUI returned an invalid JSON response: " + path13.split("?")[0]);
+  }
+}
+var postJson = (body) => ({
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify(body)
+});
+function imageMime(bytes) {
+  if (bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])))
+    return "image/png";
+  if (bytes.length >= 3 && bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) return "image/jpeg";
+  if (bytes.subarray(0, 6).toString("ascii").match(/^GIF8[79]a$/))
+    return "image/gif";
+  if (bytes.subarray(0, 4).toString() === "RIFF" && bytes.subarray(8, 12).toString() === "WEBP")
+    return "image/webp";
+  return void 0;
+}
+function plausibleMedia(b, mime) {
+  const tag = (a, z) => b.subarray(a, z).toString("ascii");
+  if (["image/jpeg", "image/png", "image/webp", "image/gif"].includes(mime)) return imageMime(b) === mime;
+  if (mime === "image/bmp") return b.length >= 14 && tag(0, 2) === "BM";
+  if (mime === "image/avif") {
+    if (b.length < 16 || tag(4, 8) !== "ftyp") return false;
+    for (let i = 8; i + 4 <= Math.min(64, b.length); i += 4)
+      if (["avif", "avis"].includes(tag(i, i + 4))) return true;
+    return false;
+  }
+  if (["video/mp4", "audio/mp4", "video/quicktime"].includes(mime))
+    return b.length >= 12 && tag(4, 8) === "ftyp";
+  if (["video/webm", "video/x-matroska"].includes(mime))
+    return b.length >= 5 && b.readUInt32BE(0) === 440786851;
+  if (mime === "video/x-msvideo")
+    return b.length >= 12 && tag(0, 4) === "RIFF" && ["AVI ", "AVIX"].includes(tag(8, 12));
+  if (mime === "audio/wav")
+    return b.length >= 12 && ["RIFF", "RF64", "BW64"].includes(tag(0, 4)) && tag(8, 12) === "WAVE";
+  if (mime === "audio/flac") return b.length >= 8 && tag(0, 4) === "fLaC";
+  if (mime === "audio/ogg") return b.length >= 6 && tag(0, 4) === "OggS";
+  if (mime === "audio/mpeg")
+    return b.length >= 4 && (tag(0, 3) === "ID3" || b[0] === 255 && (b[1] & 224) === 224 && (b[1] & 6) !== 0);
+  if (mime === "audio/aac")
+    return b.length >= 4 && (tag(0, 4) === "ADIF" || b[0] === 255 && (b[1] & 246) === 240);
+  return false;
+}
+function parsePreview(b, max) {
+  if (b.length < 9 || b.length > max + 65544) return;
+  const event = b.readUInt32BE(0), header = b.readUInt32BE(4);
+  let offset = 8, requested, promptId;
+  if (event === 1) requested = header === 1 ? "image/jpeg" : header === 2 ? "image/png" : void 0;
+  else if (event === 4 && header > 0 && header <= 65536 && 8 + header < b.length) {
+    try {
+      const meta = JSON.parse(b.subarray(8, 8 + header).toString("utf8"));
+      if (!isObj(meta) || typeof meta.prompt_id !== "string") return;
+      promptId = meta.prompt_id;
+      requested = meta.image_type;
+      offset += header;
+    } catch {
+      return;
+    }
+  } else return;
+  const bytes = b.subarray(offset);
+  if (bytes.length > max || !requested || imageMime(bytes) !== requested || !["image/jpeg", "image/png"].includes(requested))
+    return;
+  return {
+    promptId,
+    media: {
+      bytes: Buffer.from(bytes),
+      mime: requested,
+      filename: requested === "image/png" ? "preview.png" : "preview.jpg"
+    }
+  };
+}
 
 // src/config/paths.ts
 import fs2 from "node:fs";
@@ -5366,7 +5563,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { homedir } from "node:os";
 import { randomBytes } from "node:crypto";
-var VERSION = "0.2.0";
+var VERSION = "0.2.1";
 var KEY = /^[a-f0-9]{32}$/;
 var fresh = () => randomBytes(16).toString("hex");
 function dataHome() {
@@ -5395,7 +5592,7 @@ async function atomic(file2, v) {
     });
   }
 }
-async function json(file2, fallback) {
+async function json2(file2, fallback) {
   try {
     return JSON.parse(await fs.readFile(file2, "utf8"));
   } catch (e) {
@@ -5577,24 +5774,7 @@ function getExtensionForMime(mimeType) {
   return map[lower] || ".bin";
 }
 function guessMimeType(filename) {
-  const ext = path2.extname(filename).toLowerCase();
-  const map = {
-    ".png": "image/png",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".webp": "image/webp",
-    ".gif": "image/gif",
-    ".bmp": "image/bmp",
-    ".mp4": "video/mp4",
-    ".webm": "video/webm",
-    ".mov": "video/quicktime",
-    ".wav": "audio/wav",
-    ".mp3": "audio/mpeg",
-    ".flac": "audio/flac",
-    ".ogg": "audio/ogg",
-    ".json": "application/json"
-  };
-  return map[ext] || "application/octet-stream";
+  return path2.extname(filename).toLowerCase() === ".json" ? "application/json" : mediaMime(filename);
 }
 function guessMediaKind(filename) {
   const mime = guessMimeType(filename);
@@ -5604,537 +5784,14 @@ function guessMediaKind(filename) {
   return "unknown";
 }
 
-// src/scoped/engine/transport.ts
-import { createHash } from "node:crypto";
-function loopbackBase(input) {
-  if (typeof input !== "string" || input.length > 250 || !/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]{1,5})?\/?$/i.test(input))
-    throw Error("Use an HTTP loopback URL (127.0.0.1, localhost or [::1]) with an optional port.");
-  const u = new URL(input);
-  if (!u.port && /:0(?:\/|$)/.test(input) || u.port === "0") throw Error("Bad port.");
-  if (u.hostname === "localhost") u.hostname = "127.0.0.1";
-  return u.origin;
-}
-var isObj = (x) => !!x && typeof x === "object" && !Array.isArray(x);
-function safePart(s) {
-  return typeof s === "string" && s.length > 0 && s.length <= 240 && !/[<>:"/\\|?*\x00-\x1f\x7f]/.test(s) && !/[. ]$/.test(s) && s !== "." && s !== ".." && !/^\s/.test(s) && !/^(con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/i.test(s);
-}
-function safeSub(s) {
-  return typeof s === "string" && (s === "" || s.length < 1100 && s.split("/").length <= 16 && s.split("/").every(safePart));
-}
-var mimes = {
-  png: "image/png",
-  jpg: "image/jpeg",
-  jpeg: "image/jpeg",
-  webp: "image/webp",
-  gif: "image/gif",
-  avif: "image/avif",
-  bmp: "image/bmp",
-  mp4: "video/mp4",
-  webm: "video/webm",
-  mov: "video/quicktime",
-  mkv: "video/x-matroska",
-  avi: "video/x-msvideo",
-  m4v: "video/mp4",
-  wav: "audio/wav",
-  flac: "audio/flac",
-  ogg: "audio/ogg",
-  opus: "audio/ogg",
-  mp3: "audio/mpeg",
-  m4a: "audio/mp4",
-  aac: "audio/aac"
-};
-var mediaMime = (n) => mimes[n.toLowerCase().split(".").pop() ?? ""] ?? "application/octet-stream";
-function outputs(nodeId, data) {
-  if (!isObj(data)) return [];
-  const out = [];
-  for (const vals of Object.values(data)) {
-    if (!Array.isArray(vals)) continue;
-    for (const v of vals.slice(0, 256)) {
-      if (!isObj(v) || !safePart(v.filename) || v.type !== "output" && v.type !== "temp") continue;
-      const subfolder = typeof v.subfolder === "string" ? v.subfolder.replaceAll("\\", "/") : v.subfolder ?? "";
-      if (!safeSub(subfolder)) continue;
-      const mime = mediaMime(v.filename);
-      if (mime === "application/octet-stream") continue;
-      const kind = mime.split("/")[0];
-      const id = createHash("sha256").update(JSON.stringify([nodeId, v.filename, subfolder, v.type])).digest("hex").slice(0, 24);
-      if (!out.some((x) => x.id === id))
-        out.push({ id, filename: v.filename, subfolder, type: v.type, nodeId, kind, mime });
-      if (out.length >= 256) return out;
-    }
-  }
-  return out;
-}
-var HttpError = class extends Error {
-  constructor(httpStatus, path13, detail = "") {
-    super("ComfyUI HTTP " + httpStatus + " " + path13 + (detail ? ": " + detail : ""));
-    this.httpStatus = httpStatus;
-    this.path = path13;
-  }
-};
-function safeError(value) {
-  return String(value ?? "").replace(/[A-Za-z]:[\\/][^\s]+/g, "[path]").replace(/(?:bearer\s+|(?:api[_-]?key|token|secret|password)\s*[:=]\s*)[^\s,;}]+/gi, "[redacted]").replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 400);
-}
-async function fetchBytes(base, path13, init, cap, timeoutMs) {
-  if (!path13.startsWith("/") || path13.startsWith("//")) throw Error("Invalid Comfy route.");
-  const u = new URL(path13, base);
-  if (u.origin !== base) throw Error("Nonlocal route.");
-  const timeout = AbortSignal.timeout(timeoutMs);
-  const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
-  const res = await fetch(u, { ...init, redirect: "error", credentials: "omit", signal });
-  if (!res.ok) {
-    let msg = "";
-    if (res.status === 400 && path13 === "/prompt") {
-      try {
-        const b = await capped(res, 64 * 1024);
-        const v = JSON.parse(b.toString("utf8"));
-        const issues = isObj(v.node_errors) ? Object.keys(v.node_errors).slice(0, 12).map(safeError) : [];
-        msg = safeError(v?.error?.message || v?.error?.type || "Invalid workflow") + (issues.length ? " (nodes: " + issues.join(", ") + ")" : "");
-      } catch {
-      }
-    } else {
-      await res.body?.cancel().catch(() => {
-      });
-    }
-    throw new HttpError(res.status, path13.split("?")[0], msg);
-  }
-  return {
-    buffer: await capped(res, cap),
-    type: (res.headers.get("content-type") ?? "").split(";")[0]
-  };
-}
-async function capped(res, cap) {
-  if (Number(res.headers.get("content-length")) > cap) {
-    await res.body?.cancel().catch(() => {
-    });
-    throw Error("Comfy response exceeds size limit.");
-  }
-  if (!res.body) return Buffer.alloc(0);
-  const reader = res.body.getReader(), chunks = [];
-  let n = 0;
-  try {
-    for (; ; ) {
-      const r = await reader.read();
-      if (r.done) break;
-      n += r.value.length;
-      if (n > cap) {
-        await reader.cancel();
-        throw Error("Comfy response exceeds size limit.");
-      }
-      chunks.push(Buffer.from(r.value));
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return Buffer.concat(chunks, n);
-}
-async function json2(base, path13, init = {}, timeoutMs = 1e4, cap = 16 * 1024 * 1024) {
-  const { buffer } = await fetchBytes(base, path13, init, cap, timeoutMs);
-  if (!buffer.length) return null;
-  try {
-    return JSON.parse(buffer.toString("utf8"));
-  } catch {
-    throw Error("ComfyUI returned an invalid JSON response: " + path13.split("?")[0]);
-  }
-}
-var postJson = (body) => ({
-  method: "POST",
-  headers: { "content-type": "application/json" },
-  body: JSON.stringify(body)
-});
-function imageMime(bytes) {
-  if (bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])))
-    return "image/png";
-  if (bytes.length >= 3 && bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) return "image/jpeg";
-  if (bytes.subarray(0, 6).toString("ascii").match(/^GIF8[79]a$/))
-    return "image/gif";
-  if (bytes.subarray(0, 4).toString() === "RIFF" && bytes.subarray(8, 12).toString() === "WEBP")
-    return "image/webp";
-  return void 0;
-}
-function plausibleMedia(b, mime) {
-  const tag = (a, z) => b.subarray(a, z).toString("ascii");
-  if (["image/jpeg", "image/png", "image/webp", "image/gif"].includes(mime)) return imageMime(b) === mime;
-  if (mime === "image/bmp") return b.length >= 14 && tag(0, 2) === "BM";
-  if (mime === "image/avif") {
-    if (b.length < 16 || tag(4, 8) !== "ftyp") return false;
-    for (let i = 8; i + 4 <= Math.min(64, b.length); i += 4)
-      if (["avif", "avis"].includes(tag(i, i + 4))) return true;
-    return false;
-  }
-  if (["video/mp4", "audio/mp4", "video/quicktime"].includes(mime))
-    return b.length >= 12 && tag(4, 8) === "ftyp";
-  if (["video/webm", "video/x-matroska"].includes(mime))
-    return b.length >= 5 && b.readUInt32BE(0) === 440786851;
-  if (mime === "video/x-msvideo")
-    return b.length >= 12 && tag(0, 4) === "RIFF" && ["AVI ", "AVIX"].includes(tag(8, 12));
-  if (mime === "audio/wav")
-    return b.length >= 12 && ["RIFF", "RF64", "BW64"].includes(tag(0, 4)) && tag(8, 12) === "WAVE";
-  if (mime === "audio/flac") return b.length >= 8 && tag(0, 4) === "fLaC";
-  if (mime === "audio/ogg") return b.length >= 6 && tag(0, 4) === "OggS";
-  if (mime === "audio/mpeg")
-    return b.length >= 4 && (tag(0, 3) === "ID3" || b[0] === 255 && (b[1] & 224) === 224 && (b[1] & 6) !== 0);
-  if (mime === "audio/aac")
-    return b.length >= 4 && (tag(0, 4) === "ADIF" || b[0] === 255 && (b[1] & 246) === 240);
-  return false;
-}
-function parsePreview(b, max) {
-  if (b.length < 9 || b.length > max + 65544) return;
-  const event = b.readUInt32BE(0), header = b.readUInt32BE(4);
-  let offset = 8, requested, promptId;
-  if (event === 1) requested = header === 1 ? "image/jpeg" : header === 2 ? "image/png" : void 0;
-  else if (event === 4 && header > 0 && header <= 65536 && 8 + header < b.length) {
-    try {
-      const meta = JSON.parse(b.subarray(8, 8 + header).toString("utf8"));
-      if (!isObj(meta) || typeof meta.prompt_id !== "string") return;
-      promptId = meta.prompt_id;
-      requested = meta.image_type;
-      offset += header;
-    } catch {
-      return;
-    }
-  } else return;
-  const bytes = b.subarray(offset);
-  if (bytes.length > max || !requested || imageMime(bytes) !== requested || !["image/jpeg", "image/png"].includes(requested))
-    return;
-  return {
-    promptId,
-    media: {
-      bytes: Buffer.from(bytes),
-      mime: requested,
-      filename: requested === "image/png" ? "preview.png" : "preview.jpg"
-    }
-  };
-}
-
-// src/scoped/service/operator.ts
-var import_proper_lockfile = __toESM(require_proper_lockfile(), 1);
-var validHostId = (s) => typeof s === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,179}$/.test(s);
-
-// src/merged/receipts.ts
-var MAX_CHUNK = 384 * 1024;
-var INLINE = 320 * 1024;
-var LIFETIME = 48 * 3600 * 1e3;
-var hex = (v) => createHash2("sha256").update(v).digest("hex");
-var idOK = (id) => typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(id);
-var terminal2 = (j) => ["completed", "failed", "canceled"].includes(j.status);
-var denied = () => {
-  throw new Error("\u6CA1\u6709\u6B64\u5DE5\u4F5C\u5BA4\u4EFB\u52A1\u7684\u8BFB\u53D6\u6743\u9650\uFF0C\u6216\u8BE5\u8BB0\u5F55\u4E0D\u5B58\u5728\u3002");
-};
-function owner(j) {
-  return j.studioScope ? "studio:" + j.studioScope : validHostId(j.conversationId) ? "chat:" + j.conversationId : void 0;
-}
-function ownJob(store, id, scope) {
-  if (!idOK(id)) return denied();
-  store.syncIfModifiedExternally();
-  const j = store.getJob(id);
-  if (!j || j.id !== id) return denied();
-  const c = typeof scope === "string" ? { contextId: scope } : scope;
-  if (!c || (j.studioScope ? c.contextId !== j.studioScope : !validHostId(j.conversationId) || j.conversationId !== c.conversationId))
-    return denied();
-  return j;
-}
-function identity(j) {
-  return hex(JSON.stringify([j.id, j.promptId, j.createdAt, owner(j)]));
-}
-function location(store) {
-  return path3.join(
-    dataHome(),
-    "operator",
-    "native-receipts-v1",
-    hex(path3.resolve(store.paths.dataDir))
-  );
-}
-async function checkPrivateDir(dir) {
-  if (path3.resolve(await fs3.realpath(dir)) !== path3.resolve(dir))
-    throw Error("\u672C\u673A\u56DE\u6267\u76EE\u5F55\u5DF2\u79FB\u4F4D\u3002");
-}
-var nextSweep = /* @__PURE__ */ new Map();
-async function reap(dir, now) {
-  if ((nextSweep.get(dir) ?? 0) > now) return;
-  nextSweep.set(dir, now + 36e5);
-  if (nextSweep.size > 32) nextSweep.delete(nextSweep.keys().next().value);
-  const handle = await fs3.opendir(dir);
-  let inspected = 0;
-  for await (const ent of handle) {
-    if (++inspected > 1e3) break;
-    if (!ent.isFile() || !/^r-[a-f0-9]{64}\.json$/.test(ent.name)) continue;
-    const file2 = path3.join(dir, ent.name), st = await fs3.lstat(file2);
-    if (!st.isFile() || st.size > 1024 || st.mtimeMs > now - LIFETIME) continue;
-    try {
-      const r = JSON.parse(await fs3.readFile(file2, "utf8"));
-      if (r.v === 1 && idOK(r.id) && /^[a-f0-9]{64}$/.test(r.fingerprint) && Number.isSafeInteger(r.expiresAt) && r.expiresAt <= now)
-        await fs3.unlink(file2);
-    } catch {
-    }
-  }
-}
-async function issueNativeReceipt(store, jobId, scope) {
-  const j = ownJob(store, jobId, scope);
-  if (!terminal2(j)) throw Error("\u4EC5\u53EF\u4E3A\u5DF2\u786E\u8BA4\u7EC8\u6001\u7684\u4EFB\u52A1\u7B7E\u53D1\u56DE\u6267\u3002");
-  const now = Date.now(), expiresAt = now + LIFETIME, dir = location(store), receipt = randomBytes2(24).toString("hex");
-  await fs3.mkdir(dir, { recursive: true, mode: 448 });
-  await checkPrivateDir(dir);
-  const record2 = {
-    v: 1,
-    id: j.id,
-    fingerprint: identity(j),
-    expiresAt
-  };
-  if (!store.retainForReceipt(j, expiresAt)) return denied();
-  await fs3.writeFile(
-    path3.join(dir, "r-" + hex(receipt) + ".json"),
-    JSON.stringify(record2),
-    { flag: "wx", mode: 384 }
-  );
-  await reap(dir, now).catch(() => {
-  });
-  return { receipt, expiresAt };
-}
-
-// src/scoped/service/watcher.ts
-import { spawn as spawn2 } from "node:child_process";
-
-// src/scoped/service/classic-route.ts
-import { promises as fs4 } from "node:fs";
-import { homedir as homedir2 } from "node:os";
+// src/comfyui/client.ts
+import { randomUUID } from "node:crypto";
 import path4 from "node:path";
-var import_proper_lockfile2 = __toESM(require_proper_lockfile(), 1);
-var file = () => path4.join(dataHome(), "operator", "shared-notification-route.json");
-async function watcherProjectAllowed(id) {
-  const f = process.env.AGY_COMFY_HOST_CONFIG || path4.join(homedir2(), ".gemini", "config", "config.json");
-  try {
-    const st = await fs4.stat(f);
-    if (!st.isFile() || st.size > 2 * 1024 * 1024) return false;
-    const cfg = JSON.parse((await fs4.readFile(f, "utf8")).replace(/^\uFEFF/, ""));
-    const entry = cfg?.sidecars?.["agy-comfyui/comfyui-watcher"];
-    return entry?.enabled === true && entry.projectId === id;
-  } catch {
-    return false;
-  }
-}
-async function permittedShared(mode, conversation, createdAt) {
-  try {
-    const s = await fs4.lstat(file());
-    if (!s.isFile() || s.size > 4096) return false;
-    const r = JSON.parse(await fs4.readFile(file(), "utf8"));
-    const t = Date.parse(createdAt);
-    if (!Number.isFinite(t) || !Number.isFinite(r.sinceMs) || t < r.sinceMs || !validHostId(r.id))
-      return false;
-    if (mode === "sidecar_send_message") return r.mode === "conversation" && r.id === conversation;
-    if (mode === "sidecar_new_conversation")
-      return r.mode === "project" && await watcherProjectAllowed(r.id);
-    return false;
-  } catch {
-    return false;
-  }
-}
-
-// src/scoped/service/broker.ts
-var import_proper_lockfile3 = __toESM(require_proper_lockfile(), 1);
-import http from "node:http";
-import { timingSafeEqual, randomBytes as randomBytes4 } from "node:crypto";
-import { promises as fs7 } from "node:fs";
-import path7 from "node:path";
-
-// src/scoped/service/runtime.ts
-import { promises as fs6 } from "node:fs";
-import path6 from "node:path";
-
-// src/scoped/service/gate.ts
-var EndpointGate = class {
-  readers = 0;
-  writing = false;
-  pending = [];
-  async with(mode, work, signal) {
-    if (signal?.aborted) throw Error("\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002");
-    if (this.pending.length >= 160) throw Error("\u672C\u5DE5\u4F5C\u5BA4\u64CD\u4F5C\u6392\u961F\u5DF2\u6EE1\u3002");
-    await new Promise((resolve2, reject) => {
-      const entry = {
-        mode,
-        enter: () => {
-          signal?.removeEventListener("abort", entry.cancel);
-          if (mode === "write") this.writing = true;
-          else this.readers++;
-          resolve2();
-        },
-        cancel: () => {
-          const i = this.pending.indexOf(entry);
-          if (i >= 0) {
-            this.pending.splice(i, 1);
-            reject(Error("\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002"));
-            this.pump();
-          }
-        }
-      };
-      this.pending.push(entry);
-      signal?.addEventListener("abort", entry.cancel, { once: true });
-      this.pump();
-    });
-    try {
-      if (signal?.aborted) throw Error("\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002");
-      return await work();
-    } finally {
-      if (mode === "write") this.writing = false;
-      else this.readers--;
-      this.pump();
-    }
-  }
-  pump() {
-    while (this.pending.length && !this.writing) {
-      const next = this.pending[0];
-      if (next.mode === "write" && this.readers) return;
-      this.pending.shift();
-      next.enter();
-    }
-  }
-};
-
-// src/scoped/service/runtime.ts
-import { EventEmitter as EventEmitter2 } from "node:events";
-import { spawn } from "node:child_process";
-import { createHash as createHash6, randomBytes as randomBytes3, createHmac } from "node:crypto";
-
-// src/scoped/engine/index.ts
-import { EventEmitter } from "node:events";
-import { createHash as createHash4, randomUUID as randomUUID2 } from "node:crypto";
-
-// node_modules/ws/wrapper.mjs
-var import_stream = __toESM(require_stream(), 1);
-var import_extension = __toESM(require_extension(), 1);
-var import_permessage_deflate = __toESM(require_permessage_deflate(), 1);
-var import_receiver = __toESM(require_receiver(), 1);
-var import_sender = __toESM(require_sender(), 1);
-var import_subprotocol = __toESM(require_subprotocol(), 1);
-var import_websocket = __toESM(require_websocket(), 1);
-var import_websocket_server = __toESM(require_websocket_server(), 1);
-var wrapper_default = import_websocket.default;
-
-// src/scoped/engine/store.ts
-import { mkdir, readFile, readdir, rename, open, unlink, lstat } from "node:fs/promises";
-import { resolve, join } from "node:path";
-import { randomUUID, createHash as createHash3 } from "node:crypto";
-
-// src/scoped/engine/types.ts
-var validNotificationTag = (v) => typeof v === "string" && /^[A-Za-z0-9_.:-]{1,145}$/.test(v);
-
-// src/scoped/engine/store.ts
-var uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
-async function small(path13, limit) {
-  const s = await lstat(path13);
-  if (!s.isFile() || s.size > limit)
-    throw Error("Unsafe or oversized engine state: " + path13.split(/[\\/]/).at(-1));
-  return readFile(path13);
-}
-async function atom(path13, b) {
-  const tmp = path13 + "." + randomUUID() + ".new";
-  const h2 = await open(tmp, "wx", 384);
-  try {
-    await h2.writeFile(b);
-    await h2.sync();
-    await h2.close();
-    await rename(tmp, path13);
-  } catch (e) {
-    await h2.close().catch(() => {
-    });
-    await unlink(tmp).catch(() => {
-    });
-    throw e;
-  }
-}
-var Store = class _Store {
-  constructor(dir, clientId) {
-    this.dir = dir;
-    this.clientId = clientId;
-  }
-  static async open(root, projectId) {
-    const dir = join(
-      resolve(root),
-      "engine-" + createHash3("sha256").update(projectId).digest("hex").slice(0, 24)
-    );
-    await mkdir(dir, { recursive: true, mode: 448 });
-    if (!(await lstat(dir)).isDirectory()) throw Error("Invalid engine data directory.");
-    let id;
-    const idPath = join(dir, "client-id.txt");
-    try {
-      id = (await small(idPath, 128)).toString().trim();
-    } catch (e) {
-      if (e.code !== "ENOENT") throw e;
-      const h2 = await open(idPath, "wx", 384);
-      try {
-        id = randomUUID();
-        await h2.writeFile(id + "\n");
-        await h2.sync();
-      } finally {
-        await h2.close();
-      }
-    }
-    if (!uuid.test(id)) throw Error("Invalid saved client ID. Do not automatically overwrite engine data.");
-    return new _Store(dir, id);
-  }
-  async load() {
-    const names = (await readdir(this.dir)).filter(
-      (x) => uuid.test(x.replace(/\.job\.json$/, "")) && x.endsWith(".job.json")
-    );
-    if (names.length > 2e3) throw Error("Job store limit exceeded.");
-    const out = [];
-    let total = 0;
-    for (const file2 of names) {
-      const id = file2.slice(0, -9);
-      const record2 = JSON.parse((await small(join(this.dir, file2), 2 * 1024 * 1024)).toString());
-      if (record2.version !== 1 || record2.job?.id !== id || typeof record2.job?.scope !== "string" || !Array.isArray(record2.job?.outputs) || !["queued", "running", "submitting", "unknown", "failed", "cancelled", "succeeded"].includes(
-        record2.job?.status
-      ))
-        throw Error("Invalid stored job; no source files have been deleted.");
-      const graphBytes = await small(join(this.dir, id + ".input.json"), 4 * 1024 * 1024);
-      total += graphBytes.length;
-      if (total > 192 * 1024 * 1024) throw Error("Saved workflows exceed engine memory quota.");
-      const graph = JSON.parse(graphBytes.toString());
-      if (!isObj(graph) || !isObj(record2.job)) throw Error("Invalid job shape.");
-      loopbackBase(record2.server);
-      if (record2.notificationTag !== void 0 && !validNotificationTag(record2.notificationTag))
-        throw Error("Invalid stored notification grant; no notification has been sent.");
-      if (record2.job.outputs.some(
-        (o) => !isObj(o) || !safePart(o.filename) || !safeSub(o.subfolder) || !["temp", "output"].includes(o.type)
-      ))
-        throw Error("Invalid saved output reference.");
-      out.push({ ...record2, graph });
-    }
-    return out;
-  }
-  async initial(s) {
-    await atom(join(this.dir, s.job.id + ".input.json"), JSON.stringify(s.graph));
-    await this.save(s);
-  }
-  async save(s) {
-    const { graph, ...metadata } = s;
-    await atom(join(this.dir, s.job.id + ".job.json"), JSON.stringify({ ...metadata, version: 1 }));
-  }
-  async hasPreview(id, max) {
-    if (!uuid.test(id)) return false;
-    try {
-      const s = await lstat(join(this.dir, id + ".preview"));
-      return s.isFile() && s.size > 0 && s.size <= max;
-    } catch {
-      return false;
-    }
-  }
-  async savePreview(id, b) {
-    if (!uuid.test(id)) throw Error("Invalid job ID");
-    await atom(join(this.dir, id + ".preview"), b);
-  }
-  async preview(id, max) {
-    if (!uuid.test(id)) throw Error("Invalid job ID");
-    const bytes = await small(join(this.dir, id + ".preview"), max);
-    const mime = imageMime(bytes);
-    if (!mime) throw Error("Invalid saved preview.");
-    return { bytes, mime, filename: mime === "image/png" ? "preview.png" : "preview.jpg" };
-  }
-};
 
 // src/comfyui/discovery.ts
-import fs5 from "node:fs";
+import fs3 from "node:fs";
 import os2 from "node:os";
-import path5 from "node:path";
+import path3 from "node:path";
 var LOOPBACK_HOSTS = /* @__PURE__ */ new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 var COMMON_PORTS = [8188, 8e3, 8189, 8190];
 function normalizeBaseUrl(rawUrl) {
@@ -6169,16 +5826,16 @@ function assertAllowedComfyUrl(rawUrl, allowRemote = false) {
 function getPortLockDirs() {
   const dirs = [];
   if (process.env.COMFY_PORT_LOCK_DIR) {
-    dirs.push(path5.resolve(process.env.COMFY_PORT_LOCK_DIR));
+    dirs.push(path3.resolve(process.env.COMFY_PORT_LOCK_DIR));
   }
   if (process.platform === "win32") {
-    const appData = process.env.APPDATA || path5.join(os2.homedir(), "AppData", "Roaming");
-    const localAppData = process.env.LOCALAPPDATA || path5.join(os2.homedir(), "AppData", "Local");
-    dirs.push(path5.join(appData, "Comfy Desktop", "port-locks"));
-    dirs.push(path5.join(localAppData, "Comfy Desktop", "port-locks"));
+    const appData = process.env.APPDATA || path3.join(os2.homedir(), "AppData", "Roaming");
+    const localAppData = process.env.LOCALAPPDATA || path3.join(os2.homedir(), "AppData", "Local");
+    dirs.push(path3.join(appData, "Comfy Desktop", "port-locks"));
+    dirs.push(path3.join(localAppData, "Comfy Desktop", "port-locks"));
   } else if (process.platform === "darwin") {
     dirs.push(
-      path5.join(
+      path3.join(
         os2.homedir(),
         "Library",
         "Application Support",
@@ -6187,8 +5844,8 @@ function getPortLockDirs() {
       )
     );
   } else {
-    const xdg = process.env.XDG_CONFIG_HOME || path5.join(os2.homedir(), ".config");
-    dirs.push(path5.join(xdg, "Comfy Desktop", "port-locks"));
+    const xdg = process.env.XDG_CONFIG_HOME || path3.join(os2.homedir(), ".config");
+    dirs.push(path3.join(xdg, "Comfy Desktop", "port-locks"));
   }
   return Array.from(new Set(dirs));
 }
@@ -6206,10 +5863,10 @@ function isPidAlive(pid) {
 function readPortLocks(lockDirs = getPortLockDirs()) {
   const results = [];
   for (const dir of lockDirs) {
-    if (!fs5.existsSync(dir)) continue;
+    if (!fs3.existsSync(dir)) continue;
     let entries = [];
     try {
-      entries = fs5.readdirSync(dir);
+      entries = fs3.readdirSync(dir);
     } catch {
       continue;
     }
@@ -6218,9 +5875,9 @@ function readPortLocks(lockDirs = getPortLockDirs()) {
       if (!match) continue;
       const port = Number(match[1]);
       if (!Number.isInteger(port) || port <= 0 || port > 65535) continue;
-      const filePath = path5.join(dir, file2);
+      const filePath = path3.join(dir, file2);
       try {
-        const raw = JSON.parse(fs5.readFileSync(filePath, "utf8"));
+        const raw = JSON.parse(fs3.readFileSync(filePath, "utf8"));
         const pid = typeof raw.pid === "number" ? raw.pid : void 0;
         if (pid !== void 0 && !isPidAlive(pid)) {
           continue;
@@ -6365,1187 +6022,522 @@ async function selectBestComfyEndpoint(options = {}) {
   };
 }
 
-// src/scoped/engine/index.ts
-var clone = (x) => structuredClone(x);
-var done = (s) => ["succeeded", "failed", "cancelled"].includes(s);
-var active = (s) => !done(s.job.status);
-var delay = (ms) => new Promise((r) => setTimeout(r, ms));
-var idOk = (x) => typeof x === "string" && /^[a-zA-Z0-9._-]{1,160}$/.test(x) && x !== "." && x !== "..";
-var nodeOk = (x) => typeof x === "string" && /^[a-zA-Z0-9._:-]{1,240}$/.test(x) && ![".", "..", "__proto__", "prototype", "constructor"].includes(x);
-var classOk = (x) => typeof x === "string" && x.trim().length > 0 && x.length <= 200 && !/[\/\\\x00-\x1f\x7f]/.test(x) && ![".", "..", "__proto__", "prototype", "constructor"].includes(x);
-var requireScope = (v) => {
-  if (typeof v !== "string" || v.length === 0 || v.length > 256 || /[\x00-\x1f\x7f]/.test(v))
-    throw Error("Invalid studio scope.");
+// src/comfyui/client.ts
+async function readBounded(res, limit) {
+  const err = () => new Error(
+    "Local ComfyUI response exceeds " + Math.round(limit / 1024 / 1024) + " MiB limit."
+  );
+  if (Number(res.headers.get("content-length")) > limit) {
+    await res.body?.cancel();
+    throw err();
+  }
+  if (!res.body) return Buffer.alloc(0);
+  const reader = res.body.getReader(), chunks = [];
+  let total = 0;
+  try {
+    for (; ; ) {
+      const r = await reader.read();
+      if (r.done) break;
+      total += r.value.byteLength;
+      if (total > limit) {
+        await reader.cancel();
+        throw err();
+      }
+      chunks.push(r.value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total);
+}
+var ComfyClientError = class extends Error {
+  constructor(message, status, body) {
+    super(message);
+    this.status = status;
+    this.body = body;
+    this.name = "ComfyClientError";
+  }
 };
-function fingerprint(s) {
-  const sorted = (v, depth = 0) => {
-    if (depth > 60) throw Error("Workflow data is too deeply nested.");
-    if (Array.isArray(v)) return v.map((x) => sorted(x, depth + 1));
-    if (isObj(v))
-      return Object.fromEntries(
-        Object.keys(v).sort().map((k) => [k, sorted(v[k], depth + 1)])
-      );
-    return v;
-  };
-  return createHash4("sha256").update(JSON.stringify(sorted(s))).digest("hex");
-}
-function checkGraph(graph) {
-  if (!isObj(graph) || Array.isArray(graph.nodes) || !Object.keys(graph).length || Object.keys(graph).length > 2500)
-    throw Error("Expected a ComfyUI API-format workflow (not a canvas graph).");
-  const serialized = JSON.stringify(graph);
-  if (Buffer.byteLength(serialized) > 4 * 1024 * 1024) throw Error("Workflow exceeds 4 MiB.");
-  for (const [id, n] of Object.entries(graph)) {
-    if (!nodeOk(id) || !isObj(n) || typeof n.class_type !== "string" || !n.class_type || n.class_type.length > 200 || !isObj(n.inputs))
-      throw Error("Invalid API node: " + safeError(id));
-    for (const [k, v] of Object.entries(n.inputs)) {
-      if (typeof v !== "string") continue;
-      if (/(?:^|_)(?:url|uri|endpoint|api_key|access_token)(?:$|_)/i.test(k) && v.trim())
-        throw Error("Network/credential inputs are disabled for local workflows: " + id + "." + k);
-      if (/(?:path|directory|filename|file_name|filename_prefix|^image$|^audio$|^video$|ckpt_name|model_name|lora_name)/i.test(
-        k
-      ) && (/^(?:[a-z][a-z0-9+.-]*:|[\/\\])/i.test(v) || v.split(/[\\/]/).some((p) => p === "..") || v.includes("\0")))
-        throw Error("Media and model inputs must be local relative names.");
-    }
+var ComfyClient = class {
+  baseUrl;
+  allowRemote;
+  apiPrefix = "";
+  routeKnown = false;
+  deviceUploads = /* @__PURE__ */ new Map();
+  /** Only actual input upload responses from this Comfy device+Studio count as receipts. */
+  recentInputMedia(scope) {
+    if (!scope) return [];
+    const age = Date.now() - 30 * 60 * 1e3;
+    return [...this.deviceUploads.values()].filter(
+      (r) => r.scope === scope && r.endpoint === this.baseUrl && r.at >= age
+    ).map(({ relativePath, mime }) => ({ relativePath, mime }));
   }
-}
-var JobEngine = class _JobEngine extends EventEmitter {
-  constructor(store, opts) {
-    super();
-    this.store = store;
-    this.setMaxListeners(0);
-    this.base = loopbackBase(opts.baseUrl ?? "http://127.0.0.1:8188");
-    this.httpMs = Math.max(500, Math.min(6e4, opts.requestTimeoutMs ?? 1e4));
-    this.wsMs = Math.max(300, Math.min(3e4, opts.connectTimeoutMs ?? 3500));
-    this.maxPreview = Math.max(1024, Math.min(8 * 1024 * 1024, opts.previewLimit ?? 4 * 1024 * 1024));
+  catalog;
+  constructor(baseUrl = "http://127.0.0.1:8188", allowRemote = false) {
+    this.allowRemote = allowRemote;
+    this.baseUrl = assertAllowedComfyUrl(baseUrl, allowRemote);
   }
-  jobs = /* @__PURE__ */ new Map();
-  keys = /* @__PURE__ */ new Map();
-  prompts = /* @__PURE__ */ new Map();
-  reserving = 0;
-  revisions = /* @__PURE__ */ new WeakMap();
-  pendingHttp = /* @__PURE__ */ new Set();
-  submitFlights = /* @__PURE__ */ new Map();
-  previews = /* @__PURE__ */ new Map();
-  previewWriters = /* @__PURE__ */ new Map();
-  dirty = /* @__PURE__ */ new Map();
-  saves = /* @__PURE__ */ new Map();
-  terminalChecks = /* @__PURE__ */ new Map();
-  checks = /* @__PURE__ */ new Map();
-  early = /* @__PURE__ */ new Map();
-  graphBytes = 0;
-  submissions = /* @__PURE__ */ new Set();
-  lastOfflineCheck = 0;
-  base;
-  socket;
-  opening;
-  reconnect;
-  pulse;
-  tries = 0;
-  alive = true;
-  closed = false;
-  auto = false;
-  lastError;
-  queueRemaining;
-  lastEventAt;
-  nodeCache;
-  nodeFlight;
-  maxPreview;
-  httpMs;
-  wsMs;
-  static async open(opts) {
-    const store = await Store.open(opts.dataDir, opts.projectId ?? "default");
-    const e = new _JobEngine(store, opts);
-    for (const s of await store.load()) {
-      e.index(s);
-      e.graphBytes += Buffer.byteLength(JSON.stringify(s.graph));
-      if (s.job.hasPreview) {
-        s.job.hasPreview = await store.hasPreview(s.job.id, e.maxPreview);
-      }
-    }
-    if ([...e.jobs.values()].some((s) => s.server === e.base && active(s))) {
-      e.auto = true;
-      e.schedule(0);
-    }
-    return e;
+  getBaseUrl() {
+    return this.baseUrl;
   }
-  index(s) {
-    this.jobs.set(s.job.id, s);
-    if (s.job.promptId) this.prompts.set(s.server + "|" + s.job.promptId, s.job.id);
-    if (s.key) this.keys.set(this.k(s.job.scope, s.key), s.job.id);
+  setEndpoint(baseUrl, allowRemote = this.allowRemote) {
+    this.allowRemote = allowRemote;
+    this.baseUrl = assertAllowedComfyUrl(baseUrl, allowRemote);
+    this.catalog = void 0;
+    this.apiPrefix = "";
+    this.routeKnown = false;
   }
-  k(scope, key) {
-    return JSON.stringify([scope, key]);
+  buildUrl(route) {
+    const cleanRoute = route.startsWith("/") ? route : `/${route}`;
+    return `${this.baseUrl}${cleanRoute.startsWith("/api/") ? "" : this.apiPrefix}${cleanRoute}`;
   }
-  byPrompt(pid) {
-    return typeof pid === "string" ? this.jobs.get(this.prompts.get(this.base + "|" + pid) ?? "") : void 0;
-  }
-  identify(s, pid) {
-    const target = s.server + "|" + pid, other = this.prompts.get(target);
-    if (other && other !== s.job.id) return false;
-    if (s.job.promptId !== pid) {
-      this.prompts.delete(s.server + "|" + s.job.promptId);
-      s.job.promptId = pid;
-      this.prompts.set(target, s.job.id);
-    }
-    return true;
-  }
-  matchingMeta(s, meta) {
-    return (!meta?.client_id || meta.client_id === this.store.clientId) && (!meta?.agy_comfyui_job_id || meta.agy_comfyui_job_id === s.job.id);
-  }
-  notificationPlans(scope) {
-    requireScope(scope);
-    return [...this.jobs.values()].filter((s) => s.job.scope === scope && validNotificationTag(s.notificationTag)).map((s) => ({ jobId: s.job.id, tag: s.notificationTag }));
-  }
-  /** Only committed local reservations; a miss is not permission to submit again. */
-  findByKey(scope, key) {
-    requireScope(scope);
-    if (typeof key !== "string" || !key.length || key.length > 160) throw Error("Invalid idempotency key.");
-    const id = this.keys.get(this.k(scope, key));
-    return id ? clone(this.owned(scope, id).job) : void 0;
-  }
-  owned(scope, id) {
-    requireScope(scope);
-    const s = this.jobs.get(id);
-    if (!s || s.job.scope !== scope) throw Error("Job not found in this studio.");
-    return s;
-  }
-  enforceOpen() {
-    if (this.closed) throw Error("Job engine has closed.");
-  }
-  get(scope, id) {
-    return clone(this.owned(scope, id).job);
-  }
-  list(scope) {
-    requireScope(scope);
-    return [...this.jobs.values()].filter((s) => s.job.scope === scope).map((s) => clone(s.job)).sort((a, b) => b.createdAt - a.createdAt);
-  }
-  connection() {
-    return {
-      baseUrl: this.base,
-      ws: this.socket?.readyState === wrapper_default.OPEN ? "connected" : this.opening ? "connecting" : "disconnected",
-      connected: this.socket?.readyState === wrapper_default.OPEN,
-      clientId: this.store.clientId,
-      queueRemaining: this.queueRemaining,
-      lastEventAt: this.lastEventAt,
-      lastError: this.lastError
-    };
-  }
-  sendJob(s) {
-    this.revisions.set(s, (this.revisions.get(s) ?? 0) + 1);
-    s.job.updatedAt = Date.now();
-    this.emit("job", clone(s.job));
-  }
-  save(s) {
-    const prev = this.saves.get(s.job.id) ?? Promise.resolve();
-    const p = prev.catch(() => {
-    }).then(() => this.store.save(s));
-    this.saves.set(s.job.id, p);
-    p.catch(() => {
-      this.lastError = "Local job state could not be saved; check the studio data directory.";
-      this.emit("connection", this.connection());
-    }).finally(() => {
-      if (this.saves.get(s.job.id) === p) this.saves.delete(s.job.id);
-    });
-    return p;
-  }
-  changed(s, immediate = false) {
-    this.sendJob(s);
-    if (this.closed) return;
-    if (immediate) {
-      clearTimeout(this.dirty.get(s.job.id));
-      this.dirty.delete(s.job.id);
-      void this.save(s).catch(() => {
-      });
-      return;
-    }
-    if (!this.dirty.has(s.job.id)) {
-      const t = setTimeout(() => {
-        this.dirty.delete(s.job.id);
-        void this.save(s).catch(() => {
-        });
-      }, 350);
-      t.unref();
-      this.dirty.set(s.job.id, t);
-    }
-  }
-  updatePreview(s, p) {
-    if (this.previews.size >= 16 && !this.previews.has(s.job.id))
-      this.previews.delete(this.previews.keys().next().value);
-    this.previews.set(s.job.id, p);
-    s.job.hasPreview = true;
-    s.job.previewRevision = (s.job.previewRevision ?? 0) + 1;
-    this.changed(s);
-    if (this.previewWriters.has(s.job.id)) return;
-    const id = s.job.id;
-    const persist = async () => {
-      let previous;
-      do {
-        previous = this.previews.get(id);
-        if (!previous) break;
-        await this.store.savePreview(id, previous.bytes);
-        if (!this.closed && previous !== this.previews.get(id)) await delay(150);
-      } while (previous !== this.previews.get(id));
-    };
-    const task = persist().catch(() => {
-      this.lastError = "Preview persistence unavailable.";
-    }).finally(() => this.previewWriters.delete(id));
-    this.previewWriters.set(id, task);
-  }
-  setTerminal(s, status, message) {
-    if (done(s.job.status)) return;
-    s.job.status = status;
-    s.job.finishedAt = Date.now();
-    s.job.error = message;
-    delete s.job.cancelRequested;
-    this.changed(s, true);
-  }
-  mergeOutputs(s, refs) {
-    const set = new Set(s.job.outputs.map((o) => o.id));
-    for (const o of refs) {
-      if (!set.has(o.id) && s.job.outputs.length < 256) {
-        s.job.outputs.push(o);
-        set.add(o.id);
-      }
-    }
-  }
-  schedule(ms) {
-    if (!this.auto || this.closed || this.reconnect || this.socket?.readyState === wrapper_default.OPEN) return;
-    this.reconnect = setTimeout(
-      () => {
-        this.reconnect = void 0;
-        if (!this.closed) {
-          void this.ensureWs().catch(() => {
-          });
-        }
-      },
-      ms ?? Math.min(12e3, 250 * 2 ** Math.min(6, this.tries++)) + Math.floor(Math.random() * 100)
+  async requestRaw(route, init = {}, timeoutMs = 15e3, allowApiPrefixFallback = true) {
+    const timeout = AbortSignal.timeout(timeoutMs);
+    const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
+    const selectedBase = this.baseUrl;
+    const isRead = ["GET", "HEAD"].includes(
+      (init.method || "GET").toUpperCase()
     );
-    this.reconnect.unref();
-  }
-  ensureWs() {
-    this.enforceOpen();
-    this.auto = true;
-    if (this.socket?.readyState === wrapper_default.OPEN) return Promise.resolve();
-    if (this.opening) return this.opening;
-    if (this.reconnect) {
-      clearTimeout(this.reconnect);
-      this.reconnect = void 0;
-    }
-    const u = new URL("/ws", this.base);
-    u.protocol = "ws:";
-    u.searchParams.set("clientId", this.store.clientId);
-    const sock = new wrapper_default(u, {
-      followRedirects: false,
-      perMessageDeflate: false,
-      maxPayload: Math.max(2 * 1024 * 1024, this.maxPreview + 65544),
-      handshakeTimeout: this.wsMs
-    });
-    this.socket = sock;
-    const p = new Promise((resolve2, reject) => {
-      sock.once("open", () => {
-        if (this.socket !== sock || this.closed) {
-          sock.terminate();
-          reject(Error("Connection superseded."));
-          return;
-        }
-        this.lastError = void 0;
-        this.tries = 0;
-        this.alive = true;
-        sock.send(JSON.stringify({ type: "feature_flags", data: { supports_preview_metadata: true } }));
-        this.pulse = setInterval(() => {
-          if (!this.alive) return sock.terminate();
-          this.alive = false;
-          if (sock.readyState === wrapper_default.OPEN) sock.ping();
-        }, 25e3);
-        this.pulse.unref();
-        this.emit("connection", this.connection());
-        void this.recover().catch(() => {
-        });
-        resolve2();
-      });
-      sock.on("pong", () => {
-        if (this.socket === sock) this.alive = true;
-      });
-      sock.on("message", (data, isBinary) => {
-        if (this.socket === sock && !this.closed) this.message(data, isBinary);
-      });
-      sock.on("error", (err) => {
-        const reason = "WebSocket unavailable: " + safeError(err.message);
-        if (this.socket === sock) this.lastError = reason;
-        reject(Error(reason));
-      });
-      sock.once("close", () => {
-        reject(Error("Comfy WebSocket closed."));
-        if (this.socket !== sock) return;
-        this.socket = void 0;
-        clearInterval(this.pulse);
-        this.pulse = void 0;
-        if (!this.closed) {
-          this.emit("connection", this.connection());
-          this.schedule();
-          if (this.tries >= 2 && Date.now() - this.lastOfflineCheck >= 3e3) {
-            this.lastOfflineCheck = Date.now();
-            void this.recover().catch(() => {
-            });
-          }
-        }
-      });
-    });
-    this.opening = p;
-    p.finally(() => {
-      if (this.opening === p) this.opening = void 0;
-    }).catch(() => {
-    });
-    return p;
-  }
-  async connect(baseUrl) {
-    this.enforceOpen();
-    if (baseUrl) {
-      const b = loopbackBase(baseUrl);
-      if (b !== this.base) {
-        if ([...this.jobs.values()].some(
-          (s) => s.server === this.base && active(s) && s.job.status !== "unknown"
-        ))
-          throw Error("An unfinished job is bound to the current ComfyUI server.");
-        const old = this.socket;
-        this.socket = void 0;
-        this.opening = void 0;
-        old?.terminate();
-        clearInterval(this.pulse);
-        if (this.reconnect) clearTimeout(this.reconnect);
-        this.reconnect = void 0;
-        this.base = b;
-        this.nodeCache = void 0;
-        this.nodeFlight = void 0;
-        this.queueRemaining = void 0;
-      }
-    }
-    const target = this.base, alreadyConnected = this.socket?.readyState === wrapper_default.OPEN;
-    await this.systemInfo();
-    if (target !== this.base) throw Error("ComfyUI connection changed during verification.");
-    await this.ensureWs();
-    if (alreadyConnected) await this.recover();
-    return this.connection();
-  }
-  async detect(ports) {
-    ports ??= [.../* @__PURE__ */ new Set([...readPortLocks().map((x) => x.port).filter((p) => ![8188, 8e3, 8189, 8190].includes(p))])].slice(0, 4).concat([8188, 8e3, 8189, 8190]);
-    this.enforceOpen();
-    if (!Array.isArray(ports) || !ports.length || ports.length > 8 || ports.some((p) => !Number.isInteger(p) || p < 1 || p > 65535))
-      throw Error("Specify up to 8 local TCP ports.");
-    for (const p of new Set(ports)) {
-      const b = "http://127.0.0.1:" + p;
+    if (!isRead && !this.routeKnown) {
       try {
-        const x = await json2(b, "/system_stats", {}, Math.min(1200, this.httpMs), 1024 * 1024);
-        if (isObj(x) && isObj(x.system)) return await this.connect(b);
-      } catch {
+        await this.getSystemStats();
+      } catch (error) {
+        if (this.baseUrl !== selectedBase) throw error;
+        const queue = await this.getQueue();
+        if (!Array.isArray(queue?.queue_running) || !Array.isArray(queue?.queue_pending))
+          throw error;
+        this.routeKnown = true;
       }
+      if (this.baseUrl !== selectedBase)
+        throw Error(
+          "ComfyUI target changed before write; no operation was sent."
+        );
     }
-    throw Error("No local ComfyUI HTTP + WebSocket service found on the selected ports.");
+    {
+      const url = this.buildUrl(route);
+      const res = await fetch(url, {
+        ...init,
+        signal,
+        redirect: "error",
+        credentials: "omit"
+      });
+      if (isRead && res.status === 404 && allowApiPrefixFallback && !this.apiPrefix && !route.startsWith("/api/")) {
+        const altUrl = `${selectedBase}/api${route.startsWith("/") ? route : `/${route}`}`;
+        const altRes = await fetch(altUrl, {
+          ...init,
+          signal,
+          redirect: "error",
+          credentials: "omit"
+        });
+        if (altRes.ok) {
+          await res.body?.cancel();
+          if (this.baseUrl === selectedBase) this.apiPrefix = "/api";
+          return altRes;
+        } else {
+          await altRes.body?.cancel();
+        }
+      }
+      return res;
+    }
   }
-  async systemInfo() {
-    const x = await json2(this.base, "/system_stats", {}, this.httpMs, 1024 * 1024);
-    if (!isObj(x) || !isObj(x.system)) throw Error("Endpoint did not return ComfyUI system stats.");
-    const pick = (src, keys) => Object.fromEntries(
-      keys.filter((k) => ["string", "number", "boolean"].includes(typeof src[k])).map((k) => [k, typeof src[k] === "string" ? String(src[k]).slice(0, 300) : src[k]])
+  async requestJson(route, init = {}, timeoutMs = 15e3) {
+    const res = await this.requestRaw(route, init, timeoutMs);
+    const text = (await readBounded(res, res.ok ? 32 * 1024 * 1024 : 128 * 1024)).toString("utf8");
+    let parsed = text;
+    try {
+      parsed = text ? JSON.parse(text) : {};
+    } catch {
+    }
+    if (!res.ok) {
+      throw new ComfyClientError(
+        `ComfyUI HTTP ${res.status} on ${route}: ${typeof parsed === "string" ? parsed : JSON.stringify(parsed)}`,
+        res.status,
+        parsed
+      );
+    }
+    return parsed;
+  }
+  async getSystemStats() {
+    const stats = await this.requestJson("/system_stats");
+    if (!stats?.system || typeof stats.system !== "object" || !Array.isArray(stats.devices))
+      throw new Error("Endpoint did not return ComfyUI system_stats");
+    this.routeKnown = true;
+    return stats;
+  }
+  async getFeatures() {
+    try {
+      return await this.requestJson(
+        "/features",
+        {},
+        5e3
+      );
+    } catch {
+      return {};
+    }
+  }
+  async getObjectInfo(nodeType) {
+    const route = nodeType ? `/object_info/${encodeURIComponent(nodeType)}` : "/object_info";
+    const base = this.baseUrl, info = await this.requestJson(route, {}, 3e4);
+    if (!nodeType && base === this.baseUrl)
+      this.catalog = { endpoint: base, at: Date.now(), info };
+    return info;
+  }
+  /** Accept only this client's own fresh /object_info result (never caller-provided MCP metadata). */
+  async catalogForSubmit(candidate) {
+    if (candidate && this.catalog?.info === candidate && this.catalog.endpoint === this.baseUrl && Date.now() - this.catalog.at <= 3e3)
+      return candidate;
+    return this.getObjectInfo();
+  }
+  async getModelTypes() {
+    return this.requestJson("/models");
+  }
+  async getModels(folder) {
+    return this.requestJson(`/models/${encodeURIComponent(folder)}`);
+  }
+  async getQueue() {
+    return this.requestJson("/queue");
+  }
+  async getHistory(promptId) {
+    const route = promptId ? `/history/${encodeURIComponent(promptId)}` : "/history";
+    return this.requestJson(route);
+  }
+  async getJobs(limit = 50) {
+    const q = new URLSearchParams({ limit: String(limit) });
+    const res = await this.requestRaw(
+      `/api/jobs?${q.toString()}`,
+      {},
+      8e3,
+      false
     );
+    if (!res.ok) {
+      throw new ComfyClientError(`HTTP ${res.status}`, res.status);
+    }
+    return res.json();
+  }
+  async queuePrompt(prompt, options) {
+    const promptId = options.promptId || randomUUID();
+    const payload = {
+      prompt,
+      client_id: options.clientId,
+      prompt_id: promptId
+    };
+    if (options.extraData) {
+      payload.extra_data = options.extraData;
+    }
+    const res = await this.requestJson("/prompt", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    if (!res || typeof res.prompt_id !== "string" || !res.prompt_id.trim()) {
+      throw new ComfyClientError(
+        "ComfyUI did not acknowledge the prompt id; check job history before retrying."
+      );
+    }
     return {
-      system: pick(x.system, [
-        "os",
-        "comfyui_version",
-        "python_version",
-        "pytorch_version",
-        "ram_total",
-        "ram_free",
-        "embedded_python",
-        "required_frontend_version"
-      ]),
-      devices: Array.isArray(x.devices) ? x.devices.slice(0, 32).filter(isObj).map(
-        (d) => pick(d, [
-          "name",
-          "type",
-          "index",
-          "vram_total",
-          "vram_free",
-          "torch_vram_total",
-          "torch_vram_free"
-        ])
-      ) : []
+      ...res,
+      prompt_id: res.prompt_id || promptId
     };
   }
-  async listNodes(className) {
-    this.enforceOpen();
-    if (className !== void 0 && !classOk(className)) throw Error("Invalid node class name.");
-    if (className)
-      return await json2(
-        this.base,
-        "/object_info/" + encodeURIComponent(className),
-        {},
-        this.httpMs,
-        4 * 1024 * 1024
-      );
-    if (this.nodeCache?.base === this.base && Date.now() - this.nodeCache.at < 12e4)
-      return clone(this.nodeCache.value);
-    if (!this.nodeFlight) {
-      const b = this.base;
-      const p = json2(b, "/object_info", {}, Math.max(this.httpMs, 2e4), 40 * 1024 * 1024).then((x) => {
-        if (!isObj(x)) throw Error("Invalid node catalog.");
-        if (this.base === b) this.nodeCache = { base: b, at: Date.now(), value: x };
-        return x;
+  /**
+   * Cancels only the target promptId safely:
+   * - If present in pending queue, removes that specific item from queue_pending.
+   * - If actively executing, interrupts with { prompt_id }.
+   */
+  async cancelPrompt(promptId) {
+    const queue = await this.getQueue();
+    const pendingMatch = queue.queue_pending?.find(
+      (item) => item?.[1] === promptId
+    );
+    if (pendingMatch) {
+      await this.requestJson("/queue", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ delete: [promptId] })
       });
-      this.nodeFlight = p;
-      p.finally(() => {
-        if (this.nodeFlight === p) this.nodeFlight = void 0;
-      }).catch(() => {
-      });
+      return { action: "deleted_pending" };
     }
-    return clone(await this.nodeFlight);
-  }
-  async listModels(folder) {
-    if (folder !== void 0 && !safePart(folder)) throw Error("Invalid model folder.");
-    const v = await json2(
-      this.base,
-      folder === void 0 ? "/models" : "/models/" + encodeURIComponent(folder),
-      {},
-      this.httpMs,
-      4 * 1024 * 1024
+    const runningMatch = queue.queue_running?.find(
+      (item) => item?.[1] === promptId
     );
-    if (!Array.isArray(v) || v.some((x) => typeof x !== "string")) throw Error("Invalid model list.");
-    return v.slice(0, 2e4);
+    if (runningMatch) {
+      const r = await this.requestRaw(
+        "/api/jobs/" + encodeURIComponent(promptId) + "/cancel",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}"
+        },
+        1e4,
+        false
+      );
+      await r.body?.cancel();
+      if (!r.ok)
+        throw new ComfyClientError(
+          `\u8BBE\u5907\u672A\u786E\u8BA4\u5355\u4EFB\u52A1\u53D6\u6D88\uFF08HTTP ${r.status}\uFF09\uFF1B\u672A\u8C03\u7528\u5168\u5C40\u4E2D\u65AD\u3002`,
+          r.status
+        );
+      return { action: "interrupted_running" };
+    }
+    return { action: "not_found" };
   }
-  async uploadMedia(input) {
-    if (!safePart(input.filename) || !(input.bytes instanceof Uint8Array) || input.bytes.length < 1 || input.bytes.length > 64 * 1024 * 1024)
-      throw Error("Invalid upload filename or size (limit 64 MiB).");
-    const mime = mediaMime(input.filename);
-    if (mime === "application/octet-stream" || input.mime && input.mime !== mime)
-      throw Error("Unsupported or mismatched upload format.");
-    const b = Buffer.from(input.bytes);
-    if (!plausibleMedia(b, mime))
-      throw Error("Media header does not match its supported container/extension.");
-    const subfolder = "agy-comfyui/" + this.store.clientId;
+  async clearPendingQueue() {
+    await this.requestJson("/queue", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clear: true })
+    });
+  }
+  async interruptActive(promptId) {
+    await this.requestJson("/interrupt", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(promptId ? { prompt_id: promptId } : {})
+    });
+  }
+  async freeMemory(unloadModels = true, freeMemory = true) {
+    await this.requestJson("/free", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        unload_models: unloadModels,
+        free_memory: freeMemory
+      })
+    });
+  }
+  async uploadMedia(buffer, filename, options = {}) {
+    const endpoint = this.baseUrl;
+    const cleanName = path4.basename(filename);
+    if (/^agy-comfyui(?:[/\\]|$)/i.test(options.subfolder ?? ""))
+      throw Error("\u8BE5\u8F93\u5165\u76EE\u5F55\u7531\u65E7\u7248\u9694\u79BB\u5DE5\u4F5C\u5BA4\u7BA1\u7406\u3002");
+    if (!safePart(cleanName) || !safeSub(options.subfolder ?? ""))
+      throw new Error("Invalid upload filename or subfolder.");
+    const mime = guessMimeType(cleanName);
     const form = new FormData();
-    form.append("image", new Blob([new Uint8Array(b)], { type: mime }), input.filename);
-    form.append("subfolder", subfolder);
-    form.append("type", "input");
-    form.append("overwrite", "false");
-    const result = await json2(
-      this.base,
-      "/upload/image",
-      { method: "POST", body: form },
-      Math.max(this.httpMs, 3e4),
-      1024 * 1024
-    );
-    if (!isObj(result) || !safePart(result.name) || result.subfolder !== subfolder || result.type !== "input")
-      throw Error("Invalid upload response from ComfyUI.");
+    const blob = new Blob([new Uint8Array(buffer)], { type: mime });
+    form.append("image", blob, cleanName);
+    form.append("type", options.type || "input");
+    form.append("overwrite", options.overwrite ? "true" : "false");
+    if (options.subfolder) {
+      form.append("subfolder", options.subfolder);
+    }
+    const res = await this.requestRaw("/upload/image", {
+      method: "POST",
+      body: form
+    });
+    const text = (await readBounded(res, res.ok ? 32 * 1024 * 1024 : 128 * 1024)).toString("utf8");
+    if (!res.ok) {
+      throw new ComfyClientError(
+        `Upload failed HTTP ${res.status}: ${text}`,
+        res.status,
+        text
+      );
+    }
+    const result = JSON.parse(text);
+    const sub = result.subfolder ?? "";
+    if (!safePart(result.name) || !safeSub(sub) || sub !== (options.subfolder ?? "") || result.type !== (options.type ?? "input"))
+      throw Error("Invalid or unexpected ComfyUI upload receipt.");
+    if (endpoint !== this.baseUrl)
+      throw Error(
+        "ComfyUI endpoint changed; upload receipt was not used for generation."
+      );
+    if (result.type === "input" && options.studioScope && guessMimeType(result.name) === mime) {
+      const relativePath = sub ? sub + "/" + result.name : result.name, scope = options.studioScope;
+      this.deviceUploads.set(JSON.stringify([endpoint, scope, relativePath]), {
+        endpoint,
+        scope,
+        relativePath,
+        mime,
+        at: Date.now()
+      });
+      while (this.deviceUploads.size > 256)
+        this.deviceUploads.delete(this.deviceUploads.keys().next().value);
+    }
     return {
       name: result.name,
-      subfolder,
-      type: "input",
-      relativePath: subfolder + "/" + result.name
+      subfolder: sub,
+      type: result.type
     };
   }
-  async run(input) {
-    this.enforceOpen();
-    requireScope(input.scope);
-    if (input.idempotencyKey !== void 0 && (typeof input.idempotencyKey !== "string" || !input.idempotencyKey.length || input.idempotencyKey.length > 160))
-      throw Error("Invalid idempotency key.");
-    if (input.notificationTag !== void 0 && !validNotificationTag(input.notificationTag))
-      throw Error("Invalid host notification tag.");
-    if (input.label !== void 0 && (typeof input.label !== "string" || input.label.length > 200) || input.workflowId !== void 0 && (typeof input.workflowId !== "string" || input.workflowId.length > 300))
-      throw Error("Invalid workflow ID/label.");
-    if (input.params !== void 0 && (!isObj(input.params) || Buffer.byteLength(JSON.stringify(input.params)) > 65536))
-      throw Error("Invalid or oversized workflow parameters.");
-    checkGraph(input.workflow);
-    const sig2 = fingerprint([input.workflow, input.workflowId ?? null, input.params ?? {}]);
-    const key = input.idempotencyKey && this.k(input.scope, input.idempotencyKey);
-    if (key) {
-      const flight = this.submitFlights.get(key);
-      if (flight) {
-        if (flight.signature !== sig2) throw Error("Idempotency key conflict.");
-        return clone(await flight.promise);
-      }
-      const mapped = this.keys.get(key);
-      if (mapped) {
-        const old = this.owned(input.scope, mapped);
-        if (old.signature !== sig2) throw Error("Idempotency key was already used with different inputs.");
-        return clone(old.job);
-      }
-    }
-    const p = this.submit(clone(input), sig2);
-    this.submissions.add(p);
-    if (key) this.submitFlights.set(key, { signature: sig2, promise: p });
-    try {
-      return await p;
-    } finally {
-      this.submissions.delete(p);
-      if (key) this.submitFlights.delete(key);
-    }
-  }
-  async submit(input, sig2) {
-    const target = this.base;
-    const classes = [...new Set(Object.values(input.workflow).map((n) => n.class_type))];
-    for (let i = 0; i < classes.length; i += 4) {
-      await Promise.all(
-        classes.slice(i, i + 4).map(async (name) => {
-          const part = await this.listNodes(name);
-          const def = isObj(part) && Object.hasOwn(part, name) ? part[name] : void 0;
-          if (!isObj(def)) throw Error("Missing local ComfyUI node: " + safeError(name));
-          if (def.api_node === true || def.is_api_node === true || /^comfy_api_nodes(?:\.|$)/.test(String(def.python_module ?? "")))
-            throw Error("Cloud/API nodes are not enabled in this local-only studio: " + safeError(name));
-        })
+  /** Retrieve a bounded range from the original Comfy output, never buffer an oversized video. */
+  async viewOutputRange(ref, offset = 0, limit = 384 * 1024) {
+    if (!safePart(ref.filename) || !safeSub(ref.subfolder || "") || ref.type !== "output" || !Number.isSafeInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit < 1 || limit > 384 * 1024 || !Number.isSafeInteger(offset + limit))
+      throw Error("\u65E0\u6548\u7684\u672C\u673A\u8F93\u51FA\u6216\u5206\u7247\u3002");
+    const p = new URLSearchParams({
+      filename: ref.filename,
+      subfolder: ref.subfolder || "",
+      type: "output"
+    });
+    const res = await this.requestRaw(
+      "/view?" + p.toString(),
+      { headers: { Range: `bytes=${offset}-${offset + limit - 1}` } },
+      15e3
+    );
+    if (res.status === 206) {
+      const m = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(
+        res.headers.get("content-range") || ""
       );
-    }
-    if (this.base !== target) throw Error("ComfyUI endpoint changed; nothing was submitted.");
-    await this.ensureWs();
-    this.enforceOpen();
-    if (this.base !== target) throw Error("ComfyUI endpoint changed; nothing was submitted.");
-    if (this.jobs.size + this.reserving >= 1e3 || [...this.jobs.values()].filter((s2) => active(s2) && s2.job.status !== "unknown").length + this.reserving >= 64)
-      throw Error("Studio job quota reached (1,000 stored or 64 active).");
-    const graphSize = Buffer.byteLength(JSON.stringify(input.workflow));
-    if (this.graphBytes + graphSize > 192 * 1024 * 1024)
-      throw Error("Studio workflow storage quota reached.");
-    this.graphBytes += graphSize;
-    const id = randomUUID2();
-    const s = {
-      job: {
-        id,
-        scope: input.scope,
-        promptId: id,
-        label: input.label ?? input.workflowId ?? "ComfyUI workflow",
-        workflowId: input.workflowId,
-        params: input.params,
-        status: "submitting",
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-        hasPreview: false,
-        cachedNodes: [],
-        outputs: []
-      },
-      graph: input.workflow,
-      key: input.idempotencyKey,
-      signature: sig2,
-      server: this.base,
-      requestSent: true,
-      notificationTag: input.notificationTag
-    };
-    this.reserving++;
-    try {
-      await this.store.initial(s);
-    } catch {
-      this.graphBytes -= graphSize;
-      throw Error("Failed to durably reserve the job; nothing was submitted.");
-    } finally {
-      this.reserving--;
-    }
-    this.index(s);
-    this.pendingHttp.add(id);
-    try {
-      if (this.closed || this.base !== target) {
-        this.setTerminal(s, "failed", "Request stopped before dispatch; no workflow was submitted.");
-        await this.save(s);
-        return clone(s.job);
+      const start = Number(m?.[1]), end = Number(m?.[2]), total = Number(m?.[3]);
+      if (!m || !Number.isSafeInteger(total) || !Number.isSafeInteger(end) || start !== offset || end !== Math.min(total - 1, offset + limit - 1) || end < start) {
+        await res.body?.cancel();
+        throw Error("\u8BBE\u5907\u6CA1\u6709\u8FD4\u56DE\u6240\u8BF7\u6C42\u7684\u5A92\u4F53\u5206\u7247\u3002");
       }
-      this.sendJob(s);
-      try {
-        const result = await json2(
-          s.server,
-          "/prompt",
-          postJson({
-            client_id: this.store.clientId,
-            prompt_id: id,
-            prompt: s.graph,
-            extra_data: { agy_comfyui_job_id: id }
-          }),
-          this.httpMs,
-          1024 * 1024
-        );
-        if (!isObj(result) || !idOk(result.prompt_id))
-          throw Error("Missing valid prompt ID in acknowledgment.");
-        if (!this.identify(s, result.prompt_id)) throw Error("ComfyUI returned a duplicate prompt ID.");
-        s.acknowledged = true;
-        if (s.job.status === "submitting") s.job.status = "queued";
-        this.replay(result.prompt_id);
-      } catch (e) {
-        if (isObj(e) && e instanceof HttpError && [400, 401, 403, 404, 405, 413, 415, 422].includes(e.httpStatus))
-          this.setTerminal(s, "failed", safeError(e.message));
-        else if (s.job.status === "submitting") {
-          s.job.status = "unknown";
-          s.job.error = "Submission acknowledgment unavailable; do not resubmit automatically. Reconnect to reconcile this job.";
-        }
-      }
-      if (!done(s.job.status)) this.changed(s, true);
-      await this.save(s);
-      return clone(s.job);
-    } finally {
-      this.pendingHttp.delete(id);
-      if (s.job.status === "unknown" && !this.closed) void this.recover(true).catch(() => {
-      });
-    }
-  }
-  replay(pid) {
-    const saved = this.early.get(pid);
-    if (saved) {
-      this.early.delete(pid);
-      for (const m of saved.messages) this.event(m.type, m.data);
-    }
-  }
-  rememberEarly(m) {
-    const now = Date.now(), pid = m.data.prompt_id;
-    const rank = (e) => ["execution_success", "execution_error", "execution_interrupted"].includes(e.type) || e.type === "executing" && e.data.node === null ? 3 : e.type === "executed" ? 2 : ["progress", "executing", "execution_start", "execution_cached"].includes(e.type) ? 1 : 0;
-    const priority = rank(m);
-    if (!priority) return;
-    for (const [k, v] of this.early) if (now - v.at > 2e4) this.early.delete(k);
-    let slot = this.early.get(pid);
-    if (!slot) {
-      if (this.early.size >= 24) this.early.delete(this.early.keys().next().value);
-      slot = { at: now, messages: [] };
-    }
-    if (m.type === "progress") {
-      const old = slot.messages.findIndex((x) => x.type === "progress" && x.data.node === m.data.node);
-      if (old >= 0) slot.messages.splice(old, 1);
-    }
-    if (slot.messages.length >= 16) {
-      const lowest = Math.min(...slot.messages.map(rank));
-      if (lowest > priority) return;
-      const old = slot.messages.findIndex((x) => rank(x) === lowest);
-      slot.messages.splice(old, 1);
-    }
-    slot.at = now;
-    slot.messages.push(m);
-    this.early.set(pid, slot);
-  }
-  message(data, binary) {
-    this.lastEventAt = Date.now();
-    const b = Buffer.isBuffer(data) ? data : Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data);
-    if (binary) {
-      const p = parsePreview(b, this.maxPreview);
-      if (!p?.promptId) return;
-      const s = this.byPrompt(p.promptId);
-      if (s && active(s)) this.updatePreview(s, p.media);
-      return;
-    }
-    if (b.length > 2 * 1024 * 1024) return;
-    let m;
-    try {
-      m = JSON.parse(b.toString("utf8"));
-    } catch {
-      return;
-    }
-    if (!isObj(m) || typeof m.type !== "string" || !isObj(m.data)) return;
-    if (m.type === "status") {
-      if (m.data.sid && m.data.sid !== this.store.clientId) {
-        this.lastError = "ComfyUI returned a different WebSocket client identifier.";
-        this.socket?.terminate();
-        return;
-      }
-      const q = m.data.status?.exec_info?.queue_remaining ?? m.data.exec_info?.queue_remaining;
-      if (Number.isSafeInteger(q) && q >= 0) this.queueRemaining = q;
-      this.emit("connection", this.connection());
-      return;
-    }
-    if (!idOk(m.data.prompt_id)) return;
-    if (!this.byPrompt(m.data.prompt_id) && this.pendingHttp.size) {
-      if (b.length <= 32 * 1024) this.rememberEarly({ type: m.type, data: m.data });
-      return;
-    }
-    this.event(m.type, m.data);
-  }
-  event(type, d) {
-    const s = this.byPrompt(d.prompt_id);
-    if (!s || done(s.job.status)) return;
-    const j = s.job;
-    const running = () => {
-      j.status = "running";
-      j.startedAt ??= Date.now();
-      delete j.error;
-    };
-    const setNode = (n) => {
-      if (typeof n !== "string" && typeof n !== "number") return;
-      const id = String(n);
-      if (!nodeOk(id)) return;
-      if (j.nodeId !== id) {
-        j.nodeId = id;
-        j.nodeType = s.graph[id]?.class_type;
-        delete j.step;
-        delete j.totalSteps;
-        delete j.nodePercent;
-      }
-    };
-    switch (type) {
-      case "execution_start":
-        running();
-        break;
-      case "execution_cached":
-        running();
-        if (Array.isArray(d.nodes))
-          j.cachedNodes = [.../* @__PURE__ */ new Set([...j.cachedNodes, ...d.nodes.filter(nodeOk)])].slice(0, 2500);
-        break;
-      case "executing":
-        if (d.node === null) {
-          this.checkTerminal(s, false);
-          return;
-        }
-        running();
-        setNode(d.node);
-        break;
-      case "progress":
-        if (!Number.isFinite(d.value) || !Number.isFinite(d.max) || d.value < 0 || d.max <= 0 || d.value > d.max)
-          return;
-        running();
-        setNode(d.node);
-        j.step = d.value;
-        j.totalSteps = d.max;
-        j.nodePercent = Math.round(d.value / d.max * 100);
-        break;
-      case "executed":
-        running();
-        setNode(d.node);
-        if (nodeOk(String(d.node))) this.mergeOutputs(s, outputs(String(d.node), d.output));
-        break;
-      case "execution_success":
-        this.checkTerminal(s, true);
-        return;
-      case "execution_interrupted":
-        this.setTerminal(s, "cancelled", "Execution interrupted.");
-        return;
-      case "execution_error":
-        this.setTerminal(
-          s,
-          "failed",
-          safeError(d.exception_type ?? "Execution error") + ": " + safeError(d.exception_message ?? "Check ComfyUI for details.")
-        );
-        return;
-      default:
-        return;
-    }
-    this.changed(s);
-  }
-  async history(s, enrich = false, timeoutMs = this.httpMs) {
-    if (!s.job.promptId || done(s.job.status) && !enrich || s.server !== this.base)
-      return done(s.job.status);
-    const pid = s.job.promptId;
-    const result = await json2(
-      s.server,
-      "/history/" + encodeURIComponent(pid),
-      {},
-      timeoutMs,
-      12 * 1024 * 1024
-    );
-    return this.applyHistory(
-      s,
-      pid,
-      isObj(result) && Object.hasOwn(result, pid) ? result[pid] : null,
-      enrich
-    );
-  }
-  applyHistory(s, pid, h2, enrich = false) {
-    if (this.closed || this.base !== s.server || s.job.promptId !== pid || !isObj(h2) || done(s.job.status) && !enrich)
-      return done(s.job.status);
-    if (Array.isArray(h2.prompt) && (h2.prompt[1] && h2.prompt[1] !== pid || !this.matchingMeta(s, h2.prompt[3])))
-      return false;
-    const count = s.job.outputs.length;
-    if (isObj(h2.outputs))
-      for (const [n, v] of Object.entries(h2.outputs)) this.mergeOutputs(s, outputs(n, v));
-    const st = h2.status;
-    const msgs = Array.isArray(st?.messages) ? st.messages : [];
-    const interrupt = msgs.find((m) => Array.isArray(m) && m[0] === "execution_interrupted");
-    const issue = msgs.find((m) => Array.isArray(m) && m[0] === "execution_error");
-    const success = st?.completed === true || st?.status_str === "success" || msgs.some((m) => Array.isArray(m) && m[0] === "execution_success");
-    if (done(s.job.status)) {
-      if (enrich) {
-        const changed = s.job.outputs.length > count;
-        if (success && !s.historyComplete) {
-          s.historyComplete = true;
-          if (!changed) void this.save(s).catch(() => {
-          });
-        }
-        if (changed) {
-          if (s.job.outputs.length) delete s.job.error;
-          this.changed(s, true);
-        }
-      }
-      return true;
-    }
-    if (interrupt) this.setTerminal(s, "cancelled", "Execution interrupted.");
-    else if (st?.status_str === "error" || issue)
-      this.setTerminal(
-        s,
-        "failed",
-        safeError(issue?.[1]?.exception_message ?? "ComfyUI reported an execution error.")
-      );
-    else if (success) {
-      s.historyComplete = true;
-      this.setTerminal(s, "succeeded");
-    } else return false;
-    return true;
-  }
-  checkTerminal(s, hint) {
-    if (done(s.job.status) || this.closed) return;
-    const prior = this.terminalChecks.get(s.job.id);
-    if (prior) {
-      if (hint) prior.hint = true;
-      return;
-    }
-    const rec = { hint, promise: Promise.resolve() };
-    this.terminalChecks.set(s.job.id, rec);
-    rec.promise = (async () => {
-      const deadline = Date.now() + 1500;
-      for (const ms of [0, 70, 180, 420, 650]) {
-        if (ms) await delay(Math.min(ms, Math.max(0, deadline - Date.now())));
-        if (this.closed || done(s.job.status)) return;
-        const remain = deadline - Date.now();
-        if (remain <= 0) break;
-        try {
-          if (await this.history(s, false, Math.max(1, Math.min(this.httpMs, 550, remain)))) return;
-        } catch {
-        }
-      }
-      if (this.closed || done(s.job.status)) return;
-      if (rec.hint)
-        this.setTerminal(
-          s,
-          "succeeded",
-          s.job.outputs.length ? void 0 : "ComfyUI reported success; no media was available in history or executed events."
-        );
-      else {
-        s.job.status = "unknown";
-        s.job.error = "Execution ended without confirmed outcome. Reconnect to verify history.";
-        this.changed(s, true);
-      }
-    })().finally(() => this.terminalChecks.delete(s.job.id));
-  }
-  async recover(requireFresh = false) {
-    if (this.closed) return;
-    const base = this.base, key = base;
-    const existing = this.checks.get(key);
-    if (existing) {
-      await existing;
-      if (this.checks.get(key) === existing) this.checks.delete(key);
-      if (requireFresh && this.base === base && !this.closed) return this.recover(false);
-      return;
-    }
-    const group = [...this.jobs.values()].filter(
-      (s) => s.server === base && active(s) && !this.pendingHttp.has(s.job.id)
-    );
-    if (!group.length) return;
-    const observed = new Map(group.map((s) => [s, this.revisions.get(s) ?? 0]));
-    const p = (async () => {
-      let queue;
-      try {
-        queue = await json2(base, "/queue", {}, this.httpMs, 24 * 1024 * 1024);
-      } catch {
-      }
-      if (this.closed || this.base !== base) return;
-      const valid = Array.isArray(queue?.queue_running) && Array.isArray(queue?.queue_pending);
-      const entries = valid ? [
-        ...queue.queue_running.map((e) => ({ e, state: "running" })),
-        ...queue.queue_pending.map((e) => ({ e, state: "queued" }))
-      ] : [];
-      const uncertain = new Map(group.filter((s) => !s.acknowledged).map((s) => [s.job.id, s]));
-      if (uncertain.size && this.early.size) {
-        const ids = [...this.early].filter(
-          ([pid, slot]) => Date.now() - slot.at <= 2e4 && !entries.some(({ e }) => Array.isArray(e) && e[1] === pid)
-        ).reverse().slice(0, 8).map(([pid]) => pid);
-        for (let i = 0; i < ids.length && uncertain.size; i += 2) {
-          await Promise.all(
-            ids.slice(i, i + 2).map(async (pid) => {
-              if (this.closed || this.base !== base) return;
-              try {
-                const response = await json2(
-                  base,
-                  "/history/" + encodeURIComponent(pid),
-                  {},
-                  Math.min(this.httpMs, 1e3),
-                  6 * 1024 * 1024
-                );
-                const h2 = isObj(response) && Object.hasOwn(response, pid) ? response[pid] : void 0, tuple = h2?.prompt, meta = Array.isArray(tuple) ? tuple[3] : void 0;
-                if (!isObj(h2) || !Array.isArray(tuple) || tuple[1] !== pid || meta?.client_id !== this.store.clientId || typeof meta?.agy_comfyui_job_id !== "string")
-                  return;
-                const s = uncertain.get(meta.agy_comfyui_job_id);
-                if (!s || s.acknowledged || done(s.job.status) || this.closed || this.base !== base || observed.get(s) !== (this.revisions.get(s) ?? 0) || !this.identify(s, pid))
-                  return;
-                s.acknowledged = true;
-                uncertain.delete(s.job.id);
-                if (this.applyHistory(s, pid, h2)) {
-                  this.early.delete(pid);
-                } else {
-                  this.replay(pid);
-                  this.changed(s, true);
-                }
-              } catch {
-              }
-            })
-          );
-        }
-      }
-      for (const s of group) {
-        if (this.closed || base !== this.base) return;
-        if (done(s.job.status) || this.pendingHttp.has(s.job.id) || observed.get(s) !== (this.revisions.get(s) ?? 0) || this.terminalChecks.has(s.job.id))
-          continue;
-        const ent = entries.find(
-          ({ e }) => Array.isArray(e) && idOk(e[1]) && this.matchingMeta(s, e[3]) && (e[1] === s.job.promptId || e[3]?.agy_comfyui_job_id === s.job.id && e[3]?.client_id === this.store.clientId)
-        );
-        if (ent && this.identify(s, ent.e[1])) {
-          s.acknowledged = true;
-          s.job.status = ent.state;
-          if (ent.state === "running") s.job.startedAt ??= Date.now();
-          delete s.job.error;
-          this.changed(s, true);
-          this.replay(ent.e[1]);
-          continue;
-        }
-        try {
-          if (await this.history(s)) continue;
-        } catch {
-          continue;
-        }
-        if (valid && !this.closed && !done(s.job.status) && observed.get(s) === (this.revisions.get(s) ?? 0) && !this.terminalChecks.has(s.job.id)) {
-          if (s.job.cancelRequested && s.queuedCancel && s.job.status !== "running") {
-            this.setTerminal(s, "cancelled", "Job removed from queue.");
-          } else {
-            s.job.status = "unknown";
-            s.job.error = "Not in the current ComfyUI queue or history; it may have been cleared. No generation was repeated.";
-            this.changed(s, true);
-          }
-        }
-      }
-    })();
-    this.checks.set(key, p);
-    try {
-      await p;
-    } finally {
-      if (this.checks.get(key) === p) this.checks.delete(key);
-    }
-  }
-  /** An explicit asset request can recover media if /history was published only after WS completion. */
-  async refreshOutputs(scope, id) {
-    const s = this.owned(scope, id);
-    if (s.job.status === "succeeded" && !s.historyComplete && s.server === this.base)
-      await this.history(s, true);
-    return clone(s.job);
-  }
-  /** User-triggered reconciliation; not a polling API used by the agent. */
-  async reconcile(scope) {
-    if (scope !== void 0) requireScope(scope);
-    await this.recover();
-  }
-  async wait(scope, id, opts = {}) {
-    const initial = this.get(scope, id);
-    if (done(initial.status) || initial.status === "unknown") return initial;
-    this.enforceOpen();
-    if (opts.signal?.aborted) throw Error("Wait aborted; generation was not cancelled.");
-    const ms = opts.timeoutMs ?? 18e4;
-    if (!Number.isFinite(ms) || ms < 1 || ms > 24 * 60 * 60 * 1e3)
-      throw Error("Wait timeout must be 1 ms to 24 hours.");
-    return new Promise((resolve2, reject) => {
-      const finish = (j, e) => {
-        clearTimeout(t);
-        this.off("job", f);
-        this.off("closed", closed);
-        opts.signal?.removeEventListener("abort", abort);
-        if (e) reject(e);
-        else resolve2(j);
+      const b = await readBounded(res, end - start + 1);
+      if (b.length !== end - start + 1)
+        throw Error("\u8BBE\u5907\u8FD4\u56DE\u7684\u5A92\u4F53\u5206\u7247\u4E0D\u5B8C\u6574\u3002");
+      return {
+        data: b.toString("base64"),
+        mime: guessMimeType(ref.filename),
+        filename: ref.filename,
+        total,
+        offset,
+        nextOffset: end + 1 < total ? end + 1 : void 0
       };
-      const f = (j) => {
-        if (j.id !== id || j.scope !== scope) return;
-        try {
-          opts.onProgress?.(clone(j));
-        } catch {
-        }
-        if (done(j.status) || j.status === "unknown") finish(j);
+    }
+    if (res.status === 200) {
+      const b = await readBounded(res, 4 * 1024 * 1024);
+      if (offset >= b.length) throw Error("\u5A92\u4F53\u5206\u7247\u8303\u56F4\u5DF2\u7ECF\u53D8\u5316\u3002");
+      const end = Math.min(b.length, offset + limit);
+      return {
+        data: b.subarray(offset, end).toString("base64"),
+        mime: guessMimeType(ref.filename),
+        filename: ref.filename,
+        total: b.length,
+        offset,
+        nextOffset: end < b.length ? end : void 0
       };
-      const abort = () => finish(void 0, Error("Wait aborted; generation was not cancelled."));
-      const closed = () => finish(void 0, Error("Engine closed; wait ended."));
-      const t = setTimeout(() => finish(this.get(scope, id)), ms);
-      this.on("job", f);
-      this.once("closed", closed);
-      opts.signal?.addEventListener("abort", abort, { once: true });
-      f(this.get(scope, id));
+    }
+    await res.body?.cancel();
+    throw Error("\u8BBE\u5907\u8F93\u51FA\u4E0D\u518D\u53EF\u8BFB\uFF0C\u6216\u4E0D\u652F\u6301\u6307\u5B9A\u5206\u7247\u3002");
+  }
+  async viewMedia(ref) {
+    if (!safePart(ref.filename) || !safeSub(ref.subfolder || "") || !["output", "temp", "input"].includes(ref.type || "output"))
+      throw new Error("Invalid media reference.");
+    const params = new URLSearchParams({
+      filename: ref.filename,
+      subfolder: ref.subfolder || "",
+      type: ref.type || "output"
     });
-  }
-  async cancel(scope, id) {
-    const s = this.owned(scope, id);
-    if (done(s.job.status)) return clone(s.job);
-    if (!s.job.promptId || s.server !== this.base || this.pendingHttp.has(id))
-      throw Error("Cannot cancel a job with unconfirmed server or identity.");
-    const pid = s.job.promptId;
-    let queuedOnly = false;
-    const queue = await json2(s.server, "/queue", {}, this.httpMs, 24 * 1024 * 1024);
-    if (!Array.isArray(queue?.queue_running) || !Array.isArray(queue?.queue_pending))
-      throw Error("Cannot verify live queue ownership. No cancellation was sent.");
-    const mentions = (x) => Array.isArray(x) && x[1] === pid;
-    const mine = (x) => mentions(x) && this.matchingMeta(s, x[3]) && (x[3]?.client_id === this.store.clientId || x[3]?.agy_comfyui_job_id === s.job.id);
-    const live = [...queue.queue_running, ...queue.queue_pending].filter(mentions);
-    if (!live.length) {
-      if (await this.history(s)) return clone(s.job);
-      throw Error("No live queue entry confirms this job identity. No cancellation was sent.");
-    }
-    if (live.length !== 1 || !mine(live[0]))
-      throw Error("Cannot verify live queue ownership. No cancellation was sent.");
-    const wasPending = queue.queue_pending.some(mine);
-    if (this.closed || s.server !== this.base || s.job.promptId !== pid)
-      throw Error("Job identity changed before cancellation.");
-    try {
-      const res = await json2(
-        s.server,
-        "/api/jobs/" + encodeURIComponent(pid) + "/cancel",
-        postJson({}),
-        this.httpMs
-      );
-      if (!isObj(res) || typeof res.cancelled !== "boolean")
-        throw Error("ComfyUI did not confirm targeted cancellation.");
-      if (res.cancelled && !done(s.job.status)) {
-        s.queuedCancel = wasPending && s.job.status !== "running";
-        s.job.cancelRequested = true;
-        this.changed(s, true);
-      }
-    } catch (e) {
-      if (!(e instanceof HttpError) || ![404, 405].includes(e.httpStatus)) throw e;
-      const q = await json2(s.server, "/queue", {}, this.httpMs, 24 * 1024 * 1024);
-      if (q?.queue_pending?.some(mine)) {
-        await json2(s.server, "/queue", postJson({ delete: [pid] }), this.httpMs);
-        queuedOnly = true;
-        s.queuedCancel = true;
-        s.job.cancelRequested = true;
-        this.changed(s, true);
-      } else if (q?.queue_running?.some(mine)) {
-        throw Error(
-          "This ComfyUI version has no confirmed per-job interrupt API; global interrupt is disabled. Cancel the job in ComfyUI."
-        );
-      }
-    }
-    await this.recover(true);
-    if (queuedOnly && s.job.status === "running") {
-      delete s.job.cancelRequested;
-      delete s.queuedCancel;
-      this.changed(s, true);
-      throw Error(
-        "The queued job started before removal; GPU execution was not interrupted. Cancel it in ComfyUI."
+    const res = await this.requestRaw(
+      `/view?${params.toString()}`,
+      { method: "GET" },
+      3e4
+    );
+    if (!res.ok) {
+      throw new ComfyClientError(
+        `View failed HTTP ${res.status} for ${ref.filename}`,
+        res.status
       );
     }
-    return clone(s.job);
-  }
-  async retry(scope, id, idempotencyKey, notificationTag) {
-    const s = this.owned(scope, id);
-    if (!["failed", "cancelled"].includes(s.job.status))
-      throw Error(
-        "Retry only a confirmed failed/cancelled job. Unknown jobs are never replayed; for a successful job use an explicit new run."
-      );
-    return this.run({
-      scope,
-      workflow: s.graph,
-      workflowId: s.job.workflowId,
-      label: s.job.label,
-      params: s.job.params,
-      idempotencyKey,
-      notificationTag
-    });
-  }
-  async readPreview(scope, id) {
-    const s = this.owned(scope, id);
-    if (!s.job.hasPreview) throw Error("No attributable preview is available for this job.");
-    const cached = this.previews.get(id);
-    return cached ? { ...cached, bytes: Buffer.from(cached.bytes) } : this.store.preview(id, this.maxPreview);
-  }
-  output(scope, id, ref) {
-    const s = this.owned(scope, id);
-    const file2 = s.job.outputs.find((o) => o.id === ref);
-    if (!file2) throw Error("Unknown output reference for this job.");
-    if (s.server !== this.base)
-      throw Error("Reconnect to the original ComfyUI server to retrieve this output.");
+    const media = await readBounded(res, 256 * 1024 * 1024);
+    const headerMime = res.headers.get("content-type")?.split(";")[0]?.trim();
     return {
-      file: file2,
-      base: s.server,
-      path: "/view?" + new URLSearchParams({
-        filename: file2.filename,
-        subfolder: file2.subfolder,
-        type: file2.type
-      })
+      buffer: media,
+      mimeType: headerMime && /^(?:image|audio|video)\/[a-zA-Z0-9.+-]+$/.test(headerMime) && headerMime !== "image/svg+xml" && headerMime.split("/")[0] === guessMimeType(ref.filename).split("/")[0] ? headerMime : guessMimeType(ref.filename)
     };
   }
-  async readOutput(scope, id, ref) {
-    const { file: file2, base, path: path13 } = this.output(scope, id, ref);
-    const { buffer } = await fetchBytes(base, path13, {}, 64 * 1024 * 1024, Math.max(2e4, this.httpMs));
-    return { bytes: buffer, mime: file2.mime, filename: file2.filename };
-  }
-  async readOutputRange(scope, id, ref, range) {
-    const { file: file2, base, path: path13 } = this.output(scope, id, ref), { start, end } = range;
-    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || end - start + 1 > 4 * 1024 * 1024)
-      throw Error("Invalid range; request at most 4 MiB.");
-    const res = await fetch(base + path13, {
-      headers: { range: "bytes=" + start + "-" + end },
-      credentials: "omit",
-      redirect: "error",
-      signal: AbortSignal.timeout(this.httpMs)
-    });
-    const m = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(res.headers.get("content-range") ?? "");
-    if (res.status !== 206 || !m || Number(m[1]) !== start || Number(m[2]) < start || Number(m[2]) > end || !Number.isSafeInteger(+m[3]) || +m[3] <= +m[2]) {
-      await res.body?.cancel().catch(() => {
-      });
-      throw Error("ComfyUI did not return the requested safe byte range.");
-    }
-    const max = Number(m[2]) - start + 1;
-    if (Number(res.headers.get("content-length")) > max) {
-      await res.body?.cancel();
-      throw Error("Range body too large.");
-    }
-    const reader = res.body?.getReader();
-    if (!reader) throw Error("Missing range body.");
-    const parts = [];
-    let len = 0;
-    try {
-      for (; ; ) {
-        const r = await reader.read();
-        if (r.done) break;
-        len += r.value.length;
-        if (len > max) {
-          await reader.cancel();
-          throw Error("Range body exceeds declared size.");
-        }
-        parts.push(Buffer.from(r.value));
+  async listUserDataWorkflows() {
+    const v2 = await this.requestRaw(
+      "/api/v2/userdata?path=workflows",
+      { method: "GET" },
+      8e3,
+      false
+    );
+    if (v2.ok) {
+      const data = await v2.json();
+      if (Array.isArray(data)) {
+        return data.map(
+          (item) => typeof item === "string" ? item : item.path || item.name || ""
+        ).filter((n) => n.endsWith(".json"));
       }
-    } finally {
-      reader.releaseLock();
     }
-    if (len !== max) throw Error("Incomplete range response.");
-    return {
-      bytes: Buffer.concat(parts, len),
-      filename: file2.filename,
-      mime: file2.mime,
-      total: Number(m[3]),
-      start,
-      end: Number(m[2])
-    };
+    const v1 = await this.requestRaw(
+      "/api/userdata?dir=workflows",
+      { method: "GET" },
+      8e3,
+      false
+    );
+    if (v1.ok) {
+      const data = await v1.json();
+      if (Array.isArray(data)) {
+        return data.filter((n) => typeof n === "string" && n.endsWith(".json"));
+      }
+    }
+    return [];
   }
-  async close() {
-    if (this.closed) return;
-    this.closed = true;
-    this.auto = false;
-    this.emit("closed");
-    clearTimeout(this.reconnect);
-    clearInterval(this.pulse);
-    const ws = this.socket;
-    this.socket = void 0;
-    if (ws) ws.terminate();
-    await Promise.allSettled(this.submissions);
-    const flush = [];
-    for (const [id, t] of this.dirty) {
-      clearTimeout(t);
-      const s = this.jobs.get(id);
-      if (s) flush.push(this.save(s));
+  async getUserDataFile(relPath) {
+    const encoded = encodeURIComponent(relPath);
+    const res = await this.requestRaw(
+      `/api/userdata/${encoded}`,
+      { method: "GET" },
+      1e4,
+      false
+    );
+    if (!res.ok) {
+      throw new ComfyClientError(
+        `Failed to read userdata ${relPath}: HTTP ${res.status}`,
+        res.status
+      );
     }
-    this.dirty.clear();
-    flush.push(...this.saves.values(), ...this.previewWriters.values());
-    await Promise.allSettled(flush);
-    this.previews.clear();
-    this.early.clear();
+    return res.text();
   }
 };
 
-// src/scoped/library/index.ts
-import { createHash as createHash5, randomUUID as randomUUID3 } from "node:crypto";
-import { constants as constants2, closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync, readdirSync } from "node:fs";
-import { mkdir as mkdir2, readdir as readdir2, writeFile, lstat as lstat2, realpath } from "node:fs/promises";
-import { basename, isAbsolute, join as join2, relative, sep } from "node:path";
+// src/scoped/service/classic-route.ts
+import { promises as fs4 } from "node:fs";
+import { homedir as homedir2 } from "node:os";
+import path5 from "node:path";
+var import_proper_lockfile2 = __toESM(require_proper_lockfile(), 1);
+
+// src/scoped/service/operator.ts
+import { randomBytes as randomBytes2, createHash as createHash2 } from "node:crypto";
+var import_proper_lockfile = __toESM(require_proper_lockfile(), 1);
+var digest = (v) => createHash2("sha256").update(v).digest("hex");
+var validHostId = (s) => typeof s === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,179}$/.test(s);
+
+// src/scoped/service/classic-route.ts
+var file = () => path5.join(dataHome(), "operator", "shared-notification-route.json");
+async function readRoute() {
+  try {
+    const s = await fs4.lstat(file());
+    if (!s.isFile() || s.size > 4096) return null;
+    return JSON.parse(await fs4.readFile(file(), "utf8"));
+  } catch {
+    return null;
+  }
+}
+async function watcherProjectAllowed(id) {
+  const f = process.env.AGY_COMFY_HOST_CONFIG || path5.join(homedir2(), ".gemini", "config", "config.json");
+  try {
+    const st = await fs4.stat(f);
+    if (!st.isFile() || st.size > 2 * 1024 * 1024) return false;
+    const cfg = JSON.parse((await fs4.readFile(f, "utf8")).replace(/^\uFEFF/, ""));
+    const entry = cfg?.sidecars?.["agy-comfyui/comfyui-watcher"];
+    return entry?.enabled === true && entry.projectId === id;
+  } catch {
+    return false;
+  }
+}
+async function captureNativeNoticePlan(mode, epoch, conversation, createdAt, scope) {
+  if (mode !== "sidecar_send_message" && mode !== "sidecar_new_conversation") return;
+  try {
+    const r = await readRoute(), t = Date.parse(createdAt);
+    if (!r || !Number.isFinite(t) || !Number.isFinite(r.sinceMs) || t < r.sinceMs || !validHostId(r.id))
+      return;
+    if (mode === "sidecar_send_message" && (r.mode !== "conversation" || r.id !== conversation)) return;
+    if (mode === "sidecar_new_conversation" && (r.mode !== "project" || !scope || !await watcherProjectAllowed(r.id)))
+      return;
+    const bindingTag = digest(JSON.stringify([r.mode, r.id, r.sinceMs, r.revision || "v020"]));
+    return { mode, epoch, bindingTag };
+  } catch {
+    return;
+  }
+}
+
+// src/merged/node-policy.ts
+var import_proper_lockfile3 = __toESM(require_proper_lockfile(), 1);
+import { promises as fs5 } from "node:fs";
+import path6 from "node:path";
 
 // src/scoped/library/graph.ts
 var MAX_GRAPH_BYTES = 1024 * 1024;
@@ -8099,12 +7091,2831 @@ function validateWorkflow(raw, info, options = {}) {
   return { valid: errors.length === 0, errors, warnings, liveValidated };
 }
 
-// src/scoped/library/index.ts
-var idPattern = /^wf_[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+// src/merged/node-policy.ts
+var policyFile = () => path6.join(dataHome(), "operator", "native-local-nodes-v1.json");
+var validName = (v) => typeof v === "string" && v.trim() === v && /^[\p{L}\p{N}_][\p{L}\p{N}_ .:()/-]{0,159}$/u.test(v) && !["__proto__", "constructor", "prototype"].includes(v);
+async function readGrants() {
+  const f = policyFile();
+  try {
+    const st = await fs5.lstat(f);
+    if (!st.isFile() || st.size > 256 * 1024 || path6.relative(path6.resolve(f), await fs5.realpath(f)) !== "")
+      throw Error("\u672C\u673A\u8282\u70B9\u6388\u6743\u6587\u4EF6\u4E0D\u53EF\u8BFB\u53D6\u3002");
+    const p = JSON.parse(await fs5.readFile(f, "utf8"));
+    if (p?.version !== 1 || !record(p.endpoints) || Object.entries(p.endpoints).some(
+      ([e, n]) => !isLoopbackUrl(e) || !Array.isArray(n) || n.length > 1024 || n.some((x) => !validName(x))
+    ))
+      throw Error("\u8282\u70B9\u6388\u6743\u6587\u4EF6\u683C\u5F0F\u65E0\u6548\uFF0C\u8BF7\u5728\u672C\u673A\u4FEE\u590D\u3002");
+    return p;
+  } catch (e) {
+    if (e.code === "ENOENT")
+      return { version: 1, endpoints: {} };
+    throw e;
+  }
+}
+async function checkNativeNodePolicy(graph, objectInfo, endpoint, options = {}) {
+  const bad = (errors) => ({
+    valid: false,
+    liveValidated: false,
+    errors,
+    warnings: []
+  });
+  if (!record(objectInfo) || !Object.keys(objectInfo).length)
+    return bad([
+      "\u4E0D\u80FD\u4ECE\u539F ComfyUI \u8BBE\u5907\u83B7\u53D6 /object_info\uFF1B\u79BB\u7EBF\u9759\u6001\u68C0\u67E5\u4E0D\u80FD\u6388\u6743\u6267\u884C\u3002"
+    ]);
+  let grants = [];
+  try {
+    if (isLoopbackUrl(endpoint))
+      grants = (await readGrants()).endpoints[assertAllowedComfyUrl(endpoint, false)] ?? [];
+  } catch {
+    return bad(["\u672C\u673A\u8282\u70B9\u6388\u6743\u7B56\u7565\u65E0\u6CD5\u8BFB\u53D6\uFF1B\u672A\u63D0\u4EA4\u5DE5\u4F5C\u6D41\u3002"]);
+  }
+  const result = validateWorkflow(graph, objectInfo, {
+    trustedClasses: grants,
+    deviceInputMedia: options.mediaInputs
+  });
+  if (!record(graph)) return result;
+  const enabled = (v) => v === true || v === 1 || typeof v === "string" && v.toLowerCase() === "true";
+  const custom = [];
+  for (const n of Object.values(graph)) {
+    if (!record(n) || typeof n.class_type !== "string") continue;
+    const cls = n.class_type, def = Object.hasOwn(objectInfo, cls) ? objectInfo[cls] : void 0;
+    if (!record(def)) continue;
+    const module = String(def.python_module ?? "").toLowerCase().replaceAll("\\", "/").replaceAll("/", ".");
+    if (enabled(def.api_node) || enabled(def.is_api_node) || /(?:^|\.)comfy_api_nodes(?:\.|$)/.test(module)) {
+      result.errors.unshift(
+        "\u5F53\u524D\u8BBE\u5907\u5C06 " + cls.slice(0, 160) + " \u58F0\u660E\u4E3A\u4E91\u7AEF/API \u8282\u70B9\uFF0C\u4EFB\u4F55\u672C\u5730\u6388\u6743\u5747\u4E0D\u80FD\u653E\u884C\u3002"
+      );
+      break;
+    }
+    if ((!LOCAL_NODE_CLASSES.has(cls) || /(?:^|\.)custom_nodes(?:\.|$)/.test(module)) && !grants.includes(cls))
+      custom.push(cls);
+  }
+  if (custom.length)
+    result.errors.unshift(
+      "\u81EA\u5B9A\u4E49\u8282\u70B9\u672A\u5728\u6B64\u8BBE\u5907\u83B7\u5F97\u672C\u673A\u64CD\u4F5C\u4EBA\u6388\u6743\uFF1A" + [...new Set(custom)].slice(0, 4).join(", ") + "\u3002\u5BA1\u6838\u5176 Python \u5B9E\u73B0\u540E\uFF0C\u5728\u672C\u673A\u8FD0\u884C configure.mjs --trust-device-node <\u7CBE\u786E\u7C7B\u540D> --device-url <\u5F53\u524D\u5730\u5740>\uFF1B\u4E0D\u80FD\u901A\u8FC7 MCP \u6388\u6743\u3002"
+    );
+  result.errors = result.errors.slice(0, 40);
+  result.valid = result.liveValidated && result.errors.length === 0;
+  return result;
+}
+async function assertNativeNodePolicy(graph, objectInfo, endpoint, options = {}) {
+  const r = await checkNativeNodePolicy(graph, objectInfo, endpoint, options);
+  if (!r.valid)
+    throw Error(
+      "\u5DE5\u4F5C\u6D41\u672A\u901A\u8FC7\u672C\u673A\u6267\u884C\u7B56\u7565\uFF0C\u672A\u63D0\u4EA4\uFF1A" + r.errors.slice(0, 8).join("\uFF1B")
+    );
+}
+
+// src/jobs/job-manager.ts
+import { randomUUID as randomUUID2 } from "node:crypto";
+import { EventEmitter } from "node:events";
+import fs6 from "node:fs";
+import path7 from "node:path";
+
+// src/shared/logger.ts
+var MAX_LOG_ENTRIES = 300;
+var PluginLogger = class {
+  entries = [];
+  debugEnabled = false;
+  stderrOutput = true;
+  setDebug(enabled) {
+    this.debugEnabled = enabled;
+  }
+  setStderrOutput(enabled) {
+    this.stderrOutput = enabled;
+  }
+  push(level, scope, message, data) {
+    if (level === "debug" && !this.debugEnabled) {
+      return;
+    }
+    const entry = {
+      ts: (/* @__PURE__ */ new Date()).toISOString(),
+      level,
+      scope,
+      message,
+      ...data !== void 0 ? { data } : {}
+    };
+    this.entries.push(entry);
+    if (this.entries.length > MAX_LOG_ENTRIES) {
+      this.entries.splice(0, this.entries.length - MAX_LOG_ENTRIES);
+    }
+    if (this.stderrOutput) {
+      const suffix = data !== void 0 ? ` ${safeStringify(data)}` : "";
+      process.stderr.write(`[${entry.ts}] [${level.toUpperCase()}] [${scope}] ${message}${suffix}
+`);
+    }
+  }
+  debug(scope, message, data) {
+    this.push("debug", scope, message, data);
+  }
+  info(scope, message, data) {
+    this.push("info", scope, message, data);
+  }
+  warn(scope, message, data) {
+    this.push("warn", scope, message, data);
+  }
+  error(scope, message, data) {
+    this.push("error", scope, message, data);
+  }
+  getEntries(limit = 100) {
+    if (limit <= 0) return [];
+    return this.entries.slice(-limit);
+  }
+  clear() {
+    this.entries = [];
+  }
+};
+function safeStringify(value) {
+  try {
+    if (value instanceof Error) {
+      return JSON.stringify({ name: value.name, message: value.message });
+    }
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+var logger = new PluginLogger();
+
+// src/jobs/job-manager.ts
+var MAX_STEP_PREVIEW_BYTES = 1024 * 1024;
+var JobManager = class _JobManager extends EventEmitter {
+  constructor(store, client, ws) {
+    super();
+    this.store = store;
+    this.client = client;
+    this.ws = ws;
+    this.bindWsEvents();
+  }
+  waiters = /* @__PURE__ */ new Map();
+  activeReconcilePromise = null;
+  boundHandlers = false;
+  completing = /* @__PURE__ */ new Map();
+  recoveries = /* @__PURE__ */ new Map();
+  static historyWindowMs = 12e4;
+  clearRecovery(id) {
+    const r = this.recoveries.get(id);
+    if (r?.timer) clearTimeout(r.timer);
+    this.recoveries.delete(id);
+  }
+  /** End signals aren't final outputs. Keep the hint durable across a process exit, and
+   * check only this job's history with backoff. No generation or global queue polling. */
+  recoverEnd(job) {
+    if (isTerminal(job.status) || job.status === "unresolved" || !this.current(job))
+      return;
+    if (!job.historySignalAt) {
+      job = {
+        ...job,
+        historySignalAt: (/* @__PURE__ */ new Date()).toISOString(),
+        progress: {
+          ...job.progress,
+          label: "\u6536\u5230\u7ED3\u675F\u4FE1\u53F7\uFF0C\u6B63\u5728\u6838\u5BF9 ComfyUI \u5386\u53F2\u8BB0\u5F55\u2026"
+        }
+      };
+      this.persistAndNotify(job);
+    }
+    if (this.recoveries.has(job.id)) return;
+    const tracker = { step: 0 };
+    this.recoveries.set(job.id, tracker);
+    const check = async () => {
+      if (this.recoveries.get(job.id) !== tracker) return;
+      await this.reconcileSingleJob(job.id);
+      if (this.recoveries.get(job.id) !== tracker) return;
+      this.store.syncIfModifiedExternally();
+      const live = this.store.getJob(job.id);
+      if (!live || !live.historySignalAt || !this.current(live) || isTerminal(live.status) || live.status === "unresolved") {
+        this.clearRecovery(job.id);
+        return;
+      }
+      const remaining = Date.parse(live.historySignalAt) + _JobManager.historyWindowMs - Date.now();
+      if (!(remaining > 0)) {
+        this.clearRecovery(job.id);
+        const observed = {
+          revision: live.revision ?? 0,
+          promptId: live.promptId,
+          comfyUrl: live.comfyUrl
+        };
+        this.persistAndNotify(
+          {
+            ...live,
+            status: "unresolved",
+            progress: {
+              ...live.progress,
+              percent: null,
+              isDeterminate: false,
+              label: "\u7ED3\u679C\u5F85\u6838\u5B9E\uFF1A\u5DF2\u505C\u6B62\u540E\u53F0\u56DE\u67E5\u3002\u8BF7\u5728\u539F\u7AEF\u70B9\u6309\u6B64\u4EFB\u52A1 ID \u67E5\u5386\u53F2\uFF0C\u52FF\u91CD\u65B0\u63D0\u4EA4\u3002"
+            }
+          },
+          observed
+        );
+        const actual = this.store.getJob(job.id);
+        if (actual?.status === "unresolved") this.resolveWaiters(actual);
+        return;
+      }
+      const delays = [30, 100, 250, 600, 1200, 2e3, 4e3, 8e3];
+      const delay2 = Math.min(
+        remaining,
+        delays[Math.min(tracker.step++, delays.length - 1)]
+      );
+      tracker.timer = setTimeout(run, delay2);
+      tracker.timer.unref();
+    };
+    const run = () => {
+      void check().catch((e) => {
+        this.clearRecovery(job.id);
+        logger.warn(
+          "job-manager",
+          "Finalization recovery paused: " + String(e)
+        );
+      });
+    };
+    run();
+  }
+  identityEpoch = 0;
+  early = /* @__PURE__ */ new Map();
+  ackTimers = /* @__PURE__ */ new Map();
+  matching = /* @__PURE__ */ new Map();
+  rememberEarly(type, ev) {
+    const pid = ev?.promptId, endpoint = this.client.getBaseUrl();
+    if (typeof pid !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(pid)) return;
+    const known = this.store.getJobByPromptId(pid, endpoint);
+    if (known) {
+      if (known.pendingPromptAck && !isTerminal(known.status) && known.clientId === this.ws.getClientId())
+        this.store.acknowledgePrompt(known, pid);
+      return;
+    }
+    if (!this.store.listJobs().some(
+      (j) => j.pendingPromptAck && !isTerminal(j.status) && j.clientId === this.ws.getClientId() && this.current(j)
+    ))
+      return;
+    const slot = this.early.get(pid) ?? {
+      at: Date.now(),
+      endpoint,
+      events: []
+    };
+    if (slot.endpoint !== endpoint) return;
+    slot.at = Date.now();
+    if (type === "execution_start" || type === "executing" || type === "progress" || type === "execution_success" || type === "execution_interrupted") {
+      slot.events.push([type, ev]);
+      if (slot.events.length > 12) slot.events.shift();
+    }
+    this.early.set(pid, slot);
+    while (this.early.size > 12)
+      this.early.delete(this.early.keys().next().value);
+  }
+  replayEarly(j) {
+    const slot = this.early.get(j.promptId);
+    if (!slot || slot.endpoint !== j.comfyUrl || Date.now() - slot.at > 125e3)
+      return;
+    this.early.delete(j.promptId);
+    for (const [type, ev] of slot.events) this.ws.emit(type, ev);
+    if (this.externalExecution?.promptId === j.promptId)
+      this.externalExecution = null;
+  }
+  verifyAck(j) {
+    if (!j.pendingPromptAck || !this.current(j) || isTerminal(j.status))
+      return Promise.resolve();
+    const old = this.matching.get(j.id);
+    if (old) return old;
+    const task = this.matchAck(j).finally(() => this.matching.delete(j.id));
+    this.matching.set(j.id, task);
+    return task;
+  }
+  async matchAck(j) {
+    const matches = (row, pid) => Array.isArray(row) && row[1] === pid && typeof pid === "string" && row[3]?.agy_job_id === j.id && row[3]?.client_id === j.clientId;
+    const epoch = this.identityEpoch;
+    const candidates = /* @__PURE__ */ new Set();
+    try {
+      const q = await this.client.getQueue();
+      if (!this.current(j)) return;
+      for (const row of [
+        ...q.queue_running || [],
+        ...q.queue_pending || []
+      ])
+        if (matches(row, row?.[1])) candidates.add(row[1]);
+    } catch {
+    }
+    if (!this.current(j)) return;
+    if (!candidates.size) {
+      const ids = [...this.early].filter(
+        ([, s]) => s.endpoint === j.comfyUrl && Date.now() - s.at < 125e3
+      ).slice(-8);
+      await Promise.all(
+        ids.map(async ([pid]) => {
+          try {
+            const h2 = (await this.client.getHistory(pid))?.[pid];
+            if (matches(h2?.prompt, pid)) candidates.add(pid);
+          } catch {
+          }
+        })
+      );
+    }
+    if (candidates.size !== 1 || !this.current(j) || epoch !== this.identityEpoch)
+      return;
+    const live = this.store.acknowledgePrompt(j, [...candidates][0]);
+    if (!live) return;
+    const timer = this.ackTimers.get(j.id);
+    if (timer) {
+      clearTimeout(timer);
+      this.ackTimers.delete(j.id);
+    }
+    this.replayEarly(live);
+    this.emit("job_updated", this.store.getJob(j.id) || live);
+  }
+  watchMissingAck(job) {
+    if (!job.pendingPromptAck || job.pendingAckSearchStoppedAt || !this.current(job) || this.ackTimers.has(job.id) || this.matching.has(job.id))
+      return;
+    const epoch = this.identityEpoch;
+    const tick = async (attempt) => {
+      if (epoch !== this.identityEpoch) return;
+      const live = this.store.getJob(job.id);
+      if (!live?.pendingPromptAck || isTerminal(live.status) || !this.current(live))
+        return;
+      await this.verifyAck(live);
+      if (epoch !== this.identityEpoch || !this.current(live)) return;
+      await this.reconcileSingleJob(job.id, true);
+      const last = this.store.getJob(job.id);
+      if (!last || !this.current(last) || epoch !== this.identityEpoch || !last.pendingPromptAck || last.pendingAckSearchStoppedAt || isTerminal(last.status))
+        return;
+      if (!(Date.now() - Date.parse(last.createdAt) < _JobManager.historyWindowMs)) {
+        this.persistAndNotify(
+          {
+            ...last,
+            status: "unresolved",
+            pendingAckSearchStoppedAt: (/* @__PURE__ */ new Date()).toISOString(),
+            progress: {
+              ...last.progress,
+              isDeterminate: false,
+              percent: null,
+              label: "\u8BBE\u5907\u672A\u786E\u8BA4\u672C\u6B21\u63D0\u4EA4\uFF0C\u540E\u53F0\u67E5\u627E\u5DF2\u505C\u6B62\uFF1B\u8BF7\u5728\u539F\u8BBE\u5907\u6309\u6B64\u4EFB\u52A1 ID \u6838\u5B9E\uFF0C\u52FF\u91CD\u65B0\u63D0\u4EA4\u3002"
+            }
+          },
+          {
+            revision: last.revision ?? 0,
+            promptId: last.promptId,
+            comfyUrl: last.comfyUrl
+          }
+        );
+        const now = this.store.getJob(last.id);
+        if (now?.status === "unresolved") this.resolveWaiters(now);
+        return;
+      }
+      schedule(attempt + 1);
+    };
+    const schedule = (n) => {
+      const delay2 = [0, 150, 450, 1100, 2500, 5e3, 1e4][Math.min(n, 6)];
+      const t = setTimeout(() => {
+        this.ackTimers.delete(job.id);
+        void tick(n).catch(() => {
+        });
+      }, delay2);
+      t.unref();
+      this.ackTimers.set(job.id, t);
+    };
+    schedule(0);
+  }
+  current(job) {
+    return !job.comfyUrl || job.comfyUrl === this.client.getBaseUrl();
+  }
+  find(promptId) {
+    this.store.syncIfModifiedExternally();
+    const job = this.store.getJobByPromptId(promptId, this.client.getBaseUrl());
+    return job && this.current(job) ? job : void 0;
+  }
+  externalExecution = null;
+  getExternalExecution() {
+    return this.externalExecution ? { ...this.externalExecution } : null;
+  }
+  async clearPendingQueue() {
+    const queue = await this.client.getQueue();
+    const pendingIds = new Set(
+      (queue.queue_pending ?? []).map((row) => row[1])
+    );
+    await this.client.clearPendingQueue();
+    let count = 0;
+    for (const job of this.store.listJobs({ status: "queued" })) {
+      if (!this.current(job) || !pendingIds.has(job.promptId)) continue;
+      const live = await this.client.getQueue();
+      if (live.queue_running?.some((row) => row[1] === job.promptId) || live.queue_pending?.some((row) => row[1] === job.promptId))
+        continue;
+      if ((await this.client.getHistory(job.promptId))[job.promptId]) {
+        await this.reconcileSingleJob(job.id);
+        continue;
+      }
+      this.finalizeCanceled(job, "\u5DF2\u6E05\u7A7A\u7B49\u5F85\u961F\u5217");
+      count += 1;
+    }
+    return { clearedQueuedJobs: count };
+  }
+  async interruptActive() {
+    const queue = await this.client.getQueue();
+    const id = queue.queue_running?.[0]?.[1];
+    if (!id) return {};
+    const job = this.find(id);
+    await this.client.interruptActive(id);
+    if (job) {
+      await this.reconcileSingleJob(job.id);
+      return { interruptedJobId: job.id };
+    }
+    return { interruptedExternalPromptId: id };
+  }
+  bindWsEvents() {
+    if (this.boundHandlers) return;
+    this.boundHandlers = true;
+    for (const name of [
+      "execution_start",
+      "executing",
+      "progress",
+      "execution_success",
+      "execution_error",
+      "execution_interrupted"
+    ])
+      this.ws.on(name, (ev) => this.rememberEarly(name, ev));
+    const stopRecoveries = () => {
+      for (const id of this.recoveries.keys()) this.clearRecovery(id);
+      for (const t of this.ackTimers.values()) clearTimeout(t);
+      this.ackTimers.clear();
+      this.early.clear();
+      this.identityEpoch++;
+    };
+    this.ws.on("stopped", stopRecoveries);
+    this.ws.on("endpoint_changing", stopRecoveries);
+    this.ws.on("reconnected", () => {
+      void this.reconcileActiveJobs({ includeUnresolved: true }).catch(
+        (err) => {
+          logger.warn(
+            "job-manager",
+            `Reconcile on reconnect failed: ${err?.message || err}`
+          );
+        }
+      );
+    });
+    this.ws.on("status", ({ queueRemaining }) => {
+      if (queueRemaining === 0) {
+        this.externalExecution = null;
+      }
+      this.emit("ws_status", { queueRemaining });
+    });
+    this.ws.on("execution_start", ({ promptId }) => {
+      const job = this.find(promptId);
+      if (!job) {
+        const now = (/* @__PURE__ */ new Date()).toISOString();
+        this.externalExecution = {
+          promptId,
+          percent: null,
+          label: "ComfyUI \u5916\u90E8\u4EFB\u52A1\u6267\u884C\u4E2D...",
+          startedAt: now,
+          updatedAt: now
+        };
+        return;
+      }
+      if (job.status === "queued" || job.status === "running") {
+        job.status = "running";
+        job.startedAt = job.startedAt || (/* @__PURE__ */ new Date()).toISOString();
+        job.progress = {
+          ...job.progress,
+          label: "\u5F00\u59CB\u6267\u884C\u5DE5\u4F5C\u6D41...",
+          queuePosition: 0
+        };
+        this.persistAndNotify(job);
+      }
+    });
+    this.ws.on("execution_cached", ({ promptId, nodes }) => {
+      const job = this.find(promptId);
+      if (!job || isTerminal(job.status)) return;
+      job.progress = {
+        ...job.progress,
+        cachedNodeCount: nodes.length,
+        executedNodeCount: nodes.length
+      };
+      this.persistAndNotify(job);
+    });
+    this.ws.on("executing", ({ promptId, nodeId, displayNodeId }) => {
+      if (!promptId) return;
+      const job = this.find(promptId);
+      if (!job) {
+        if (nodeId === null) {
+          if (this.externalExecution?.promptId === promptId)
+            this.externalExecution = null;
+          return;
+        }
+        const now = (/* @__PURE__ */ new Date()).toISOString();
+        const targetId2 = displayNodeId || nodeId;
+        this.externalExecution = {
+          promptId,
+          currentNodeId: targetId2,
+          percent: null,
+          label: `ComfyUI \u5916\u90E8\u4EFB\u52A1 \xB7 Node #${targetId2}`,
+          startedAt: this.externalExecution?.promptId === promptId && this.externalExecution?.startedAt || now,
+          updatedAt: now
+        };
+        return;
+      }
+      if (isTerminal(job.status)) return;
+      if (nodeId === null) {
+        this.recoverEnd(job);
+        return;
+      }
+      const targetId = displayNodeId || nodeId;
+      const nodeMeta = job.promptGraph?.[targetId] || job.promptGraph?.[nodeId];
+      const nodeType = nodeMeta?.class_type ? String(nodeMeta.class_type) : void 0;
+      const nodeTitle = typeof nodeMeta?._meta?.title === "string" && nodeMeta._meta.title || nodeType || `Node #${targetId}`;
+      job.status = "running";
+      job.startedAt = job.startedAt || (/* @__PURE__ */ new Date()).toISOString();
+      const totalNodes = job.promptGraph ? Object.keys(job.promptGraph).length : job.progress.totalNodes;
+      job.progress = {
+        ...job.progress,
+        currentNodeId: targetId,
+        currentNodeTitle: nodeTitle,
+        currentNodeType: nodeType,
+        step: void 0,
+        maxSteps: void 0,
+        percent: null,
+        isDeterminate: false,
+        totalNodes,
+        label: `\u6B63\u5728\u6267\u884C ${nodeTitle}`
+      };
+      this.persistAndNotify(job);
+    });
+    this.ws.on("progress", ({ promptId, nodeId, value, max }) => {
+      if (!promptId) return;
+      const job = this.find(promptId);
+      if (!job) {
+        const now = (/* @__PURE__ */ new Date()).toISOString();
+        const pct = max > 0 ? Math.min(100, Math.max(0, Math.round(value / max * 100))) : null;
+        this.externalExecution = {
+          promptId,
+          currentNodeId: nodeId || this.externalExecution?.currentNodeId,
+          step: value,
+          maxSteps: max,
+          percent: pct,
+          label: max > 0 ? `ComfyUI \u5916\u90E8\u4EFB\u52A1 \xB7 ${value}/${max} Steps (${pct}%)` : "ComfyUI \u5916\u90E8\u4EFB\u52A1\u6267\u884C\u4E2D...",
+          startedAt: this.externalExecution?.promptId === promptId && this.externalExecution?.startedAt || now,
+          updatedAt: now
+        };
+        return;
+      }
+      if (isTerminal(job.status)) return;
+      const targetId = nodeId || job.progress.currentNodeId;
+      const nodeMeta = targetId ? job.promptGraph?.[targetId] : void 0;
+      const nodeTitle = typeof nodeMeta?._meta?.title === "string" && nodeMeta._meta.title || (nodeMeta?.class_type ? String(nodeMeta.class_type) : void 0) || job.progress.currentNodeTitle || (targetId ? `Node #${targetId}` : "\u91C7\u6837\u4E2D");
+      const determinate = max > 0;
+      const percent = determinate ? Math.min(100, Math.max(0, Math.round(value / max * 100))) : null;
+      job.status = "running";
+      job.startedAt = job.startedAt || (/* @__PURE__ */ new Date()).toISOString();
+      job.progress = {
+        ...job.progress,
+        currentNodeId: targetId,
+        currentNodeTitle: nodeTitle,
+        currentNodeType: nodeMeta?.class_type ? String(nodeMeta.class_type) : job.progress.currentNodeType,
+        step: value,
+        maxSteps: max,
+        percent,
+        isDeterminate: determinate,
+        label: determinate ? `${nodeTitle} \xB7 ${value}/${max} Steps (${percent}%)` : `\u6B63\u5728\u6267\u884C ${nodeTitle}`
+      };
+      this.persistAndNotify(job);
+    });
+    this.ws.on("progress_state", ({ promptId, nodes }) => {
+      const job = this.find(promptId);
+      if (!job || isTerminal(job.status)) return;
+      const mapped = {};
+      let finishedCount = 0;
+      const entries = Object.entries(nodes);
+      for (const [id, s] of entries) {
+        if (!s || typeof s !== "object") continue;
+        mapped[id] = {
+          value: s.value,
+          max: s.max,
+          state: s.state,
+          displayNodeId: s.display_node_id,
+          realNodeId: s.real_node_id
+        };
+        if (s.state === "finished") finishedCount += 1;
+      }
+      job.progress = {
+        ...job.progress,
+        nodeStates: mapped,
+        executedNodeCount: finishedCount,
+        totalNodes: entries.length || job.progress.totalNodes
+      };
+      this.persistAndNotify(job);
+    });
+    this.ws.on("executed", ({ promptId, nodeId, output }) => {
+      const job = this.find(promptId);
+      if (!job || isTerminal(job.status)) return;
+      const refs = extractMediaRefsFromOutputMap({ [nodeId]: output });
+      if (refs.length > 0) {
+        logger.debug(
+          "job-manager",
+          `Incremental executed output on job ${job.id}: ${refs.length} files`
+        );
+      }
+    });
+    this.ws.on("preview", ({ promptId, nodeId, mimeType, data }) => {
+      if (!promptId || data.length === 0 || data.length > MAX_STEP_PREVIEW_BYTES)
+        return;
+      const job = this.find(promptId);
+      if (!job || isTerminal(job.status)) return;
+      const dataUrl = `data:${mimeType};base64,${data.toString("base64")}`;
+      job.preview = {
+        nodeId: nodeId || job.progress.currentNodeId,
+        mimeType,
+        dataUrl,
+        promptId,
+        updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      try {
+        const previewPath = path7.join(
+          this.store.paths.previewsDir,
+          `${job.id}${getExtensionForMime(mimeType)}`
+        );
+        atomicWriteFile(
+          assertPathAuthorized(previewPath, [this.store.paths.previewsDir]),
+          data
+        );
+      } catch {
+      }
+      this.persistAndNotify(job);
+    });
+    this.ws.on("execution_success", ({ promptId }) => {
+      if (this.externalExecution?.promptId === promptId) {
+        this.externalExecution = null;
+      }
+      const job = this.find(promptId);
+      if (job) this.recoverEnd(job);
+    });
+    this.ws.on("execution_error", (ev) => {
+      if (this.externalExecution?.promptId === ev.promptId) {
+        this.externalExecution = null;
+      }
+      const job = this.find(ev.promptId);
+      if (!job || isTerminal(job.status)) return;
+      this.finalizeError(job, {
+        message: ev.exceptionMessage || "ComfyUI execution error",
+        nodeId: ev.nodeId,
+        nodeType: ev.nodeType,
+        exceptionType: ev.exceptionType,
+        traceback: ev.traceback
+      });
+    });
+    this.ws.on("execution_interrupted", (ev) => {
+      if (this.externalExecution?.promptId === ev.promptId) {
+        this.externalExecution = null;
+      }
+      const job = this.find(ev.promptId);
+      if (!job || isTerminal(job.status)) return;
+      this.finalizeCanceled(job, "ComfyUI execution interrupted");
+    });
+  }
+  async submitWorkflow(opts) {
+    const comfyUrl = this.client.getBaseUrl();
+    const catalog = await this.client.catalogForSubmit(opts.verifiedCatalog);
+    await this.ws.ready();
+    await assertNativeNodePolicy(opts.prompt, catalog, comfyUrl, {
+      mediaInputs: this.client.recentInputMedia(opts.studioScope)
+    });
+    if (this.client.getBaseUrl() !== comfyUrl)
+      throw new Error(
+        "ComfyUI endpoint changed before submission; no prompt was sent."
+      );
+    const promptId = randomUUID2();
+    const clientId = this.ws.getClientId();
+    const jobId = opts.reservedJobId || `job_${Date.now().toString(36)}_${randomUUID2().slice(0, 6)}`;
+    if (opts.reservedJobId && (!/^job_[0-9a-f]{32}$/.test(jobId) || this.store.getJob(jobId))) {
+      throw new Error(
+        "Reserved submission already exists or has an invalid ID. Refusing to issue another prompt."
+      );
+    }
+    const totalNodes = Object.keys(opts.prompt).length;
+    this.store.syncIfModifiedExternally();
+    const submittedAt = (/* @__PURE__ */ new Date()).toISOString();
+    const noticePlan = await captureNativeNoticePlan(
+      this.store.getSettings().notifyMode,
+      this.store.getNotificationEpoch(),
+      opts.conversationId,
+      submittedAt,
+      opts.studioScope
+    );
+    if (this.client.getBaseUrl() !== comfyUrl)
+      throw new Error(
+        "ComfyUI endpoint changed before submission; no prompt was sent."
+      );
+    const job = {
+      id: jobId,
+      ...noticePlan ? { noticePlan } : {},
+      comfyUrl,
+      promptId,
+      clientId,
+      pendingPromptAck: true,
+      conversationId: opts.conversationId,
+      studioScope: opts.studioScope,
+      workflowId: opts.workflowId,
+      workflowName: opts.workflowName,
+      mode: opts.mode,
+      status: "queued",
+      progress: {
+        percent: 0,
+        isDeterminate: false,
+        label: "\u7B49\u5F85 GPU / \u6392\u961F\u4E2D...",
+        totalNodes
+      },
+      paramsUsed: opts.paramsUsed,
+      promptGraph: opts.prompt,
+      outputs: [],
+      createdAt: submittedAt,
+      requeuedFromJobId: opts.requeuedFromJobId
+    };
+    this.store.saveJob(job);
+    this.emit("job_updated", job);
+    try {
+      const res = await this.client.queuePrompt(opts.prompt, {
+        clientId,
+        promptId,
+        extraData: {
+          agy_job_id: jobId,
+          ...opts.conversationId ? { agy_conversation_id: opts.conversationId } : {}
+        }
+      });
+      const latest = this.store.acknowledgePrompt(job, res.prompt_id);
+      if (!latest)
+        throw Error("\u8BBE\u5907\u8FD4\u56DE\u7684\u4EFB\u52A1 ID \u65E0\u6CD5\u552F\u4E00\u5173\u8054\uFF1B\u8BF7\u6309\u63D2\u4EF6\u4EFB\u52A1 ID \u6838\u5B9E\u3002");
+      this.replayEarly(latest);
+      if (res.prompt_id !== promptId) await this.reconcileSingleJob(job.id);
+      return this.store.getJob(job.id) || latest;
+    } catch (err) {
+      const live = this.store.getJob(job.id) || job;
+      if (isTerminal(live.status) || !live.pendingPromptAck) return live;
+      if ([400, 401, 403, 404, 405, 413, 415, 422].includes(err?.status)) {
+        this.finalizeError(live, { message: err.message });
+        throw err;
+      }
+      if (live.status === "queued") {
+        live.status = "unresolved";
+        live.progress = {
+          ...live.progress,
+          label: "\u63D0\u4EA4\u56DE\u6267\u4E0D\u786E\u5B9A\uFF0C\u6B63\u5728\u6838\u5BF9\u8BBE\u5907\u4EFB\u52A1 ID\uFF1B\u8BF7\u52FF\u91CD\u65B0\u63D0\u4EA4\u3002"
+        };
+        this.persistAndNotify(live);
+      }
+      this.watchMissingAck(live);
+      return this.store.getJob(job.id) || live;
+    }
+  }
+  async waitForJob(jobId, options = {}) {
+    this.store.syncIfModifiedExternally();
+    let existing = this.store.getJob(jobId);
+    if (!existing) {
+      throw new Error(`Job "${jobId}" not found.`);
+    }
+    if (existing.status === "unresolved") {
+      await this.reconcileSingleJob(jobId);
+      existing = this.store.getJob(jobId) || existing;
+      if (existing.status === "unresolved") return existing;
+    }
+    if (existing.historySignalAt) this.recoverEnd(existing);
+    if (isTerminal(existing.status)) {
+      return existing;
+    }
+    const timeoutMs = options.timeoutMs ?? this.store.getSettings().defaultTimeoutSec * 1e3;
+    return new Promise((resolve2, reject) => {
+      let settled = false;
+      let timer = null;
+      let reconcileSafetyTimer = null;
+      let watch;
+      const cleanup = () => {
+        watch?.close();
+        if (timer) clearTimeout(timer);
+        if (reconcileSafetyTimer) clearTimeout(reconcileSafetyTimer);
+        this.off("job_updated", onProgressListener);
+        const set = this.waiters.get(jobId);
+        if (set) {
+          set.delete(onDoneListener);
+          if (set.size === 0) this.waiters.delete(jobId);
+        }
+        options.signal?.removeEventListener("abort", onAbort);
+      };
+      const onProgressListener = (updated) => {
+        if (updated.id !== jobId) return;
+        options.onProgress?.(updated);
+      };
+      const onDoneListener = (doneJob) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve2(doneJob);
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(
+          new Error(
+            `Wait aborted for job ${jobId} (the ComfyUI task may still run in background).`
+          )
+        );
+      };
+      if (!this.waiters.has(jobId)) {
+        this.waiters.set(jobId, /* @__PURE__ */ new Set());
+      }
+      this.waiters.get(jobId).add(onDoneListener);
+      this.on("job_updated", onProgressListener);
+      if (options.signal) {
+        if (options.signal.aborted) {
+          onAbort();
+          return;
+        }
+        options.signal.addEventListener("abort", onAbort, { once: true });
+      }
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(
+            new Error(
+              `Timed out waiting ${Math.round(timeoutMs / 1e3)}s for job ${jobId}; task continues in background.`
+            )
+          );
+        }, timeoutMs);
+      }
+      try {
+        watch = fs6.watch(this.store.paths.dataDir, (_event, file2) => {
+          if (file2 && String(file2) !== path7.basename(this.store.paths.storeFile))
+            return;
+          this.store.syncIfModifiedExternally();
+          const updated = this.store.getJob(jobId);
+          if (updated && (isTerminal(updated.status) || updated.status === "unresolved"))
+            onDoneListener(updated);
+        });
+        watch.on("error", () => watch?.close());
+      } catch {
+      }
+      reconcileSafetyTimer = setTimeout(() => {
+        void this.reconcileSingleJob(jobId);
+      }, 150);
+    });
+  }
+  async cancelJob(jobId) {
+    const job = this.store.getJob(jobId);
+    if (!job) {
+      throw new Error(`Job "${jobId}" not found.`);
+    }
+    if (isTerminal(job.status)) {
+      return job;
+    }
+    if (!this.current(job))
+      throw new Error(
+        "Switch back to this job's original ComfyUI endpoint before canceling."
+      );
+    const res = await this.client.cancelPrompt(job.promptId);
+    await this.reconcileSingleJob(job.id);
+    const live = this.store.getJob(job.id) || job;
+    if (isTerminal(live.status)) return live;
+    if (res.action === "not_found") return live;
+    if (res.action === "deleted_pending") {
+      const q = await this.client.getQueue();
+      if (q.queue_running?.some((row) => row[1] === job.promptId) || q.queue_pending?.some((row) => row[1] === job.promptId))
+        return live;
+    }
+    if (res.action === "interrupted_running") {
+      for (const delay2 of [0, 30, 100, 250]) {
+        await new Promise((r) => setTimeout(r, delay2));
+        await this.reconcileSingleJob(job.id);
+        const fresh2 = this.store.getJob(job.id) || live;
+        if (isTerminal(fresh2.status)) return fresh2;
+      }
+      return this.store.getJob(job.id) || live;
+    }
+    logger.info("job-manager", `Canceled job ${job.id} (${res.action})`);
+    this.finalizeCanceled(job, `Canceled (${res.action})`);
+    return job;
+  }
+  async retryJob(jobId, overrideConversationId, options = {}) {
+    const prev = this.store.getJob(jobId);
+    if (!prev) {
+      throw new Error(`Job "${jobId}" not found.`);
+    }
+    if (prev.studioScope && options.studioScope && prev.studioScope !== options.studioScope)
+      throw Error("\u5F53\u524D\u5DE5\u4F5C\u5BA4\u65E0\u6743\u91CD\u8BD5\u6B64\u4EFB\u52A1\u3002");
+    if (!isTerminal(prev.status))
+      throw new Error(
+        "Cannot retry a non-terminal job: wait for confirmation or cancel it first."
+      );
+    if (!this.current(prev))
+      throw new Error(
+        "Switch back to the original ComfyUI endpoint before retrying."
+      );
+    if (!prev.promptGraph) {
+      throw new Error(`Job "${jobId}" has no stored promptGraph to retry.`);
+    }
+    return this.submitWorkflow({
+      prompt: structuredClone(prev.promptGraph),
+      workflowId: prev.workflowId,
+      workflowName: prev.workflowName,
+      mode: prev.mode,
+      conversationId: overrideConversationId || prev.conversationId,
+      studioScope: prev.studioScope ?? options.studioScope,
+      reservedJobId: options.reservedJobId,
+      paramsUsed: prev.paramsUsed,
+      requeuedFromJobId: prev.id
+    });
+  }
+  async reconcileActiveJobs(options = {}) {
+    if (this.activeReconcilePromise) {
+      return this.activeReconcilePromise;
+    }
+    this.activeReconcilePromise = (async () => {
+      this.store.syncIfModifiedExternally();
+      const endpoint = this.client.getBaseUrl();
+      const jobs = this.store.listJobs().filter((j) => this.current(j));
+      for (const job of jobs) {
+        if (job.pendingPromptAck && !isTerminal(job.status))
+          this.watchMissingAck(job);
+        if (job.status === "unresolved" && options.includeUnresolved)
+          await this.reconcileSingleJob(job.id);
+        else if (job.historySignalAt && !isTerminal(job.status))
+          this.recoverEnd(job);
+      }
+      const observed = this.store.listJobs().filter(
+        (j) => this.current(j) && !j.historySignalAt && !isTerminal(j.status) && j.status !== "unresolved"
+      ).map((j) => ({
+        id: j.id,
+        revision: j.revision ?? 0,
+        promptId: j.promptId,
+        comfyUrl: j.comfyUrl
+      }));
+      if (!observed.length) return;
+      let queue;
+      try {
+        queue = await this.client.getQueue();
+      } catch {
+        return;
+      }
+      const runningIds = new Set(
+        (queue.queue_running || []).map((q) => String(q?.[1] || ""))
+      );
+      const pendingOrder = /* @__PURE__ */ new Map();
+      (queue.queue_pending || []).forEach((q, idx) => {
+        if (q?.[1]) pendingOrder.set(String(q[1]), idx + 1);
+      });
+      for (const before of observed) {
+        if (this.client.getBaseUrl() !== endpoint) return;
+        this.store.syncIfModifiedExternally();
+        const live = this.store.getJob(before.id);
+        if (!live || !this.current(live) || isTerminal(live.status) || (live.revision ?? 0) !== before.revision || live.promptId !== before.promptId || live.comfyUrl !== before.comfyUrl)
+          continue;
+        const job = { ...live };
+        if (runningIds.has(job.promptId)) {
+          if (job.status !== "running") {
+            job.status = "running";
+            job.startedAt = job.startedAt || (/* @__PURE__ */ new Date()).toISOString();
+            job.progress = {
+              ...job.progress,
+              queuePosition: 0,
+              label: "\u6267\u884C\u6062\u590D\u4E2D..."
+            };
+            this.persistAndNotify(job, before);
+          }
+          continue;
+        }
+        if (pendingOrder.has(job.promptId)) {
+          const pos = pendingOrder.get(job.promptId);
+          if (job.status !== "queued" || job.progress.queuePosition !== pos) {
+            job.status = "queued";
+            job.progress = {
+              ...job.progress,
+              queuePosition: pos,
+              label: `\u6392\u961F\u4E2D (\u7B2C ${pos} \u4F4D)`
+            };
+            this.persistAndNotify(job, before);
+          }
+          continue;
+        }
+        await this.reconcileSingleJob(job.id);
+      }
+    })();
+    try {
+      await this.activeReconcilePromise;
+    } finally {
+      this.activeReconcilePromise = null;
+    }
+  }
+  async reconcileSingleJob(jobId, ackAlreadyChecked = false) {
+    this.store.syncIfModifiedExternally();
+    const before = this.store.getJob(jobId);
+    if (!ackAlreadyChecked && before?.pendingPromptAck && !isTerminal(before.status))
+      await this.verifyAck(before);
+    const job = this.store.getJob(jobId);
+    if (!job) return;
+    if (isTerminal(job.status)) {
+      this.resolveWaiters(job);
+      return;
+    }
+    if (!this.current(job)) return;
+    try {
+      const history = await this.client.getHistory(job.promptId);
+      const entry = history?.[job.promptId];
+      if (!entry) return;
+      const row = entry.prompt;
+      const meta = Array.isArray(row) ? row[3] : void 0;
+      if (Array.isArray(row) && row[1] && row[1] !== job.promptId || meta?.agy_job_id && meta.agy_job_id !== job.id || meta?.client_id && meta.client_id !== job.clientId)
+        return;
+      const statusStr = String(entry?.status?.status_str || "");
+      if (!this.current(job)) return;
+      const messages = Array.isArray(entry?.status?.messages) ? entry.status.messages : [];
+      if (messages.some(
+        (m) => Array.isArray(m) && m[0] === "execution_interrupted"
+      )) {
+        this.finalizeCanceled(job, "ComfyUI execution interrupted (history)");
+        return;
+      }
+      if (statusStr === "error") {
+        const msgs = Array.isArray(entry?.status?.messages) ? entry.status.messages : [];
+        const errTuple = msgs.find(
+          (m) => Array.isArray(m) && m[0] === "execution_error"
+        );
+        const errPayload = errTuple?.[1] || {};
+        this.finalizeError(job, {
+          message: String(
+            errPayload.exception_message || "Execution failed (from history)"
+          ),
+          nodeId: errPayload.node_id ? String(errPayload.node_id) : void 0,
+          nodeType: errPayload.node_type ? String(errPayload.node_type) : void 0,
+          exceptionType: errPayload.exception_type ? String(errPayload.exception_type) : void 0
+        });
+        return;
+      }
+      if (entry?.status?.completed || statusStr === "success" || !entry.status && entry.outputs) {
+        await this.handlePromptSuccess(job.promptId, entry);
+      }
+    } catch {
+    }
+  }
+  async handlePromptSuccess(promptId, history) {
+    const prior = this.completing.get(promptId);
+    if (prior) return prior;
+    const pending = this.complete(promptId, history).finally(
+      () => this.completing.delete(promptId)
+    );
+    this.completing.set(promptId, pending);
+    return pending;
+  }
+  async complete(promptId, preloadedHistoryEntry) {
+    const job = this.find(promptId);
+    if (!job || isTerminal(job.status)) return;
+    const entry = preloadedHistoryEntry;
+    if (!entry || !this.current(job)) return;
+    const latest = this.store.getJob(job.id);
+    if (latest && isTerminal(latest.status)) {
+      this.resolveWaiters(latest);
+      return;
+    }
+    if (entry.status && !entry.status.completed && entry.status.status_str !== "success") {
+      if (entry.status.status_str === "error")
+        await this.reconcileSingleJob(job.id);
+      return;
+    }
+    const refs = entry?.outputs ? extractMediaRefsFromOutputMap(entry.outputs) : [];
+    const savedOutputs = [];
+    const assets = [];
+    const jobOutputDir = assertPathAuthorized(
+      path7.join(this.store.paths.outputsDir, job.id),
+      [this.store.paths.outputsDir]
+    );
+    fs6.mkdirSync(jobOutputDir, { recursive: true });
+    const modelSummary = inferModelSummary(job.promptGraph);
+    for (let idx = 0; idx < refs.length; idx += 1) {
+      const ref = refs[idx];
+      let localPath;
+      let mimeType = guessMimeType(ref.filename);
+      let sizeBytes;
+      try {
+        if (!this.current(job)) return;
+        const fetched = await this.client.viewMedia(ref);
+        mimeType = fetched.mimeType || mimeType;
+        sizeBytes = fetched.buffer.length;
+        const safeName = path7.basename(ref.filename).replace(/[^\w.\-()]+/g, "_");
+        const destName = refs.length > 1 ? `${String(idx + 1).padStart(2, "0")}_${safeName}` : safeName;
+        const dest = assertPathAuthorized(path7.join(jobOutputDir, destName), [
+          jobOutputDir
+        ]);
+        atomicWriteFile(dest, fetched.buffer);
+        localPath = dest;
+      } catch (err) {
+        logger.warn(
+          "job-manager",
+          `Could not download media ${ref.filename}: ${err?.message || err}`
+        );
+      }
+      const now = (/* @__PURE__ */ new Date()).toISOString();
+      const mediaItem = {
+        ...ref,
+        id: `asset_${job.id}_${idx + 1}`,
+        kind: ref.kind || guessMediaKind(ref.filename),
+        mimeType,
+        sizeBytes,
+        localPath,
+        createdAt: now
+      };
+      savedOutputs.push(mediaItem);
+      const assetRecord = {
+        ...mediaItem,
+        studioScope: job.studioScope,
+        jobId: job.id,
+        promptId: job.promptId,
+        workflowId: job.workflowId,
+        workflowName: job.workflowName,
+        paramsSummary: job.paramsUsed,
+        modelSummary,
+        conversationId: job.conversationId
+      };
+      assets.push(assetRecord);
+    }
+    const completedAt = (/* @__PURE__ */ new Date()).toISOString();
+    const startMs = Date.parse(job.startedAt || job.createdAt);
+    const durationMs = Math.max(0, Date.parse(completedAt) - startMs);
+    job.status = "completed";
+    job.completedAt = completedAt;
+    job.durationMs = durationMs;
+    job.outputs = savedOutputs;
+    job.progress = {
+      ...job.progress,
+      percent: 100,
+      isDeterminate: true,
+      queuePosition: 0,
+      label: `\u5DF2\u5B8C\u6210 \xB7 \u8017\u65F6 ${(durationMs / 1e3).toFixed(1)} \u79D2`
+    };
+    this.commitTerminal(job, "job_completed", assets);
+    this.store.pruneOldJobs(120);
+  }
+  finalizeError(job, error) {
+    const completedAt = (/* @__PURE__ */ new Date()).toISOString();
+    const startMs = Date.parse(job.startedAt || job.createdAt);
+    job.status = "failed";
+    job.completedAt = completedAt;
+    job.durationMs = Math.max(0, Date.parse(completedAt) - startMs);
+    job.error = error;
+    job.progress = {
+      ...job.progress,
+      isDeterminate: false,
+      label: `\u6267\u884C\u5931\u8D25: ${error?.message || "\u672A\u77E5\u9519\u8BEF"}`
+    };
+    this.commitTerminal(job, "job_failed");
+  }
+  finalizeCanceled(job, reason) {
+    const completedAt = (/* @__PURE__ */ new Date()).toISOString();
+    const startMs = Date.parse(job.startedAt || job.createdAt);
+    job.status = "canceled";
+    job.completedAt = completedAt;
+    job.durationMs = Math.max(0, Date.parse(completedAt) - startMs);
+    job.progress = {
+      ...job.progress,
+      isDeterminate: false,
+      label: reason
+    };
+    this.commitTerminal(job, "job_canceled");
+  }
+  commitTerminal(job, event, assets = []) {
+    this.clearRecovery(job.id);
+    const ackTimer = this.ackTimers.get(job.id);
+    if (ackTimer) {
+      clearTimeout(ackTimer);
+      this.ackTimers.delete(job.id);
+    }
+    delete job.pendingPromptAck;
+    delete job.pendingAckSearchStoppedAt;
+    const actual = this.store.finishJob(job, assets);
+    this.emit("job_updated", actual);
+    this.resolveWaiters(actual);
+    if (actual === job) this.emit(event, actual);
+  }
+  persistAndNotify(job, observed) {
+    const written = this.store.saveJob(job, observed);
+    if (observed && !written) return;
+    const actual = this.store.getJob(job.id) || job;
+    this.emit("job_updated", actual);
+    if (isTerminal(actual.status)) this.resolveWaiters(actual);
+  }
+  resolveWaiters(job) {
+    const set = this.waiters.get(job.id);
+    if (!set) return;
+    for (const cb of Array.from(set)) {
+      try {
+        cb(job);
+      } catch {
+      }
+    }
+  }
+};
+function isTerminal(status) {
+  return status === "completed" || status === "failed" || status === "canceled";
+}
+function extractMediaRefsFromOutputMap(outputs2) {
+  const results = [];
+  const seen = /* @__PURE__ */ new Map();
+  for (const [nodeId, nodeOut] of Object.entries(outputs2 || {})) {
+    if (!nodeOut || typeof nodeOut !== "object") continue;
+    const first = ["images", "gifs", "videos", "audio", "audios"];
+    for (const field of [
+      ...first,
+      ...Object.keys(nodeOut).filter((k) => !first.includes(k))
+    ]) {
+      const items = nodeOut[field];
+      if (!Array.isArray(items)) continue;
+      for (const item of items) {
+        if (!item || typeof item !== "object" || typeof item.filename !== "string")
+          continue;
+        const filename = String(item.filename);
+        const subfolder = String(item.subfolder || "");
+        if (!safePart(filename) || !safeSub(subfolder.replace(/\\/g, "/")))
+          continue;
+        const type = item.type || "output";
+        if (!["temp", "output", "input"].includes(type)) continue;
+        if (guessMediaKind(filename) === "unknown") continue;
+        const key = JSON.stringify([
+          type,
+          subfolder.replace(/\\/g, "/"),
+          filename
+        ]);
+        const ix = seen.get(key);
+        if (ix !== void 0) {
+          const old = results[ix];
+          if (old.nodeId !== nodeId) {
+            old.nodeIds ??= [old.nodeId];
+            if (!old.nodeIds.includes(nodeId)) old.nodeIds.push(nodeId);
+          }
+          continue;
+        }
+        seen.set(key, results.length);
+        results.push({
+          filename,
+          subfolder: subfolder.replace(/\\/g, "/"),
+          type,
+          nodeId,
+          kind: guessMediaKind(filename),
+          format: typeof item.format === "string" ? item.format : void 0
+        });
+      }
+    }
+  }
+  return results;
+}
+function inferModelSummary(promptGraph) {
+  if (!promptGraph) return void 0;
+  const models = [];
+  for (const node of Object.values(promptGraph)) {
+    const inputs = node?.inputs || {};
+    for (const key of ["ckpt_name", "unet_name", "diffusion_model"]) {
+      if (typeof inputs[key] === "string" && inputs[key]) {
+        models.push(path7.basename(inputs[key]));
+      }
+    }
+  }
+  return models.length > 0 ? Array.from(new Set(models)).join(", ") : void 0;
+}
+
+// src/merged/receipts.ts
+import { createHash as createHash3, randomBytes as randomBytes3 } from "node:crypto";
+import { constants, promises as fs7 } from "node:fs";
+import path8 from "node:path";
+var MAX_CHUNK = 384 * 1024;
+var INLINE = 320 * 1024;
+var LIFETIME = 48 * 3600 * 1e3;
+var hex = (v) => createHash3("sha256").update(v).digest("hex");
+var idOK = (id) => typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(id);
+var terminal2 = (j) => ["completed", "failed", "canceled"].includes(j.status);
+var denied = () => {
+  throw new Error("\u6CA1\u6709\u6B64\u5DE5\u4F5C\u5BA4\u4EFB\u52A1\u7684\u8BFB\u53D6\u6743\u9650\uFF0C\u6216\u8BE5\u8BB0\u5F55\u4E0D\u5B58\u5728\u3002");
+};
+function owner(j) {
+  return j.studioScope ? "studio:" + j.studioScope : validHostId(j.conversationId) ? "chat:" + j.conversationId : void 0;
+}
+function ownJob(store, id, scope) {
+  if (!idOK(id)) return denied();
+  store.syncIfModifiedExternally();
+  const j = store.getJob(id);
+  if (!j || j.id !== id) return denied();
+  const c = typeof scope === "string" ? { contextId: scope } : scope;
+  if (!c || (j.studioScope ? c.contextId !== j.studioScope : !validHostId(j.conversationId) || j.conversationId !== c.conversationId))
+    return denied();
+  return j;
+}
+function identity(j) {
+  return hex(JSON.stringify([j.id, j.promptId, j.createdAt, owner(j)]));
+}
+function location(store) {
+  return path8.join(
+    dataHome(),
+    "operator",
+    "native-receipts-v1",
+    hex(path8.resolve(store.paths.dataDir))
+  );
+}
+async function checkPrivateDir(dir) {
+  if (path8.resolve(await fs7.realpath(dir)) !== path8.resolve(dir))
+    throw Error("\u672C\u673A\u56DE\u6267\u76EE\u5F55\u5DF2\u79FB\u4F4D\u3002");
+}
+var nextSweep = /* @__PURE__ */ new Map();
+async function reap(dir, now) {
+  if ((nextSweep.get(dir) ?? 0) > now) return;
+  nextSweep.set(dir, now + 36e5);
+  if (nextSweep.size > 32) nextSweep.delete(nextSweep.keys().next().value);
+  const handle = await fs7.opendir(dir);
+  let inspected = 0;
+  for await (const ent of handle) {
+    if (++inspected > 1e3) break;
+    if (!ent.isFile() || !/^r-[a-f0-9]{64}\.json$/.test(ent.name)) continue;
+    const file2 = path8.join(dir, ent.name), st = await fs7.lstat(file2);
+    if (!st.isFile() || st.size > 1024 || st.mtimeMs > now - LIFETIME) continue;
+    try {
+      const r = JSON.parse(await fs7.readFile(file2, "utf8"));
+      if (r.v === 1 && idOK(r.id) && /^[a-f0-9]{64}$/.test(r.fingerprint) && Number.isSafeInteger(r.expiresAt) && r.expiresAt <= now)
+        await fs7.unlink(file2);
+    } catch {
+    }
+  }
+}
+async function issueNativeReceipt(store, jobId, scope) {
+  const j = ownJob(store, jobId, scope);
+  if (!terminal2(j)) throw Error("\u4EC5\u53EF\u4E3A\u5DF2\u786E\u8BA4\u7EC8\u6001\u7684\u4EFB\u52A1\u7B7E\u53D1\u56DE\u6267\u3002");
+  const now = Date.now(), expiresAt = now + LIFETIME, dir = location(store), receipt = randomBytes3(24).toString("hex");
+  await fs7.mkdir(dir, { recursive: true, mode: 448 });
+  await checkPrivateDir(dir);
+  const record2 = {
+    v: 1,
+    id: j.id,
+    fingerprint: identity(j),
+    expiresAt
+  };
+  if (!store.retainForReceipt(j, expiresAt)) return denied();
+  await fs7.writeFile(
+    path8.join(dir, "r-" + hex(receipt) + ".json"),
+    JSON.stringify(record2),
+    { flag: "wx", mode: 384 }
+  );
+  await reap(dir, now).catch(() => {
+  });
+  return { receipt, expiresAt };
+}
+
+// src/scoped/service/watcher.ts
+import { spawn as spawn2 } from "node:child_process";
+
+// src/scoped/service/broker.ts
+var import_proper_lockfile4 = __toESM(require_proper_lockfile(), 1);
+import http from "node:http";
+import { timingSafeEqual, randomBytes as randomBytes5 } from "node:crypto";
+import { promises as fs9 } from "node:fs";
+import path10 from "node:path";
+
+// src/merged/projection.ts
+var date = (t) => typeof t === "number" && Number.isFinite(t) && t >= 0 && t <= 864e13 ? new Date(t).toISOString() : void 0;
+var jobPattern = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+var refRe = new RegExp("^m_(" + jobPattern + ")_([0-9a-f]{24})$", "i");
+var mappedStatus = { submitting: "queued", queued: "queued", running: "running", succeeded: "completed", failed: "failed", cancelled: "canceled", unknown: "unresolved" };
+function projectAssets(j) {
+  return (Array.isArray(j.outputs) ? j.outputs : []).map((o) => ({
+    id: "m_" + j.id + "_" + o.id,
+    assetId: "m_" + j.id + "_" + o.id,
+    outputId: o.id,
+    jobId: j.id,
+    promptId: j.promptId || "",
+    filename: o.filename,
+    subfolder: o.subfolder || "",
+    type: o.type,
+    kind: o.kind,
+    mimeType: o.mime,
+    nodeId: o.nodeId,
+    workflowId: j.workflowId,
+    workflowName: j.label,
+    createdAt: date(j.finishedAt ?? j.createdAt),
+    paramsSummary: j.params,
+    guarded: true
+  }));
+}
+function projectJob(j) {
+  const status = mappedStatus[j.status] || "unresolved", finished = status === "completed", n = Number.isInteger(j.step) && Number.isInteger(j.totalSteps) && j.totalSteps > 0;
+  const known = n && j.step >= 0 && j.step <= j.totalSteps, percent = finished ? 100 : known ? Math.round(j.step * 100 / j.totalSteps) : null;
+  return {
+    id: j.id,
+    promptId: j.promptId,
+    workflowId: j.workflowId,
+    workflowName: j.label || "ComfyUI",
+    mode: "async",
+    status,
+    guarded: true,
+    createdAt: date(j.createdAt),
+    startedAt: date(j.startedAt),
+    completedAt: date(j.finishedAt),
+    durationMs: typeof j.finishedAt === "number" ? Math.max(0, j.finishedAt - (j.startedAt ?? j.createdAt)) : void 0,
+    progress: {
+      percent,
+      isDeterminate: percent !== null,
+      step: j.step,
+      maxSteps: j.totalSteps,
+      currentNodeId: j.nodeId,
+      currentNodeType: j.nodeType,
+      label: finished ? "\u5DF2\u5B8C\u6210" : status === "unresolved" ? "\u7ED3\u679C\u5F85\u786E\u8BA4" : known ? (j.nodeType || "\u5F53\u524D\u8282\u70B9") + " \xB7 " + j.step + "/" + j.totalSteps : status === "queued" ? "\u6392\u961F\u4E2D" : status === "failed" ? "\u5931\u8D25" : status === "canceled" ? "\u5DF2\u53D6\u6D88" : j.nodeType || "\u8FD0\u884C\u4E2D"
+    },
+    hasPreview: !!j.hasPreview,
+    previewRevision: j.previewRevision,
+    paramsUsed: j.params || {},
+    outputs: projectAssets(j),
+    error: j.error ? { message: String(j.error) } : void 0
+  };
+}
+
+// src/mcp/catalog-page.ts
+var newestFirst = (a, b) => {
+  const at = String(a.createdAt ?? ""), bt = String(b.createdAt ?? "");
+  return at > bt ? -1 : at < bt ? 1 : String(a.id).localeCompare(String(b.id), "en");
+};
+
+// src/scoped/service/runtime.ts
+import { promises as fs8 } from "node:fs";
+import path9 from "node:path";
+
+// src/scoped/service/gate.ts
+var EndpointGate = class {
+  readers = 0;
+  writing = false;
+  pending = [];
+  async with(mode, work, signal) {
+    if (signal?.aborted) throw Error("\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002");
+    if (this.pending.length >= 160) throw Error("\u672C\u5DE5\u4F5C\u5BA4\u64CD\u4F5C\u6392\u961F\u5DF2\u6EE1\u3002");
+    await new Promise((resolve2, reject) => {
+      const entry = {
+        mode,
+        enter: () => {
+          signal?.removeEventListener("abort", entry.cancel);
+          if (mode === "write") this.writing = true;
+          else this.readers++;
+          resolve2();
+        },
+        cancel: () => {
+          const i = this.pending.indexOf(entry);
+          if (i >= 0) {
+            this.pending.splice(i, 1);
+            reject(Error("\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002"));
+            this.pump();
+          }
+        }
+      };
+      this.pending.push(entry);
+      signal?.addEventListener("abort", entry.cancel, { once: true });
+      this.pump();
+    });
+    try {
+      if (signal?.aborted) throw Error("\u64CD\u4F5C\u5DF2\u53D6\u6D88\u3002");
+      return await work();
+    } finally {
+      if (mode === "write") this.writing = false;
+      else this.readers--;
+      this.pump();
+    }
+  }
+  pump() {
+    while (this.pending.length && !this.writing) {
+      const next = this.pending[0];
+      if (next.mode === "write" && this.readers) return;
+      this.pending.shift();
+      next.enter();
+    }
+  }
+};
+
+// src/scoped/service/runtime.ts
+import { EventEmitter as EventEmitter3 } from "node:events";
+import { spawn } from "node:child_process";
+import { createHash as createHash7, randomBytes as randomBytes4, createHmac } from "node:crypto";
+
+// src/scoped/engine/index.ts
+import { EventEmitter as EventEmitter2 } from "node:events";
+import { createHash as createHash5, randomUUID as randomUUID4 } from "node:crypto";
+
+// node_modules/ws/wrapper.mjs
+var import_stream = __toESM(require_stream(), 1);
+var import_extension = __toESM(require_extension(), 1);
+var import_permessage_deflate = __toESM(require_permessage_deflate(), 1);
+var import_receiver = __toESM(require_receiver(), 1);
+var import_sender = __toESM(require_sender(), 1);
+var import_subprotocol = __toESM(require_subprotocol(), 1);
+var import_websocket = __toESM(require_websocket(), 1);
+var import_websocket_server = __toESM(require_websocket_server(), 1);
+var wrapper_default = import_websocket.default;
+
+// src/scoped/engine/store.ts
+import { mkdir, readFile, readdir, rename, open, unlink, lstat } from "node:fs/promises";
+import { resolve, join } from "node:path";
+import { randomUUID as randomUUID3, createHash as createHash4 } from "node:crypto";
+
+// src/scoped/engine/types.ts
+var validNotificationTag = (v) => typeof v === "string" && /^[A-Za-z0-9_.:-]{1,145}$/.test(v);
+
+// src/scoped/engine/store.ts
+var uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+async function small(path13, limit) {
+  const s = await lstat(path13);
+  if (!s.isFile() || s.size > limit)
+    throw Error("Unsafe or oversized engine state: " + path13.split(/[\\/]/).at(-1));
+  return readFile(path13);
+}
+async function atom(path13, b) {
+  const tmp = path13 + "." + randomUUID3() + ".new";
+  const h2 = await open(tmp, "wx", 384);
+  try {
+    await h2.writeFile(b);
+    await h2.sync();
+    await h2.close();
+    await rename(tmp, path13);
+  } catch (e) {
+    await h2.close().catch(() => {
+    });
+    await unlink(tmp).catch(() => {
+    });
+    throw e;
+  }
+}
+var Store = class _Store {
+  constructor(dir, clientId) {
+    this.dir = dir;
+    this.clientId = clientId;
+  }
+  static async open(root, projectId) {
+    const dir = join(
+      resolve(root),
+      "engine-" + createHash4("sha256").update(projectId).digest("hex").slice(0, 24)
+    );
+    await mkdir(dir, { recursive: true, mode: 448 });
+    if (!(await lstat(dir)).isDirectory()) throw Error("Invalid engine data directory.");
+    let id;
+    const idPath = join(dir, "client-id.txt");
+    try {
+      id = (await small(idPath, 128)).toString().trim();
+    } catch (e) {
+      if (e.code !== "ENOENT") throw e;
+      const h2 = await open(idPath, "wx", 384);
+      try {
+        id = randomUUID3();
+        await h2.writeFile(id + "\n");
+        await h2.sync();
+      } finally {
+        await h2.close();
+      }
+    }
+    if (!uuid.test(id)) throw Error("Invalid saved client ID. Do not automatically overwrite engine data.");
+    return new _Store(dir, id);
+  }
+  async load() {
+    const names = (await readdir(this.dir)).filter(
+      (x) => uuid.test(x.replace(/\.job\.json$/, "")) && x.endsWith(".job.json")
+    );
+    if (names.length > 2e3) throw Error("Job store limit exceeded.");
+    const out = [];
+    let total = 0;
+    for (const file2 of names) {
+      const id = file2.slice(0, -9);
+      const record2 = JSON.parse((await small(join(this.dir, file2), 2 * 1024 * 1024)).toString());
+      if (record2.version !== 1 || record2.job?.id !== id || typeof record2.job?.scope !== "string" || !Array.isArray(record2.job?.outputs) || !["queued", "running", "submitting", "unknown", "failed", "cancelled", "succeeded"].includes(
+        record2.job?.status
+      ))
+        throw Error("Invalid stored job; no source files have been deleted.");
+      const graphBytes = await small(join(this.dir, id + ".input.json"), 4 * 1024 * 1024);
+      total += graphBytes.length;
+      if (total > 192 * 1024 * 1024) throw Error("Saved workflows exceed engine memory quota.");
+      const graph = JSON.parse(graphBytes.toString());
+      if (!isObj(graph) || !isObj(record2.job)) throw Error("Invalid job shape.");
+      loopbackBase(record2.server);
+      if (record2.notificationTag !== void 0 && !validNotificationTag(record2.notificationTag))
+        throw Error("Invalid stored notification grant; no notification has been sent.");
+      if (record2.job.outputs.some(
+        (o) => !isObj(o) || !safePart(o.filename) || !safeSub(o.subfolder) || !["temp", "output"].includes(o.type)
+      ))
+        throw Error("Invalid saved output reference.");
+      out.push({ ...record2, graph });
+    }
+    return out;
+  }
+  async initial(s) {
+    await atom(join(this.dir, s.job.id + ".input.json"), JSON.stringify(s.graph));
+    await this.save(s);
+  }
+  async save(s) {
+    const { graph, ...metadata } = s;
+    await atom(join(this.dir, s.job.id + ".job.json"), JSON.stringify({ ...metadata, version: 1 }));
+  }
+  async hasPreview(id, max) {
+    if (!uuid.test(id)) return false;
+    try {
+      const s = await lstat(join(this.dir, id + ".preview"));
+      return s.isFile() && s.size > 0 && s.size <= max;
+    } catch {
+      return false;
+    }
+  }
+  async savePreview(id, b) {
+    if (!uuid.test(id)) throw Error("Invalid job ID");
+    await atom(join(this.dir, id + ".preview"), b);
+  }
+  async preview(id, max) {
+    if (!uuid.test(id)) throw Error("Invalid job ID");
+    const bytes = await small(join(this.dir, id + ".preview"), max);
+    const mime = imageMime(bytes);
+    if (!mime) throw Error("Invalid saved preview.");
+    return { bytes, mime, filename: mime === "image/png" ? "preview.png" : "preview.jpg" };
+  }
+};
+
+// src/scoped/engine/index.ts
+var clone = (x) => structuredClone(x);
+var done = (s) => ["succeeded", "failed", "cancelled"].includes(s);
+var active = (s) => !done(s.job.status);
+var delay = (ms) => new Promise((r) => setTimeout(r, ms));
+var idOk = (x) => typeof x === "string" && /^[a-zA-Z0-9._-]{1,160}$/.test(x) && x !== "." && x !== "..";
+var nodeOk = (x) => typeof x === "string" && /^[a-zA-Z0-9._:-]{1,240}$/.test(x) && ![".", "..", "__proto__", "prototype", "constructor"].includes(x);
+var classOk = (x) => typeof x === "string" && x.trim().length > 0 && x.length <= 200 && !/[\/\\\x00-\x1f\x7f]/.test(x) && ![".", "..", "__proto__", "prototype", "constructor"].includes(x);
+var requireScope = (v) => {
+  if (typeof v !== "string" || v.length === 0 || v.length > 256 || /[\x00-\x1f\x7f]/.test(v))
+    throw Error("Invalid studio scope.");
+};
+function fingerprint(s) {
+  const sorted = (v, depth = 0) => {
+    if (depth > 60) throw Error("Workflow data is too deeply nested.");
+    if (Array.isArray(v)) return v.map((x) => sorted(x, depth + 1));
+    if (isObj(v))
+      return Object.fromEntries(
+        Object.keys(v).sort().map((k) => [k, sorted(v[k], depth + 1)])
+      );
+    return v;
+  };
+  return createHash5("sha256").update(JSON.stringify(sorted(s))).digest("hex");
+}
+function checkGraph(graph) {
+  if (!isObj(graph) || Array.isArray(graph.nodes) || !Object.keys(graph).length || Object.keys(graph).length > 2500)
+    throw Error("Expected a ComfyUI API-format workflow (not a canvas graph).");
+  const serialized = JSON.stringify(graph);
+  if (Buffer.byteLength(serialized) > 4 * 1024 * 1024) throw Error("Workflow exceeds 4 MiB.");
+  for (const [id, n] of Object.entries(graph)) {
+    if (!nodeOk(id) || !isObj(n) || typeof n.class_type !== "string" || !n.class_type || n.class_type.length > 200 || !isObj(n.inputs))
+      throw Error("Invalid API node: " + safeError(id));
+    for (const [k, v] of Object.entries(n.inputs)) {
+      if (typeof v !== "string") continue;
+      if (/(?:^|_)(?:url|uri|endpoint|api_key|access_token)(?:$|_)/i.test(k) && v.trim())
+        throw Error("Network/credential inputs are disabled for local workflows: " + id + "." + k);
+      if (/(?:path|directory|filename|file_name|filename_prefix|^image$|^audio$|^video$|ckpt_name|model_name|lora_name)/i.test(
+        k
+      ) && (/^(?:[a-z][a-z0-9+.-]*:|[\/\\])/i.test(v) || v.split(/[\\/]/).some((p) => p === "..") || v.includes("\0")))
+        throw Error("Media and model inputs must be local relative names.");
+    }
+  }
+}
+var JobEngine = class _JobEngine extends EventEmitter2 {
+  constructor(store, opts) {
+    super();
+    this.store = store;
+    this.setMaxListeners(0);
+    this.base = loopbackBase(opts.baseUrl ?? "http://127.0.0.1:8188");
+    this.httpMs = Math.max(500, Math.min(6e4, opts.requestTimeoutMs ?? 1e4));
+    this.wsMs = Math.max(300, Math.min(3e4, opts.connectTimeoutMs ?? 3500));
+    this.maxPreview = Math.max(1024, Math.min(8 * 1024 * 1024, opts.previewLimit ?? 4 * 1024 * 1024));
+  }
+  jobs = /* @__PURE__ */ new Map();
+  keys = /* @__PURE__ */ new Map();
+  prompts = /* @__PURE__ */ new Map();
+  reserving = 0;
+  revisions = /* @__PURE__ */ new WeakMap();
+  pendingHttp = /* @__PURE__ */ new Set();
+  submitFlights = /* @__PURE__ */ new Map();
+  previews = /* @__PURE__ */ new Map();
+  previewWriters = /* @__PURE__ */ new Map();
+  dirty = /* @__PURE__ */ new Map();
+  saves = /* @__PURE__ */ new Map();
+  terminalChecks = /* @__PURE__ */ new Map();
+  checks = /* @__PURE__ */ new Map();
+  early = /* @__PURE__ */ new Map();
+  graphBytes = 0;
+  submissions = /* @__PURE__ */ new Set();
+  lastOfflineCheck = 0;
+  base;
+  socket;
+  opening;
+  reconnect;
+  pulse;
+  tries = 0;
+  alive = true;
+  closed = false;
+  auto = false;
+  lastError;
+  queueRemaining;
+  lastEventAt;
+  nodeCache;
+  nodeFlight;
+  maxPreview;
+  httpMs;
+  wsMs;
+  static async open(opts) {
+    const store = await Store.open(opts.dataDir, opts.projectId ?? "default");
+    const e = new _JobEngine(store, opts);
+    for (const s of await store.load()) {
+      e.index(s);
+      e.graphBytes += Buffer.byteLength(JSON.stringify(s.graph));
+      if (s.job.hasPreview) {
+        s.job.hasPreview = await store.hasPreview(s.job.id, e.maxPreview);
+      }
+    }
+    if ([...e.jobs.values()].some((s) => s.server === e.base && active(s))) {
+      e.auto = true;
+      e.schedule(0);
+    }
+    return e;
+  }
+  index(s) {
+    this.jobs.set(s.job.id, s);
+    if (s.job.promptId) this.prompts.set(s.server + "|" + s.job.promptId, s.job.id);
+    if (s.key) this.keys.set(this.k(s.job.scope, s.key), s.job.id);
+  }
+  k(scope, key) {
+    return JSON.stringify([scope, key]);
+  }
+  byPrompt(pid) {
+    return typeof pid === "string" ? this.jobs.get(this.prompts.get(this.base + "|" + pid) ?? "") : void 0;
+  }
+  identify(s, pid) {
+    const target = s.server + "|" + pid, other = this.prompts.get(target);
+    if (other && other !== s.job.id) return false;
+    if (s.job.promptId !== pid) {
+      this.prompts.delete(s.server + "|" + s.job.promptId);
+      s.job.promptId = pid;
+      this.prompts.set(target, s.job.id);
+    }
+    return true;
+  }
+  matchingMeta(s, meta) {
+    return (!meta?.client_id || meta.client_id === this.store.clientId) && (!meta?.agy_comfyui_job_id || meta.agy_comfyui_job_id === s.job.id);
+  }
+  notificationPlans(scope) {
+    requireScope(scope);
+    return [...this.jobs.values()].filter((s) => s.job.scope === scope && validNotificationTag(s.notificationTag)).map((s) => ({ jobId: s.job.id, tag: s.notificationTag }));
+  }
+  /** Only committed local reservations; a miss is not permission to submit again. */
+  findByKey(scope, key) {
+    requireScope(scope);
+    if (typeof key !== "string" || !key.length || key.length > 160) throw Error("Invalid idempotency key.");
+    const id = this.keys.get(this.k(scope, key));
+    return id ? clone(this.owned(scope, id).job) : void 0;
+  }
+  owned(scope, id) {
+    requireScope(scope);
+    const s = this.jobs.get(id);
+    if (!s || s.job.scope !== scope) throw Error("Job not found in this studio.");
+    return s;
+  }
+  enforceOpen() {
+    if (this.closed) throw Error("Job engine has closed.");
+  }
+  get(scope, id) {
+    return clone(this.owned(scope, id).job);
+  }
+  list(scope) {
+    requireScope(scope);
+    return [...this.jobs.values()].filter((s) => s.job.scope === scope).map((s) => clone(s.job)).sort((a, b) => b.createdAt - a.createdAt);
+  }
+  connection() {
+    return {
+      baseUrl: this.base,
+      ws: this.socket?.readyState === wrapper_default.OPEN ? "connected" : this.opening ? "connecting" : "disconnected",
+      connected: this.socket?.readyState === wrapper_default.OPEN,
+      clientId: this.store.clientId,
+      queueRemaining: this.queueRemaining,
+      lastEventAt: this.lastEventAt,
+      lastError: this.lastError
+    };
+  }
+  sendJob(s) {
+    this.revisions.set(s, (this.revisions.get(s) ?? 0) + 1);
+    s.job.updatedAt = Date.now();
+    this.emit("job", clone(s.job));
+  }
+  save(s) {
+    const prev = this.saves.get(s.job.id) ?? Promise.resolve();
+    const p = prev.catch(() => {
+    }).then(() => this.store.save(s));
+    this.saves.set(s.job.id, p);
+    p.catch(() => {
+      this.lastError = "Local job state could not be saved; check the studio data directory.";
+      this.emit("connection", this.connection());
+    }).finally(() => {
+      if (this.saves.get(s.job.id) === p) this.saves.delete(s.job.id);
+    });
+    return p;
+  }
+  changed(s, immediate = false) {
+    this.sendJob(s);
+    if (this.closed) return;
+    if (immediate) {
+      clearTimeout(this.dirty.get(s.job.id));
+      this.dirty.delete(s.job.id);
+      void this.save(s).catch(() => {
+      });
+      return;
+    }
+    if (!this.dirty.has(s.job.id)) {
+      const t = setTimeout(() => {
+        this.dirty.delete(s.job.id);
+        void this.save(s).catch(() => {
+        });
+      }, 350);
+      t.unref();
+      this.dirty.set(s.job.id, t);
+    }
+  }
+  updatePreview(s, p) {
+    if (this.previews.size >= 16 && !this.previews.has(s.job.id))
+      this.previews.delete(this.previews.keys().next().value);
+    this.previews.set(s.job.id, p);
+    s.job.hasPreview = true;
+    s.job.previewRevision = (s.job.previewRevision ?? 0) + 1;
+    this.changed(s);
+    if (this.previewWriters.has(s.job.id)) return;
+    const id = s.job.id;
+    const persist = async () => {
+      let previous;
+      do {
+        previous = this.previews.get(id);
+        if (!previous) break;
+        await this.store.savePreview(id, previous.bytes);
+        if (!this.closed && previous !== this.previews.get(id)) await delay(150);
+      } while (previous !== this.previews.get(id));
+    };
+    const task = persist().catch(() => {
+      this.lastError = "Preview persistence unavailable.";
+    }).finally(() => this.previewWriters.delete(id));
+    this.previewWriters.set(id, task);
+  }
+  setTerminal(s, status, message) {
+    if (done(s.job.status)) return;
+    s.job.status = status;
+    s.job.finishedAt = Date.now();
+    s.job.error = message;
+    delete s.job.cancelRequested;
+    this.changed(s, true);
+  }
+  mergeOutputs(s, refs) {
+    const set = new Set(s.job.outputs.map((o) => o.id));
+    for (const o of refs) {
+      if (!set.has(o.id) && s.job.outputs.length < 256) {
+        s.job.outputs.push(o);
+        set.add(o.id);
+      }
+    }
+  }
+  schedule(ms) {
+    if (!this.auto || this.closed || this.reconnect || this.socket?.readyState === wrapper_default.OPEN) return;
+    this.reconnect = setTimeout(
+      () => {
+        this.reconnect = void 0;
+        if (!this.closed) {
+          void this.ensureWs().catch(() => {
+          });
+        }
+      },
+      ms ?? Math.min(12e3, 250 * 2 ** Math.min(6, this.tries++)) + Math.floor(Math.random() * 100)
+    );
+    this.reconnect.unref();
+  }
+  ensureWs() {
+    this.enforceOpen();
+    this.auto = true;
+    if (this.socket?.readyState === wrapper_default.OPEN) return Promise.resolve();
+    if (this.opening) return this.opening;
+    if (this.reconnect) {
+      clearTimeout(this.reconnect);
+      this.reconnect = void 0;
+    }
+    const u = new URL("/ws", this.base);
+    u.protocol = "ws:";
+    u.searchParams.set("clientId", this.store.clientId);
+    const sock = new wrapper_default(u, {
+      followRedirects: false,
+      perMessageDeflate: false,
+      maxPayload: Math.max(2 * 1024 * 1024, this.maxPreview + 65544),
+      handshakeTimeout: this.wsMs
+    });
+    this.socket = sock;
+    const p = new Promise((resolve2, reject) => {
+      sock.once("open", () => {
+        if (this.socket !== sock || this.closed) {
+          sock.terminate();
+          reject(Error("Connection superseded."));
+          return;
+        }
+        this.lastError = void 0;
+        this.tries = 0;
+        this.alive = true;
+        sock.send(JSON.stringify({ type: "feature_flags", data: { supports_preview_metadata: true } }));
+        this.pulse = setInterval(() => {
+          if (!this.alive) return sock.terminate();
+          this.alive = false;
+          if (sock.readyState === wrapper_default.OPEN) sock.ping();
+        }, 25e3);
+        this.pulse.unref();
+        this.emit("connection", this.connection());
+        void this.recover().catch(() => {
+        });
+        resolve2();
+      });
+      sock.on("pong", () => {
+        if (this.socket === sock) this.alive = true;
+      });
+      sock.on("message", (data, isBinary) => {
+        if (this.socket === sock && !this.closed) this.message(data, isBinary);
+      });
+      sock.on("error", (err) => {
+        const reason = "WebSocket unavailable: " + safeError(err.message);
+        if (this.socket === sock) this.lastError = reason;
+        reject(Error(reason));
+      });
+      sock.once("close", () => {
+        reject(Error("Comfy WebSocket closed."));
+        if (this.socket !== sock) return;
+        this.socket = void 0;
+        clearInterval(this.pulse);
+        this.pulse = void 0;
+        if (!this.closed) {
+          this.emit("connection", this.connection());
+          this.schedule();
+          if (this.tries >= 2 && Date.now() - this.lastOfflineCheck >= 3e3) {
+            this.lastOfflineCheck = Date.now();
+            void this.recover().catch(() => {
+            });
+          }
+        }
+      });
+    });
+    this.opening = p;
+    p.finally(() => {
+      if (this.opening === p) this.opening = void 0;
+    }).catch(() => {
+    });
+    return p;
+  }
+  async connect(baseUrl) {
+    this.enforceOpen();
+    if (baseUrl) {
+      const b = loopbackBase(baseUrl);
+      if (b !== this.base) {
+        if ([...this.jobs.values()].some(
+          (s) => s.server === this.base && active(s) && s.job.status !== "unknown"
+        ))
+          throw Error("An unfinished job is bound to the current ComfyUI server.");
+        const old = this.socket;
+        this.socket = void 0;
+        this.opening = void 0;
+        old?.terminate();
+        clearInterval(this.pulse);
+        if (this.reconnect) clearTimeout(this.reconnect);
+        this.reconnect = void 0;
+        this.base = b;
+        this.nodeCache = void 0;
+        this.nodeFlight = void 0;
+        this.queueRemaining = void 0;
+      }
+    }
+    const target = this.base, alreadyConnected = this.socket?.readyState === wrapper_default.OPEN;
+    await this.systemInfo();
+    if (target !== this.base) throw Error("ComfyUI connection changed during verification.");
+    await this.ensureWs();
+    if (alreadyConnected) await this.recover();
+    return this.connection();
+  }
+  async detect(ports) {
+    ports ??= [.../* @__PURE__ */ new Set([...readPortLocks().map((x) => x.port).filter((p) => ![8188, 8e3, 8189, 8190].includes(p))])].slice(0, 4).concat([8188, 8e3, 8189, 8190]);
+    this.enforceOpen();
+    if (!Array.isArray(ports) || !ports.length || ports.length > 8 || ports.some((p) => !Number.isInteger(p) || p < 1 || p > 65535))
+      throw Error("Specify up to 8 local TCP ports.");
+    for (const p of new Set(ports)) {
+      const b = "http://127.0.0.1:" + p;
+      try {
+        const x = await json(b, "/system_stats", {}, Math.min(1200, this.httpMs), 1024 * 1024);
+        if (isObj(x) && isObj(x.system)) return await this.connect(b);
+      } catch {
+      }
+    }
+    throw Error("No local ComfyUI HTTP + WebSocket service found on the selected ports.");
+  }
+  async systemInfo() {
+    const x = await json(this.base, "/system_stats", {}, this.httpMs, 1024 * 1024);
+    if (!isObj(x) || !isObj(x.system)) throw Error("Endpoint did not return ComfyUI system stats.");
+    const pick = (src, keys) => Object.fromEntries(
+      keys.filter((k) => ["string", "number", "boolean"].includes(typeof src[k])).map((k) => [k, typeof src[k] === "string" ? String(src[k]).slice(0, 300) : src[k]])
+    );
+    return {
+      system: pick(x.system, [
+        "os",
+        "comfyui_version",
+        "python_version",
+        "pytorch_version",
+        "ram_total",
+        "ram_free",
+        "embedded_python",
+        "required_frontend_version"
+      ]),
+      devices: Array.isArray(x.devices) ? x.devices.slice(0, 32).filter(isObj).map(
+        (d) => pick(d, [
+          "name",
+          "type",
+          "index",
+          "vram_total",
+          "vram_free",
+          "torch_vram_total",
+          "torch_vram_free"
+        ])
+      ) : []
+    };
+  }
+  async listNodes(className) {
+    this.enforceOpen();
+    if (className !== void 0 && !classOk(className)) throw Error("Invalid node class name.");
+    if (className)
+      return await json(
+        this.base,
+        "/object_info/" + encodeURIComponent(className),
+        {},
+        this.httpMs,
+        4 * 1024 * 1024
+      );
+    if (this.nodeCache?.base === this.base && Date.now() - this.nodeCache.at < 12e4)
+      return clone(this.nodeCache.value);
+    if (!this.nodeFlight) {
+      const b = this.base;
+      const p = json(b, "/object_info", {}, Math.max(this.httpMs, 2e4), 40 * 1024 * 1024).then((x) => {
+        if (!isObj(x)) throw Error("Invalid node catalog.");
+        if (this.base === b) this.nodeCache = { base: b, at: Date.now(), value: x };
+        return x;
+      });
+      this.nodeFlight = p;
+      p.finally(() => {
+        if (this.nodeFlight === p) this.nodeFlight = void 0;
+      }).catch(() => {
+      });
+    }
+    return clone(await this.nodeFlight);
+  }
+  async listModels(folder) {
+    if (folder !== void 0 && !safePart(folder)) throw Error("Invalid model folder.");
+    const v = await json(
+      this.base,
+      folder === void 0 ? "/models" : "/models/" + encodeURIComponent(folder),
+      {},
+      this.httpMs,
+      4 * 1024 * 1024
+    );
+    if (!Array.isArray(v) || v.some((x) => typeof x !== "string")) throw Error("Invalid model list.");
+    return v.slice(0, 2e4);
+  }
+  async uploadMedia(input) {
+    if (!safePart(input.filename) || !(input.bytes instanceof Uint8Array) || input.bytes.length < 1 || input.bytes.length > 64 * 1024 * 1024)
+      throw Error("Invalid upload filename or size (limit 64 MiB).");
+    const mime = mediaMime(input.filename);
+    if (mime === "application/octet-stream" || input.mime && input.mime !== mime)
+      throw Error("Unsupported or mismatched upload format.");
+    const b = Buffer.from(input.bytes);
+    if (!plausibleMedia(b, mime))
+      throw Error("Media header does not match its supported container/extension.");
+    const subfolder = "agy-comfyui/" + this.store.clientId;
+    const form = new FormData();
+    form.append("image", new Blob([new Uint8Array(b)], { type: mime }), input.filename);
+    form.append("subfolder", subfolder);
+    form.append("type", "input");
+    form.append("overwrite", "false");
+    const result = await json(
+      this.base,
+      "/upload/image",
+      { method: "POST", body: form },
+      Math.max(this.httpMs, 3e4),
+      1024 * 1024
+    );
+    if (!isObj(result) || !safePart(result.name) || result.subfolder !== subfolder || result.type !== "input")
+      throw Error("Invalid upload response from ComfyUI.");
+    return {
+      name: result.name,
+      subfolder,
+      type: "input",
+      relativePath: subfolder + "/" + result.name
+    };
+  }
+  async run(input) {
+    this.enforceOpen();
+    requireScope(input.scope);
+    if (input.idempotencyKey !== void 0 && (typeof input.idempotencyKey !== "string" || !input.idempotencyKey.length || input.idempotencyKey.length > 160))
+      throw Error("Invalid idempotency key.");
+    if (input.notificationTag !== void 0 && !validNotificationTag(input.notificationTag))
+      throw Error("Invalid host notification tag.");
+    if (input.label !== void 0 && (typeof input.label !== "string" || input.label.length > 200) || input.workflowId !== void 0 && (typeof input.workflowId !== "string" || input.workflowId.length > 300))
+      throw Error("Invalid workflow ID/label.");
+    if (input.params !== void 0 && (!isObj(input.params) || Buffer.byteLength(JSON.stringify(input.params)) > 65536))
+      throw Error("Invalid or oversized workflow parameters.");
+    checkGraph(input.workflow);
+    const sig2 = fingerprint([input.workflow, input.workflowId ?? null, input.params ?? {}]);
+    const key = input.idempotencyKey && this.k(input.scope, input.idempotencyKey);
+    if (key) {
+      const flight = this.submitFlights.get(key);
+      if (flight) {
+        if (flight.signature !== sig2) throw Error("Idempotency key conflict.");
+        return clone(await flight.promise);
+      }
+      const mapped = this.keys.get(key);
+      if (mapped) {
+        const old = this.owned(input.scope, mapped);
+        if (old.signature !== sig2) throw Error("Idempotency key was already used with different inputs.");
+        return clone(old.job);
+      }
+    }
+    const p = this.submit(clone(input), sig2);
+    this.submissions.add(p);
+    if (key) this.submitFlights.set(key, { signature: sig2, promise: p });
+    try {
+      return await p;
+    } finally {
+      this.submissions.delete(p);
+      if (key) this.submitFlights.delete(key);
+    }
+  }
+  async submit(input, sig2) {
+    const target = this.base;
+    const classes = [...new Set(Object.values(input.workflow).map((n) => n.class_type))];
+    for (let i = 0; i < classes.length; i += 4) {
+      await Promise.all(
+        classes.slice(i, i + 4).map(async (name) => {
+          const part = await this.listNodes(name);
+          const def = isObj(part) && Object.hasOwn(part, name) ? part[name] : void 0;
+          if (!isObj(def)) throw Error("Missing local ComfyUI node: " + safeError(name));
+          if (def.api_node === true || def.is_api_node === true || /^comfy_api_nodes(?:\.|$)/.test(String(def.python_module ?? "")))
+            throw Error("Cloud/API nodes are not enabled in this local-only studio: " + safeError(name));
+        })
+      );
+    }
+    if (this.base !== target) throw Error("ComfyUI endpoint changed; nothing was submitted.");
+    await this.ensureWs();
+    this.enforceOpen();
+    if (this.base !== target) throw Error("ComfyUI endpoint changed; nothing was submitted.");
+    if (this.jobs.size + this.reserving >= 1e3 || [...this.jobs.values()].filter((s2) => active(s2) && s2.job.status !== "unknown").length + this.reserving >= 64)
+      throw Error("Studio job quota reached (1,000 stored or 64 active).");
+    const graphSize = Buffer.byteLength(JSON.stringify(input.workflow));
+    if (this.graphBytes + graphSize > 192 * 1024 * 1024)
+      throw Error("Studio workflow storage quota reached.");
+    this.graphBytes += graphSize;
+    const id = randomUUID4();
+    const s = {
+      job: {
+        id,
+        scope: input.scope,
+        promptId: id,
+        label: input.label ?? input.workflowId ?? "ComfyUI workflow",
+        workflowId: input.workflowId,
+        params: input.params,
+        status: "submitting",
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        hasPreview: false,
+        cachedNodes: [],
+        outputs: []
+      },
+      graph: input.workflow,
+      key: input.idempotencyKey,
+      signature: sig2,
+      server: this.base,
+      requestSent: true,
+      notificationTag: input.notificationTag
+    };
+    this.reserving++;
+    try {
+      await this.store.initial(s);
+    } catch {
+      this.graphBytes -= graphSize;
+      throw Error("Failed to durably reserve the job; nothing was submitted.");
+    } finally {
+      this.reserving--;
+    }
+    this.index(s);
+    this.pendingHttp.add(id);
+    try {
+      if (this.closed || this.base !== target) {
+        this.setTerminal(s, "failed", "Request stopped before dispatch; no workflow was submitted.");
+        await this.save(s);
+        return clone(s.job);
+      }
+      this.sendJob(s);
+      try {
+        const result = await json(
+          s.server,
+          "/prompt",
+          postJson({
+            client_id: this.store.clientId,
+            prompt_id: id,
+            prompt: s.graph,
+            extra_data: { agy_comfyui_job_id: id }
+          }),
+          this.httpMs,
+          1024 * 1024
+        );
+        if (!isObj(result) || !idOk(result.prompt_id))
+          throw Error("Missing valid prompt ID in acknowledgment.");
+        if (!this.identify(s, result.prompt_id)) throw Error("ComfyUI returned a duplicate prompt ID.");
+        s.acknowledged = true;
+        if (s.job.status === "submitting") s.job.status = "queued";
+        this.replay(result.prompt_id);
+      } catch (e) {
+        if (isObj(e) && e instanceof HttpError && [400, 401, 403, 404, 405, 413, 415, 422].includes(e.httpStatus))
+          this.setTerminal(s, "failed", safeError(e.message));
+        else if (s.job.status === "submitting") {
+          s.job.status = "unknown";
+          s.job.error = "Submission acknowledgment unavailable; do not resubmit automatically. Reconnect to reconcile this job.";
+        }
+      }
+      if (!done(s.job.status)) this.changed(s, true);
+      await this.save(s);
+      return clone(s.job);
+    } finally {
+      this.pendingHttp.delete(id);
+      if (s.job.status === "unknown" && !this.closed) void this.recover(true).catch(() => {
+      });
+    }
+  }
+  replay(pid) {
+    const saved = this.early.get(pid);
+    if (saved) {
+      this.early.delete(pid);
+      for (const m of saved.messages) this.event(m.type, m.data);
+    }
+  }
+  rememberEarly(m) {
+    const now = Date.now(), pid = m.data.prompt_id;
+    const rank = (e) => ["execution_success", "execution_error", "execution_interrupted"].includes(e.type) || e.type === "executing" && e.data.node === null ? 3 : e.type === "executed" ? 2 : ["progress", "executing", "execution_start", "execution_cached"].includes(e.type) ? 1 : 0;
+    const priority = rank(m);
+    if (!priority) return;
+    for (const [k, v] of this.early) if (now - v.at > 2e4) this.early.delete(k);
+    let slot = this.early.get(pid);
+    if (!slot) {
+      if (this.early.size >= 24) this.early.delete(this.early.keys().next().value);
+      slot = { at: now, messages: [] };
+    }
+    if (m.type === "progress") {
+      const old = slot.messages.findIndex((x) => x.type === "progress" && x.data.node === m.data.node);
+      if (old >= 0) slot.messages.splice(old, 1);
+    }
+    if (slot.messages.length >= 16) {
+      const lowest = Math.min(...slot.messages.map(rank));
+      if (lowest > priority) return;
+      const old = slot.messages.findIndex((x) => rank(x) === lowest);
+      slot.messages.splice(old, 1);
+    }
+    slot.at = now;
+    slot.messages.push(m);
+    this.early.set(pid, slot);
+  }
+  message(data, binary) {
+    this.lastEventAt = Date.now();
+    const b = Buffer.isBuffer(data) ? data : Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data);
+    if (binary) {
+      const p = parsePreview(b, this.maxPreview);
+      if (!p?.promptId) return;
+      const s = this.byPrompt(p.promptId);
+      if (s && active(s)) this.updatePreview(s, p.media);
+      return;
+    }
+    if (b.length > 2 * 1024 * 1024) return;
+    let m;
+    try {
+      m = JSON.parse(b.toString("utf8"));
+    } catch {
+      return;
+    }
+    if (!isObj(m) || typeof m.type !== "string" || !isObj(m.data)) return;
+    if (m.type === "status") {
+      if (m.data.sid && m.data.sid !== this.store.clientId) {
+        this.lastError = "ComfyUI returned a different WebSocket client identifier.";
+        this.socket?.terminate();
+        return;
+      }
+      const q = m.data.status?.exec_info?.queue_remaining ?? m.data.exec_info?.queue_remaining;
+      if (Number.isSafeInteger(q) && q >= 0) this.queueRemaining = q;
+      this.emit("connection", this.connection());
+      return;
+    }
+    if (!idOk(m.data.prompt_id)) return;
+    if (!this.byPrompt(m.data.prompt_id) && this.pendingHttp.size) {
+      if (b.length <= 32 * 1024) this.rememberEarly({ type: m.type, data: m.data });
+      return;
+    }
+    this.event(m.type, m.data);
+  }
+  event(type, d) {
+    const s = this.byPrompt(d.prompt_id);
+    if (!s || done(s.job.status)) return;
+    const j = s.job;
+    const running = () => {
+      j.status = "running";
+      j.startedAt ??= Date.now();
+      delete j.error;
+    };
+    const setNode = (n) => {
+      if (typeof n !== "string" && typeof n !== "number") return;
+      const id = String(n);
+      if (!nodeOk(id)) return;
+      if (j.nodeId !== id) {
+        j.nodeId = id;
+        j.nodeType = s.graph[id]?.class_type;
+        delete j.step;
+        delete j.totalSteps;
+        delete j.nodePercent;
+      }
+    };
+    switch (type) {
+      case "execution_start":
+        running();
+        break;
+      case "execution_cached":
+        running();
+        if (Array.isArray(d.nodes))
+          j.cachedNodes = [.../* @__PURE__ */ new Set([...j.cachedNodes, ...d.nodes.filter(nodeOk)])].slice(0, 2500);
+        break;
+      case "executing":
+        if (d.node === null) {
+          this.checkTerminal(s, false);
+          return;
+        }
+        running();
+        setNode(d.node);
+        break;
+      case "progress":
+        if (!Number.isFinite(d.value) || !Number.isFinite(d.max) || d.value < 0 || d.max <= 0 || d.value > d.max)
+          return;
+        running();
+        setNode(d.node);
+        j.step = d.value;
+        j.totalSteps = d.max;
+        j.nodePercent = Math.round(d.value / d.max * 100);
+        break;
+      case "executed":
+        running();
+        setNode(d.node);
+        if (nodeOk(String(d.node))) this.mergeOutputs(s, outputs(String(d.node), d.output));
+        break;
+      case "execution_success":
+        this.checkTerminal(s, true);
+        return;
+      case "execution_interrupted":
+        this.setTerminal(s, "cancelled", "Execution interrupted.");
+        return;
+      case "execution_error":
+        this.setTerminal(
+          s,
+          "failed",
+          safeError(d.exception_type ?? "Execution error") + ": " + safeError(d.exception_message ?? "Check ComfyUI for details.")
+        );
+        return;
+      default:
+        return;
+    }
+    this.changed(s);
+  }
+  async history(s, enrich = false, timeoutMs = this.httpMs) {
+    if (!s.job.promptId || done(s.job.status) && !enrich || s.server !== this.base)
+      return done(s.job.status);
+    const pid = s.job.promptId;
+    const result = await json(
+      s.server,
+      "/history/" + encodeURIComponent(pid),
+      {},
+      timeoutMs,
+      12 * 1024 * 1024
+    );
+    return this.applyHistory(
+      s,
+      pid,
+      isObj(result) && Object.hasOwn(result, pid) ? result[pid] : null,
+      enrich
+    );
+  }
+  applyHistory(s, pid, h2, enrich = false) {
+    if (this.closed || this.base !== s.server || s.job.promptId !== pid || !isObj(h2) || done(s.job.status) && !enrich)
+      return done(s.job.status);
+    if (Array.isArray(h2.prompt) && (h2.prompt[1] && h2.prompt[1] !== pid || !this.matchingMeta(s, h2.prompt[3])))
+      return false;
+    const count = s.job.outputs.length;
+    if (isObj(h2.outputs))
+      for (const [n, v] of Object.entries(h2.outputs)) this.mergeOutputs(s, outputs(n, v));
+    const st = h2.status;
+    const msgs = Array.isArray(st?.messages) ? st.messages : [];
+    const interrupt = msgs.find((m) => Array.isArray(m) && m[0] === "execution_interrupted");
+    const issue = msgs.find((m) => Array.isArray(m) && m[0] === "execution_error");
+    const success = st?.completed === true || st?.status_str === "success" || msgs.some((m) => Array.isArray(m) && m[0] === "execution_success");
+    if (done(s.job.status)) {
+      if (enrich) {
+        const changed = s.job.outputs.length > count;
+        if (success && !s.historyComplete) {
+          s.historyComplete = true;
+          if (!changed) void this.save(s).catch(() => {
+          });
+        }
+        if (changed) {
+          if (s.job.outputs.length) delete s.job.error;
+          this.changed(s, true);
+        }
+      }
+      return true;
+    }
+    if (interrupt) this.setTerminal(s, "cancelled", "Execution interrupted.");
+    else if (st?.status_str === "error" || issue)
+      this.setTerminal(
+        s,
+        "failed",
+        safeError(issue?.[1]?.exception_message ?? "ComfyUI reported an execution error.")
+      );
+    else if (success) {
+      s.historyComplete = true;
+      this.setTerminal(s, "succeeded");
+    } else return false;
+    return true;
+  }
+  checkTerminal(s, hint) {
+    if (done(s.job.status) || this.closed) return;
+    const prior = this.terminalChecks.get(s.job.id);
+    if (prior) {
+      if (hint) prior.hint = true;
+      return;
+    }
+    const rec = { hint, promise: Promise.resolve() };
+    this.terminalChecks.set(s.job.id, rec);
+    rec.promise = (async () => {
+      const deadline = Date.now() + 1500;
+      for (const ms of [0, 70, 180, 420, 650]) {
+        if (ms) await delay(Math.min(ms, Math.max(0, deadline - Date.now())));
+        if (this.closed || done(s.job.status)) return;
+        const remain = deadline - Date.now();
+        if (remain <= 0) break;
+        try {
+          if (await this.history(s, false, Math.max(1, Math.min(this.httpMs, 550, remain)))) return;
+        } catch {
+        }
+      }
+      if (this.closed || done(s.job.status)) return;
+      if (rec.hint)
+        this.setTerminal(
+          s,
+          "succeeded",
+          s.job.outputs.length ? void 0 : "ComfyUI reported success; no media was available in history or executed events."
+        );
+      else {
+        s.job.status = "unknown";
+        s.job.error = "Execution ended without confirmed outcome. Reconnect to verify history.";
+        this.changed(s, true);
+      }
+    })().finally(() => this.terminalChecks.delete(s.job.id));
+  }
+  async recover(requireFresh = false) {
+    if (this.closed) return;
+    const base = this.base, key = base;
+    const existing = this.checks.get(key);
+    if (existing) {
+      await existing;
+      if (this.checks.get(key) === existing) this.checks.delete(key);
+      if (requireFresh && this.base === base && !this.closed) return this.recover(false);
+      return;
+    }
+    const group = [...this.jobs.values()].filter(
+      (s) => s.server === base && active(s) && !this.pendingHttp.has(s.job.id)
+    );
+    if (!group.length) return;
+    const observed = new Map(group.map((s) => [s, this.revisions.get(s) ?? 0]));
+    const p = (async () => {
+      let queue;
+      try {
+        queue = await json(base, "/queue", {}, this.httpMs, 24 * 1024 * 1024);
+      } catch {
+      }
+      if (this.closed || this.base !== base) return;
+      const valid = Array.isArray(queue?.queue_running) && Array.isArray(queue?.queue_pending);
+      const entries = valid ? [
+        ...queue.queue_running.map((e) => ({ e, state: "running" })),
+        ...queue.queue_pending.map((e) => ({ e, state: "queued" }))
+      ] : [];
+      const uncertain = new Map(group.filter((s) => !s.acknowledged).map((s) => [s.job.id, s]));
+      if (uncertain.size && this.early.size) {
+        const ids = [...this.early].filter(
+          ([pid, slot]) => Date.now() - slot.at <= 2e4 && !entries.some(({ e }) => Array.isArray(e) && e[1] === pid)
+        ).reverse().slice(0, 8).map(([pid]) => pid);
+        for (let i = 0; i < ids.length && uncertain.size; i += 2) {
+          await Promise.all(
+            ids.slice(i, i + 2).map(async (pid) => {
+              if (this.closed || this.base !== base) return;
+              try {
+                const response = await json(
+                  base,
+                  "/history/" + encodeURIComponent(pid),
+                  {},
+                  Math.min(this.httpMs, 1e3),
+                  6 * 1024 * 1024
+                );
+                const h2 = isObj(response) && Object.hasOwn(response, pid) ? response[pid] : void 0, tuple = h2?.prompt, meta = Array.isArray(tuple) ? tuple[3] : void 0;
+                if (!isObj(h2) || !Array.isArray(tuple) || tuple[1] !== pid || meta?.client_id !== this.store.clientId || typeof meta?.agy_comfyui_job_id !== "string")
+                  return;
+                const s = uncertain.get(meta.agy_comfyui_job_id);
+                if (!s || s.acknowledged || done(s.job.status) || this.closed || this.base !== base || observed.get(s) !== (this.revisions.get(s) ?? 0) || !this.identify(s, pid))
+                  return;
+                s.acknowledged = true;
+                uncertain.delete(s.job.id);
+                if (this.applyHistory(s, pid, h2)) {
+                  this.early.delete(pid);
+                } else {
+                  this.replay(pid);
+                  this.changed(s, true);
+                }
+              } catch {
+              }
+            })
+          );
+        }
+      }
+      for (const s of group) {
+        if (this.closed || base !== this.base) return;
+        if (done(s.job.status) || this.pendingHttp.has(s.job.id) || observed.get(s) !== (this.revisions.get(s) ?? 0) || this.terminalChecks.has(s.job.id))
+          continue;
+        const ent = entries.find(
+          ({ e }) => Array.isArray(e) && idOk(e[1]) && this.matchingMeta(s, e[3]) && (e[1] === s.job.promptId || e[3]?.agy_comfyui_job_id === s.job.id && e[3]?.client_id === this.store.clientId)
+        );
+        if (ent && this.identify(s, ent.e[1])) {
+          s.acknowledged = true;
+          s.job.status = ent.state;
+          if (ent.state === "running") s.job.startedAt ??= Date.now();
+          delete s.job.error;
+          this.changed(s, true);
+          this.replay(ent.e[1]);
+          continue;
+        }
+        try {
+          if (await this.history(s)) continue;
+        } catch {
+          continue;
+        }
+        if (valid && !this.closed && !done(s.job.status) && observed.get(s) === (this.revisions.get(s) ?? 0) && !this.terminalChecks.has(s.job.id)) {
+          if (s.job.cancelRequested && s.queuedCancel && s.job.status !== "running") {
+            this.setTerminal(s, "cancelled", "Job removed from queue.");
+          } else {
+            s.job.status = "unknown";
+            s.job.error = "Not in the current ComfyUI queue or history; it may have been cleared. No generation was repeated.";
+            this.changed(s, true);
+          }
+        }
+      }
+    })();
+    this.checks.set(key, p);
+    try {
+      await p;
+    } finally {
+      if (this.checks.get(key) === p) this.checks.delete(key);
+    }
+  }
+  /** An explicit asset request can recover media if /history was published only after WS completion. */
+  async refreshOutputs(scope, id) {
+    const s = this.owned(scope, id);
+    if (s.job.status === "succeeded" && !s.historyComplete && s.server === this.base)
+      await this.history(s, true);
+    return clone(s.job);
+  }
+  /** User-triggered reconciliation; not a polling API used by the agent. */
+  async reconcile(scope) {
+    if (scope !== void 0) requireScope(scope);
+    await this.recover();
+  }
+  async wait(scope, id, opts = {}) {
+    const initial = this.get(scope, id);
+    if (done(initial.status) || initial.status === "unknown") return initial;
+    this.enforceOpen();
+    if (opts.signal?.aborted) throw Error("Wait aborted; generation was not cancelled.");
+    const ms = opts.timeoutMs ?? 18e4;
+    if (!Number.isFinite(ms) || ms < 1 || ms > 24 * 60 * 60 * 1e3)
+      throw Error("Wait timeout must be 1 ms to 24 hours.");
+    return new Promise((resolve2, reject) => {
+      const finish = (j, e) => {
+        clearTimeout(t);
+        this.off("job", f);
+        this.off("closed", closed);
+        opts.signal?.removeEventListener("abort", abort);
+        if (e) reject(e);
+        else resolve2(j);
+      };
+      const f = (j) => {
+        if (j.id !== id || j.scope !== scope) return;
+        try {
+          opts.onProgress?.(clone(j));
+        } catch {
+        }
+        if (done(j.status) || j.status === "unknown") finish(j);
+      };
+      const abort = () => finish(void 0, Error("Wait aborted; generation was not cancelled."));
+      const closed = () => finish(void 0, Error("Engine closed; wait ended."));
+      const t = setTimeout(() => finish(this.get(scope, id)), ms);
+      this.on("job", f);
+      this.once("closed", closed);
+      opts.signal?.addEventListener("abort", abort, { once: true });
+      f(this.get(scope, id));
+    });
+  }
+  async cancel(scope, id) {
+    const s = this.owned(scope, id);
+    if (done(s.job.status)) return clone(s.job);
+    if (!s.job.promptId || s.server !== this.base || this.pendingHttp.has(id))
+      throw Error("Cannot cancel a job with unconfirmed server or identity.");
+    const pid = s.job.promptId;
+    let queuedOnly = false;
+    const queue = await json(s.server, "/queue", {}, this.httpMs, 24 * 1024 * 1024);
+    if (!Array.isArray(queue?.queue_running) || !Array.isArray(queue?.queue_pending))
+      throw Error("Cannot verify live queue ownership. No cancellation was sent.");
+    const mentions = (x) => Array.isArray(x) && x[1] === pid;
+    const mine = (x) => mentions(x) && this.matchingMeta(s, x[3]) && (x[3]?.client_id === this.store.clientId || x[3]?.agy_comfyui_job_id === s.job.id);
+    const live = [...queue.queue_running, ...queue.queue_pending].filter(mentions);
+    if (!live.length) {
+      if (await this.history(s)) return clone(s.job);
+      throw Error("No live queue entry confirms this job identity. No cancellation was sent.");
+    }
+    if (live.length !== 1 || !mine(live[0]))
+      throw Error("Cannot verify live queue ownership. No cancellation was sent.");
+    const wasPending = queue.queue_pending.some(mine);
+    if (this.closed || s.server !== this.base || s.job.promptId !== pid)
+      throw Error("Job identity changed before cancellation.");
+    try {
+      const res = await json(
+        s.server,
+        "/api/jobs/" + encodeURIComponent(pid) + "/cancel",
+        postJson({}),
+        this.httpMs
+      );
+      if (!isObj(res) || typeof res.cancelled !== "boolean")
+        throw Error("ComfyUI did not confirm targeted cancellation.");
+      if (res.cancelled && !done(s.job.status)) {
+        s.queuedCancel = wasPending && s.job.status !== "running";
+        s.job.cancelRequested = true;
+        this.changed(s, true);
+      }
+    } catch (e) {
+      if (!(e instanceof HttpError) || ![404, 405].includes(e.httpStatus)) throw e;
+      const q = await json(s.server, "/queue", {}, this.httpMs, 24 * 1024 * 1024);
+      if (q?.queue_pending?.some(mine)) {
+        await json(s.server, "/queue", postJson({ delete: [pid] }), this.httpMs);
+        queuedOnly = true;
+        s.queuedCancel = true;
+        s.job.cancelRequested = true;
+        this.changed(s, true);
+      } else if (q?.queue_running?.some(mine)) {
+        throw Error(
+          "This ComfyUI version has no confirmed per-job interrupt API; global interrupt is disabled. Cancel the job in ComfyUI."
+        );
+      }
+    }
+    await this.recover(true);
+    if (queuedOnly && s.job.status === "running") {
+      delete s.job.cancelRequested;
+      delete s.queuedCancel;
+      this.changed(s, true);
+      throw Error(
+        "The queued job started before removal; GPU execution was not interrupted. Cancel it in ComfyUI."
+      );
+    }
+    return clone(s.job);
+  }
+  async retry(scope, id, idempotencyKey, notificationTag) {
+    const s = this.owned(scope, id);
+    if (!["failed", "cancelled"].includes(s.job.status))
+      throw Error(
+        "Retry only a confirmed failed/cancelled job. Unknown jobs are never replayed; for a successful job use an explicit new run."
+      );
+    return this.run({
+      scope,
+      workflow: s.graph,
+      workflowId: s.job.workflowId,
+      label: s.job.label,
+      params: s.job.params,
+      idempotencyKey,
+      notificationTag
+    });
+  }
+  async readPreview(scope, id) {
+    const s = this.owned(scope, id);
+    if (!s.job.hasPreview) throw Error("No attributable preview is available for this job.");
+    const cached = this.previews.get(id);
+    return cached ? { ...cached, bytes: Buffer.from(cached.bytes) } : this.store.preview(id, this.maxPreview);
+  }
+  output(scope, id, ref) {
+    const s = this.owned(scope, id);
+    const file2 = s.job.outputs.find((o) => o.id === ref);
+    if (!file2) throw Error("Unknown output reference for this job.");
+    if (s.server !== this.base)
+      throw Error("Reconnect to the original ComfyUI server to retrieve this output.");
+    return {
+      file: file2,
+      base: s.server,
+      path: "/view?" + new URLSearchParams({
+        filename: file2.filename,
+        subfolder: file2.subfolder,
+        type: file2.type
+      })
+    };
+  }
+  async readOutput(scope, id, ref) {
+    const { file: file2, base, path: path13 } = this.output(scope, id, ref);
+    const { buffer } = await fetchBytes(base, path13, {}, 64 * 1024 * 1024, Math.max(2e4, this.httpMs));
+    return { bytes: buffer, mime: file2.mime, filename: file2.filename };
+  }
+  async readOutputRange(scope, id, ref, range) {
+    const { file: file2, base, path: path13 } = this.output(scope, id, ref), { start, end } = range;
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || end - start + 1 > 4 * 1024 * 1024)
+      throw Error("Invalid range; request at most 4 MiB.");
+    const res = await fetch(base + path13, {
+      headers: { range: "bytes=" + start + "-" + end },
+      credentials: "omit",
+      redirect: "error",
+      signal: AbortSignal.timeout(this.httpMs)
+    });
+    const m = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(res.headers.get("content-range") ?? "");
+    if (res.status !== 206 || !m || Number(m[1]) !== start || Number(m[2]) < start || Number(m[2]) > end || !Number.isSafeInteger(+m[3]) || +m[3] <= +m[2]) {
+      await res.body?.cancel().catch(() => {
+      });
+      throw Error("ComfyUI did not return the requested safe byte range.");
+    }
+    const max = Number(m[2]) - start + 1;
+    if (Number(res.headers.get("content-length")) > max) {
+      await res.body?.cancel();
+      throw Error("Range body too large.");
+    }
+    const reader = res.body?.getReader();
+    if (!reader) throw Error("Missing range body.");
+    const parts = [];
+    let len = 0;
+    try {
+      for (; ; ) {
+        const r = await reader.read();
+        if (r.done) break;
+        len += r.value.length;
+        if (len > max) {
+          await reader.cancel();
+          throw Error("Range body exceeds declared size.");
+        }
+        parts.push(Buffer.from(r.value));
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    if (len !== max) throw Error("Incomplete range response.");
+    return {
+      bytes: Buffer.concat(parts, len),
+      filename: file2.filename,
+      mime: file2.mime,
+      total: Number(m[3]),
+      start,
+      end: Number(m[2])
+    };
+  }
+  async close() {
+    if (this.closed) return;
+    this.closed = true;
+    this.auto = false;
+    this.emit("closed");
+    clearTimeout(this.reconnect);
+    clearInterval(this.pulse);
+    const ws = this.socket;
+    this.socket = void 0;
+    if (ws) ws.terminate();
+    await Promise.allSettled(this.submissions);
+    const flush = [];
+    for (const [id, t] of this.dirty) {
+      clearTimeout(t);
+      const s = this.jobs.get(id);
+      if (s) flush.push(this.save(s));
+    }
+    this.dirty.clear();
+    flush.push(...this.saves.values(), ...this.previewWriters.values());
+    await Promise.allSettled(flush);
+    this.previews.clear();
+    this.early.clear();
+  }
+};
+
+// src/workflows/reference-name.ts
 var referencePattern = /^[A-Za-z0-9_\u3400-\u9fff][A-Za-z0-9_\u3400-\u9fff .-]{0,66}\.(?:md|txt)$/i;
 function validReferenceName(n) {
-  return referencePattern.test(n) && !/[ .]$/.test(n) && !/^\s|^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(n) && basename(n) === n;
+  return referencePattern.test(n) && !/[ .]$/.test(n) && !/^\s|^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(n);
 }
+
+// src/scoped/library/index.ts
+import { createHash as createHash6, randomUUID as randomUUID5 } from "node:crypto";
+import { constants as constants2, closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync, readdirSync } from "node:fs";
+import { mkdir as mkdir2, readdir as readdir2, writeFile, lstat as lstat2, realpath } from "node:fs/promises";
+import { isAbsolute, join as join2, relative, sep } from "node:path";
+var idPattern = /^wf_[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 function boundedText(v, name, max, nonempty = false) {
   if (typeof v !== "string" || v.length > max || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(v) || nonempty && !v.trim())
     throw Error(name + " \u683C\u5F0F\u65E0\u6548\u6216\u8D85\u51FA\u957F\u5EA6\u9650\u5236\u3002");
@@ -8282,7 +10093,7 @@ var WorkflowLibrary = class _WorkflowLibrary {
       }
       const graph = normalizeWorkflow(input.graph), ps = inspectWorkflow(graph).parameters;
       const serialized = JSON.stringify(graph);
-      const s = { id: "wf_" + randomUUID3(), name, category, tags, createdAt: Date.now(), description, format: "api", nodeCount: Object.keys(graph).length, sha256: createHash5("sha256").update(serialized).digest("hex") };
+      const s = { id: "wf_" + randomUUID5(), name, category, tags, createdAt: Date.now(), description, format: "api", nodeCount: Object.keys(graph).length, sha256: createHash6("sha256").update(serialized).digest("hex") };
       const dir = join2(this.root, s.id);
       if (realpathSync(this.root) !== this.root)
         throw Error("\u5DE5\u4F5C\u6D41\u5E93\u8DEF\u5F84\u5DF2\u66F4\u6539\u3002");
@@ -8306,7 +10117,7 @@ var WorkflowLibrary = class _WorkflowLibrary {
   }
   get(id) {
     const s = this.meta(id), bytes = readText(this.root, [id, "workflow.json"], MAX_GRAPH_BYTES * 5);
-    if (createHash5("sha256").update(bytes).digest("hex") !== s.sha256)
+    if (createHash6("sha256").update(bytes).digest("hex") !== s.sha256)
       throw Error("\u5DE5\u4F5C\u6D41\u6587\u4EF6\u4E0E\u5BFC\u5165\u5FEB\u7167\u4E0D\u4E00\u81F4\uFF1B\u8BF7\u4ECE\u6E90\u7801\u91CD\u65B0\u5BFC\u5165\u65B0\u526F\u672C\u3002");
     const graph = normalizeWorkflow(JSON.parse(bytes));
     const refPath = referencePath(this.root, [id, "references"]);
@@ -8369,12 +10180,12 @@ function uriSafeRelative(sub, name) {
     (s) => s.includes("\0") || s.includes(":") || s.startsWith("/") || s.startsWith("\\") || s.split(/[\\/]/).some((c) => c === "..")
   ))
     fail("\u65E0\u6548\u7684\u5A92\u4F53\u8DEF\u5F84");
-  return path6.join(sub, name);
+  return path9.join(sub, name);
 }
 async function policyFor(dir) {
-  return json(path6.join(dir, "operator.json"), {});
+  return json2(path9.join(dir, "operator.json"), {});
 }
-var h = (s) => createHash6("sha256").update(s).digest("hex");
+var h = (s) => createHash7("sha256").update(s).digest("hex");
 var Runtime = class {
   constructor(base) {
     this.base = base;
@@ -8383,7 +10194,7 @@ var Runtime = class {
   receiptSecret;
   pruneAt = 0;
   sessions = /* @__PURE__ */ new Map();
-  bus = new EventEmitter2();
+  bus = new EventEmitter3();
   instance = fresh();
   serial = Promise.resolve();
   frames = /* @__PURE__ */ new Map();
@@ -8394,7 +10205,7 @@ var Runtime = class {
   async persist(s) {
     const data = JSON.stringify(s.state);
     s.saving = s.saving.catch(() => {
-    }).then(() => atomic(path6.join(s.dir, "state.json"), JSON.parse(data)));
+    }).then(() => atomic(path9.join(s.dir, "state.json"), JSON.parse(data)));
     await s.saving;
   }
   noticeSeq = 0;
@@ -8408,7 +10219,7 @@ var Runtime = class {
     }
   }
   dir(k) {
-    return path6.join(this.base, "studios", keyOf(k));
+    return path9.join(this.base, "studios", keyOf(k));
   }
   async open(k) {
     keyOf(k);
@@ -8416,18 +10227,18 @@ var Runtime = class {
     if (found) return found;
     const p = (async () => {
       const dir = this.dir(k);
-      const state = await json(path6.join(dir, "state.json")).catch((e) => {
+      const state = await json2(path9.join(dir, "state.json")).catch((e) => {
         if (e.code === "ENOENT") fail("\u672A\u627E\u5230\u6B64\u5DE5\u4F5C\u5BA4\u3002\u8BF7\u4F7F\u7528\u6B63\u786E\u7684\u4F1A\u8BDD\u952E\u6216\u521B\u5EFA\u65B0\u5DE5\u4F5C\u5BA4\u3002");
         throw e;
       });
       const engine = await JobEngine.open({
-        dataDir: path6.join(dir, "engine"),
+        dataDir: path9.join(dir, "engine"),
         baseUrl: state.settings.baseUrl,
         projectId: k,
         requestTimeoutMs: state.settings.requestTimeoutMs
       });
       try {
-        const lib = await WorkflowLibrary.open(path6.join(dir, "workflows"));
+        const lib = await WorkflowLibrary.open(path9.join(dir, "workflows"));
         const s = {
           key: k,
           dir,
@@ -8438,7 +10249,7 @@ var Runtime = class {
           jobRev: /* @__PURE__ */ new Map(),
           endpointGate: new EndpointGate(),
           settingsGate: new EndpointGate(),
-          bus: new EventEmitter2(),
+          bus: new EventEmitter3(),
           saving: Promise.resolve(),
           touched: Date.now()
         };
@@ -8486,11 +10297,11 @@ var Runtime = class {
   }
   async create() {
     const k = fresh(), dir = this.dir(k);
-    await fs6.mkdir(path6.dirname(dir), { recursive: true, mode: 448 });
-    const dirs = await fs6.readdir(path6.dirname(dir));
+    await fs8.mkdir(path9.dirname(dir), { recursive: true, mode: 448 });
+    const dirs = await fs8.readdir(path9.dirname(dir));
     if (dirs.length >= 256) fail("\u5DF2\u8FBE\u5230\u5DE5\u4F5C\u5BA4\u4E0A\u9650\u3002\u8BF7\u4F7F\u7528\u5DF2\u6709\u4F1A\u8BDD\u952E\uFF0C\u6216\u7531\u672C\u673A\u64CD\u4F5C\u4EBA\u5907\u4EFD\u5E76\u6E05\u7406\u65E7\u5DE5\u4F5C\u5BA4\u3002");
-    await fs6.mkdir(dir, { mode: 448 });
-    await atomic(path6.join(dir, "state.json"), {
+    await fs8.mkdir(dir, { mode: 448 });
+    await atomic(path9.join(dir, "state.json"), {
       settings: { ...defaults },
       hidden: [],
       armed: {},
@@ -8513,8 +10324,8 @@ var Runtime = class {
     try {
       const canonical = await authorizedDir(root, root);
       if (!selection) return canonical;
-      const rel = path6.relative(canonical, selection);
-      if (rel === ".." || rel.startsWith(".." + path6.sep) || path6.isAbsolute(rel)) return canonical;
+      const rel = path9.relative(canonical, selection);
+      if (rel === ".." || rel.startsWith(".." + path9.sep) || path9.isAbsolute(rel)) return canonical;
       return await authorizedDir(canonical, selection);
     } catch {
       return void 0;
@@ -8635,24 +10446,24 @@ var Runtime = class {
   async issue(s, id) {
     const j = s.engine.get(s.key, id);
     if (!terminal(j.status)) fail("\u53EA\u5BF9\u7EC8\u6001\u4EFB\u52A1\u7B7E\u53D1\u53EA\u8BFB\u56DE\u6267\u3002");
-    const dir = path6.join(this.base, "receipts");
-    await fs6.mkdir(dir, { recursive: true, mode: 448 });
+    const dir = path9.join(this.base, "receipts");
+    await fs8.mkdir(dir, { recursive: true, mode: 448 });
     this.receiptSecret ??= (async () => {
-      const f = path6.join(this.base, "receipt-key-v1");
+      const f = path9.join(this.base, "receipt-key-v1");
       try {
-        const key = await fs6.readFile(f);
+        const key = await fs8.readFile(f);
         if (key.length !== 32) fail("\u672C\u5730\u56DE\u6267\u5BC6\u94A5\u65E0\u6548\u3002");
         return key;
       } catch (e) {
         if (e.code !== "ENOENT") throw e;
       }
-      const data = randomBytes3(32), tmp = f + "." + fresh() + ".tmp";
+      const data = randomBytes4(32), tmp = f + "." + fresh() + ".tmp";
       try {
-        await fs6.writeFile(tmp, data, { flag: "wx", mode: 384 });
-        await fs6.rename(tmp, f);
+        await fs8.writeFile(tmp, data, { flag: "wx", mode: 384 });
+        await fs8.rename(tmp, f);
         return data;
       } finally {
-        await fs6.rm(tmp, { force: true }).catch(() => {
+        await fs8.rm(tmp, { force: true }).catch(() => {
         });
       }
     })().catch((e) => {
@@ -8661,21 +10472,21 @@ var Runtime = class {
     });
     const secret = await this.receiptSecret;
     const now = Date.now(), day = Math.floor(now / 864e5), expiresAt = (day + 2) * 864e5, receipt = createHmac("sha256", secret).update(s.key + ":" + id + ":" + day).digest("hex").slice(0, 48);
-    await atomic(path6.join(dir, h(receipt) + ".json"), { key: s.key, id, expiresAt });
+    await atomic(path9.join(dir, h(receipt) + ".json"), { key: s.key, id, expiresAt });
     if (now - this.pruneAt > 36e5) {
       this.pruneAt = now;
-      for (const name of (await fs6.readdir(dir)).slice(0, 5e3)) {
+      for (const name of (await fs8.readdir(dir)).slice(0, 5e3)) {
         if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
-        const file2 = path6.join(dir, name);
-        if (now - (await fs6.stat(file2)).mtimeMs > 3 * 864e5) await fs6.rm(file2, { force: true });
+        const file2 = path9.join(dir, name);
+        if (now - (await fs8.stat(file2)).mtimeMs > 3 * 864e5) await fs8.rm(file2, { force: true });
       }
     }
     return { receipt, expiresAt };
   }
   async redemption(a) {
     if (typeof a.receipt !== "string" || !/^[a-f0-9]{48}$/.test(a.receipt)) fail("\u56DE\u6267\u65E0\u6548\u6216\u5DF2\u8FC7\u671F\u3002");
-    const r = await json(
-      path6.join(this.base, "receipts", h(a.receipt) + ".json"),
+    const r = await json2(
+      path9.join(this.base, "receipts", h(a.receipt) + ".json"),
       null
     );
     if (!r || r.expiresAt < Date.now()) fail("\u56DE\u6267\u65E0\u6548\u6216\u5DF2\u8FC7\u671F\u3002");
@@ -8709,7 +10520,7 @@ var Runtime = class {
     this.lastSidecar = Date.now();
     if (Date.now() - this.scanAt > 6e4) {
       this.scanAt = Date.now();
-      for (const k of await fs6.readdir(path6.join(this.base, "studios")).catch(() => [])) {
+      for (const k of await fs8.readdir(path9.join(this.base, "studios")).catch(() => [])) {
         if (KEY.test(k)) await this.open(k).catch(() => {
         });
       }
@@ -8953,6 +10764,27 @@ var Runtime = class {
           notificationClaimedAt: s.state.claims?.[j.id]?.at
         };
       }
+      case "internal_catalog_page": {
+        const offset = a.offset, limit = a.limit, kind = a.kind, query = String(a.search ?? "").toLowerCase().trim();
+        if (!["assets", "jobs"].includes(a.collection) || !Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 250 || query.length > 512) fail("\u65E0\u6548\u7684\u5206\u9875\u8BF7\u6C42\u3002");
+        const rows = [];
+        for (const original of s.engine.list(s.key)) {
+          if (a.jobId && original.id !== a.jobId) continue;
+          if (a.collection === "jobs") {
+            const j = projectJob(this.summary(s, original));
+            if (!a.status || j.status === a.status) rows.push(j);
+          } else {
+            const j = this.job(s, original);
+            const params = Object.fromEntries(Object.entries(j.params || {}).slice(0, 12).map(([k, v]) => [k.slice(0, 128), typeof v === "string" ? v.slice(0, 240) : v]));
+            const fullSearch = query ? JSON.stringify([j.label, j.params]).toLowerCase() : "";
+            for (const asset of projectAssets({ ...j, params })) {
+              if ((!kind || asset.kind === kind) && (!query || fullSearch.includes(query) || String(asset.filename).toLowerCase().includes(query))) rows.push(asset);
+            }
+          }
+        }
+        rows.sort(newestFirst);
+        return { total: rows.length, rows: rows.slice(offset, offset + limit), revision: s.rev };
+      }
       case "list_jobs": {
         const rows = s.engine.list(s.key).filter((j) => !a.status || j.status === a.status), offset = a.offset || 0;
         let n = 0;
@@ -9045,7 +10877,7 @@ var Runtime = class {
             media = stored;
           } else {
             media = await s.engine.readPreview(s.key, a.jobId);
-            frameId = createHash6("sha256").update(media.bytes).digest("hex");
+            frameId = createHash7("sha256").update(media.bytes).digest("hex");
             if (media.bytes.length > limit) {
               const k = ck + ":" + frameId;
               this.frames.delete(k);
@@ -9120,14 +10952,14 @@ var Runtime = class {
         if (!root) fail("\u5DF2\u9009\u8F93\u51FA\u76EE\u5F55\u5DF2\u79FB\u52A8\u6216\u5931\u6548\uFF0C\u8BF7\u5728\u672C\u673A\u91CD\u65B0\u6388\u6743/\u9009\u62E9\u3002");
         const fromComfy = await authorizedDir(
           p.outputDirectory,
-          path6.join(p.outputDirectory, uriSafeRelative(o.subfolder, o.filename))
+          path9.join(p.outputDirectory, uriSafeRelative(o.subfolder, o.filename))
         );
         const dest = await authorizedDir(root, fromComfy);
-        if (!(await fs6.stat(dest)).isFile()) fail("\u8F93\u51FA\u6587\u4EF6\u4E0D\u5B58\u5728");
-        const dir = path6.dirname(dest);
+        if (!(await fs8.stat(dest)).isFile()) fail("\u8F93\u51FA\u6587\u4EF6\u4E0D\u5B58\u5728");
+        const dir = path9.dirname(dest);
         if (a.openDirectory) {
           if (process.platform !== "win32") fail("\u6253\u5F00\u672C\u5730\u8F93\u51FA\u76EE\u5F55\u4EC5\u9002\u7528\u4E8E Windows\u3002");
-          const explorer = path6.join(process.env.SystemRoot || "C:\\Windows", "explorer.exe");
+          const explorer = path9.join(process.env.SystemRoot || "C:\\Windows", "explorer.exe");
           const c = spawn(explorer, [dir], { shell: false, stdio: "ignore", windowsHide: true });
           await new Promise((ok, no) => {
             c.once("spawn", ok);
@@ -9157,7 +10989,7 @@ var Runtime = class {
             }
             if (!p[k]) fail("\u8BF7\u7528\u672C\u673A configure \u547D\u4EE4\u6388\u6743\u76EE\u5F55\u540E\u518D\u9009\u53D6\u5B50\u76EE\u5F55\u3002");
             const d = await authorizedDir(p[k], a[k]);
-            if (!(await fs6.stat(d)).isDirectory()) fail("\u8BE5\u8DEF\u5F84\u4E0D\u662F\u76EE\u5F55");
+            if (!(await fs8.stat(d)).isDirectory()) fail("\u8BE5\u8DEF\u5F84\u4E0D\u662F\u76EE\u5F55");
             cfg[k] = d;
           }
         }
@@ -9210,6 +11042,7 @@ var Runtime = class {
 // src/scoped/service/broker.ts
 var WIRE = "2";
 var safeReplay = /* @__PURE__ */ new Set([
+  "internal_catalog_page",
   "find_submission",
   "get_job",
   "watch_job",
@@ -9245,7 +11078,7 @@ var Broker = class {
   electing;
   closed = false;
   desc() {
-    return path7.join(this.base, "broker-v1.json");
+    return path10.join(this.base, "broker-v1.json");
   }
   async endpoint() {
     if (this.closed) fail("Broker closed");
@@ -9256,10 +11089,10 @@ var Broker = class {
     return this.electing;
   }
   async elect() {
-    await fs7.mkdir(this.base, { recursive: true, mode: 448 });
+    await fs9.mkdir(this.base, { recursive: true, mode: 448 });
     const end = Date.now() + 21e3;
     while (!this.closed && Date.now() < end) {
-      const existing = await json(this.desc(), null);
+      const existing = await json2(this.desc(), null);
       if (existing && Number.isInteger(existing.port) && existing.port > 0 && existing.port < 65536 && /^[0-9a-f]{64}$/.test(existing.token)) {
         try {
           const hello = await this.remote(existing, "ping", {}, 1e3);
@@ -9276,10 +11109,10 @@ var Broker = class {
       }
       let unlock;
       try {
-        unlock = await import_proper_lockfile3.default.lock(this.base, {
+        unlock = await import_proper_lockfile4.default.lock(this.base, {
           stale: 1e4,
           update: 3e3,
-          lockfilePath: path7.join(this.base, "writer.lock"),
+          lockfilePath: path10.join(this.base, "writer.lock"),
           onCompromised: () => {
             this.closed = true;
             void this.stopOwner();
@@ -9291,7 +11124,7 @@ var Broker = class {
         continue;
       }
       try {
-        const token = randomBytes4(32).toString("hex");
+        const token = randomBytes5(32).toString("hex");
         const rt = new Runtime(this.base);
         this.rt = rt;
         const srv = http.createServer(async (req, res) => {
@@ -9424,8 +11257,8 @@ var Broker = class {
       this.rt = void 0;
     }
     if (ep) {
-      const current = await json(this.desc(), null);
-      if (current?.token === ep.token) await fs7.rm(this.desc(), { force: true });
+      const current = await json2(this.desc(), null);
+      if (current?.token === ep.token) await fs9.rm(this.desc(), { force: true });
     }
     if (this.unlock) {
       await this.unlock().catch(() => {
@@ -9527,481 +11360,13 @@ import path12 from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
-// src/comfyui/client.ts
-import { randomUUID as randomUUID5 } from "node:crypto";
-import path8 from "node:path";
-async function readBounded(res, limit) {
-  const err = () => new Error(
-    "Local ComfyUI response exceeds " + Math.round(limit / 1024 / 1024) + " MiB limit."
-  );
-  if (Number(res.headers.get("content-length")) > limit) {
-    await res.body?.cancel();
-    throw err();
-  }
-  if (!res.body) return Buffer.alloc(0);
-  const reader = res.body.getReader(), chunks = [];
-  let total = 0;
-  try {
-    for (; ; ) {
-      const r = await reader.read();
-      if (r.done) break;
-      total += r.value.byteLength;
-      if (total > limit) {
-        await reader.cancel();
-        throw err();
-      }
-      chunks.push(r.value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return Buffer.concat(chunks, total);
-}
-var ComfyClientError = class extends Error {
-  constructor(message, status, body) {
-    super(message);
-    this.status = status;
-    this.body = body;
-    this.name = "ComfyClientError";
-  }
-};
-var ComfyClient = class {
-  baseUrl;
-  allowRemote;
-  apiPrefix = "";
-  routeKnown = false;
-  deviceUploads = /* @__PURE__ */ new Map();
-  /** Only actual input upload responses from this Comfy device+Studio count as receipts. */
-  recentInputMedia(scope) {
-    if (!scope) return [];
-    const age = Date.now() - 30 * 60 * 1e3;
-    return [...this.deviceUploads.values()].filter(
-      (r) => r.scope === scope && r.endpoint === this.baseUrl && r.at >= age
-    ).map(({ relativePath, mime }) => ({ relativePath, mime }));
-  }
-  catalog;
-  constructor(baseUrl = "http://127.0.0.1:8188", allowRemote = false) {
-    this.allowRemote = allowRemote;
-    this.baseUrl = assertAllowedComfyUrl(baseUrl, allowRemote);
-  }
-  getBaseUrl() {
-    return this.baseUrl;
-  }
-  setEndpoint(baseUrl, allowRemote = this.allowRemote) {
-    this.allowRemote = allowRemote;
-    this.baseUrl = assertAllowedComfyUrl(baseUrl, allowRemote);
-    this.catalog = void 0;
-    this.apiPrefix = "";
-    this.routeKnown = false;
-  }
-  buildUrl(route) {
-    const cleanRoute = route.startsWith("/") ? route : `/${route}`;
-    return `${this.baseUrl}${cleanRoute.startsWith("/api/") ? "" : this.apiPrefix}${cleanRoute}`;
-  }
-  async requestRaw(route, init = {}, timeoutMs = 15e3, allowApiPrefixFallback = true) {
-    const timeout = AbortSignal.timeout(timeoutMs);
-    const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
-    const selectedBase = this.baseUrl;
-    const isRead = ["GET", "HEAD"].includes(
-      (init.method || "GET").toUpperCase()
-    );
-    if (!isRead && !this.routeKnown) {
-      try {
-        await this.getSystemStats();
-      } catch (error) {
-        if (this.baseUrl !== selectedBase) throw error;
-        const queue = await this.getQueue();
-        if (!Array.isArray(queue?.queue_running) || !Array.isArray(queue?.queue_pending))
-          throw error;
-        this.routeKnown = true;
-      }
-      if (this.baseUrl !== selectedBase)
-        throw Error(
-          "ComfyUI target changed before write; no operation was sent."
-        );
-    }
-    {
-      const url = this.buildUrl(route);
-      const res = await fetch(url, {
-        ...init,
-        signal,
-        redirect: "error",
-        credentials: "omit"
-      });
-      if (isRead && res.status === 404 && allowApiPrefixFallback && !this.apiPrefix && !route.startsWith("/api/")) {
-        const altUrl = `${selectedBase}/api${route.startsWith("/") ? route : `/${route}`}`;
-        const altRes = await fetch(altUrl, {
-          ...init,
-          signal,
-          redirect: "error",
-          credentials: "omit"
-        });
-        if (altRes.ok) {
-          await res.body?.cancel();
-          if (this.baseUrl === selectedBase) this.apiPrefix = "/api";
-          return altRes;
-        } else {
-          await altRes.body?.cancel();
-        }
-      }
-      return res;
-    }
-  }
-  async requestJson(route, init = {}, timeoutMs = 15e3) {
-    const res = await this.requestRaw(route, init, timeoutMs);
-    const text = (await readBounded(res, res.ok ? 32 * 1024 * 1024 : 128 * 1024)).toString("utf8");
-    let parsed = text;
-    try {
-      parsed = text ? JSON.parse(text) : {};
-    } catch {
-    }
-    if (!res.ok) {
-      throw new ComfyClientError(
-        `ComfyUI HTTP ${res.status} on ${route}: ${typeof parsed === "string" ? parsed : JSON.stringify(parsed)}`,
-        res.status,
-        parsed
-      );
-    }
-    return parsed;
-  }
-  async getSystemStats() {
-    const stats = await this.requestJson("/system_stats");
-    if (!stats?.system || typeof stats.system !== "object" || !Array.isArray(stats.devices))
-      throw new Error("Endpoint did not return ComfyUI system_stats");
-    this.routeKnown = true;
-    return stats;
-  }
-  async getFeatures() {
-    try {
-      return await this.requestJson(
-        "/features",
-        {},
-        5e3
-      );
-    } catch {
-      return {};
-    }
-  }
-  async getObjectInfo(nodeType) {
-    const route = nodeType ? `/object_info/${encodeURIComponent(nodeType)}` : "/object_info";
-    const base = this.baseUrl, info = await this.requestJson(route, {}, 3e4);
-    if (!nodeType && base === this.baseUrl)
-      this.catalog = { endpoint: base, at: Date.now(), info };
-    return info;
-  }
-  /** Accept only this client's own fresh /object_info result (never caller-provided MCP metadata). */
-  async catalogForSubmit(candidate) {
-    if (candidate && this.catalog?.info === candidate && this.catalog.endpoint === this.baseUrl && Date.now() - this.catalog.at <= 3e3)
-      return candidate;
-    return this.getObjectInfo();
-  }
-  async getModelTypes() {
-    return this.requestJson("/models");
-  }
-  async getModels(folder) {
-    return this.requestJson(`/models/${encodeURIComponent(folder)}`);
-  }
-  async getQueue() {
-    return this.requestJson("/queue");
-  }
-  async getHistory(promptId) {
-    const route = promptId ? `/history/${encodeURIComponent(promptId)}` : "/history";
-    return this.requestJson(route);
-  }
-  async getJobs(limit = 50) {
-    const q = new URLSearchParams({ limit: String(limit) });
-    const res = await this.requestRaw(
-      `/api/jobs?${q.toString()}`,
-      {},
-      8e3,
-      false
-    );
-    if (!res.ok) {
-      throw new ComfyClientError(`HTTP ${res.status}`, res.status);
-    }
-    return res.json();
-  }
-  async queuePrompt(prompt, options) {
-    const promptId = options.promptId || randomUUID5();
-    const payload = {
-      prompt,
-      client_id: options.clientId,
-      prompt_id: promptId
-    };
-    if (options.extraData) {
-      payload.extra_data = options.extraData;
-    }
-    const res = await this.requestJson("/prompt", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
-    });
-    if (!res || typeof res.prompt_id !== "string" || !res.prompt_id.trim()) {
-      throw new ComfyClientError(
-        "ComfyUI did not acknowledge the prompt id; check job history before retrying."
-      );
-    }
-    return {
-      ...res,
-      prompt_id: res.prompt_id || promptId
-    };
-  }
-  /**
-   * Cancels only the target promptId safely:
-   * - If present in pending queue, removes that specific item from queue_pending.
-   * - If actively executing, interrupts with { prompt_id }.
-   */
-  async cancelPrompt(promptId) {
-    const queue = await this.getQueue();
-    const pendingMatch = queue.queue_pending?.find(
-      (item) => item?.[1] === promptId
-    );
-    if (pendingMatch) {
-      await this.requestJson("/queue", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ delete: [promptId] })
-      });
-      return { action: "deleted_pending" };
-    }
-    const runningMatch = queue.queue_running?.find(
-      (item) => item?.[1] === promptId
-    );
-    if (runningMatch) {
-      await this.requestJson("/interrupt", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt_id: promptId })
-      });
-      return { action: "interrupted_running" };
-    }
-    return { action: "not_found" };
-  }
-  async clearPendingQueue() {
-    await this.requestJson("/queue", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ clear: true })
-    });
-  }
-  async interruptActive(promptId) {
-    await this.requestJson("/interrupt", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(promptId ? { prompt_id: promptId } : {})
-    });
-  }
-  async freeMemory(unloadModels = true, freeMemory = true) {
-    await this.requestJson("/free", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        unload_models: unloadModels,
-        free_memory: freeMemory
-      })
-    });
-  }
-  async uploadMedia(buffer, filename, options = {}) {
-    const endpoint = this.baseUrl;
-    const cleanName = path8.basename(filename);
-    if (/^agy-comfyui(?:[/\\]|$)/i.test(options.subfolder ?? ""))
-      throw Error("\u8BE5\u8F93\u5165\u76EE\u5F55\u7531\u65E7\u7248\u9694\u79BB\u5DE5\u4F5C\u5BA4\u7BA1\u7406\u3002");
-    if (!safePart(cleanName) || !safeSub(options.subfolder ?? ""))
-      throw new Error("Invalid upload filename or subfolder.");
-    const mime = guessMimeType(cleanName);
-    const form = new FormData();
-    const blob = new Blob([new Uint8Array(buffer)], { type: mime });
-    form.append("image", blob, cleanName);
-    form.append("type", options.type || "input");
-    form.append("overwrite", options.overwrite ? "true" : "false");
-    if (options.subfolder) {
-      form.append("subfolder", options.subfolder);
-    }
-    const res = await this.requestRaw("/upload/image", {
-      method: "POST",
-      body: form
-    });
-    const text = (await readBounded(res, res.ok ? 32 * 1024 * 1024 : 128 * 1024)).toString("utf8");
-    if (!res.ok) {
-      throw new ComfyClientError(
-        `Upload failed HTTP ${res.status}: ${text}`,
-        res.status,
-        text
-      );
-    }
-    const result = JSON.parse(text);
-    const sub = result.subfolder ?? "";
-    if (!safePart(result.name) || !safeSub(sub) || sub !== (options.subfolder ?? "") || result.type !== (options.type ?? "input"))
-      throw Error("Invalid or unexpected ComfyUI upload receipt.");
-    if (endpoint !== this.baseUrl)
-      throw Error(
-        "ComfyUI endpoint changed; upload receipt was not used for generation."
-      );
-    if (result.type === "input" && options.studioScope && guessMimeType(result.name) === mime) {
-      const relativePath = sub ? sub + "/" + result.name : result.name, scope = options.studioScope;
-      this.deviceUploads.set(JSON.stringify([endpoint, scope, relativePath]), {
-        endpoint,
-        scope,
-        relativePath,
-        mime,
-        at: Date.now()
-      });
-      while (this.deviceUploads.size > 256)
-        this.deviceUploads.delete(this.deviceUploads.keys().next().value);
-    }
-    return {
-      name: result.name,
-      subfolder: sub,
-      type: result.type
-    };
-  }
-  async viewMedia(ref) {
-    if (!safePart(ref.filename) || !safeSub(ref.subfolder || "") || !["output", "temp", "input"].includes(ref.type || "output"))
-      throw new Error("Invalid media reference.");
-    const params = new URLSearchParams({
-      filename: ref.filename,
-      subfolder: ref.subfolder || "",
-      type: ref.type || "output"
-    });
-    const res = await this.requestRaw(
-      `/view?${params.toString()}`,
-      { method: "GET" },
-      3e4
-    );
-    if (!res.ok) {
-      throw new ComfyClientError(
-        `View failed HTTP ${res.status} for ${ref.filename}`,
-        res.status
-      );
-    }
-    const media = await readBounded(res, 256 * 1024 * 1024);
-    const headerMime = res.headers.get("content-type")?.split(";")[0]?.trim();
-    return {
-      buffer: media,
-      mimeType: headerMime && /^(?:image|audio|video)\/[a-zA-Z0-9.+-]+$/.test(headerMime) && headerMime !== "image/svg+xml" ? headerMime : guessMimeType(ref.filename)
-    };
-  }
-  async listUserDataWorkflows() {
-    const v2 = await this.requestRaw(
-      "/api/v2/userdata?path=workflows",
-      { method: "GET" },
-      8e3,
-      false
-    );
-    if (v2.ok) {
-      const data = await v2.json();
-      if (Array.isArray(data)) {
-        return data.map(
-          (item) => typeof item === "string" ? item : item.path || item.name || ""
-        ).filter((n) => n.endsWith(".json"));
-      }
-    }
-    const v1 = await this.requestRaw(
-      "/api/userdata?dir=workflows",
-      { method: "GET" },
-      8e3,
-      false
-    );
-    if (v1.ok) {
-      const data = await v1.json();
-      if (Array.isArray(data)) {
-        return data.filter((n) => typeof n === "string" && n.endsWith(".json"));
-      }
-    }
-    return [];
-  }
-  async getUserDataFile(relPath) {
-    const encoded = encodeURIComponent(relPath);
-    const res = await this.requestRaw(
-      `/api/userdata/${encoded}`,
-      { method: "GET" },
-      1e4,
-      false
-    );
-    if (!res.ok) {
-      throw new ComfyClientError(
-        `Failed to read userdata ${relPath}: HTTP ${res.status}`,
-        res.status
-      );
-    }
-    return res.text();
-  }
-};
-
 // src/comfyui/ws-monitor.ts
-import { randomUUID as randomUUID6 } from "node:crypto";
-import { EventEmitter as EventEmitter3 } from "node:events";
-
-// src/shared/logger.ts
-var MAX_LOG_ENTRIES = 300;
-var PluginLogger = class {
-  entries = [];
-  debugEnabled = false;
-  stderrOutput = true;
-  setDebug(enabled) {
-    this.debugEnabled = enabled;
-  }
-  setStderrOutput(enabled) {
-    this.stderrOutput = enabled;
-  }
-  push(level, scope, message, data) {
-    if (level === "debug" && !this.debugEnabled) {
-      return;
-    }
-    const entry = {
-      ts: (/* @__PURE__ */ new Date()).toISOString(),
-      level,
-      scope,
-      message,
-      ...data !== void 0 ? { data } : {}
-    };
-    this.entries.push(entry);
-    if (this.entries.length > MAX_LOG_ENTRIES) {
-      this.entries.splice(0, this.entries.length - MAX_LOG_ENTRIES);
-    }
-    if (this.stderrOutput) {
-      const suffix = data !== void 0 ? ` ${safeStringify(data)}` : "";
-      process.stderr.write(`[${entry.ts}] [${level.toUpperCase()}] [${scope}] ${message}${suffix}
-`);
-    }
-  }
-  debug(scope, message, data) {
-    this.push("debug", scope, message, data);
-  }
-  info(scope, message, data) {
-    this.push("info", scope, message, data);
-  }
-  warn(scope, message, data) {
-    this.push("warn", scope, message, data);
-  }
-  error(scope, message, data) {
-    this.push("error", scope, message, data);
-  }
-  getEntries(limit = 100) {
-    if (limit <= 0) return [];
-    return this.entries.slice(-limit);
-  }
-  clear() {
-    this.entries = [];
-  }
-};
-function safeStringify(value) {
-  try {
-    if (value instanceof Error) {
-      return JSON.stringify({ name: value.name, message: value.message });
-    }
-    return JSON.stringify(value);
-  } catch {
-    return String(value);
-  }
-}
-var logger = new PluginLogger();
-
-// src/comfyui/ws-monitor.ts
+import { randomUUID as randomUUID7 } from "node:crypto";
+import { EventEmitter as EventEmitter4 } from "node:events";
 var BINARY_PREVIEW_IMAGE = 1;
 var BINARY_TEXT = 3;
 var BINARY_PREVIEW_IMAGE_WITH_METADATA = 4;
-var ComfyWsMonitor = class extends EventEmitter3 {
+var ComfyWsMonitor = class extends EventEmitter4 {
   clientId;
   httpUrl;
   allowRemote;
@@ -10044,7 +11409,7 @@ var ComfyWsMonitor = class extends EventEmitter3 {
   }
   constructor(options = {}) {
     super();
-    this.clientId = options.clientId || randomUUID6();
+    this.clientId = options.clientId || randomUUID7();
     this.allowRemote = options.allowRemote ?? false;
     this.httpUrl = assertAllowedComfyUrl(
       options.httpUrl || "http://127.0.0.1:8188",
@@ -10430,1027 +11795,10 @@ var ComfyWsMonitor = class extends EventEmitter3 {
   }
 };
 
-// src/merged/node-policy.ts
-var import_proper_lockfile4 = __toESM(require_proper_lockfile(), 1);
-import { promises as fs8 } from "node:fs";
-import path9 from "node:path";
-var policyFile = () => path9.join(dataHome(), "operator", "native-local-nodes-v1.json");
-var validName = (v) => typeof v === "string" && v.trim() === v && /^[\p{L}\p{N}_][\p{L}\p{N}_ .:()/-]{0,159}$/u.test(v) && !["__proto__", "constructor", "prototype"].includes(v);
-async function readGrants() {
-  const f = policyFile();
-  try {
-    const st = await fs8.lstat(f);
-    if (!st.isFile() || st.size > 256 * 1024 || path9.relative(path9.resolve(f), await fs8.realpath(f)) !== "")
-      throw Error("\u672C\u673A\u8282\u70B9\u6388\u6743\u6587\u4EF6\u4E0D\u53EF\u8BFB\u53D6\u3002");
-    const p = JSON.parse(await fs8.readFile(f, "utf8"));
-    if (p?.version !== 1 || !record(p.endpoints) || Object.entries(p.endpoints).some(
-      ([e, n]) => !isLoopbackUrl(e) || !Array.isArray(n) || n.length > 1024 || n.some((x) => !validName(x))
-    ))
-      throw Error("\u8282\u70B9\u6388\u6743\u6587\u4EF6\u683C\u5F0F\u65E0\u6548\uFF0C\u8BF7\u5728\u672C\u673A\u4FEE\u590D\u3002");
-    return p;
-  } catch (e) {
-    if (e.code === "ENOENT")
-      return { version: 1, endpoints: {} };
-    throw e;
-  }
-}
-async function checkNativeNodePolicy(graph, objectInfo, endpoint, options = {}) {
-  const bad = (errors) => ({
-    valid: false,
-    liveValidated: false,
-    errors,
-    warnings: []
-  });
-  if (!record(objectInfo) || !Object.keys(objectInfo).length)
-    return bad([
-      "\u4E0D\u80FD\u4ECE\u539F ComfyUI \u8BBE\u5907\u83B7\u53D6 /object_info\uFF1B\u79BB\u7EBF\u9759\u6001\u68C0\u67E5\u4E0D\u80FD\u6388\u6743\u6267\u884C\u3002"
-    ]);
-  let grants = [];
-  try {
-    if (isLoopbackUrl(endpoint))
-      grants = (await readGrants()).endpoints[assertAllowedComfyUrl(endpoint, false)] ?? [];
-  } catch {
-    return bad(["\u672C\u673A\u8282\u70B9\u6388\u6743\u7B56\u7565\u65E0\u6CD5\u8BFB\u53D6\uFF1B\u672A\u63D0\u4EA4\u5DE5\u4F5C\u6D41\u3002"]);
-  }
-  const result = validateWorkflow(graph, objectInfo, {
-    trustedClasses: grants,
-    deviceInputMedia: options.mediaInputs
-  });
-  if (!record(graph)) return result;
-  const enabled = (v) => v === true || v === 1 || typeof v === "string" && v.toLowerCase() === "true";
-  const custom = [];
-  for (const n of Object.values(graph)) {
-    if (!record(n) || typeof n.class_type !== "string") continue;
-    const cls = n.class_type, def = Object.hasOwn(objectInfo, cls) ? objectInfo[cls] : void 0;
-    if (!record(def)) continue;
-    const module = String(def.python_module ?? "").toLowerCase().replaceAll("\\", "/").replaceAll("/", ".");
-    if (enabled(def.api_node) || enabled(def.is_api_node) || /(?:^|\.)comfy_api_nodes(?:\.|$)/.test(module)) {
-      result.errors.unshift(
-        "\u5F53\u524D\u8BBE\u5907\u5C06 " + cls.slice(0, 160) + " \u58F0\u660E\u4E3A\u4E91\u7AEF/API \u8282\u70B9\uFF0C\u4EFB\u4F55\u672C\u5730\u6388\u6743\u5747\u4E0D\u80FD\u653E\u884C\u3002"
-      );
-      break;
-    }
-    if ((!LOCAL_NODE_CLASSES.has(cls) || /(?:^|\.)custom_nodes(?:\.|$)/.test(module)) && !grants.includes(cls))
-      custom.push(cls);
-  }
-  if (custom.length)
-    result.errors.unshift(
-      "\u81EA\u5B9A\u4E49\u8282\u70B9\u672A\u5728\u6B64\u8BBE\u5907\u83B7\u5F97\u672C\u673A\u64CD\u4F5C\u4EBA\u6388\u6743\uFF1A" + [...new Set(custom)].slice(0, 4).join(", ") + "\u3002\u5BA1\u6838\u5176 Python \u5B9E\u73B0\u540E\uFF0C\u5728\u672C\u673A\u8FD0\u884C configure.mjs --trust-device-node <\u7CBE\u786E\u7C7B\u540D> --device-url <\u5F53\u524D\u5730\u5740>\uFF1B\u4E0D\u80FD\u901A\u8FC7 MCP \u6388\u6743\u3002"
-    );
-  result.errors = result.errors.slice(0, 40);
-  result.valid = result.liveValidated && result.errors.length === 0;
-  return result;
-}
-async function assertNativeNodePolicy(graph, objectInfo, endpoint, options = {}) {
-  const r = await checkNativeNodePolicy(graph, objectInfo, endpoint, options);
-  if (!r.valid)
-    throw Error(
-      "\u5DE5\u4F5C\u6D41\u672A\u901A\u8FC7\u672C\u673A\u6267\u884C\u7B56\u7565\uFF0C\u672A\u63D0\u4EA4\uFF1A" + r.errors.slice(0, 8).join("\uFF1B")
-    );
-}
-
-// src/jobs/job-manager.ts
-import { randomUUID as randomUUID7 } from "node:crypto";
-import { EventEmitter as EventEmitter4 } from "node:events";
-import fs9 from "node:fs";
-import path10 from "node:path";
-var MAX_STEP_PREVIEW_BYTES = 1024 * 1024;
-var JobManager = class _JobManager extends EventEmitter4 {
-  constructor(store, client, ws) {
-    super();
-    this.store = store;
-    this.client = client;
-    this.ws = ws;
-    this.bindWsEvents();
-  }
-  waiters = /* @__PURE__ */ new Map();
-  activeReconcilePromise = null;
-  boundHandlers = false;
-  completing = /* @__PURE__ */ new Map();
-  recoveries = /* @__PURE__ */ new Map();
-  static historyWindowMs = 12e4;
-  clearRecovery(id) {
-    const r = this.recoveries.get(id);
-    if (r?.timer) clearTimeout(r.timer);
-    this.recoveries.delete(id);
-  }
-  /** End signals aren't final outputs. Keep the hint durable across a process exit, and
-   * check only this job's history with backoff. No generation or global queue polling. */
-  recoverEnd(job) {
-    if (isTerminal(job.status) || job.status === "unresolved" || !this.current(job))
-      return;
-    if (!job.historySignalAt) {
-      job = {
-        ...job,
-        historySignalAt: (/* @__PURE__ */ new Date()).toISOString(),
-        progress: {
-          ...job.progress,
-          label: "\u6536\u5230\u7ED3\u675F\u4FE1\u53F7\uFF0C\u6B63\u5728\u6838\u5BF9 ComfyUI \u5386\u53F2\u8BB0\u5F55\u2026"
-        }
-      };
-      this.persistAndNotify(job);
-    }
-    if (this.recoveries.has(job.id)) return;
-    const tracker = { step: 0 };
-    this.recoveries.set(job.id, tracker);
-    const check = async () => {
-      if (this.recoveries.get(job.id) !== tracker) return;
-      await this.reconcileSingleJob(job.id);
-      if (this.recoveries.get(job.id) !== tracker) return;
-      this.store.syncIfModifiedExternally();
-      const live = this.store.getJob(job.id);
-      if (!live || !live.historySignalAt || !this.current(live) || isTerminal(live.status) || live.status === "unresolved") {
-        this.clearRecovery(job.id);
-        return;
-      }
-      const remaining = Date.parse(live.historySignalAt) + _JobManager.historyWindowMs - Date.now();
-      if (!(remaining > 0)) {
-        this.clearRecovery(job.id);
-        const observed = {
-          revision: live.revision ?? 0,
-          promptId: live.promptId,
-          comfyUrl: live.comfyUrl
-        };
-        this.persistAndNotify(
-          {
-            ...live,
-            status: "unresolved",
-            progress: {
-              ...live.progress,
-              percent: null,
-              isDeterminate: false,
-              label: "\u7ED3\u679C\u5F85\u6838\u5B9E\uFF1A\u5DF2\u505C\u6B62\u540E\u53F0\u56DE\u67E5\u3002\u8BF7\u5728\u539F\u7AEF\u70B9\u6309\u6B64\u4EFB\u52A1 ID \u67E5\u5386\u53F2\uFF0C\u52FF\u91CD\u65B0\u63D0\u4EA4\u3002"
-            }
-          },
-          observed
-        );
-        const actual = this.store.getJob(job.id);
-        if (actual?.status === "unresolved") this.resolveWaiters(actual);
-        return;
-      }
-      const delays = [30, 100, 250, 600, 1200, 2e3, 4e3, 8e3];
-      const delay2 = Math.min(
-        remaining,
-        delays[Math.min(tracker.step++, delays.length - 1)]
-      );
-      tracker.timer = setTimeout(run, delay2);
-      tracker.timer.unref();
-    };
-    const run = () => {
-      void check().catch((e) => {
-        this.clearRecovery(job.id);
-        logger.warn(
-          "job-manager",
-          "Finalization recovery paused: " + String(e)
-        );
-      });
-    };
-    run();
-  }
-  current(job) {
-    return !job.comfyUrl || job.comfyUrl === this.client.getBaseUrl();
-  }
-  find(promptId) {
-    this.store.syncIfModifiedExternally();
-    const job = this.store.getJobByPromptId(promptId);
-    return job && this.current(job) ? job : void 0;
-  }
-  externalExecution = null;
-  getExternalExecution() {
-    return this.externalExecution ? { ...this.externalExecution } : null;
-  }
-  async clearPendingQueue() {
-    const queue = await this.client.getQueue();
-    const pendingIds = new Set(
-      (queue.queue_pending ?? []).map((row) => row[1])
-    );
-    await this.client.clearPendingQueue();
-    let count = 0;
-    for (const job of this.store.listJobs({ status: "queued" })) {
-      if (!this.current(job) || !pendingIds.has(job.promptId)) continue;
-      const live = await this.client.getQueue();
-      if (live.queue_running?.some((row) => row[1] === job.promptId) || live.queue_pending?.some((row) => row[1] === job.promptId))
-        continue;
-      if ((await this.client.getHistory(job.promptId))[job.promptId]) {
-        await this.reconcileSingleJob(job.id);
-        continue;
-      }
-      this.finalizeCanceled(job, "\u5DF2\u6E05\u7A7A\u7B49\u5F85\u961F\u5217");
-      count += 1;
-    }
-    return { clearedQueuedJobs: count };
-  }
-  async interruptActive() {
-    const queue = await this.client.getQueue();
-    const id = queue.queue_running?.[0]?.[1];
-    if (!id) return {};
-    const job = this.find(id);
-    await this.client.interruptActive(id);
-    if (job) {
-      await this.reconcileSingleJob(job.id);
-      return { interruptedJobId: job.id };
-    }
-    return { interruptedExternalPromptId: id };
-  }
-  bindWsEvents() {
-    if (this.boundHandlers) return;
-    this.boundHandlers = true;
-    const stopRecoveries = () => {
-      for (const id of this.recoveries.keys()) this.clearRecovery(id);
-    };
-    this.ws.on("stopped", stopRecoveries);
-    this.ws.on("endpoint_changing", stopRecoveries);
-    this.ws.on("reconnected", () => {
-      void this.reconcileActiveJobs({ includeUnresolved: true }).catch(
-        (err) => {
-          logger.warn(
-            "job-manager",
-            `Reconcile on reconnect failed: ${err?.message || err}`
-          );
-        }
-      );
-    });
-    this.ws.on("status", ({ queueRemaining }) => {
-      if (queueRemaining === 0) {
-        this.externalExecution = null;
-      }
-      this.emit("ws_status", { queueRemaining });
-    });
-    this.ws.on("execution_start", ({ promptId }) => {
-      const job = this.find(promptId);
-      if (!job) {
-        const now = (/* @__PURE__ */ new Date()).toISOString();
-        this.externalExecution = {
-          promptId,
-          percent: null,
-          label: "ComfyUI \u5916\u90E8\u4EFB\u52A1\u6267\u884C\u4E2D...",
-          startedAt: now,
-          updatedAt: now
-        };
-        return;
-      }
-      if (job.status === "queued" || job.status === "running") {
-        job.status = "running";
-        job.startedAt = job.startedAt || (/* @__PURE__ */ new Date()).toISOString();
-        job.progress = {
-          ...job.progress,
-          label: "\u5F00\u59CB\u6267\u884C\u5DE5\u4F5C\u6D41...",
-          queuePosition: 0
-        };
-        this.persistAndNotify(job);
-      }
-    });
-    this.ws.on("execution_cached", ({ promptId, nodes }) => {
-      const job = this.find(promptId);
-      if (!job || isTerminal(job.status)) return;
-      job.progress = {
-        ...job.progress,
-        cachedNodeCount: nodes.length,
-        executedNodeCount: nodes.length
-      };
-      this.persistAndNotify(job);
-    });
-    this.ws.on("executing", ({ promptId, nodeId, displayNodeId }) => {
-      if (!promptId) return;
-      const job = this.find(promptId);
-      if (!job) {
-        if (nodeId === null) {
-          if (this.externalExecution?.promptId === promptId)
-            this.externalExecution = null;
-          return;
-        }
-        const now = (/* @__PURE__ */ new Date()).toISOString();
-        const targetId2 = displayNodeId || nodeId;
-        this.externalExecution = {
-          promptId,
-          currentNodeId: targetId2,
-          percent: null,
-          label: `ComfyUI \u5916\u90E8\u4EFB\u52A1 \xB7 Node #${targetId2}`,
-          startedAt: this.externalExecution?.promptId === promptId && this.externalExecution?.startedAt || now,
-          updatedAt: now
-        };
-        return;
-      }
-      if (isTerminal(job.status)) return;
-      if (nodeId === null) {
-        this.recoverEnd(job);
-        return;
-      }
-      const targetId = displayNodeId || nodeId;
-      const nodeMeta = job.promptGraph?.[targetId] || job.promptGraph?.[nodeId];
-      const nodeType = nodeMeta?.class_type ? String(nodeMeta.class_type) : void 0;
-      const nodeTitle = typeof nodeMeta?._meta?.title === "string" && nodeMeta._meta.title || nodeType || `Node #${targetId}`;
-      job.status = "running";
-      job.startedAt = job.startedAt || (/* @__PURE__ */ new Date()).toISOString();
-      const totalNodes = job.promptGraph ? Object.keys(job.promptGraph).length : job.progress.totalNodes;
-      job.progress = {
-        ...job.progress,
-        currentNodeId: targetId,
-        currentNodeTitle: nodeTitle,
-        currentNodeType: nodeType,
-        step: void 0,
-        maxSteps: void 0,
-        percent: null,
-        isDeterminate: false,
-        totalNodes,
-        label: `\u6B63\u5728\u6267\u884C ${nodeTitle}`
-      };
-      this.persistAndNotify(job);
-    });
-    this.ws.on("progress", ({ promptId, nodeId, value, max }) => {
-      if (!promptId) return;
-      const job = this.find(promptId);
-      if (!job) {
-        const now = (/* @__PURE__ */ new Date()).toISOString();
-        const pct = max > 0 ? Math.min(100, Math.max(0, Math.round(value / max * 100))) : null;
-        this.externalExecution = {
-          promptId,
-          currentNodeId: nodeId || this.externalExecution?.currentNodeId,
-          step: value,
-          maxSteps: max,
-          percent: pct,
-          label: max > 0 ? `ComfyUI \u5916\u90E8\u4EFB\u52A1 \xB7 ${value}/${max} Steps (${pct}%)` : "ComfyUI \u5916\u90E8\u4EFB\u52A1\u6267\u884C\u4E2D...",
-          startedAt: this.externalExecution?.promptId === promptId && this.externalExecution?.startedAt || now,
-          updatedAt: now
-        };
-        return;
-      }
-      if (isTerminal(job.status)) return;
-      const targetId = nodeId || job.progress.currentNodeId;
-      const nodeMeta = targetId ? job.promptGraph?.[targetId] : void 0;
-      const nodeTitle = typeof nodeMeta?._meta?.title === "string" && nodeMeta._meta.title || (nodeMeta?.class_type ? String(nodeMeta.class_type) : void 0) || job.progress.currentNodeTitle || (targetId ? `Node #${targetId}` : "\u91C7\u6837\u4E2D");
-      const determinate = max > 0;
-      const percent = determinate ? Math.min(100, Math.max(0, Math.round(value / max * 100))) : null;
-      job.status = "running";
-      job.startedAt = job.startedAt || (/* @__PURE__ */ new Date()).toISOString();
-      job.progress = {
-        ...job.progress,
-        currentNodeId: targetId,
-        currentNodeTitle: nodeTitle,
-        currentNodeType: nodeMeta?.class_type ? String(nodeMeta.class_type) : job.progress.currentNodeType,
-        step: value,
-        maxSteps: max,
-        percent,
-        isDeterminate: determinate,
-        label: determinate ? `${nodeTitle} \xB7 ${value}/${max} Steps (${percent}%)` : `\u6B63\u5728\u6267\u884C ${nodeTitle}`
-      };
-      this.persistAndNotify(job);
-    });
-    this.ws.on("progress_state", ({ promptId, nodes }) => {
-      const job = this.find(promptId);
-      if (!job || isTerminal(job.status)) return;
-      const mapped = {};
-      let finishedCount = 0;
-      const entries = Object.entries(nodes);
-      for (const [id, s] of entries) {
-        if (!s || typeof s !== "object") continue;
-        mapped[id] = {
-          value: s.value,
-          max: s.max,
-          state: s.state,
-          displayNodeId: s.display_node_id,
-          realNodeId: s.real_node_id
-        };
-        if (s.state === "finished") finishedCount += 1;
-      }
-      job.progress = {
-        ...job.progress,
-        nodeStates: mapped,
-        executedNodeCount: finishedCount,
-        totalNodes: entries.length || job.progress.totalNodes
-      };
-      this.persistAndNotify(job);
-    });
-    this.ws.on("executed", ({ promptId, nodeId, output }) => {
-      const job = this.find(promptId);
-      if (!job || isTerminal(job.status)) return;
-      const refs = extractMediaRefsFromOutputMap({ [nodeId]: output });
-      if (refs.length > 0) {
-        logger.debug(
-          "job-manager",
-          `Incremental executed output on job ${job.id}: ${refs.length} files`
-        );
-      }
-    });
-    this.ws.on("preview", ({ promptId, nodeId, mimeType, data }) => {
-      if (!promptId || data.length === 0 || data.length > MAX_STEP_PREVIEW_BYTES)
-        return;
-      const job = this.find(promptId);
-      if (!job || isTerminal(job.status)) return;
-      const dataUrl = `data:${mimeType};base64,${data.toString("base64")}`;
-      job.preview = {
-        nodeId: nodeId || job.progress.currentNodeId,
-        mimeType,
-        dataUrl,
-        promptId,
-        updatedAt: (/* @__PURE__ */ new Date()).toISOString()
-      };
-      try {
-        const previewPath = path10.join(
-          this.store.paths.previewsDir,
-          `${job.id}${getExtensionForMime(mimeType)}`
-        );
-        atomicWriteFile(
-          assertPathAuthorized(previewPath, [this.store.paths.previewsDir]),
-          data
-        );
-      } catch {
-      }
-      this.persistAndNotify(job);
-    });
-    this.ws.on("execution_success", ({ promptId }) => {
-      if (this.externalExecution?.promptId === promptId) {
-        this.externalExecution = null;
-      }
-      const job = this.find(promptId);
-      if (job) this.recoverEnd(job);
-    });
-    this.ws.on("execution_error", (ev) => {
-      if (this.externalExecution?.promptId === ev.promptId) {
-        this.externalExecution = null;
-      }
-      const job = this.find(ev.promptId);
-      if (!job || isTerminal(job.status)) return;
-      this.finalizeError(job, {
-        message: ev.exceptionMessage || "ComfyUI execution error",
-        nodeId: ev.nodeId,
-        nodeType: ev.nodeType,
-        exceptionType: ev.exceptionType,
-        traceback: ev.traceback
-      });
-    });
-    this.ws.on("execution_interrupted", (ev) => {
-      if (this.externalExecution?.promptId === ev.promptId) {
-        this.externalExecution = null;
-      }
-      const job = this.find(ev.promptId);
-      if (!job || isTerminal(job.status)) return;
-      this.finalizeCanceled(job, "ComfyUI execution interrupted");
-    });
-  }
-  async submitWorkflow(opts) {
-    const comfyUrl = this.client.getBaseUrl();
-    const catalog = await this.client.catalogForSubmit(opts.verifiedCatalog);
-    await this.ws.ready();
-    await assertNativeNodePolicy(opts.prompt, catalog, comfyUrl, {
-      mediaInputs: this.client.recentInputMedia(opts.studioScope)
-    });
-    if (this.client.getBaseUrl() !== comfyUrl)
-      throw new Error(
-        "ComfyUI endpoint changed before submission; no prompt was sent."
-      );
-    const promptId = randomUUID7();
-    const clientId = this.ws.getClientId();
-    const jobId = opts.reservedJobId || `job_${Date.now().toString(36)}_${randomUUID7().slice(0, 6)}`;
-    if (opts.reservedJobId && (!/^job_[0-9a-f]{32}$/.test(jobId) || this.store.getJob(jobId))) {
-      throw new Error(
-        "Reserved submission already exists or has an invalid ID. Refusing to issue another prompt."
-      );
-    }
-    const totalNodes = Object.keys(opts.prompt).length;
-    const job = {
-      id: jobId,
-      comfyUrl,
-      promptId,
-      clientId,
-      conversationId: opts.conversationId,
-      studioScope: opts.studioScope,
-      workflowId: opts.workflowId,
-      workflowName: opts.workflowName,
-      mode: opts.mode,
-      status: "queued",
-      progress: {
-        percent: 0,
-        isDeterminate: false,
-        label: "\u7B49\u5F85 GPU / \u6392\u961F\u4E2D...",
-        totalNodes
-      },
-      paramsUsed: opts.paramsUsed,
-      promptGraph: opts.prompt,
-      outputs: [],
-      createdAt: (/* @__PURE__ */ new Date()).toISOString(),
-      requeuedFromJobId: opts.requeuedFromJobId
-    };
-    this.store.saveJob(job);
-    this.emit("job_updated", job);
-    try {
-      const res = await this.client.queuePrompt(opts.prompt, {
-        clientId,
-        promptId,
-        extraData: {
-          agy_job_id: jobId,
-          ...opts.conversationId ? { agy_conversation_id: opts.conversationId } : {}
-        }
-      });
-      const latest = this.store.getJob(job.id) || job;
-      if (res.prompt_id !== promptId) {
-        latest.promptId = res.prompt_id;
-        this.store.saveJob(latest);
-        await this.reconcileSingleJob(job.id);
-      }
-      return this.store.getJob(job.id) || latest;
-    } catch (err) {
-      const live = this.store.getJob(job.id) || job;
-      if (isTerminal(live.status)) return live;
-      if (err?.status >= 400 && err?.status < 500) {
-        this.finalizeError(live, { message: err.message });
-        throw err;
-      }
-      if (live.status === "queued") {
-        live.progress = {
-          ...live.progress,
-          label: "\u63D0\u4EA4\u56DE\u6267\u4E0D\u786E\u5B9A\uFF0C\u8BF7\u6309\u672C\u4EFB\u52A1 ID \u6062\u590D\uFF0C\u52FF\u91CD\u590D\u63D0\u4EA4"
-        };
-        this.persistAndNotify(live);
-      }
-      void this.reconcileSingleJob(live.id);
-      return live;
-    }
-  }
-  async waitForJob(jobId, options = {}) {
-    this.store.syncIfModifiedExternally();
-    const existing = this.store.getJob(jobId);
-    if (!existing) {
-      throw new Error(`Job "${jobId}" not found.`);
-    }
-    if (existing.status === "unresolved") {
-      await this.reconcileSingleJob(jobId);
-      return this.store.getJob(jobId) || existing;
-    }
-    if (existing.historySignalAt) this.recoverEnd(existing);
-    if (isTerminal(existing.status)) {
-      return existing;
-    }
-    const timeoutMs = options.timeoutMs ?? this.store.getSettings().defaultTimeoutSec * 1e3;
-    return new Promise((resolve2, reject) => {
-      let settled = false;
-      let timer = null;
-      let reconcileSafetyTimer = null;
-      let watch;
-      const cleanup = () => {
-        watch?.close();
-        if (timer) clearTimeout(timer);
-        if (reconcileSafetyTimer) clearTimeout(reconcileSafetyTimer);
-        this.off("job_updated", onProgressListener);
-        const set = this.waiters.get(jobId);
-        if (set) {
-          set.delete(onDoneListener);
-          if (set.size === 0) this.waiters.delete(jobId);
-        }
-        options.signal?.removeEventListener("abort", onAbort);
-      };
-      const onProgressListener = (updated) => {
-        if (updated.id !== jobId) return;
-        options.onProgress?.(updated);
-      };
-      const onDoneListener = (doneJob) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        resolve2(doneJob);
-      };
-      const onAbort = () => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(
-          new Error(
-            `Wait aborted for job ${jobId} (the ComfyUI task may still run in background).`
-          )
-        );
-      };
-      if (!this.waiters.has(jobId)) {
-        this.waiters.set(jobId, /* @__PURE__ */ new Set());
-      }
-      this.waiters.get(jobId).add(onDoneListener);
-      this.on("job_updated", onProgressListener);
-      if (options.signal) {
-        if (options.signal.aborted) {
-          onAbort();
-          return;
-        }
-        options.signal.addEventListener("abort", onAbort, { once: true });
-      }
-      if (timeoutMs > 0) {
-        timer = setTimeout(() => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          reject(
-            new Error(
-              `Timed out waiting ${Math.round(timeoutMs / 1e3)}s for job ${jobId}; task continues in background.`
-            )
-          );
-        }, timeoutMs);
-      }
-      try {
-        watch = fs9.watch(this.store.paths.dataDir, (_event, file2) => {
-          if (file2 && String(file2) !== path10.basename(this.store.paths.storeFile))
-            return;
-          this.store.syncIfModifiedExternally();
-          const updated = this.store.getJob(jobId);
-          if (updated && (isTerminal(updated.status) || updated.status === "unresolved"))
-            onDoneListener(updated);
-        });
-        watch.on("error", () => watch?.close());
-      } catch {
-      }
-      reconcileSafetyTimer = setTimeout(() => {
-        void this.reconcileSingleJob(jobId);
-      }, 150);
-    });
-  }
-  async cancelJob(jobId) {
-    const job = this.store.getJob(jobId);
-    if (!job) {
-      throw new Error(`Job "${jobId}" not found.`);
-    }
-    if (isTerminal(job.status)) {
-      return job;
-    }
-    if (!this.current(job))
-      throw new Error(
-        "Switch back to this job's original ComfyUI endpoint before canceling."
-      );
-    const res = await this.client.cancelPrompt(job.promptId);
-    await this.reconcileSingleJob(job.id);
-    const live = this.store.getJob(job.id) || job;
-    if (isTerminal(live.status)) return live;
-    if (res.action === "not_found") return live;
-    if (res.action === "deleted_pending") {
-      const q = await this.client.getQueue();
-      if (q.queue_running?.some((row) => row[1] === job.promptId) || q.queue_pending?.some((row) => row[1] === job.promptId))
-        return live;
-    }
-    if (res.action === "interrupted_running") {
-      for (const delay2 of [0, 30, 100, 250]) {
-        await new Promise((r) => setTimeout(r, delay2));
-        await this.reconcileSingleJob(job.id);
-        const fresh2 = this.store.getJob(job.id) || live;
-        if (isTerminal(fresh2.status)) return fresh2;
-      }
-      return this.store.getJob(job.id) || live;
-    }
-    logger.info("job-manager", `Canceled job ${job.id} (${res.action})`);
-    this.finalizeCanceled(job, `Canceled (${res.action})`);
-    return job;
-  }
-  async retryJob(jobId, overrideConversationId) {
-    const prev = this.store.getJob(jobId);
-    if (!prev) {
-      throw new Error(`Job "${jobId}" not found.`);
-    }
-    if (!isTerminal(prev.status))
-      throw new Error(
-        "Cannot retry a non-terminal job: wait for confirmation or cancel it first."
-      );
-    if (!this.current(prev))
-      throw new Error(
-        "Switch back to the original ComfyUI endpoint before retrying."
-      );
-    if (!prev.promptGraph) {
-      throw new Error(`Job "${jobId}" has no stored promptGraph to retry.`);
-    }
-    return this.submitWorkflow({
-      prompt: structuredClone(prev.promptGraph),
-      workflowId: prev.workflowId,
-      workflowName: prev.workflowName,
-      mode: prev.mode,
-      conversationId: overrideConversationId || prev.conversationId,
-      studioScope: prev.studioScope,
-      paramsUsed: prev.paramsUsed,
-      requeuedFromJobId: prev.id
-    });
-  }
-  async reconcileActiveJobs(options = {}) {
-    if (this.activeReconcilePromise) {
-      return this.activeReconcilePromise;
-    }
-    this.activeReconcilePromise = (async () => {
-      this.store.syncIfModifiedExternally();
-      const endpoint = this.client.getBaseUrl();
-      const jobs = this.store.listJobs().filter((j) => this.current(j));
-      for (const job of jobs) {
-        if (job.status === "unresolved" && options.includeUnresolved)
-          await this.reconcileSingleJob(job.id);
-        else if (job.historySignalAt && !isTerminal(job.status))
-          this.recoverEnd(job);
-      }
-      const observed = this.store.listJobs().filter(
-        (j) => this.current(j) && !j.historySignalAt && !isTerminal(j.status) && j.status !== "unresolved"
-      ).map((j) => ({
-        id: j.id,
-        revision: j.revision ?? 0,
-        promptId: j.promptId,
-        comfyUrl: j.comfyUrl
-      }));
-      if (!observed.length) return;
-      let queue;
-      try {
-        queue = await this.client.getQueue();
-      } catch {
-        return;
-      }
-      const runningIds = new Set(
-        (queue.queue_running || []).map((q) => String(q?.[1] || ""))
-      );
-      const pendingOrder = /* @__PURE__ */ new Map();
-      (queue.queue_pending || []).forEach((q, idx) => {
-        if (q?.[1]) pendingOrder.set(String(q[1]), idx + 1);
-      });
-      for (const before of observed) {
-        if (this.client.getBaseUrl() !== endpoint) return;
-        this.store.syncIfModifiedExternally();
-        const live = this.store.getJob(before.id);
-        if (!live || !this.current(live) || isTerminal(live.status) || (live.revision ?? 0) !== before.revision || live.promptId !== before.promptId || live.comfyUrl !== before.comfyUrl)
-          continue;
-        const job = { ...live };
-        if (runningIds.has(job.promptId)) {
-          if (job.status !== "running") {
-            job.status = "running";
-            job.startedAt = job.startedAt || (/* @__PURE__ */ new Date()).toISOString();
-            job.progress = {
-              ...job.progress,
-              queuePosition: 0,
-              label: "\u6267\u884C\u6062\u590D\u4E2D..."
-            };
-            this.persistAndNotify(job, before);
-          }
-          continue;
-        }
-        if (pendingOrder.has(job.promptId)) {
-          const pos = pendingOrder.get(job.promptId);
-          if (job.status !== "queued" || job.progress.queuePosition !== pos) {
-            job.status = "queued";
-            job.progress = {
-              ...job.progress,
-              queuePosition: pos,
-              label: `\u6392\u961F\u4E2D (\u7B2C ${pos} \u4F4D)`
-            };
-            this.persistAndNotify(job, before);
-          }
-          continue;
-        }
-        await this.reconcileSingleJob(job.id);
-      }
-    })();
-    try {
-      await this.activeReconcilePromise;
-    } finally {
-      this.activeReconcilePromise = null;
-    }
-  }
-  async reconcileSingleJob(jobId) {
-    const job = this.store.getJob(jobId);
-    if (!job) return;
-    if (isTerminal(job.status)) {
-      this.resolveWaiters(job);
-      return;
-    }
-    if (!this.current(job)) return;
-    try {
-      const history = await this.client.getHistory(job.promptId);
-      const entry = history?.[job.promptId];
-      if (!entry) return;
-      const statusStr = String(entry?.status?.status_str || "");
-      if (!this.current(job)) return;
-      const messages = Array.isArray(entry?.status?.messages) ? entry.status.messages : [];
-      if (messages.some(
-        (m) => Array.isArray(m) && m[0] === "execution_interrupted"
-      )) {
-        this.finalizeCanceled(job, "ComfyUI execution interrupted (history)");
-        return;
-      }
-      if (statusStr === "error") {
-        const msgs = Array.isArray(entry?.status?.messages) ? entry.status.messages : [];
-        const errTuple = msgs.find(
-          (m) => Array.isArray(m) && m[0] === "execution_error"
-        );
-        const errPayload = errTuple?.[1] || {};
-        this.finalizeError(job, {
-          message: String(
-            errPayload.exception_message || "Execution failed (from history)"
-          ),
-          nodeId: errPayload.node_id ? String(errPayload.node_id) : void 0,
-          nodeType: errPayload.node_type ? String(errPayload.node_type) : void 0,
-          exceptionType: errPayload.exception_type ? String(errPayload.exception_type) : void 0
-        });
-        return;
-      }
-      if (entry?.status?.completed || statusStr === "success" || !entry.status && entry.outputs) {
-        await this.handlePromptSuccess(job.promptId, entry);
-      }
-    } catch {
-    }
-  }
-  async handlePromptSuccess(promptId, history) {
-    const prior = this.completing.get(promptId);
-    if (prior) return prior;
-    const pending = this.complete(promptId, history).finally(
-      () => this.completing.delete(promptId)
-    );
-    this.completing.set(promptId, pending);
-    return pending;
-  }
-  async complete(promptId, preloadedHistoryEntry) {
-    const job = this.find(promptId);
-    if (!job || isTerminal(job.status)) return;
-    const entry = preloadedHistoryEntry;
-    if (!entry || !this.current(job)) return;
-    const latest = this.store.getJob(job.id);
-    if (latest && isTerminal(latest.status)) {
-      this.resolveWaiters(latest);
-      return;
-    }
-    if (entry.status && !entry.status.completed && entry.status.status_str !== "success") {
-      if (entry.status.status_str === "error")
-        await this.reconcileSingleJob(job.id);
-      return;
-    }
-    const refs = entry?.outputs ? extractMediaRefsFromOutputMap(entry.outputs) : [];
-    const savedOutputs = [];
-    const assets = [];
-    const jobOutputDir = assertPathAuthorized(
-      path10.join(this.store.paths.outputsDir, job.id),
-      [this.store.paths.outputsDir]
-    );
-    fs9.mkdirSync(jobOutputDir, { recursive: true });
-    const modelSummary = inferModelSummary(job.promptGraph);
-    for (let idx = 0; idx < refs.length; idx += 1) {
-      const ref = refs[idx];
-      let localPath;
-      let mimeType = guessMimeType(ref.filename);
-      let sizeBytes;
-      try {
-        if (!this.current(job)) return;
-        const fetched = await this.client.viewMedia(ref);
-        mimeType = fetched.mimeType || mimeType;
-        sizeBytes = fetched.buffer.length;
-        const safeName = path10.basename(ref.filename).replace(/[^\w.\-()]+/g, "_");
-        const destName = refs.length > 1 ? `${String(idx + 1).padStart(2, "0")}_${safeName}` : safeName;
-        const dest = assertPathAuthorized(path10.join(jobOutputDir, destName), [
-          jobOutputDir
-        ]);
-        atomicWriteFile(dest, fetched.buffer);
-        localPath = dest;
-      } catch (err) {
-        logger.warn(
-          "job-manager",
-          `Could not download media ${ref.filename}: ${err?.message || err}`
-        );
-      }
-      const now = (/* @__PURE__ */ new Date()).toISOString();
-      const mediaItem = {
-        ...ref,
-        id: `asset_${job.id}_${idx + 1}`,
-        kind: ref.kind || guessMediaKind(ref.filename),
-        mimeType,
-        sizeBytes,
-        localPath,
-        createdAt: now
-      };
-      savedOutputs.push(mediaItem);
-      const assetRecord = {
-        ...mediaItem,
-        studioScope: job.studioScope,
-        jobId: job.id,
-        promptId: job.promptId,
-        workflowId: job.workflowId,
-        workflowName: job.workflowName,
-        paramsSummary: job.paramsUsed,
-        modelSummary,
-        conversationId: job.conversationId
-      };
-      assets.push(assetRecord);
-    }
-    const completedAt = (/* @__PURE__ */ new Date()).toISOString();
-    const startMs = Date.parse(job.startedAt || job.createdAt);
-    const durationMs = Math.max(0, Date.parse(completedAt) - startMs);
-    job.status = "completed";
-    job.completedAt = completedAt;
-    job.durationMs = durationMs;
-    job.outputs = savedOutputs;
-    job.progress = {
-      ...job.progress,
-      percent: 100,
-      isDeterminate: true,
-      queuePosition: 0,
-      label: `\u5DF2\u5B8C\u6210 \xB7 \u8017\u65F6 ${(durationMs / 1e3).toFixed(1)} \u79D2`
-    };
-    this.commitTerminal(job, "job_completed", assets);
-    this.store.pruneOldJobs(120);
-  }
-  finalizeError(job, error) {
-    const completedAt = (/* @__PURE__ */ new Date()).toISOString();
-    const startMs = Date.parse(job.startedAt || job.createdAt);
-    job.status = "failed";
-    job.completedAt = completedAt;
-    job.durationMs = Math.max(0, Date.parse(completedAt) - startMs);
-    job.error = error;
-    job.progress = {
-      ...job.progress,
-      isDeterminate: false,
-      label: `\u6267\u884C\u5931\u8D25: ${error?.message || "\u672A\u77E5\u9519\u8BEF"}`
-    };
-    this.commitTerminal(job, "job_failed");
-  }
-  finalizeCanceled(job, reason) {
-    const completedAt = (/* @__PURE__ */ new Date()).toISOString();
-    const startMs = Date.parse(job.startedAt || job.createdAt);
-    job.status = "canceled";
-    job.completedAt = completedAt;
-    job.durationMs = Math.max(0, Date.parse(completedAt) - startMs);
-    job.progress = {
-      ...job.progress,
-      isDeterminate: false,
-      label: reason
-    };
-    this.commitTerminal(job, "job_canceled");
-  }
-  commitTerminal(job, event, assets = []) {
-    this.clearRecovery(job.id);
-    const actual = this.store.finishJob(job, assets);
-    this.emit("job_updated", actual);
-    this.resolveWaiters(actual);
-    if (actual === job) this.emit(event, actual);
-  }
-  persistAndNotify(job, observed) {
-    const written = this.store.saveJob(job, observed);
-    if (observed && !written) return;
-    const actual = this.store.getJob(job.id) || job;
-    this.emit("job_updated", actual);
-    if (isTerminal(actual.status)) this.resolveWaiters(actual);
-  }
-  resolveWaiters(job) {
-    const set = this.waiters.get(job.id);
-    if (!set) return;
-    for (const cb of Array.from(set)) {
-      try {
-        cb(job);
-      } catch {
-      }
-    }
-  }
-};
-function isTerminal(status) {
-  return status === "completed" || status === "failed" || status === "canceled";
-}
-function extractMediaRefsFromOutputMap(outputs2) {
-  const results = [];
-  const seen = /* @__PURE__ */ new Set();
-  for (const [nodeId, nodeOut] of Object.entries(outputs2 || {})) {
-    if (!nodeOut || typeof nodeOut !== "object") continue;
-    for (const field of [
-      "images",
-      "gifs",
-      "videos",
-      "audio",
-      "audios"
-    ]) {
-      const items = nodeOut[field];
-      if (!Array.isArray(items)) continue;
-      for (const item of items) {
-        if (!item || typeof item !== "object" || typeof item.filename !== "string")
-          continue;
-        const filename = String(item.filename);
-        const subfolder = String(item.subfolder || "");
-        if (!safePart(filename) || !safeSub(subfolder.replace(/\\/g, "/")))
-          continue;
-        const type = item.type || "output";
-        if (!["temp", "output", "input"].includes(type)) continue;
-        const key = `${type}/${subfolder}/${filename}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        results.push({
-          filename,
-          subfolder: subfolder.replace(/\\/g, "/"),
-          type,
-          nodeId,
-          kind: guessMediaKind(filename),
-          format: typeof item.format === "string" ? item.format : void 0
-        });
-      }
-    }
-  }
-  return results;
-}
-function inferModelSummary(promptGraph) {
-  if (!promptGraph) return void 0;
-  const models = [];
-  for (const node of Object.values(promptGraph)) {
-    const inputs = node?.inputs || {};
-    for (const key of ["ckpt_name", "unet_name", "diffusion_model"]) {
-      if (typeof inputs[key] === "string" && inputs[key]) {
-        models.push(path10.basename(inputs[key]));
-      }
-    }
-  }
-  return models.length > 0 ? Array.from(new Set(models)).join(", ") : void 0;
-}
-
 // src/store/store.ts
 var import_proper_lockfile5 = __toESM(require_proper_lockfile(), 1);
 import fs10 from "node:fs";
+import { randomUUID as randomUUID8 } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import path11 from "node:path";
 function createDefaultSettings(paths) {
@@ -11551,6 +11899,10 @@ var PluginStore = class {
       };
       for (const j of Object.values(this.state.jobs)) {
         j.comfyUrl ??= this.state.settings.comfyUrl.replace(/\/+$/, "");
+        if (j.status === "queued" && j.pendingPromptAck === void 0 && j.progress?.label === "\u63D0\u4EA4\u56DE\u6267\u4E0D\u786E\u5B9A\uFF0C\u8BF7\u6309\u672C\u4EFB\u52A1 ID \u6062\u590D\uFF0C\u52FF\u91CD\u590D\u63D0\u4EA4") {
+          j.pendingPromptAck = true;
+          j.status = "unresolved";
+        }
       }
       this.stamp = stamp;
       logger.setDebug(this.state.settings.debugLogging);
@@ -11584,6 +11936,9 @@ var PluginStore = class {
   getSettings() {
     return { ...this.state.settings };
   }
+  getNotificationEpoch() {
+    return this.state.notificationEpoch || "pre-0.2.1";
+  }
   updateSettings(patch) {
     return this.change(() => {
       const next = {
@@ -11591,6 +11946,8 @@ var PluginStore = class {
         ...patch,
         extraAllowedDirs: Array.isArray(patch.extraAllowedDirs) ? patch.extraAllowedDirs : this.state.settings.extraAllowedDirs
       };
+      if (next.notifyMode !== this.state.settings.notifyMode)
+        this.state.notificationEpoch = randomUUID8();
       this.state.settings = next;
       logger.setDebug(next.debugLogging);
       this.save();
@@ -11607,12 +11964,6 @@ var PluginStore = class {
       process.cwd(),
       ...this.state.settings.extraAllowedDirs
     ];
-    if (this.state.settings.comfyOutputDir)
-      dirs.push(this.state.settings.comfyOutputDir);
-    if (this.state.settings.comfyWorkflowsDir)
-      dirs.push(this.state.settings.comfyWorkflowsDir);
-    if (this.state.settings.comfyModelsDir)
-      dirs.push(this.state.settings.comfyModelsDir);
     return Array.from(
       new Set(dirs.filter(Boolean).map((d) => path11.resolve(d)))
     );
@@ -11690,8 +12041,36 @@ var PluginStore = class {
   getJob(jobId) {
     return Object.hasOwn(this.state.jobs, jobId) ? this.state.jobs[jobId] : void 0;
   }
-  getJobByPromptId(promptId) {
-    return Object.values(this.state.jobs).find((j) => j.promptId === promptId);
+  getJobByPromptId(promptId, endpoint) {
+    return Object.values(this.state.jobs).find(
+      (j) => j.promptId === promptId && (!endpoint || j.comfyUrl === endpoint)
+    );
+  }
+  /** Adopt the prompt ID acknowledged by this request or proven by the original queue/history
+   * marker + client id. Never steal another run's identity, including across two live writers. */
+  acknowledgePrompt(job, pid) {
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(pid)) return void 0;
+    return this.change(() => {
+      const current = this.state.jobs[job.id];
+      if (!current || current.clientId !== job.clientId || current.comfyUrl !== job.comfyUrl || !current.pendingPromptAck && current.promptId !== pid || Object.values(this.state.jobs).some(
+        (j) => j.id !== current.id && j.comfyUrl === current.comfyUrl && j.promptId === pid
+      ))
+        return void 0;
+      if (!current.pendingPromptAck && current.promptId === pid) return current;
+      current.promptId = pid;
+      delete current.pendingPromptAck;
+      delete current.pendingAckSearchStoppedAt;
+      if (current.status === "unresolved" && !current.historySignalAt) {
+        current.status = "queued";
+        current.progress = {
+          ...current.progress,
+          label: "\u5DF2\u627E\u56DE\u63D0\u4EA4\uFF0C\u6B63\u5728\u786E\u8BA4\u6267\u884C\u72B6\u6001\u2026"
+        };
+      }
+      current.revision = (current.revision ?? 0) + 1;
+      this.save();
+      return current;
+    });
   }
   saveJob(job, observed) {
     return this.change(() => {
@@ -11705,6 +12084,10 @@ var PluginStore = class {
           this.save();
         }
         return false;
+      }
+      if (current && !current.pendingPromptAck && job.pendingPromptAck) {
+        delete job.pendingPromptAck;
+        job.promptId = current.promptId;
       }
       job.revision = (current?.revision ?? 0) + 1;
       if (current?.notifiedAgent) job.notifiedAgent = true;
@@ -11814,7 +12197,7 @@ var PluginStore = class {
       job.notifiedAgent ||= prev.notifiedAgent;
       this.state.jobs[job.id] = job;
       for (const asset of assets) this.state.assets[asset.id] = asset;
-      if (job.status !== "canceled" && !job.notifiedAgent && !this.state.pendingWakeups.some((w) => w.jobId === job.id))
+      if ((job.status !== "canceled" || !!job.noticePlan) && !job.notifiedAgent && !this.state.pendingWakeups.some((w) => w.jobId === job.id))
         this.state.pendingWakeups.push({
           jobId: job.id,
           promptId: job.promptId,
@@ -11828,14 +12211,28 @@ var PluginStore = class {
     });
   }
   /** At-most-once attempt, not proof of delivery. Persist before external notification. */
-  claimAgentNotice(jobId) {
+  claimAgentNotice(jobId, expectedPlan) {
     return this.change(() => {
       const job = this.state.jobs[jobId];
       if (!job || job.notifiedAgent || !["completed", "failed", "canceled"].includes(job.status))
         return false;
+      if (expectedPlan && (this.state.settings.notifyMode !== expectedPlan.mode || this.getNotificationEpoch() !== expectedPlan.epoch || job.noticePlan?.bindingTag !== expectedPlan.bindingTag || job.noticePlan.epoch !== expectedPlan.epoch))
+        return false;
       job.notifiedAgent = true;
+      job.notificationDelivery = {
+        status: "attempted",
+        at: (/* @__PURE__ */ new Date()).toISOString()
+      };
       this.save();
       return true;
+    });
+  }
+  recordAgentDelivery(jobId, outcome) {
+    this.change(() => {
+      const job = this.state.jobs[jobId];
+      if (job?.notificationDelivery?.status !== "attempted") return;
+      job.notificationDelivery = outcome;
+      this.save();
     });
   }
   // --- Pending agent wakeups ---
@@ -11880,10 +12277,16 @@ var ComfySidecarDaemon = class {
   recovering = false;
   stopped = false;
   stopSignal = new AbortController();
+  watcher;
+  wakeTimer;
+  started = false;
+  storeChanged = false;
+  appliedEndpoint = "";
   constructor(options = {}) {
     this.store = new PluginStore(options.dataDir);
     const settings = this.store.getSettings();
     this.client = new ComfyClient(settings.comfyUrl, settings.allowRemote);
+    this.appliedEndpoint = JSON.stringify([settings.comfyUrl, settings.allowRemote]);
     this.ws = new ComfyWsMonitor({
       httpUrl: settings.comfyUrl,
       allowRemote: settings.allowRemote,
@@ -11897,41 +12300,100 @@ var ComfySidecarDaemon = class {
         () => logger.warn("sidecar", "Could not record notification; no untracked delivery attempted.")
       );
     });
-    this.jobManager.on("job_failed", (job) => {
-      void this.handleTerminalJob(job).catch(
-        () => logger.warn("sidecar", "Could not record notification; no untracked delivery attempted.")
-      );
-    });
+    for (const event of ["job_failed", "job_canceled"])
+      this.jobManager.on(event, (job) => {
+        void this.handleTerminalJob(job).catch(
+          () => logger.warn("sidecar", "Could not record terminal delivery.")
+        );
+      });
+  }
+  syncStore() {
+    if (!this.store.syncIfModifiedExternally()) return;
+    this.storeChanged = true;
+    this.applyCurrentEndpoint();
+  }
+  applyCurrentEndpoint() {
+    const cfg = this.store.getSettings(), key = JSON.stringify([cfg.comfyUrl, cfg.allowRemote]);
+    if (key === this.appliedEndpoint) return;
+    try {
+      this.client.setEndpoint(cfg.comfyUrl, cfg.allowRemote);
+      this.ws.setEndpoint(cfg.comfyUrl, cfg.allowRemote);
+      this.appliedEndpoint = key;
+    } catch {
+    }
+  }
+  deliverPending() {
+    if (this.stopped || this.store.getSettings().notifyMode === "none") return;
+    const pending = this.store.listPendingWakeups();
+    for (let i = 0; i < Math.min(pending.length, 32); i++) {
+      const w = pending[(this.noticeCursor + i) % pending.length], job = this.store.getJob(w.jobId);
+      if (job?.noticePlan && !job.notifiedAgent && ["completed", "failed", "canceled"].includes(job.status))
+        void this.handleTerminalJob(job).catch(() => {
+        });
+    }
+    this.noticeCursor = pending.length ? (this.noticeCursor + 32) % pending.length : 0;
+  }
+  watchStore() {
+    const changed = (_, name) => {
+      if (this.stopped || this.wakeTimer || name != null && String(name) !== path12.basename(this.store.paths.storeFile))
+        return;
+      this.wakeTimer = setTimeout(() => {
+        this.wakeTimer = void 0;
+        if (this.stopped) return;
+        try {
+          this.syncStore();
+          this.deliverPending();
+        } catch {
+        }
+      }, 30);
+    };
+    try {
+      const w = fs11.watch(this.store.paths.dataDir, changed);
+      this.watcher = w;
+      w.on("error", () => {
+        w.close();
+        if (this.watcher === w) this.watcher = void 0;
+      });
+    } catch {
+    }
   }
   async start() {
+    if (this.started) return;
+    this.started = true;
     this.stopped = false;
+    if (this.stopSignal.signal.aborted) this.stopSignal = new AbortController();
+    const run = this.stopSignal;
     const settings = this.store.getSettings();
     if (settings.autoDetect) {
       const discovered = await selectBestComfyEndpoint({
         preferredUrl: settings.comfyUrl,
         allowRemote: settings.allowRemote
       });
+      if (run.signal.aborted) return;
       if (discovered.selected) {
-        this.client.setEndpoint(discovered.selected.url, settings.allowRemote);
-        this.ws.setEndpoint(discovered.selected.url, settings.allowRemote);
+        this.store.syncIfModifiedExternally();
+        const fresh2 = this.store.getSettings();
+        if (fresh2.autoDetect && fresh2.comfyUrl === settings.comfyUrl && fresh2.comfyUrl !== discovered.selected.url)
+          this.store.updateSettings({ comfyUrl: discovered.selected.url });
       }
     }
+    if (run.signal.aborted) return;
+    this.store.syncIfModifiedExternally();
+    this.applyCurrentEndpoint();
     this.ws.start();
-    await this.jobManager.reconcileActiveJobs().catch(() => {
+    this.watchStore();
+    await this.jobManager.reconcileActiveJobs({ includeUnresolved: true }).catch(() => {
     });
+    if (run.signal.aborted) return;
+    this.syncStore();
+    this.deliverPending();
     this.writeHeartbeat();
     let firstPass = true;
     this.pollTimer = setInterval(() => {
       if (this.stopped) return;
-      const changed = this.store.syncIfModifiedExternally();
-      if (changed) {
-        const nextSettings = this.store.getSettings();
-        try {
-          this.client.setEndpoint(nextSettings.comfyUrl, nextSettings.allowRemote);
-          this.ws.setEndpoint(nextSettings.comfyUrl, nextSettings.allowRemote);
-        } catch {
-        }
-      }
+      this.syncStore();
+      const changed = this.storeChanged;
+      this.storeChanged = false;
       const now = Date.now();
       let needsRecovery = false;
       const activeIds = /* @__PURE__ */ new Set();
@@ -11954,15 +12416,7 @@ var ComfySidecarDaemon = class {
           this.recovering = false;
         });
       }
-      const pending = this.store.getSettings().notifyMode === "none" ? [] : this.store.listPendingWakeups();
-      for (let i = 0; i < Math.min(pending.length, 32); i++) {
-        const w = pending[(this.noticeCursor + i) % pending.length];
-        const job = this.store.getJob(w.jobId);
-        if (job && (job.status === "completed" || job.status === "failed") && !job.notifiedAgent)
-          void this.handleTerminalJob(job).catch(() => {
-          });
-      }
-      this.noticeCursor = pending.length ? (this.noticeCursor + 32) % pending.length : 0;
+      this.deliverPending();
       this.writeHeartbeat();
     }, this.reconcileIntervalMs);
     logger.info("sidecar", "agy-comfyui background Sidecar started", {
@@ -11973,6 +12427,11 @@ var ComfySidecarDaemon = class {
   }
   stop() {
     this.stopped = true;
+    this.started = false;
+    this.watcher?.close();
+    this.watcher = void 0;
+    if (this.wakeTimer) clearTimeout(this.wakeTimer);
+    this.wakeTimer = void 0;
     this.stopSignal.abort();
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
@@ -11983,21 +12442,42 @@ var ComfySidecarDaemon = class {
     logger.info("sidecar", "agy-comfyui Sidecar stopped gracefully");
   }
   async handleTerminalJob(job) {
+    this.store.syncIfModifiedExternally();
     if (job.notifiedAgent || this.store.getJob(job.id)?.notifiedAgent) {
       return { dispatched: false, reason: "already_notified" };
     }
     const settings = this.store.getSettings();
-    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(job.id) || !["completed", "failed"].includes(job.status))
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(job.id) || !["completed", "failed", "canceled"].includes(job.status))
       return { dispatched: false, reason: "invalid_job" };
     if (settings.notifyMode === "none") {
       return { dispatched: false, reason: "notify_mode_none" };
     }
-    if (!await permittedShared(settings.notifyMode, job.conversationId, job.createdAt)) {
-      return { dispatched: false, reason: "local_route_required" };
-    }
-    if (settings.notifyMode === "sidecar_new_conversation" && !job.studioScope)
-      return { dispatched: false, reason: "no_trusted_job_scope" };
-    if (!this.store.claimAgentNotice(job.id)) return { dispatched: false, reason: "already_notified" };
+    const plan = job.noticePlan;
+    if (!plan) return { dispatched: false, reason: "not_armed_at_submission" };
+    const allowed = async () => {
+      this.store.syncIfModifiedExternally();
+      const cfg = this.store.getSettings();
+      if (this.stopSignal.signal.aborted || cfg.notifyMode !== plan.mode || this.store.getNotificationEpoch() !== plan.epoch)
+        return false;
+      const current = await captureNativeNoticePlan(
+        plan.mode,
+        plan.epoch,
+        job.conversationId,
+        job.createdAt,
+        job.studioScope
+      );
+      return current?.bindingTag === plan.bindingTag;
+    };
+    if (!await allowed()) return { dispatched: false, reason: "local_route_required" };
+    if (!this.store.claimAgentNotice(job.id, plan))
+      return { dispatched: false, reason: "already_notified" };
+    const record2 = (status, reason) => {
+      this.store.recordAgentDelivery(job.id, {
+        status,
+        at: (/* @__PURE__ */ new Date()).toISOString(),
+        ...reason ? { reason } : {}
+      });
+    };
     let promptText = `[ComfyUI Studio] \u4EFB\u52A1 ${job.id} \u72B6\u6001\uFF1A${job.status}\u3002\u8BF7\u52FF\u91CD\u590D\u751F\u6210\u3002`;
     try {
       const attestation = await issueNativeReceipt(this.store, job.id, {
@@ -12006,43 +12486,33 @@ var ComfySidecarDaemon = class {
       });
       promptText += ` \u8BF7\u7528 comfyui_read_completion \u8BFB\u53D6\u6B64\u4EFB\u52A1\uFF0C\u53EA\u8BFB\u56DE\u6267\uFF1A${attestation.receipt}\u3002`;
     } catch {
-      if (settings.notifyMode === "sidecar_new_conversation")
+      if (settings.notifyMode === "sidecar_new_conversation") {
+        record2("not_sent", "no_authorized_receipt");
         return { dispatched: false, reason: "no_authorized_receipt" };
+      }
     }
-    if (!await permittedShared(settings.notifyMode, job.conversationId, job.createdAt) || this.stopSignal.signal.aborted)
+    if (!await allowed()) {
+      record2("not_sent", "revoked_or_stopped");
       return { dispatched: false, reason: "revoked_or_stopped" };
-    if (settings.notifyMode === "sidecar_send_message") {
-      if (!job.conversationId) {
-        return { dispatched: false, reason: "missing_conversation_id" };
-      }
-      try {
-        await execFileAsync(this.agentApiBin, ["send-message", job.conversationId, promptText], {
-          timeout: 15e3,
-          signal: this.stopSignal.signal,
-          windowsHide: true
-        });
-        this.store.consumeWakeup(job.id);
-        return { dispatched: true, method: "send-message" };
-      } catch (err) {
-        logger.warn("sidecar", "agentapi send-message did not confirm delivery");
-        return { dispatched: false, reason: "agentapi_failure_or_unknown" };
-      }
     }
-    if (settings.notifyMode === "sidecar_new_conversation") {
-      try {
-        await execFileAsync(this.agentApiBin, ["new-conversation", promptText], {
-          timeout: 15e3,
-          signal: this.stopSignal.signal,
-          windowsHide: true
-        });
-        this.store.consumeWakeup(job.id);
-        return { dispatched: true, method: "new-conversation" };
-      } catch (err) {
-        logger.warn("sidecar", "agentapi new-conversation did not confirm delivery");
-        return { dispatched: false, reason: "agentapi_failure_or_unknown" };
-      }
+    const method = plan.mode === "sidecar_send_message" ? "send-message" : "new-conversation";
+    const args = method === "send-message" ? [method, job.conversationId, promptText] : [method, promptText];
+    try {
+      await execFileAsync(this.agentApiBin, args, {
+        timeout: 15e3,
+        signal: this.stopSignal.signal,
+        windowsHide: true
+      });
+    } catch (err) {
+      const missing = err?.code === "ENOENT";
+      const reason = missing ? "agentapi_missing" : "agentapi_exit_or_timeout";
+      record2(missing ? "not_sent" : "unknown", reason);
+      logger.warn("sidecar", "AgentAPI did not confirm delivery (not automatically retried).");
+      return { dispatched: false, reason };
     }
-    return { dispatched: false, reason: "unsupported_notify_mode" };
+    record2("accepted");
+    this.store.consumeWakeup(job.id);
+    return { dispatched: true, method };
   }
   writeHeartbeat(running = true) {
     try {

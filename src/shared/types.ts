@@ -2,10 +2,33 @@ export type UiLanguage = "zh-CN" | "en";
 
 export type RunMode = "sync" | "async";
 
-export type JobStatus = "queued" | "running" | "completed" | "failed" | "canceled" | "unresolved";
+export type JobStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed"
+  | "canceled"
+  | "unresolved";
 
-export type NotifyMode = "none" | "sidecar_send_message" | "sidecar_new_conversation";
+export type NotifyMode =
+  | "none"
+  | "sidecar_send_message"
+  | "sidecar_new_conversation";
 
+export interface NativeNoticePlan {
+  mode: Exclude<NotifyMode, "none">;
+  epoch: string; // Revoked by notification-mode OFF/changes.
+  bindingTag: string; // Opaque revision only; contains no conversation ID, project ID or bearer.
+}
+export interface NativeDelivery {
+  status: "attempted" | "accepted" | "not_sent" | "unknown";
+  at: string;
+  reason?:
+    | "agentapi_missing"
+    | "agentapi_exit_or_timeout"
+    | "revoked_or_stopped"
+    | "no_authorized_receipt";
+}
 export interface ComfyEndpointDiscovery {
   url: string;
   source: "manual" | "port_lock" | "env" | "probe";
@@ -46,6 +69,7 @@ export interface ComfyMediaRef {
   subfolder: string;
   type: "output" | "input" | "temp";
   nodeId?: string;
+  nodeIds?: string[]; // multiple nodes may reference one physical Comfy output
   kind?: MediaKind;
   format?: string;
 }
@@ -93,6 +117,9 @@ export interface JobProgress {
 }
 
 export interface ComfyJob {
+  pendingAckSearchStoppedAt?: string; // exhausted bounded ID recovery; manual recheck remains available
+  pendingPromptAck?: boolean; // set before POST; retained until server identity is proven
+
   studioScope?: string; // trusted native Studio context; not an MCP credential
   receiptKeepUntil?: number; // keep metadata while a native read-only receipt is valid
   historySignalAt?: string; // durable, non-authoritative end hint for targeted history recovery
@@ -123,6 +150,8 @@ export interface ComfyJob {
   completedAt?: string;
   durationMs?: number;
   notifiedAgent?: boolean;
+  noticePlan?: NativeNoticePlan;
+  notificationDelivery?: NativeDelivery;
   requeuedFromJobId?: string;
 }
 
@@ -215,7 +244,12 @@ export interface WorkflowValidationResult {
   format: WorkflowFormat;
   nodeCount: number;
   missingNodes: string[];
-  missingModels: Array<{ nodeId: string; inputName: string; value: string; modelType?: string }>;
+  missingModels: Array<{
+    nodeId: string;
+    inputName: string;
+    value: string;
+    modelType?: string;
+  }>;
   issues: WorkflowValidationIssue[];
   detectedMediaOutputs: string[];
   apiPrompt: Record<string, any>;
@@ -258,6 +292,7 @@ export interface PluginSettings {
 }
 
 export interface StoreSnapshot {
+  notificationEpoch?: string;
   version: 1;
   settings: PluginSettings;
   workflows: Record<string, WorkflowRecord>;

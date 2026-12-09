@@ -1,3 +1,30 @@
+# agy-comfyui 0.2.1 验收
+
+## 本轮验证了什么
+
+两个真实旧版本的源码和安装包均核对 SHA-256；以旧 MCP 写入资料，再从 GitHub Studio 的普通入口读取、运行、搜索、导出和回退。0.2.0 的通过结果不计入 0.2.1。下方保留原 0.2.0 历史报告供比较。新功能对照与有意不移植项见 [行为矩阵](docs/PARITY-0.2.1.md)。
+
+| 在 0.2.0 安装包观察到的异常 | 0.2.1 验收场景 |
+|---|---|
+| 两次同键重试实际入队两次 | 从一个已完成/失败任务重跑，在普通 MCP 与 UI 中重放同一键，返回同一 ID，Comfy 只收到一次新的 POST。 |
+| 旧任务的第 12 个输出只能从任务详情找到，资产搜索查不到；两页相同 ID / total=1 | 从两个旧发行包各写入 3 个任务、12 个成品；指定查找、全局搜索、翻页各返回正确记录和总数。没有授权的库不参与计数。 |
+| 16 份允许的用户参考再加 notes、parameters；导出会截断或漏中文 | 两套真实旧安装包 → 原生 Studio 导出、再导入；18 份完整，参考文本逐字一致。 |
+| 老图 UUID 和 GitHub 标题 slug 撞号，访问原 ID 读到另一张图 | 一个旧图宽 128、一个普通图宽 211；单列表同时保留、各来源运行对应参数。歧义 ID 在任何 POST 前拒绝，结果也指回正确图。 |
+| 已经撤销或从未为该作业授权的通知会在重新开启后补发 | 同一套 hook + Sidecar + 只写临时日志的 agentapi 替身，按开→关→重开顺序提交 A/B/C、然后均完成：只投递 C。 |
+| 普通 sync/wait 将采样节点 100% 暂当全局进度；下一节点反而倒退 | SDK 收到同一 token 单调递增的事件序号且无虚构 total；真实阶段 4/4、1/9 仍在消息中。两条真实 WS 路径均验。 |
+| 旧服务重分配 prompt_id 并丢回执、按单任务取消可能调用全局 interrupt、部分媒体输出被漏归档 | 两笔并发丢回执可用 client_id + 预留标记各自对账；关系证据不足保留待确认。只用目标取消协议，检查不同媒体类型和指定 Range。 |
+
+生产 Studio HTML 用真实 Chromium 测，不直接访问 Comfy；测试宿主通过 MCP Apps 转发至真实 stdio 服务，Comfy 使用回环 HTTP/WS 替身。官方 CLI 用于包严格校验；隔离 profile 内用 PowerShell 脚本测试默认/可选 Sidecar 与受管安装升级回退。不是用户 Windows、真实模型 GPU 或登录后 Antigravity 会话。最终封包的具体结果、文件 SHA-256 及 Git tree 见随包单独交付的《0.2.1 复核与交付报告》；ZIP 内另有逐文件 SHA256SUMS。
+
+## 如何复跑
+
+1. 使用 Node.js ≥22.15 的干净目录 `npm ci && npm run typecheck && npm run build`，然后 `node scripts/package.mjs`。要重复旧包清单，提供两个原始安装/源码 ZIP 给 `scripts/verify/prior-releases.mjs`。
+2. 对**安装 ZIP**运行 `agy plugin validate release/agy-comfyui-0.2.1.zip --strict --json`；解开此 ZIP，设置 `AGY_BUNDLE_DIR` 与 `AGY_TEST_PLUGIN_ROOT` 指向其根目录。测试 runner 在**源码目录**执行，部分底层单测使用本次构建的同版本测试模块。
+3. 跨版本项：`AGY_RELEASE_010`、`AGY_RELEASE_011` 分别指向两套真实历史安装 ZIP 的解压目录；`AGY_PREVIOUS_BUNDLE` 指向 0.1.0。`AGY_TEST_PREVIOUS_ZIP`、`AGY_TEST_PREVIOUS_011_ZIP`、`AGY_TEST_PREVIOUS_020_ZIP` 与 `AGY_TEST_RELEASE_ZIP` 分别指向受验证的三个原安装 ZIP 和本次 ZIP。`AGY_TEST_UPSTREAM_DIR` 指向 95fe7f6 原仓库。
+4. `AGY_TEST_CLI` / `AGY_CLI` 指向官方 agy，`AGY_REQUIRE_CLI=1`；`AGY_TEST_PWSH` 指向 PowerShell，`AGY_CHROMIUM` 指向可执行浏览器。在隔离 profile 设置 `AGY_COMFYUI_NO_POINTER=1`，运行 `node scripts/test.mjs`。若缺少外部原件或工具，一部分测试可显示跳过，不应当作整套通过。不要指向自己的生产资料。
+
+---
+
 # 0.2.0 实际测试记录
 
 **结论**：在 Linux 上，使用官方 Antigravity CLI、真实的 Node 进程/MCP SDK、Chromium 和回环 HTTP/WebSocket ComfyUI 替身验证了 GitHub 原有的单一 Studio、统一工具与旧数据升级链。开发机没有用户的 Windows Desktop、模型、GPU 或登录状态；不把这些替身换算成真实出图、宿主唤醒或真实设备延迟。

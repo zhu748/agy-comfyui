@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import type { ComfyJob, WsStatusSnapshot } from "../shared/types.js";
 import { formatDuration } from "./i18n.js";
 import { callServerJson, connectStudioApp, createStudioApp } from "./rpc.js";
+import { RetryJob,type RetryLedger } from "./job-tools.js";
 import "./styles.css";
 
 function InlineJobCard() {
@@ -13,8 +14,8 @@ function InlineJobCard() {
   const appRef = useRef<ReturnType<typeof createStudioApp> | null>(null);
   const selectRef = useRef<(id: string, data?: ComfyJob) => void>(() => {});
   const targetRef = useRef('');
-  const actionLock = useRef(false);
-  const [busy, setBusy] = useState(false);
+  const actionLock = useRef(false),rerunLedger=useRef<RetryLedger>(new Map());
+  const [busy, setBusy] = useState(false),[canMessage,setCanMessage]=useState(false),[confirmOpen,setConfirmOpen]=useState(false);
 
   useEffect(() => {
     const app = createStudioApp("agy-comfyui-inline-card");
@@ -73,7 +74,7 @@ function InlineJobCard() {
       else if (targetRef.current !== id) current = undefined;
       if (targetRef.current !== id) {
         targetRef.current = id;
-        setWs(null);
+        setWs(null);setConfirmOpen(false);
         setOutputPreviewUrl(null);
         setErrorMsg(null);
         setJob(data || null);
@@ -99,7 +100,7 @@ function InlineJobCard() {
     app.onteardown = async () => { close(); return {}; };
     document.addEventListener('visibilitychange', start);
     window.addEventListener('pagehide',close);
-    void connectStudioApp(app).then(() => { if (!closed) { ready = true; start(); } })
+    void connectStudioApp(app).then(() => { if (!closed) { ready = true; setCanMessage(!!app.getHostCapabilities()?.message?.text); start(); } })
       .catch(e => { if (!closed) setErrorMsg(String(e)); });
     return () => { close(); void app.close().catch(() => {}); };
   }, []);
@@ -213,23 +214,13 @@ function InlineJobCard() {
               </button>
             )}
             {(job.status === "failed" || job.status === "canceled" || job.status === "completed") && (
-              <button disabled={busy} class="btn sm" onClick={() => void handleAction("retry")}>
-                重新运行
-              </button>
+              <RetryJob key={job.id} id={job.id} ledger={rerunLedger.current} app={appRef.current} onSuccess={next=>{if(targetRef.current===job.id)selectRef.current(next.id);}}/>
             )}
-            <button
-              class="btn primary sm"
-              onClick={() => {
-                if (appRef.current) {
-                  void appRef.current.sendMessage({
-                    role: "user",
-                    content: [{ type: "text", text: `请打开 ComfyUI Studio 查看任务 ${job.id} 的详情。` }],
-                  });
-                }
-              }}
-            >
-              打开 Studio
-            </button>
+            {canMessage?<span>{confirmOpen?<><small>将向当前对话请求打开 Studio，可能触发模型调用。</small>
+              <button class="btn sm" onClick={()=>setConfirmOpen(false)}>返回</button>
+              <button class="btn sm" onClick={async()=>{setConfirmOpen(false);try{const r=await appRef.current?.sendMessage({role:'user',content:[{type:'text',text:'请打开 ComfyUI Studio 查看任务 '+job.id+' 的详情。'}]});if(r?.isError)throw Error('宿主拒绝请求。');}catch(e){setErrorMsg(String(e));}}}>确认请求打开</button></>
+              :<button class="btn primary sm" onClick={()=>setConfirmOpen(true)}>请求对话打开 Studio…</button>}</span>
+              :<small>可从 Antigravity 插件菜单打开 ComfyUI Studio。</small>}
           </div>
         )}
       </div>

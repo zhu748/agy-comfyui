@@ -1,3 +1,4 @@
+import {validReferenceName} from '../workflows/reference-name.js';
 // Adapter, not another Studio. These routes mutate only the record proven by
 // the caller's bound capability; never import/copy/re-submit on a routing error.
 import { zipSync, strToU8 } from 'fflate';
@@ -76,8 +77,12 @@ export async function guardedUiAction(k:string,a:Obj,sessionKey:string,broker:Br
       const graph=strToU8(JSON.stringify(w.graph));const entries:Record<string,Uint8Array>={
         'workflow.json':graph,'api_prompt.json':graph,'meta.json':strToU8(JSON.stringify(meta)),
         'skill/SKILL.md':strToU8((await call('workflow_skill',{id:wid})).skill||'')};
-      for(const ref of (w.referenceNames||[]).slice(0,16)){
-        if(typeof ref!=='string'||!/^[-\w.]{1,72}$/.test(ref)||ref.includes('..'))continue;
+      // Legacy imports allow 16 authored notes plus metadata-generated notes.md and parameters.md.
+      // Do not silently throw away valid localized/spaced names or return a partial preset.
+      const refs=w.referenceNames??[];
+      if(!Array.isArray(refs)||refs.length>18)throw Error('旧工作流参考清单无效，未导出不完整的预设。');
+      for(const ref of refs){
+        if(typeof ref!=='string'||!validReferenceName(ref))throw Error('旧工作流参考名称无效，未导出不完整的预设。');
         entries['skill/references/'+ref]=strToU8((await call('workflow_skill',{id:wid,reference:ref})).text||'');
       }
       const blob=zipSync(entries);if(blob.length>650*1024)throw Error('工作流预设超过工具返回大小上限。');

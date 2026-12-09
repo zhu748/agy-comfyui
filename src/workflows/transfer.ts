@@ -8,6 +8,7 @@ import {
   listSkillPackFiles,
   readSkillPackFile,
   writeSkillPackFile,
+  validateSafeRelativeSkillPath,
 } from "./skillpack.js";
 
 const MAX_ZIP_UNCOMPRESSED_BYTES = 20 * 1024 * 1024;
@@ -151,6 +152,23 @@ export function importWorkflowPresetZip(
   }
   const rawWorkflow = JSON.parse(strFromU8(rawBytes)) as Record<string, any>;
 
+  // Validate all relative destinations before publishing a workflow; Windows aliases must not
+  // silently replace each other and a rejected skill entry must not leave a phantom workflow.
+  const skillEntries=new Map<string,Uint8Array>();
+  const used=new Set<string>();
+  for(const [entryPath,bytes] of Object.entries(unpacked)){
+    const norm=entryPath.replace(/\\/g,"/");
+    if(!norm.startsWith("skill/") || norm.endsWith("/"))continue;
+    const rel=validateSafeRelativeSkillPath(norm.slice(6)), folded=rel.toLowerCase();
+    if(used.has(folded))throw Error("Duplicate preset skill destination.");
+    used.add(folded);skillEntries.set(rel,bytes);
+  }
+  for(const name of used){
+    const parts=name.split("/");
+    for(let i=1;i<parts.length;i++)if(used.has(parts.slice(0,i).join("/")))throw Error("Conflicting preset skill destinations.");
+    if(name==="references" || name.startsWith("skill.md/") || name.startsWith("references/parameters.json/"))throw Error("Conflicting default skill destination.");
+  }
+
   const saved = importWorkflowJson(
     store,
     rawWorkflow,
@@ -166,12 +184,8 @@ export function importWorkflowPresetZip(
     ctx,
   );
 
-  for (const [entryPath, bytes] of Object.entries(unpacked)) {
-    const norm = entryPath.replace(/\\/g, "/");
-    if (!norm.startsWith("skill/") || norm.endsWith("/")) continue;
-    const rel = norm.slice("skill/".length);
-    writeSkillPackFile(store.paths.skillsDir, saved.id, rel, strFromU8(bytes));
-  }
+  for (const [rel,bytes] of skillEntries)
+    writeSkillPackFile(store.paths.skillsDir,saved.id,rel,strFromU8(bytes));
 
   return saved;
 }

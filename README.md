@@ -1,6 +1,8 @@
-# ComfyUI Studio · agy-comfyui 0.2.0
+# ComfyUI Studio · agy-comfyui 0.2.1
 
 用 Google Antigravity 驱动已安装的本机 ComfyUI Desktop。保留 GitHub 项目原来的**一个 ComfyUI Studio**、一套常用工具和一个任务队列。它主要监听 ComfyUI 的 WebSocket，不需要 Agent 写命令每 90 秒查一次。生成仍由你的模型和 GPU 完成。
+
+0.2.1 对之前两个交付版本重新做了行为审查：修复重试重复入队、历史结果找不全、同 ID 工作流误选、中文参考资料丢失和通知关后补发等问题。[逐项对照、取舍与证据](docs/PARITY-0.2.1.md)
 
 ## Windows 安装（不改 ComfyUI）
 
@@ -40,7 +42,7 @@ npm test
 npm run package
 ```
 
-生成 `release/agy-comfyui-0.2.0.zip` 和 `release/agy-comfyui-0.2.0-source.zip`（包根含 `plugin.json` 与 SHA256SUMS.txt）。源码包包含对应可直接启动的产物和 CI。正式验证设置 `AGY_REQUIRE_CLI=1` 并提供 `agy`，否则本地脚本会说明只做了结构检查。安装脚本、安全升级与卸载：[Windows](docs/host/WINDOWS.md)。
+生成 `release/agy-comfyui-0.2.1.zip` 和 `release/agy-comfyui-0.2.1-source.zip`（包根含 `plugin.json` 与 SHA256SUMS.txt）。源码包包含对应可直接启动的产物和 CI。正式验证设置 `AGY_REQUIRE_CLI=1` 并提供 `agy`，否则本地脚本会说明只做了结构检查。安装脚本、安全升级与卸载：[Windows](docs/host/WINDOWS.md)。
 
 - [三方功能对照与迁移决定](docs/INTEGRATION.md) · [统一工具名与权限边界](docs/INTEGRATED-TOOLS.md) · [面板与权限](docs/MERGED-UI.md) · [实际发布入口清单](docs/MCP-INVENTORY.json)
 - [架构](ARCHITECTURE.md) · [宿主能力与协议来源](RESEARCH.md) · [测试、指标与未测项](TEST_REPORT.md)

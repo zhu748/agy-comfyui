@@ -1,3 +1,5 @@
+> 以下是 0.2.0 合并时的历史对照。0.2.1 在用户实际入口找到并修复多处遗漏，当前结论请阅读 [逐项行为复审](PARITY-0.2.1.md)。
+
 # 三方整合报告 · agy-comfyui 0.2.0
 
 目标是把已有能力放进同一个能安装的插件，不是把两份 ZIP 当作插件子目录。基底为 [zhu748/agy-comfyui 的 main 快照 95fe7f6](https://github.com/zhu748/agy-comfyui/tree/95fe7f6e06693feae1b05b93b20c2e186902a4a0)。两个历史 ZIP 与 GitHub 项目有相同插件名，甚至同为 0.1.0，但不是同一个源码树。

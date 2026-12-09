@@ -1,11 +1,11 @@
-# Windows 安装、升级和本地验收（0.2.0）
+# Windows 安装、升级和本地验收（0.2.1）
 
 适用场景：保留现有 Antigravity、ComfyUI Desktop、Python/CUDA、模型和输出。只需要 Node.js ≥22.15，推荐受支持的 LTS；管理安装还需官方原生 Antigravity CLI（`agy.exe --version`）。没有 npm 安装、模型下载或开机服务。不要从未知来源运行脚本。按发布提供的外部 SHA256 核验 ZIP，解压到空目录，使用 PowerShell 5.1/7。中文路径可用；Linux 测试不能代替真实 Windows 与桌面宿主验收。
 
 ## 首次安装
 
 ```powershell
-Get-FileHash .\agy-comfyui-0.2.0.zip -Algorithm SHA256
+Get-FileHash .\agy-comfyui-0.2.1.zip -Algorithm SHA256
 # 在完整解压包或预构建仓库根目录
 .\Install.ps1 -ValidateBundle   # 官方严格校验 + 发行包真实 MCP/Studio 与任务卡两个 UI 资源的离线握手
 .\Install.ps1 -CheckOnly       # 检查目标；不写入配置或安装插件
@@ -60,14 +60,28 @@ node dist/scoped/configure.mjs --untrust-device-node MyReviewedNode --device-url
 - 签发的回执最多授权指定的一个已结束任务，不是整个工作室的访问权。只为建立本机授权以后创建且符合绑定条件的任务发送。成功交给 agentapi 表示宿主命令接受，不等于已看到消息或 Agent 回复；遇到模糊结果不会自动重投。普通会话 Hook 也可以在该会话**已有**调用时提示新状态，不会主动唤醒休眠会话。
 - 对于旧发行版遗留、尚未完成的任务，原会话键与原本机授权仍属于该历史数据；如需撤销它的旧通知或目录授权，保留兼容命令 `node dist/scoped/configure.mjs --session <原会话键> --disable-notifications`。这个路径是本机授权辅助程序，不是第二个 Studio。
 
-## 从原仓库或两个旧发行版升级 / 回退
+**0.2.1 通知规则。** 本机路线和界面通知必须在**提交任务时**均已授权；之后开启、关闭再开启，或重新绑定，都不会补发更早任务。0.2.0 及更早创建而没有逐任务授权记录的原生任务仍能查看，但不会仅凭当前开关自动发送。符合条件的成功、失败、已确认取消任务均可通知。安装并启用的 Sidecar 通过本地存储变更事件识别提交进程记录的终态；文件系统不支持事件时才依赖维护时钟。任务数据中的 `notificationDelivery` 只记录动作或宿主返回值：`attempted` 已保留一次尝试，`accepted` 为外部命令正常退出，`not_sent` 为明确未执行（如未找到 agentapi），`unknown` 为超时/非零退出等不确定结果。任何一种都不保证真实 GUI 已展示、Agent 已回复；不为模糊结果重投。
+
+## 配置本机目录（普通 Studio，无须旧会话键）
+
+只有本机操作人可以授权；面板仅展示当前选择。无需重新安装、复制或递归扫描模型。在能读取当前插件运行目录指针的本机执行（手动使用独立 profile 时先设置相同的 `AGY_COMFYUI_DATA_DIR`）。
+
+```powershell
+node dist/scoped/configure.mjs --models-dir "D:\ComfyUI\models" --workflows-dir "D:\ComfyUI\user\default\workflows" --output-dir "D:\ComfyUI\output"
+# 只撤销所选用途；不移除文件：
+node dist/scoped/configure.mjs --revoke-models-dir --revoke-workflows-dir --revoke-output-dir
+```
+
+默认模型列表仍来自 ComfyUI；显式调用 `comfyui_list_models({fromDirectory:true,type:"checkpoints",limit:25})` 才列本机该分类下的模型文件名，不读取模型内容。每次最多检查一层 4096 项，响应 `truncatedScan` 会标记截断。工作流目录只允许用 `comfyui_import_workflow({filePath:"…json"})` 导入指定的 ≤8 MiB JSON；不会自动导入。输出目录只用于自己任务已有记录的正式媒体：归档可用时先返回归档，否则在原本机设备仍被选中时定位已知输出。能定位文件不等于能通过插件读取任意路径、上传模型或删除原文件。不同用途目录不能互相重叠；拒绝网络共享、宿主/插件私有数据、上级根及已改指的目录。旧 GitHub 设置中安全的同名字段继续按原用途读取，不再视为通用上传授权。旧的已关联资料仍使用其独立的操作人授权。
+
+## 从原仓库或旧发行版升级 / 回退
 
 1. 完成现有生成；记录工作室会话键，停止 MCP/Sidecar，退出宿主。备份旧包和**两个不同数据根**，不要发给第三方。GitHub 仓库的数据根以旧 `%USERPROFILE%\.gemini\agy-comfyui\runtime-dir.json` 中的 dataDir 或显式 `AGY_COMFYUI_DATA_DIR`/宿主 PLUGIN_DATA 为准；无指针时默认 `%USERPROFILE%\.gemini\agy-comfyui\data`。此前两个独立发行版保存在 `AGY_COMFY_HOME` 或 `%LOCALAPPDATA%\agy-comfyui`。不要手工拼接目录或覆盖文件。新 Studio 不会扫描旧会话键，也不自动公开旧图库；已知原会话键的本人可在唯一 Studio 中显式关联数据。手工更换安装/工作区时应继续使用原数据根。
 2. 在旧插件仍在时，先用新解压包 `.\Install.ps1 -ValidateBundle`（有后台需求时也可加 `-WithSidecar`），不影响旧插件，然后 `.\Install.ps1 -InspectInstalled`。识别受管的 v1/v2/v3 收据并逐文件验证。缺少收据验证失败是保护措施，不是让你删除目录。
-3. **两个旧发行版**：在其原始、匹配版本的解压包运行 `.\Uninstall.ps1 -CheckOnly`，再运行 `.\Uninstall.ps1`。新版不会替旧版本执行卸载，也不会删除额外文件。如果旧安装目录有自定义文件或符号链接，先单独备份和核对，不要强制删除。保留用户数据与副本；宿主可能单独管理 PLUGIN_DATA，操作后确认备份仍存在。
+3. **0.1.0、0.1.1 或受管 0.2.0**：在其原始、匹配版本的解压包运行 `.\Uninstall.ps1 -CheckOnly`，再运行 `.\Uninstall.ps1`。新版不会替旧版本执行卸载，也不会删除额外文件。如果旧安装目录有自定义文件或符号链接，先单独备份和核对，不要强制删除。保留用户数据与副本；宿主可能单独管理 PLUGIN_DATA，操作后确认备份仍存在。
 4. **GitHub 上游或手工复制的无收据安装**：记录 `agy plugin list --json` 的准确目录（旧版可自定义），在新位置完整备份该目录和数据，确认其他插件不在里面。使用原来管理该插件的宿主界面/CLI 卸载**该插件**；对不在宿主登记的手工目录，在宿主退出后手工**移到新的备份位置**而不是删除。不要运行上游旧的可递归删除自选目录的 `-TargetDir` / `-PurgeData` 脚本。新版不删除不明安装或代你编辑配置。
 5. 在新的解压目录执行 `.\Install.ps1 -CheckOnly`、`.\Install.ps1`，再重载宿主。先从同一个 Studio 确认 GitHub 版本原有工作流；如使用过之前的两个独立发行版，在同一个「设置」页用已知原会话键显式关联。之后旧工作流、任务和结果可在对应的原有列表查看，不必再打开另一个面板。关联仅限当前连接和会话；重启后若需要旧数据，请再次明确关联。若原数据未出现，停止，核对数据根和旧副本，不要重复提交生成。需要后台时明确使用 `-WithSidecar` 和相应宿主开关。
-6. **回退**：停止所有进程，用 0.2.0 解压目录匹配的 `.\Uninstall.ps1 -CheckOnly` 再 `.\Uninstall.ps1`，再用原包/原途径重装。新版本可能产生旧版不认识的数据；需要严格回退时用自己升级前的私有备份，另存新数据，勿覆盖。没有自动回滚。旧版与新版的不同 coordinator 不能同时监听同一隔离数据根。
+6. **回退**：停止所有进程，用 0.2.1 解压目录匹配的 `.\Uninstall.ps1 -CheckOnly` 再 `.\Uninstall.ps1`，再用原包/原途径重装。新版本可能产生旧版不认识的数据；需要严格回退时用自己升级前的私有备份，另存新数据，勿覆盖。没有自动回滚。旧版与新版的不同 coordinator 不能同时监听同一隔离数据根。
 
 ## Windows / 本机真实环境验收
 

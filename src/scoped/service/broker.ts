@@ -7,6 +7,7 @@ import { dataHome, atomic, json, sleep, fail, VERSION, type Obj } from './common
 import { Runtime } from './runtime.js';
 const WIRE = '2';
 const safeReplay = new Set([
+  'internal_catalog_page',
   'find_submission',
   'get_job',
   'watch_job',

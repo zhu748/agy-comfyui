@@ -1,6 +1,7 @@
 import { version } from "../../package.json";
 import { render } from "preact";
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { z } from "zod";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import type {
   AssetRecord,
   ComfyJob,
@@ -16,6 +17,7 @@ import type {
 import { formatBytesGb, formatDuration, t } from "./i18n.js";
 import { callServerJson, connectStudioApp, createStudioApp, revealViewCode, resumeViewCode } from "./rpc.js";
 import { LiveFrame, readBlob } from "./media.js";
+import { JobDetails,RetryJob,type RetryLedger } from "./job-tools.js";
 import "./styles.css";
 
 interface UiWorkflowSummary {
@@ -38,6 +40,7 @@ interface UiWorkflowSummary {
 interface StudioStatePayload {
   revision?: string;
   linkedLegacy?: boolean;
+  assetTotal?:number; assetOffset?:number; jobTotal?:number; jobOffset?:number;
   viewRecoveryAvailable?:boolean;
   truncated?:Record<string,number>;
   ws: WsStatusSnapshot;
@@ -63,7 +66,8 @@ function toBase64(bytes: Uint8Array): string {
 
 function toFileUri(localPath: string): string {
   const norm = localPath.replace(/\\/g, "/");
-  return norm.startsWith("/") ? `file://${norm}` : `file:///${norm}`;
+  const encoded=norm.split('/').map((part,i)=>i===0 && /^[A-Za-z]:$/.test(part)?part:encodeURIComponent(part)).join('/');
+  return norm.startsWith("/") ? `file://${encoded}` : `file:///${encoded}`;
 }
 
 function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;onResume:()=>void}) {
@@ -74,22 +78,30 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [lang, setLang] = useState<UiLanguage>("zh-CN");
   const [state, setState] = useState<StudioStatePayload | null>(null);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
+  const [detailJob,setDetailJob]=useState<string|null>(null),[copyFallback,setCopyFallback]=useState(''),[assetAttach,setAssetAttach]=useState(false);
+  const lightboxIdentity=useRef(''),rerunLedger=useRef<RetryLedger>(new Map());
   const [attachJob,setAttachJob]=useState<string|null>(null), sending=useRef(false);
   const [supportsCurrentChatMessage, setSupportsCurrentChatMessage] = useState<boolean>(true);
 
   // Queue filter
   const pendingRechecks = useRef(new Set<string>());
+  const [jobOffset,setJobOffset]=useState(0),[assetOffset,setAssetOffset]=useState(0);
   const [jobFilter, setJobFilter] = useState<"all" | ComfyJob["status"]>("all");
 
   // Workflow selection & editing
   const [wfSearch, setWfSearch] = useState("");
   const [wfCategory, setWfCategory] = useState("all");
   const scopeEpoch=useRef(0);
+  const skillRead=useRef(0);
   const [flowDetail,setFlowDetail]=useState<UiWorkflowSummary|null>(null);
   const [selectedWfId, setSelectedWfId] = useState<string | null>(null);
+  const [draftIdentity,setDraftIdentity]=useState('');
   const [paramDraft, setParamDraft] = useState<Record<string, unknown>>({});
   const [batchCount, setBatchCount] = useState<number>(1);
   const [importModalOpen, setImportModalOpen] = useState(false);
+  const [importCategory,setImportCategory]=useState(''),[importTags,setImportTags]=useState(''),[importNotes,setImportNotes]=useState('');
+  const applyAssetParams=useRef<{id:string;values:Record<string,unknown>}|null>(null);
+  const [assetParamEpoch,setAssetParamEpoch]=useState(0);
   const [importName, setImportName] = useState("");
   const [importJsonText, setImportJsonText] = useState("");
   const [skillPath,setSkillPath]=useState("SKILL.md");
@@ -97,8 +109,10 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [uploadBlocks,setUploadBlocks]=useState<Record<string,string>>({});
   const uploading=useRef(new Map<string,symbol>());
   const uploadEpoch=useRef(0), editEpoch=useRef(0), attempt=useRef(new Map<string,string>());
-  const [uncertain,setUncertain]=useState('');
+  const [uncertain,setUncertain]=useState(''),[checkedAbsent,setCheckedAbsent]=useState('');
+  const retryKey=useRef(new Map<string,string>());
   const [skillContent, setSkillContent] = useState("");
+  const [skillLoaded,setSkillLoaded]=useState(false);
   const [skillOpen, setSkillOpen] = useState(false);
 
   // Assets gallery & lightbox
@@ -117,11 +131,13 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     if (deviceAction && !dialog.open) dialog.showModal();
     else if (!deviceAction && dialog.open) dialog.close();
   }, [deviceAction]);
+  const [forgetId,setForgetId]=useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   // Settings draft
   const legacyKey = useRef<HTMLInputElement>(null);
   const [migrationBusy, setMigrationBusy] = useState(false);
+  const [notifyApproval,setNotifyApproval]=useState(false);
   const [settingsDraft, setSettingsDraft] = useState<Partial<PluginSettings>>({});
 
   const appRef = useRef<ReturnType<typeof createStudioApp> | null>(null);
@@ -131,15 +147,17 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const telemetry = useRef<StudioStatePayload | null>(null);
   const jobWindow = useRef(40), assetWindow = useRef(60);
   const issued = useRef(0), accepted = useRef(0);
+  type ListQuery={jobOffset?:number;assetOffset?:number;assetSearch?:string;jobStatus?:string;assetKind?:string};
+  const listQuery=useRef<ListQuery>({}),listQueryKey=useRef('');
   const requestState = async (app:ReturnType<typeof createStudioApp>, wait = false, signal?:AbortSignal) => {
-    const n=++issued.current, revision=telemetry.current?.revision;
+    const n=++issued.current, queryKey=listQueryKey.current,revision=telemetry.current?.revision;
     const next=await callServerJson<StudioStatePayload>(app, "comfyui_ui_state", {
-      jobLimit:jobWindow.current, assetLimit:assetWindow.current, includePreviews:true,
+      jobLimit:jobWindow.current, assetLimit:assetWindow.current, includePreviews:true,...listQuery.current,
       ...(wait && revision ? {afterRevision:revision,watchMs:18000} : {}),
     },signal);
-    if(signal?.aborted || appRef.current!==app || n<accepted.current)return;
+    if(signal?.aborted || appRef.current!==app || n<accepted.current || queryKey!==listQueryKey.current)return;
     if(telemetry.current?.linkedLegacy && !next.linkedLegacy){
-      scopeEpoch.current++; setLightboxAsset(null);setLightboxDataUrl(null);setThumbUrls({});setFlowDetail(null);
+      scopeEpoch.current++;lightboxIdentity.current='';rerunLedger.current.clear(); setDetailJob(null);setAssetAttach(false);setCopyFallback('');applyAssetParams.current=null;retryKey.current.clear();setLightboxAsset(null);setLightboxDataUrl(null);setThumbUrls({});setFlowDetail(null);
       setSkillContent('');setSkillOpen(false);setSelectedWfId(null);setParamDraft({});setUncertain('');attempt.current.clear();
     }
     accepted.current=n;telemetry.current=next;setState(next);
@@ -185,15 +203,18 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       epoch++;window.clearTimeout(timer);watch?.abort();
       if(restart && !closed && ready && !document.hidden)timer=window.setTimeout(refresh,0);
     };
-    app.ontoolresult = (params) => {
-      const text = params.content?.find((c) => c.type === "text")?.text;
-      if (text) {
-        try {
-          const parsed = JSON.parse(text);
-          if (['queue','workflows','assets','settings'].includes(parsed.initialTab)) setTab(parsed.initialTab);
-          if (typeof parsed.focusWorkflowId === 'string') setSelectedWfId(parsed.focusWorkflowId);
-        } catch { /* ignore non-JSON events */ }
-      }
+    const navigate=(raw:unknown)=>{
+      if (!raw||typeof raw!=='object') return;
+      const d=raw as Record<string,unknown>;
+      if (typeof d.initialTab==='string' && ['queue','workflows','assets','settings'].includes(d.initialTab))setTab(d.initialTab as TabKey);
+      if(typeof d.focusWorkflowId==='string'&&d.focusWorkflowId.length<=256)setSelectedWfId(d.focusWorkflowId);
+      if(typeof d.focusJobId==='string'&&d.focusJobId.length>0&&d.focusJobId.length<=256){setDetailJob(d.focusJobId);setTab('queue');}
+    };
+    app.ontoolinput=({arguments:a})=>{if(a)navigate({...a,focusWorkflowId:a.workflowId,focusJobId:a.jobId});};
+    app.ontoolresult=params=>{
+      if(params.isError)return;
+      if(params.structuredContent)navigate(params.structuredContent);
+      else{try{navigate(JSON.parse(params.content?.find(c=>c.type==='text')?.text||'{}'));}catch{/* not a launch payload */}}
       void refresh();
     };
     const close = () => {
@@ -215,6 +236,21 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     return () => { close(); };
   }, []);
 
+  useEffect(()=>{
+    const query:ListQuery={
+      ...(tab==='queue'&&jobOffset?{jobOffset}:{}),...(tab==='queue'&&jobFilter!=='all'?{jobStatus:jobFilter}:{}),
+      ...(tab==='assets'&&assetOffset?{assetOffset}:{}),...(tab==='assets'&&assetFilter!=='all'?{assetKind:assetFilter}:{}),
+      ...(tab==='assets'&&assetSearch.trim()?{assetSearch:assetSearch.trim().slice(0,256)}:{})};
+    const key=JSON.stringify(query);if(key===listQueryKey.current || (!listQueryKey.current && key==='{}'))return;
+    const timer=window.setTimeout(()=>{
+      const app=appRef.current;if(!app)return;
+      listQuery.current=query;listQueryKey.current=key;resetWatch.current(false);
+      void requestState(app).catch(e=>{if(appRef.current===app)setStatusBanner(String(e));})
+        .finally(()=>{if(appRef.current===app && listQueryKey.current===key)resetWatch.current(true);});
+    },assetSearch.trim()?180:0);
+    return ()=>clearTimeout(timer);
+  },[tab,jobOffset,jobFilter,assetFilter,assetSearch,assetOffset]);
+
   const listedWf = useMemo(
     () => state?.workflows.find((w) => w.id === selectedWfId) || state?.workflows[0] || null,
     [state?.workflows, selectedWfId],
@@ -230,16 +266,27 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     return()=>ac.abort();
   },[listedWf?.id,listedWf?.guarded,listedWf?.lazyDetails,tab]);
 
-  useEffect(() => {
-    if (!selectedWf) return;
-    uploadEpoch.current++;editEpoch.current++;setUploadBlocks({});setSkillOpen(false);setSkillPath("SKILL.md");setSkillContent('');
+  // The catalog can render a summary before the detail tool returns. A tab
+  // transition must not expose inputs from the previous flow or accept a run
+  // with an empty/default override set while archived values are hydrating.
+  const detailsPending=!!listedWf && !!(listedWf.guarded||listedWf.lazyDetails) && flowDetail?.id!==listedWf.id;
+  const formIdentity=selectedWf && !detailsPending ? JSON.stringify([selectedWf.id,assetParamEpoch]) : '';
+  const formReady=!!formIdentity && draftIdentity===formIdentity;
+  useLayoutEffect(() => {
+    if (!selectedWf || !formIdentity) {setDraftIdentity('');return;}
+    skillRead.current++;setSkillLoaded(false);uploadEpoch.current++;editEpoch.current++;setUploadBlocks({});setSkillOpen(false);setSkillPath("SKILL.md");setSkillContent('');
     setUncertain(attempt.current.get(selectedWf.id)||'');
     const draft: Record<string, unknown> = {};
     for (const p of selectedWf.params) {
       draft[p.key] = p.currentValue ?? p.defaultValue ?? "";
     }
-    setParamDraft(draft);
-  }, [selectedWf?.id, selectedWf?.guarded||selectedWf?.lazyDetails?flowDetail?.id:undefined]);
+    const restore=applyAssetParams.current;
+    if(restore?.id===selectedWf.id){
+      for(const p of selectedWf.params)if(Object.hasOwn(restore.values,p.key))draft[p.key]=restore.values[p.key];
+      if(!(selectedWf.guarded||selectedWf.lazyDetails)||flowDetail?.id===selectedWf.id)applyAssetParams.current=null;
+    }
+    setParamDraft(draft);setDraftIdentity(formIdentity);
+  }, [formIdentity]);
 
   const thumbSeen=useRef(new Map<string,number>()), thumbBusy=useRef(new Set<string>());
   // Bounded lazy image fetches; a missing or oversized thumbnail is not polled at each progress update.
@@ -287,7 +334,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const filteredAssets = useMemo(() => {
     let list = state?.assets || [];
     if (assetFilter !== "all") list = list.filter((a) => a.kind === assetFilter);
-    if (assetSearch.trim()) {
+    if (assetSearch.trim() && !(state?.assetTotal!==undefined && listQuery.current.assetSearch===assetSearch.trim())) {
       const q = assetSearch.toLowerCase();
       list = list.filter(
         (a) =>
@@ -333,11 +380,13 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     finally { pendingRechecks.current.delete(jobId); }
   };
 
-  const handleSendJobToAgent = async (job: ComfyJob, forceNewThread = false, image=false) => {
+  const handleSendJobToAgent = async (job: Pick<ComfyJob,'id'|'outputs'>, forceNewThread = false, image=false, selectedOutput?:string) => {
     if (!appRef.current) return;
     if(!/^[a-zA-Z0-9._:-]{1,128}$/.test(job.id))return;
     if(sending.current)return;sending.current=true;setAttachJob(null);
     const app=appRef.current;
+    const scope=scopeEpoch.current;
+    const permitted=()=>appRef.current===app && scopeEpoch.current===scope && (!selectedOutput || lightboxIdentity.current===selectedOutput);
     const useNew = forceNewThread || !supportsCurrentChatMessage;
     try {
       let text='ComfyUI 任务 '+job.id+' 已完成。请在原 Studio 中查看结果，不要重复生成。';
@@ -345,23 +394,23 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         const r=await callServerJson<{receipt?:string}>(app,'comfyui_create_receipt',{jobId:job.id});
         if(/^[a-f0-9]{48}$/.test(r.receipt||''))text='ComfyUI 任务 '+job.id+' 已完成。可用 comfyui_read_completion 查看这个任务的只读回执：'+r.receipt+'。不要重复生成。';
       }catch{/* Older host: send the informational ID only, not filesystem paths or a write capability. */}
-      if(appRef.current!==app)return;
+      if(!permitted())return;
       const content:any[]=[{type:'text',text}];
       if(image){
         if(useNew || !app.getHostCapabilities()?.message?.image)throw Error('当前对话不支持附图。');
-        const out=job.outputs.find(o=>o.kind==='image') as (ComfyJob["outputs"][number]&{outputId?:string})|undefined;
+        const out=job.outputs.find(o=>o.kind==='image' && (!selectedOutput || o.id===selectedOutput)) as (ComfyJob["outputs"][number]&{outputId?:string})|undefined;
         if(!out)throw Error('此任务没有可发送的图片。');
         const blob=await readBlob(app,job.id,out.outputId||out.id,undefined,650*1024);
         if(!blob.type.startsWith('image/'))throw Error('输出不是可附加图片。');
         const data=toBase64(new Uint8Array(await blob.arrayBuffer()));
-        if(appRef.current!==app)return;
+        if(!permitted())return;
         content.push({type:'image',mimeType:blob.type,data});
       }
       const params: any = {
         role: "user",content,
         ...(useNew ? { _meta: { "com.google.antigravity/message": { target: "new" } } } : {}),
       };
-      const res = await appRef.current.sendMessage(params);
+      const res = await app.sendMessage(params);
       if (res?.isError) {
         setStatusBanner("宿主拒绝了消息发送（请先复制文件路径或在对话中引用任务 ID）。");
       }
@@ -370,7 +419,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     }finally{sending.current=false;}
   };
 
-  const handleOpenFileInAntigravity = async (localPath?: string) => {
+  const handleOpenFileInAntigravity = async (localPath?: string,assetId?: string) => {
     if (!appRef.current || !localPath) return;
     try {
       await (appRef.current as any).request({
@@ -379,10 +428,10 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
           tabType: "fileView",
           uri: toFileUri(localPath),
         },
-      });
+      },z.object({}).passthrough());
     } catch {
       // Fallback: open containing folder natively
-      await runJobAction("open_dir");
+      await runJobAction("open_dir",assetId?{assetId}:{});
     }
   };
 
@@ -395,12 +444,14 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         {
           action: "import_json",
           name: importName.trim() || "Imported Workflow",
-          jsonText: importJsonText,
+          jsonText: importJsonText, category:importCategory.trim()||undefined,
+          tags:[...new Set(importTags.split(/[,，]/).map(x=>x.trim()).filter(Boolean))].slice(0,24),
+          description:importNotes.trim()||undefined, overwrite:false,
         },
       );
       setImportModalOpen(false);
       setImportJsonText("");
-      setImportName("");
+      setImportName("");setImportCategory('');setImportTags('');setImportNotes('');
       if (res.workflow?.id) setSelectedWfId(res.workflow.id);
       await loadSnapshot();
     } catch (err: any) {
@@ -503,7 +554,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
           {
             type: "resource",
             resource: {
-              uri: `file:///${res.filename}`,
+              uri: `ui://agy-comfyui/exports/${encodeURIComponent(res.filename)}`,
               mimeType: "application/zip",
               blob: res.base64,
             },
@@ -515,7 +566,18 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     }
   };
 
-  const handleOpenLightbox = async (asset: AssetRecord) => { setLightboxAsset(asset); };
+  const handleOpenLightbox = async (asset: AssetRecord) => {lightboxIdentity.current=asset.id;setLightboxAsset(asset);setCopyFallback('');setAssetAttach(false);setForgetId('');};
+  const closeLightbox=()=>{lightboxIdentity.current='';setLightboxAsset(null);setAssetAttach(false);setCopyFallback('');};
+  const copyAssetPath=async(asset:AssetRecord)=>{
+    if(!appRef.current)return;
+    try{
+      const r=await callServerJson<{path?:string}>(appRef.current,'comfyui_output_path',{jobId:asset.jobId,outputId:(asset as AssetRecord&{outputId?:string}).outputId??asset.id,openDirectory:false});
+      if(lightboxIdentity.current!==asset.id || !appRef.current)return;
+      if(!r.path)throw Error('服务未返回已授权的本地路径。');
+      try{await navigator.clipboard.writeText(r.path);if(lightboxIdentity.current===asset.id)setStatusBanner('已复制本地路径。');}
+      catch{if(lightboxIdentity.current===asset.id)setCopyFallback(r.path);}
+    }catch(e){if(lightboxIdentity.current===asset.id)setStatusBanner(String(e));}
+  };
   useEffect(()=>{
     const app=appRef.current, asset=lightboxAsset;
     setLightboxDataUrl(null);currentBlob.current=null;
@@ -532,8 +594,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
 
   const doRun = async () => {
     const app=appRef.current,w=selectedWf;
-    if(!app||!w||runLock.current||Object.keys(uploadBlocks).length||attempt.current.has(w.id))return;
-    const before=editEpoch.current,key=crypto.randomUUID();
+    if(!app||!w||!formReady||runLock.current||Object.keys(uploadBlocks).length||attempt.current.has(w.id))return;
+    const before=editEpoch.current,key=retryKey.current.get(w.id)||crypto.randomUUID();setCheckedAbsent('');
     let invoked=false;
     try {
       runLock.current=true;setWorking(true);
@@ -550,7 +612,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       const checked=await callServerJson<{validation:{valid:boolean;issues?:{message:string}[]}}>(app,'comfyui_ui_workflow_action',{action:'validate',workflowId:w.id,params});
       if(!checked.validation.valid)throw Error('工作流校验失败：'+(checked.validation.issues||[]).map(x=>x.message).join('；'));
       if(before!==editEpoch.current)throw Error('验证期间输入已修改；未提交，请确认当前参数。');
-      invoked=true;attempt.current.set(w.id,key);
+      invoked=true;retryKey.current.delete(w.id);attempt.current.set(w.id,key);
       const r=await callServerJson<{job?:{id:string}}>(app,'comfyui_ui_workflow_action',{action:'run',workflowId:w.id,params,batchCount,idempotencyKey:key});
       if(!r.job?.id)throw Error('没有收到可确认的任务 ID');
       attempt.current.delete(w.id);setUncertain('');setTab('queue');setStatusBanner('已提交任务：'+r.job.id);await loadSnapshot();
@@ -558,6 +620,14 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       if(invoked){setUncertain(key);setStatusBanner('提交结果待确认，请按原提交键找回，不要重复生成。');}
       else setStatusBanner(e instanceof Error?e.message:String(e));
     }finally{runLock.current=false;setWorking(false);}
+  };
+  const saveSettings=async(confirmed=false)=>{
+    const app=appRef.current;if(!app)return;
+    const wait=settingsDraft.defaultTimeoutSec;
+    if(wait!==undefined && (!Number.isSafeInteger(wait)||wait<1||wait>86400)){setStatusBanner('等待超时须为 1–86400 的整数秒。');return;}
+    if(!confirmed && settingsDraft.notifyMode && settingsDraft.notifyMode!=='none' && settingsDraft.notifyMode!==state?.settings.notifyMode){setNotifyApproval(true);return;}
+    try{await callServerJson(app,'comfyui_ui_settings_action',{action:'save',settings:settingsDraft});setSettingsDraft({});setNotifyApproval(false);setStatusBanner('设置已保存。');await loadSnapshot();}
+    catch(e){setStatusBanner(String(e));setNotifyApproval(false);}
   };
   const wsConnected = state?.ws.connected;
   const activeSettings: PluginSettings = {
@@ -731,7 +801,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                   <button
                     key={f}
                     class={`btn sm ${jobFilter === f ? "primary" : ""}`}
-                    onClick={() => setJobFilter(f)}
+                    onClick={() => {setJobOffset(0);setJobFilter(f);}}
                   >
                     {t(lang, f)}
                   </button>
@@ -739,7 +809,11 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
               </div>
             </div>
 
-            {(state?.jobs.length??0)>=jobWindow.current && jobWindow.current<100 && <button class="btn sm" onClick={()=>{jobWindow.current=Math.min(100,jobWindow.current+30);void loadSnapshot();}}>显示更多任务</button>}
+            {((state?.jobTotal??0)>jobWindow.current || jobOffset>0) && <nav class="pager" aria-label="任务历史翻页">
+              <button class="btn sm" disabled={!jobOffset} onClick={()=>setJobOffset(Math.max(0,jobOffset-jobWindow.current))}>上一页任务</button>
+              <small>{jobOffset+1}–{Math.min(jobOffset+jobWindow.current,state?.jobTotal??0)} / {state?.jobTotal}</small>
+              <button class="btn sm" disabled={jobOffset+jobWindow.current>=(state?.jobTotal??0)} onClick={()=>setJobOffset(jobOffset+jobWindow.current)}>下一页任务</button>
+            </nav>}
             {filteredJobs.length === 0 ? (
               <div class="card muted">{t(lang, "noJobs")}</div>
             ) : (
@@ -797,6 +871,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                     )}
 
                     <div class="row" style={{ marginTop: "10px", justifyContent: "flex-end" }}>
+                      <button class="btn sm" onClick={()=>setDetailJob(job.id)}>{lang==='en'?'Job details':'任务详情'}</button>
                       {job.status === "unresolved" &&
                         <button class="btn sm" onClick={() => void recheckResult(job.id)}>{t(lang, "recheckResult")}</button>}
                       {(job.status === "running" || job.status === "queued") && (
@@ -805,14 +880,12 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                         </button>
                       )}
                       {(job.status === "failed" || job.status === "canceled" || job.status === "completed") && (
-                        <button class="btn sm" onClick={() => void runJobAction("retry", { jobId: job.id })}>
-                          {t(lang, "retry")}
-                        </button>
+                        <RetryJob key={job.id} id={job.id} ledger={rerunLedger.current} app={appRef.current} lang={lang} onSuccess={()=>void loadSnapshot()}/>
                       )}
                       {job.status === "completed" && job.outputs?.[0]?.localPath && (
                         <button
                           class="btn sm"
-                          onClick={() => void handleOpenFileInAntigravity(job.outputs[0].localPath)}
+                          onClick={() => void handleOpenFileInAntigravity(job.outputs[0].localPath,job.outputs[0].id)}
                         >
                           {t(lang, "openInSidePane")}
                         </button>
@@ -940,7 +1013,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                     <div style={{ fontWeight: 600, margin: "8px 0 6px" }}>{t(lang, "paramsTitle")}</div>
                     <div onInput={()=>{editEpoch.current++;}} onChange={()=>{editEpoch.current++;}}>
                     {selectedWf.params.length>256 && <p class="muted">仅展示前 256 项可编辑参数，未显示项保留原值。</p>}
-                    {selectedWf.params.slice(0,256).map((p) => {
+                    {!formReady && <p role="status">{lang==='en'?'Loading workflow parameters…':'正在加载工作流参数…'}</p>}
+                    {formReady && selectedWf.params.slice(0,256).map((p) => {
                       const isMedia = p.kind === "image" || p.kind === "video" || p.kind === "audio";
                       return (
                         <div key={p.key} style={{ marginBottom: "8px" }}>
@@ -1020,7 +1094,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                     </div>
                     <div class="row" style={{ marginTop: "12px" }}>
                       <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
-                        <button disabled={selectedWf.guarded} title={selectedWf.guarded?'原版本模板为只读，可以调整本次参数运行。':undefined}
+                        <button disabled={!formReady||selectedWf.guarded} title={selectedWf.guarded?'原版本模板为只读，可以调整本次参数运行。':undefined}
                           class="btn sm"
                           onClick={() =>
                             void callServerJson(appRef.current!, "comfyui_ui_workflow_action", {
@@ -1035,14 +1109,12 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                         <button
                           class="btn sm"
                           onClick={() => {
-                            void callServerJson<{ content: string }>(
-                              appRef.current!,
-                              "comfyui_ui_workflow_action",
-                              { action: "read_skill", workflowId: selectedWf.id },
-                            ).then((r) => {
-                              setSkillContent(r.content || "");
-                              setSkillOpen((v) => !v);
-                            });
+                            const seq=++skillRead.current;
+                            if(skillOpen){setSkillOpen(false);setSkillLoaded(false);return;}
+                            setSkillPath('SKILL.md');setSkillOpen(true);setSkillLoaded(false);setSkillContent('');
+                            void callServerJson<{content:string}>(appRef.current!,'comfyui_ui_workflow_action',{action:'read_skill',workflowId:selectedWf.id,relPath:'SKILL.md'})
+                              .then(r=>{if(seq===skillRead.current){setSkillContent(r.content||'');setSkillLoaded(true);}})
+                              .catch(e=>{if(seq===skillRead.current)setStatusBanner(String(e));});
                           }}
                         >
                           {t(lang, "skillTitle")}
@@ -1060,7 +1132,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                             <option key={n} value={n}>{n}</option>
                           ))}
                         </select>
-                        <button class="btn primary sm" disabled={working || !!uncertain || Object.keys(uploadBlocks).length>0}
+                        <button class="btn primary sm" disabled={!formReady || working || !!uncertain || Object.keys(uploadBlocks).length>0}
                           onClick={()=>void doRun()}>
                           {t(lang, "runNow")}
                         </button>
@@ -1071,17 +1143,19 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                       <button class="btn sm" onClick={async()=>{
                         try{const r=await callServerJson<any>(appRef.current!,'comfyui_find_submission',{idempotencyKey:uncertain});
                           if(r.found && (r.job?.id||r.jobIds?.length)){attempt.current.delete(selectedWf.id);setUncertain('');setTab('queue');await loadSnapshot();}
-                          else setStatusBanner('没有找到登记记录；这不代表 ComfyUI 未接收，先核对原队列。');
+                          else if(r.found===false){setCheckedAbsent(uncertain);setStatusBanner('没有找到登记记录；这不代表 ComfyUI 未接收，先核对原队列。');}
                         }catch(e){setStatusBanner(String(e));}
-                      }}>按原提交键找回</button></div>}
+                      }}>按原提交键找回</button>
+                      {checkedAbsent===uncertain && <button class="btn sm" onClick={()=>{if(attempt.current.get(selectedWf.id)!==uncertain)return;
+                        attempt.current.delete(selectedWf.id);retryKey.current.set(selectedWf.id,uncertain);setCheckedAbsent('');setUncertain('');setStatusBanner('未自动提交。再次点击运行将复用原键；如参数变更被拒绝，请核对原记录。');}}>我已核实未提交，允许使用原键重试</button>}</div>}
                     {skillOpen && (
                       <div style={{ marginTop: "10px" }}>
                         <label>按需读取 Skill 文件 <select value={skillPath} onChange={async e=>{
-                          const rel=e.currentTarget.value,wid=selectedWf.id;setSkillPath(rel);
-                          try{const r=await callServerJson<{content:string}>(appRef.current!,'comfyui_ui_workflow_action',{action:'read_skill',workflowId:wid,relPath:rel});setSkillContent(r.content||'');}
+                          const rel=e.currentTarget.value,wid=selectedWf.id,seq=++skillRead.current;setSkillPath(rel);setSkillLoaded(false);setSkillContent('');
+                          try{const r=await callServerJson<{content:string}>(appRef.current!,'comfyui_ui_workflow_action',{action:'read_skill',workflowId:wid,relPath:rel});if(seq===skillRead.current){setSkillContent(r.content||'');setSkillLoaded(true);}}
                           catch(e){setStatusBanner(String(e));}
                         }}>{[...new Set(['SKILL.md',...selectedWf.skillFiles])].map(x=><option value={x}>{x}</option>)}</select></label>
-                        <textarea readOnly={selectedWf.guarded}
+                        <textarea readOnly={selectedWf.guarded || !skillLoaded}
                           class="textarea"
                           style={{ minHeight: "150px" }}
                           value={skillContent}
@@ -1089,14 +1163,14 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                         />
                         <button
                           class="btn primary sm"
-                          disabled={selectedWf.guarded}
+                          disabled={selectedWf.guarded || !skillLoaded}
                           style={{ marginTop: "6px" }}
                           onClick={() =>
                             void callServerJson(appRef.current!, "comfyui_ui_workflow_action", {
                               action: "save_skill",relPath:skillPath,
                               workflowId: selectedWf.id,
                               content: skillContent,
-                            }).then(() => setStatusBanner("工作流 SKILL.md 已更新"))
+                            }).then(() => setStatusBanner("工作流资料已更新：" + skillPath)).catch(e=>setStatusBanner(String(e)))
                           }
                         >
                           {t(lang, "saveSkill")}
@@ -1119,7 +1193,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                   <button
                     key={k}
                     class={`btn sm ${assetFilter === k ? "primary" : ""}`}
-                    onClick={() => setAssetFilter(k)}
+                    onClick={() => {setAssetOffset(0);setAssetFilter(k);}}
                   >
                     {k === "all" ? t(lang, "all") : k.toUpperCase()}
                   </button>
@@ -1130,7 +1204,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                   class="input"
                   placeholder="搜索文件名、模型或工作流..."
                   value={assetSearch}
-                  onInput={(e) => setAssetSearch((e.target as HTMLInputElement).value)}
+                  maxLength={256} onInput={(e) => {setAssetOffset(0);setAssetSearch(e.currentTarget.value);}}
                 />
                 <button class="btn sm" onClick={() => void runJobAction("open_dir")}>
                   {t(lang, "openFolder")}
@@ -1138,20 +1212,24 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
               </div>
             </div>
 
-            {(state?.assets.length??0)>=assetWindow.current && assetWindow.current<200 && <button class="btn sm" onClick={()=>{assetWindow.current=Math.min(200,assetWindow.current+50);void loadSnapshot();}}>显示更多资产</button>}
+            {((state?.assetTotal??0)>assetWindow.current || assetOffset>0) && <nav class="pager" aria-label="生成资产翻页">
+              <button class="btn sm" disabled={!assetOffset} onClick={()=>setAssetOffset(Math.max(0,assetOffset-assetWindow.current))}>上一页资产</button>
+              <small>{assetOffset+1}–{Math.min(assetOffset+assetWindow.current,state?.assetTotal??0)} / {state?.assetTotal}</small>
+              <button class="btn sm" disabled={assetOffset+assetWindow.current>=(state?.assetTotal??0)} onClick={()=>setAssetOffset(assetOffset+assetWindow.current)}>下一页资产</button>
+            </nav>}
             {filteredAssets.length === 0 ? (
               <div class="card muted">{t(lang, "noAssets")}</div>
             ) : (
               <div class="assets-grid">
                 {filteredAssets.map((a) => (
                   <div class="card" key={a.id} style={{ padding: "8px" }}>
-                    <div class="thumb-box" onClick={() => void handleOpenLightbox(a)}>
+                    <button type="button" class="thumb-box" aria-label={a.filename} onClick={() => void handleOpenLightbox(a)}>
                       {a.kind === "image" && thumbUrls[a.id] ? (
                         <img src={thumbUrls[a.id]} alt={a.filename} />
                       ) : (
                         <span class="mono muted">{a.kind?.toUpperCase() || "FILE"}</span>
                       )}
-                    </div>
+                    </button>
                     <div
                       style={{
                         marginTop: "6px",
@@ -1172,10 +1250,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                         <button
                           class="btn sm"
                           onClick={() => {
+                            if(a.paramsSummary){applyAssetParams.current={id:a.workflowId!,values:a.paramsSummary};setAssetParamEpoch(n=>n+1);}
                             setSelectedWfId(a.workflowId!);
-                            if (a.paramsSummary) {
-                              setParamDraft({ ...a.paramsSummary });
-                            }
                             setTab("workflows");
                           }}
                         >
@@ -1256,11 +1332,11 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                 <input
                   class="input"
                   type="number"
-                  value={activeSettings.defaultTimeoutSec ?? 300}
+                  aria-label={t(lang,"settingsTimeout")} min={1} max={86400} step={1} value={Number.isNaN(activeSettings.defaultTimeoutSec)?'':activeSettings.defaultTimeoutSec ?? 300}
                   onInput={(e) =>
                     setSettingsDraft((s) => ({
                       ...s,
-                      defaultTimeoutSec: Number((e.target as HTMLInputElement).value) || 300,
+                      defaultTimeoutSec:e.currentTarget.valueAsNumber,
                     }))
                   }
                 />
@@ -1269,7 +1345,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                 <label class="muted">{t(lang, "settingsNotify")}</label>
                 <select
                   class="select"
-                  value={activeSettings.notifyMode || "none"}
+                  aria-label={t(lang,"settingsNotify")} value={activeSettings.notifyMode || "none"}
                   onChange={(e) =>
                     setSettingsDraft((s) => ({
                       ...s,
@@ -1296,19 +1372,10 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                 <span>{t(lang, "settingsDebug")}</span>
               </label>
               <div style={{ display: "flex", gap: "8px" }}>
-                <button
-                  class="btn primary sm"
-                  onClick={() =>
-                    void callServerJson(appRef.current!, "comfyui_ui_settings_action", {
-                      action: "save",
-                      settings: settingsDraft,
-                    }).then(() => {
-                      setSettingsDraft({});
-                      setStatusBanner("设置已保存");
-                      return loadSnapshot();
-                    })
-                  }
-                >
+                {notifyApproval && <div role="group" aria-label="开启 Agent 完成通知"><p>完成后可能唤起模型或启动额外对话。仍需本机操作人授权和有效绑定，已保存不等于已投递。</p>
+                  <button class="btn sm" onClick={()=>setNotifyApproval(false)}>暂不开启</button>
+                  <button class="btn sm" onClick={()=>void saveSettings(true)}>确认保存完成通知策略</button></div>}
+                <button class="btn primary sm" disabled={notifyApproval} onClick={()=>void saveSettings()}>
                   {t(lang, "settingsSave")}
                 </button>
                 <button
@@ -1335,6 +1402,9 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                 <div>Last Event: {state?.ws.lastEventAt || "—"}</div>
                 <div>Reconnect Attempt: {state?.ws.reconnectAttempt ?? 0}</div>
                 <div>Output Archive: {state?.settings.outputArchiveDir}</div>
+                <details><summary>操作人已授权的本地目录</summary><div>工作流：{state?.settings.comfyWorkflowsDir||'未配置'}</div>
+                  <div>模型：{state?.settings.comfyModelsDir||'未配置'}</div><div>ComfyUI 输出：{state?.settings.comfyOutputDir||'未配置'}</div>
+                  <small>修改授权目录请使用本机操作人配置入口；面板不能扩大文件权限。</small></details>
               </div>
               <div class="row" style={{ margin: "12px 0 6px" }}>
                 <strong>{t(lang, "logsTitle")}</strong>
@@ -1378,6 +1448,9 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
               onInput={(e) => setImportName((e.target as HTMLInputElement).value)}
               style={{ marginBottom: "8px" }}
             />
+            <label>分类<input class="input" maxLength={100} value={importCategory} onInput={e=>setImportCategory(e.currentTarget.value)}/></label>
+            <label>标签（逗号分隔）<input class="input" maxLength={600} value={importTags} onInput={e=>setImportTags(e.currentTarget.value)}/></label>
+            <label>工作流说明 / 使用经验<textarea class="textarea" maxLength={3000} value={importNotes} onInput={e=>setImportNotes(e.currentTarget.value)}/></label>
             <textarea
               class="textarea"
               style={{ minHeight: "180px" }}
@@ -1394,13 +1467,14 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         </div>
       )}
 
+      {detailJob && appRef.current && !lightboxAsset && <JobDetails key={detailJob} app={appRef.current} id={detailJob} lang={lang} summary={state?.jobs.find(j=>j.id===detailJob)} onClose={()=>setDetailJob(null)} onAsset={a=>void handleOpenLightbox(a)}/>}
       {/* Asset Lightbox Modal */}
       {lightboxAsset && (
-        <div class="modal-backdrop" onClick={() => setLightboxAsset(null)}>
+        <div class="modal-backdrop" onClick={closeLightbox}>
           <div class="modal-card" onClick={(e) => e.stopPropagation()}>
             <div class="row" style={{ marginBottom: "8px" }}>
               <strong>{lightboxAsset.filename}</strong>
-              <button class="btn sm" onClick={() => setLightboxAsset(null)}>✕</button>
+              <button class="btn sm" onClick={closeLightbox}>✕</button>
             </div>
             {lightboxAsset.kind === "image" && lightboxDataUrl && (
               <img
@@ -1418,19 +1492,35 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
             <div class="muted mono" style={{ marginTop: "8px", fontSize: "11px" }}>
               <div>工作流: {lightboxAsset.workflowName}</div>
               <div>时间: {lightboxAsset.createdAt}</div>
+              <div>任务: {lightboxAsset.jobId}</div>
+              {lightboxAsset.paramsSummary && <details><summary>本次提交的参数</summary><pre>{JSON.stringify(lightboxAsset.paramsSummary,null,2).slice(0,16000)}</pre></details>}
               {lightboxAsset.modelSummary && <div>模型: {lightboxAsset.modelSummary}</div>}
               {lightboxAsset.localPath && <div>本地路径: {lightboxAsset.localPath}</div>}
             </div>
             <div class="row" style={{ marginTop: "10px", justifyContent: "flex-end" }}>
+              {forgetId===lightboxAsset.id?<span role="group"><small>不删除本机文件。移除后将不再显示在本插件资产库。</small>
+                <button class="btn sm" onClick={()=>setForgetId('')}>返回</button>
+                <button class="btn sm" onClick={async()=>{
+                  const a=lightboxAsset;setForgetId('');
+                  try{await callServerJson(appRef.current!,'comfyui_forget_asset',{jobId:a.jobId,outputId:(a as AssetRecord&{outputId?:string}).outputId??a.id,confirm:true});
+                    if(lightboxIdentity.current===a.id)closeLightbox();await loadSnapshot();setStatusBanner('已移除索引；本机文件保留。');
+                  }catch(e){setStatusBanner(String(e));}
+                }}>确认仅移除索引</button></span>:<button class="btn sm" onClick={()=>setForgetId(lightboxAsset.id)}>仅从资产库移除…</button>}
+              <button class="btn sm" onClick={()=>void copyAssetPath(lightboxAsset)}>{t(lang,'copyPath')}</button>
+              {copyFallback && <label>请在本地复制（Ctrl+C）<input class="input" ref={el=>{el?.select();}} readOnly value={copyFallback}/></label>}
+              {lightboxAsset.kind==='image' && supportsCurrentChatMessage && appRef.current?.getHostCapabilities()?.message?.image &&
+                (assetAttach?<span role="group"><span>宿主模型可能读取所选图片。</span><button class="btn sm" onClick={()=>setAssetAttach(false)}>不发送</button>
+                <button class="btn sm" onClick={()=>{setAssetAttach(false);void handleSendJobToAgent({id:lightboxAsset.jobId,outputs:[lightboxAsset]},false,true,lightboxAsset.id);}}>确认发送所选图片</button></span>:
+                <button class="btn sm" onClick={()=>setAssetAttach(true)}>将所选图片附到当前对话…</button>)}
               {lightboxAsset.localPath && (
                 <button
                   class="btn sm"
-                  onClick={() => void handleOpenFileInAntigravity(lightboxAsset.localPath)}
+                  onClick={() => void handleOpenFileInAntigravity(lightboxAsset.localPath,lightboxAsset.id)}
                 >
                   {t(lang, "openInSidePane")}
                 </button>
               )}
-              {lightboxDataUrl && (
+              {lightboxDataUrl && appRef.current?.getHostCapabilities()?.downloadFile && (
                 <button
                   class="btn sm"
                   onClick={async () => {
@@ -1442,13 +1532,13 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                           {
                             type: "resource",
                             resource: {
-                              uri: `file:///${lightboxAsset.filename}`,
+                              uri: `ui://agy-comfyui/exports/${encodeURIComponent(lightboxAsset.filename)}`,
                               mimeType: lightboxAsset.mimeType,
                               blob: b64,
                             },
                           },
                         ],
-                      });
+                      }).then(r=>{if(r.isError)setStatusBanner('宿主拒绝下载；可复制本地路径。');}).catch(e=>setStatusBanner(String(e)));
                     }
                   }}
                 >

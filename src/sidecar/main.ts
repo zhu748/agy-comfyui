@@ -1,6 +1,6 @@
 import { issueNativeReceipt } from "../merged/receipts.js";
 import { runScopedWatcher } from "../scoped/service/watcher.js";
-import { permittedShared } from "../scoped/service/classic-route.js";
+import { captureNativeNoticePlan } from "../scoped/service/classic-route.js";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -36,12 +36,18 @@ export class ComfySidecarDaemon {
   private observed = new Map<string, { hash: string; at: number }>();
   private recovering = false;
   private stopped = false;
-  private readonly stopSignal = new AbortController();
+  private stopSignal = new AbortController();
+  private watcher?: fs.FSWatcher;
+  private wakeTimer?: NodeJS.Timeout;
+  private started = false;
+  private storeChanged = false;
+  private appliedEndpoint = "";
 
   constructor(options: SidecarRuntimeOptions = {}) {
     this.store = new PluginStore(options.dataDir);
     const settings = this.store.getSettings();
     this.client = new ComfyClient(settings.comfyUrl, settings.allowRemote);
+    this.appliedEndpoint=JSON.stringify([settings.comfyUrl,settings.allowRemote]);
     this.ws = new ComfyWsMonitor({
       httpUrl: settings.comfyUrl,
       allowRemote: settings.allowRemote,
@@ -56,45 +62,117 @@ export class ComfySidecarDaemon {
         logger.warn("sidecar", "Could not record notification; no untracked delivery attempted."),
       );
     });
-    this.jobManager.on("job_failed", (job: ComfyJob) => {
-      void this.handleTerminalJob(job).catch(() =>
-        logger.warn("sidecar", "Could not record notification; no untracked delivery attempted."),
-      );
-    });
+    for (const event of ["job_failed", "job_canceled"])
+      this.jobManager.on(event, (job: ComfyJob) => {
+        void this.handleTerminalJob(job).catch(() =>
+          logger.warn("sidecar", "Could not record terminal delivery."),
+        );
+      });
+  }
+  private syncStore() {
+    if (!this.store.syncIfModifiedExternally()) return;
+    this.storeChanged = true;
+    this.applyCurrentEndpoint();
+  }
+  private applyCurrentEndpoint() {
+    const cfg=this.store.getSettings(),key=JSON.stringify([cfg.comfyUrl,cfg.allowRemote]);
+    if(key===this.appliedEndpoint) return;
+    try {
+      this.client.setEndpoint(cfg.comfyUrl, cfg.allowRemote);
+      this.ws.setEndpoint(cfg.comfyUrl, cfg.allowRemote);
+      this.appliedEndpoint=key;
+    } catch {
+      /* Invalid setting; preserve existing socket. */
+    }
+  }
+  private deliverPending() {
+    if (this.stopped || this.store.getSettings().notifyMode === "none") return;
+    const pending = this.store.listPendingWakeups();
+    for (let i = 0; i < Math.min(pending.length, 32); i++) {
+      const w = pending[(this.noticeCursor + i) % pending.length],
+        job = this.store.getJob(w.jobId);
+      if (job?.noticePlan && !job.notifiedAgent && ["completed", "failed", "canceled"].includes(job.status))
+        void this.handleTerminalJob(job).catch(() => {});
+    }
+    this.noticeCursor = pending.length ? (this.noticeCursor + 32) % pending.length : 0;
+  }
+  private watchStore() {
+    // The prompt's WS events go to the submitting MCP clientId. Event-trigger on its atomic
+    // terminal-store rename instead of waiting for the periodic reconciliation timer.
+    const changed = (_: string, name: string | Buffer | null) => {
+      if (
+        this.stopped ||
+        this.wakeTimer ||
+        (name != null && String(name) !== path.basename(this.store.paths.storeFile))
+      )
+        return;
+      this.wakeTimer = setTimeout(() => {
+        this.wakeTimer = undefined;
+        if (this.stopped) return;
+        try {
+          this.syncStore();
+          this.deliverPending();
+        } catch {
+          /* the maintenance tick retries */
+        }
+      }, 30);
+    };
+    try {
+      const w = fs.watch(this.store.paths.dataDir, changed);
+      this.watcher = w;
+      w.on("error", () => {
+        w.close();
+        if (this.watcher === w) this.watcher = undefined;
+      });
+    } catch {
+      /* filesystems without notifications retain the bounded maintenance fallback */
+    }
   }
 
   async start(): Promise<void> {
+    if (this.started) return;
+    this.started = true;
     this.stopped = false;
+    if (this.stopSignal.signal.aborted) this.stopSignal = new AbortController();
+    const run = this.stopSignal;
     const settings = this.store.getSettings();
     if (settings.autoDetect) {
       const discovered = await selectBestComfyEndpoint({
         preferredUrl: settings.comfyUrl,
         allowRemote: settings.allowRemote,
       });
+      if (run.signal.aborted) return;
       if (discovered.selected) {
-        this.client.setEndpoint(discovered.selected.url, settings.allowRemote);
-        this.ws.setEndpoint(discovered.selected.url, settings.allowRemote);
+
+        this.store.syncIfModifiedExternally();
+        const fresh = this.store.getSettings();
+        if (
+          fresh.autoDetect &&
+          fresh.comfyUrl === settings.comfyUrl &&
+          fresh.comfyUrl !== discovered.selected.url
+        )
+          this.store.updateSettings({ comfyUrl: discovered.selected.url });
       }
     }
 
+    if (run.signal.aborted) return;
+    this.store.syncIfModifiedExternally();
+    this.applyCurrentEndpoint();
     this.ws.start();
-    await this.jobManager.reconcileActiveJobs().catch(() => {});
+    this.watchStore();
+    await this.jobManager.reconcileActiveJobs({ includeUnresolved: true }).catch(() => {});
+    if (run.signal.aborted) return;
+    this.syncStore();
+    this.deliverPending();
     this.writeHeartbeat();
 
     // Lightweight periodic store sync + state heartbeat (NOT ComfyUI 90s polling!)
     let firstPass = true;
     this.pollTimer = setInterval(() => {
       if (this.stopped) return;
-      const changed = this.store.syncIfModifiedExternally();
-      if (changed) {
-        const nextSettings = this.store.getSettings();
-        try {
-          this.client.setEndpoint(nextSettings.comfyUrl, nextSettings.allowRemote);
-          this.ws.setEndpoint(nextSettings.comfyUrl, nextSettings.allowRemote);
-        } catch {
-          // ignore invalid transitional settings
-        }
-      }
+      this.syncStore();
+      const changed = this.storeChanged;
+      this.storeChanged = false;
       // A submitting stdio client may have exited; its WS clientId then receives no events.
       // Reconcile only stale, active foreign work, never poll ComfyUI while idle/healthy.
       const now = Date.now();
@@ -122,15 +200,7 @@ export class ComfySidecarDaemon {
             this.recovering = false;
           });
       }
-      // The submitting MCP can persist a terminal event before the observer sees it.
-      const pending = this.store.getSettings().notifyMode === "none" ? [] : this.store.listPendingWakeups();
-      for (let i = 0; i < Math.min(pending.length, 32); i++) {
-        const w = pending[(this.noticeCursor + i) % pending.length];
-        const job = this.store.getJob(w.jobId);
-        if (job && (job.status === "completed" || job.status === "failed") && !job.notifiedAgent)
-          void this.handleTerminalJob(job).catch(() => {});
-      }
-      this.noticeCursor = pending.length ? (this.noticeCursor + 32) % pending.length : 0;
+      this.deliverPending();
       this.writeHeartbeat();
     }, this.reconcileIntervalMs);
 
@@ -143,6 +213,11 @@ export class ComfySidecarDaemon {
 
   stop(): void {
     this.stopped = true;
+    this.started = false;
+    this.watcher?.close();
+    this.watcher = undefined;
+    if (this.wakeTimer) clearTimeout(this.wakeTimer);
+    this.wakeTimer = undefined;
     this.stopSignal.abort();
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
@@ -156,12 +231,16 @@ export class ComfySidecarDaemon {
   async handleTerminalJob(
     job: ComfyJob,
   ): Promise<{ dispatched: boolean; method?: string; reason?: string }> {
+    this.store.syncIfModifiedExternally();
     if (job.notifiedAgent || this.store.getJob(job.id)?.notifiedAgent) {
       return { dispatched: false, reason: "already_notified" };
     }
     const settings: PluginSettings = this.store.getSettings();
     // No prompt text, arbitrary workflow names, filenames, paths or errors in host messages.
-    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(job.id) || !["completed", "failed"].includes(job.status))
+    if (
+      !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(job.id) ||
+      !["completed", "failed", "canceled"].includes(job.status)
+    )
       return { dispatched: false, reason: "invalid_job" };
 
     if (settings.notifyMode === "none") {
@@ -169,13 +248,40 @@ export class ComfySidecarDaemon {
       return { dispatched: false, reason: "notify_mode_none" };
     }
 
-    if (!(await permittedShared(settings.notifyMode, job.conversationId, job.createdAt))) {
-      return { dispatched: false, reason: "local_route_required" };
-    }
-    if (settings.notifyMode === "sidecar_new_conversation" && !job.studioScope)
-      return { dispatched: false, reason: "no_trusted_job_scope" };
-    // Durably consume BEFORE dispatch: a crash after agentapi accepts must not send twice.
-    if (!this.store.claimAgentNotice(job.id)) return { dispatched: false, reason: "already_notified" };
+    const plan = job.noticePlan;
+    // Old records and jobs submitted while OFF have no grant; never infer one on completion.
+    if (!plan) return { dispatched: false, reason: "not_armed_at_submission" };
+    const allowed = async () => {
+      this.store.syncIfModifiedExternally();
+      const cfg = this.store.getSettings();
+      if (
+        this.stopSignal.signal.aborted ||
+        cfg.notifyMode !== plan.mode ||
+        this.store.getNotificationEpoch() !== plan.epoch
+      )
+        return false;
+      const current = await captureNativeNoticePlan(
+        plan.mode,
+        plan.epoch,
+        job.conversationId,
+        job.createdAt,
+        job.studioScope,
+      );
+      return current?.bindingTag === plan.bindingTag;
+    };
+    if (!(await allowed())) return { dispatched: false, reason: "local_route_required" };
+    if (!this.store.claimAgentNotice(job.id, plan))
+      return { dispatched: false, reason: "already_notified" };
+    const record = (
+      status: "accepted" | "unknown" | "not_sent",
+      reason?: NonNullable<ComfyJob["notificationDelivery"]>["reason"],
+    ) => {
+      this.store.recordAgentDelivery(job.id, {
+        status,
+        at: new Date().toISOString(),
+        ...(reason ? { reason } : {}),
+      });
+    };
     // Receipt grants read-only access to this one terminal record, never a session, path or prompt.
     let promptText = `[ComfyUI Studio] 任务 ${job.id} 状态：${job.status}。请勿重复生成。`;
     try {
@@ -186,50 +292,34 @@ export class ComfySidecarDaemon {
       promptText += ` 请用 comfyui_read_completion 读取此任务，只读回执：${attestation.receipt}。`;
     } catch {
       // A project hand-off without verified single-job scope must not disclose even a job ID.
-      if (settings.notifyMode === "sidecar_new_conversation")
+      if (settings.notifyMode === "sidecar_new_conversation") {
+        record("not_sent", "no_authorized_receipt");
         return { dispatched: false, reason: "no_authorized_receipt" };
+      }
     }
-    if (
-      !(await permittedShared(settings.notifyMode, job.conversationId, job.createdAt)) ||
-      this.stopSignal.signal.aborted
-    )
+    if (!(await allowed())) {
+      record("not_sent", "revoked_or_stopped");
       return { dispatched: false, reason: "revoked_or_stopped" };
-    if (settings.notifyMode === "sidecar_send_message") {
-      if (!job.conversationId) {
-        return { dispatched: false, reason: "missing_conversation_id" };
-      }
-      try {
-        await execFileAsync(this.agentApiBin, ["send-message", job.conversationId, promptText], {
-          timeout: 15000,
-          signal: this.stopSignal.signal,
-          windowsHide: true,
-        });
-
-        this.store.consumeWakeup(job.id);
-        return { dispatched: true, method: "send-message" };
-      } catch (err: any) {
-        logger.warn("sidecar", "agentapi send-message did not confirm delivery");
-        return { dispatched: false, reason: "agentapi_failure_or_unknown" };
-      }
     }
-
-    if (settings.notifyMode === "sidecar_new_conversation") {
-      try {
-        await execFileAsync(this.agentApiBin, ["new-conversation", promptText], {
-          timeout: 15000,
-          signal: this.stopSignal.signal,
-          windowsHide: true,
-        });
-
-        this.store.consumeWakeup(job.id);
-        return { dispatched: true, method: "new-conversation" };
-      } catch (err: any) {
-        logger.warn("sidecar", "agentapi new-conversation did not confirm delivery");
-        return { dispatched: false, reason: "agentapi_failure_or_unknown" };
-      }
+    const method = plan.mode === "sidecar_send_message" ? "send-message" : "new-conversation";
+    const args =
+      method === "send-message" ? [method, job.conversationId!, promptText] : [method, promptText];
+    try {
+      await execFileAsync(this.agentApiBin, args, {
+        timeout: 15000,
+        signal: this.stopSignal.signal,
+        windowsHide: true,
+      });
+    } catch (err) {
+      const missing = (err as NodeJS.ErrnoException)?.code === "ENOENT";
+      const reason = missing ? "agentapi_missing" : "agentapi_exit_or_timeout";
+      record(missing ? "not_sent" : "unknown", reason);
+      logger.warn("sidecar", "AgentAPI did not confirm delivery (not automatically retried).");
+      return { dispatched: false, reason };
     }
-
-    return { dispatched: false, reason: "unsupported_notify_mode" };
+    record("accepted");
+    this.store.consumeWakeup(job.id);
+    return { dispatched: true, method };
   }
 
   private writeHeartbeat(running = true): void {

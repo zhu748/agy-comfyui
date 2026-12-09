@@ -1,3 +1,5 @@
+import { projectAssets,projectJob } from '../../merged/projection.js';
+import { newestFirst } from '../../mcp/catalog-page.js';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { loopbackBase } from '../engine/transport.js';
@@ -732,6 +734,27 @@ export class Runtime {
           notificationReason: s.state.deliveryReasons?.[j.id],
           notificationClaimedAt: s.state.claims?.[j.id]?.at,
         };
+      }
+      case 'internal_catalog_page': {
+        const offset=a.offset,limit=a.limit,kind=a.kind,query=String(a.search??'').toLowerCase().trim();
+        if(!['assets','jobs'].includes(a.collection)||!Number.isSafeInteger(offset)||offset<0||
+          !Number.isSafeInteger(limit)||limit<1||limit>250||query.length>512) fail('无效的分页请求。');
+        const rows:Obj[]=[];
+        for(const original of s.engine.list(s.key)){
+          if(a.jobId&&original.id!==a.jobId)continue;
+          if(a.collection==='jobs'){
+            const j=projectJob(this.summary(s,original));if(!a.status||j.status===a.status)rows.push(j);
+          }else{
+            const j=this.job(s,original);
+            const params=Object.fromEntries(Object.entries(j.params||{}).slice(0,12).map(([k,v])=>[k.slice(0,128),typeof v==='string'?v.slice(0,240):v]));
+            const fullSearch=query?JSON.stringify([j.label,j.params]).toLowerCase():'';
+            for(const asset of projectAssets({...j,params})){
+              if((!kind||asset.kind===kind)&&(!query||fullSearch.includes(query)||String(asset.filename).toLowerCase().includes(query)))rows.push(asset);
+            }
+          }
+        }
+        rows.sort(newestFirst);
+        return {total:rows.length,rows:rows.slice(offset,offset+limit),revision:s.rev};
       }
       case 'list_jobs': {
         const rows = s.engine.list(s.key).filter((j) => !a.status || j.status === a.status),

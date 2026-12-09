@@ -356,10 +356,11 @@ export async function startMockComfyServer(options = {}) {
       return;
     }
 
-    if (req.method === "POST" && pathname === "/interrupt") {
+    const perJobCancel = /^\/api\/jobs\/([^/]+)\/cancel$/.exec(pathname);
+    if (req.method === "POST" && (pathname === "/interrupt" || perJobCancel)) {
       const raw = (await readBody()).toString("utf8");
       const body = raw ? JSON.parse(raw) : {};
-      const pid = body.prompt_id || running[0]?.[1];
+      const pid = perJobCancel ? decodeURIComponent(perJobCancel[1]) : (body.prompt_id || running[0]?.[1]);
       if (pid) {
         const idx = running.findIndex((r) => r[1] === pid);
         if (idx >= 0) {

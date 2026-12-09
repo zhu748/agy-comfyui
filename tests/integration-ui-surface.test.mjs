@@ -82,8 +82,8 @@ test('release inline card: never guesses a latest job; a new host result retires
   await launch('A');await f.getByText('TARGET A',{exact:true}).waitFor();await inOld;
   await launch('B');await f.getByText('TARGET B',{exact:true}).waitFor();releaseOld();await page.waitForTimeout(120);
   assert.equal(await f.getByText('TARGET A',{exact:true}).count(),0);
-  await f.getByRole('button',{name:'重新运行'}).click();await f.getByText('TARGET C',{exact:true}).waitFor();
-  assert.deepEqual(calls.filter(c=>c.name==='comfyui_ui_job_action').map(c=>c.arguments),[{action:'retry',jobId:'B'}]);
+  await f.getByRole('button',{name:'重新运行'}).click();await f.getByRole('button',{name:'确认重新运行'}).click();await f.getByText('TARGET C',{exact:true}).waitFor();
+  const reruns=calls.filter(c=>c.name==='comfyui_ui_job_action').map(c=>c.arguments);assert.equal(reruns.length,1);assert.deepEqual([reruns[0].action,reruns[0].jobId],['retry','B']);assert.match(reruns[0].idempotencyKey,/^[a-f\d-]{36}$/);
   assert.ok(calls.every(c=>['comfyui_watch_job','comfyui_ui_job_action'].includes(c.name)));
   assert.deepEqual(errors,[]);
 });
@@ -246,4 +246,118 @@ test('one Studio: completed images are attached only after a separate affirmativ
  const m=await page.evaluate(()=>window.records.messages[0]);
  assert.deepEqual(m.content.map(c=>c.type),['text','image']);assert.ok(m.content[0].text.includes('comfyui_read_completion'));
  assert.ok(!m.content[0].text.includes('excluded-name')&&!m.content[0].text.includes('not-for-chat'));assert.equal(m.content[1].data,buf.toString('base64'));
+});
+
+test('structured-only launch focuses exact job; live detail updates, verifies receipt, opens output >10 and attaches the selected image only',opts,async t=>{
+ const seed=sharedJob('focus-me','running');let running=true;
+ const png=(await import('./ui/media-fixtures.mjs')).image;
+ const outputs=Array.from({length:14},(_,i)=>({id:'archive-'+i,outputId:'part-'+i,filename:'pic-'+i+'.png',kind:'image',mimeType:'image/png',jobId:seed.id,workflowName:'test',promptId:'p'}));
+ const snap=()=>({...seed,status:running?'running':'completed',outputs:running?[]:outputs.slice(0,4)});
+ const {frame:f,page,calls,errors}=await fixture(t,'studio.html',async(n,a)=>{
+   if(n==='comfyui_ui_state')return oneFlow({jobs:[snap()]});
+   if(n==='comfyui_get_job'){assert.equal(a.jobId,seed.id);return {job:{...snap(),outputs:running?[]:outputs},notificationDelivery:running?'none':'accepted-by-agentapi'};}
+   if(n==='comfyui_get_outputs')return {assets:outputs,jobId:seed.id};
+   if(n==='comfyui_get_media'){assert.equal(a.jobId,seed.id);assert.equal(a.outputId,'part-12');return {offset:0,data:png,total:Buffer.from(png,'base64').length,mime:'image/png'};}
+   if(n==='comfyui_output_path'){assert.equal(a.outputId,'part-12');return {path:'C:/local/non-chat-pic-12.png'};}
+   if(n==='comfyui_create_receipt')return {receipt:'c'.repeat(48)};
+   throw Error(n);
+ });
+ await f.getByText('TARGET focus-me').first().waitFor();await page.evaluate(()=>document.querySelector('iframe').contentWindow.postMessage({jsonrpc:'2.0',method:'ui/notifications/tool-result',params:{content:[{type:'text',text:'summary only'}],structuredContent:{initialTab:'queue',focusJobId:'focus-me'}}},'*'));
+ const d=f.getByRole('dialog',{name:'任务详情'});await d.getByText(/4\/10 步/).waitFor();
+ running=false;await d.getByText(/宿主已接受；不代表 Agent 已继续执行/).waitFor();
+ await d.getByRole('button',{name:'查看 pic-12.png',exact:true}).click();
+ await f.locator('.modal-card img').waitFor();await f.getByRole('button',{name:'复制路径'}).click();
+ await f.getByLabel('请在本地复制（Ctrl+C）').waitFor();
+ await f.getByRole('button',{name:'将所选图片附到当前对话…'}).click();assert.equal(await page.evaluate(()=>window.records.messages.length),0);
+ await f.getByRole('button',{name:'确认发送所选图片'}).click();await page.waitForFunction(()=>window.records.messages.length===1);
+ const m=await page.evaluate(()=>window.records.messages[0]);
+ assert.equal(m.content[1].data,png);assert.ok(!JSON.stringify(m).includes('non-chat-pic-12'));
+ assert.equal(calls.filter(c=>c.name==='comfyui_output_path').length,1);assert.deepEqual(errors,[]);
+});
+test('rerun requires confirmation; missed ACK recovers original key and never resubmits',opts,async t=>{
+ const job=sharedJob('failed-job','failed');let key;
+ const {frame:f,calls}=await fixture(t,'studio.html',async(n,a)=>{
+   if(n==='comfyui_ui_state')return oneFlow({jobs:[job]});
+   if(n==='comfyui_ui_job_action'){assert.equal(a.action,'retry');key=a.idempotencyKey;throw Error('lost ack');}
+   if(n==='comfyui_find_submission'){assert.equal(a.idempotencyKey,key);return {found:true,jobIds:['found-job']};}
+   throw Error(n);
+ });
+ await f.getByRole('button',{name:'重新运行'}).click();assert.equal(calls.filter(c=>c.name==='comfyui_ui_job_action').length,0);
+ await f.getByRole('button',{name:'确认重新运行'}).click();await f.getByRole('button',{name:'找回原重新运行任务'}).waitFor();
+ await f.getByRole('button',{name:/工作流管理/}).click();await f.getByRole('button',{name:/任务队列/}).click();
+ await f.getByRole('button',{name:'找回原重新运行任务'}).click();await f.getByRole('button',{name:'重新运行'}).waitFor();
+ assert.equal(calls.filter(c=>c.name==='comfyui_ui_job_action').length,1);
+});
+test('uncertain first submission can be unlocked only after exact negative lookup + human verification; still the original key',opts,async t=>{
+ const attempts=[];
+ const {frame:f}=await fixture(t,'studio.html',async(n,a)=>{
+  if(n==='comfyui_ui_state')return oneFlow();
+  if(a.action==='validate')return {validation:{valid:true}};if(a.action==='run'){attempts.push(a.idempotencyKey);if(attempts.length===1)throw Error('lost');return {job:{id:'j'}};}
+  if(n==='comfyui_find_submission'){assert.equal(a.idempotencyKey,attempts[0]);return {found:false};}
+  throw Error(n);
+ });
+ await f.getByRole('button',{name:/工作流管理/}).click();
+ const run=f.getByRole('button',{name:'一键运行'});await run.click();await f.getByRole('button',{name:'按原提交键找回'}).click();
+ await f.getByRole('button',{name:'我已核实未提交，允许使用原键重试'}).click();assert.equal(attempts.length,1);await run.click();
+ await f.getByText(/已提交任务：j/).waitFor();assert.equal(attempts.length,2);assert.equal(attempts[0],attempts[1]);
+});
+
+test('history pages and asset search use full authorized server collections; reusing another template’s archived values beats lazy defaults',opts,async t=>{
+ let releaseDetails;const detailGate=new Promise(r=>{releaseDetails=r;}),seenDetail=[];
+ const first={...wfFixture,id:'wf-first'},other={...wfFixture,id:'wf-target',name:'目标摄影',lazyDetails:true,params:[]};
+ const picked={id:'asset-older',jobId:'j-old',filename:'late-only.png',workflowName:other.name,workflowId:other.id,kind:'image',paramsSummary:{'sampler.steps':11}};
+ const {frame:f,calls,errors}=await fixture(t,'studio.html',async(n,a)=>{
+   if(n==='comfyui_ui_state')return oneFlow({jobs:[sharedJob(a.jobOffset?'older-job':'first-job','completed')],jobTotal:88,assetTotal:a.assetSearch?1:112,
+     assets:a.assetOffset||a.assetSearch?[picked]:[],workflows:[first,other]});
+   if(n==='comfyui_get_workflow'){assert.equal(a.workflowId,other.id);seenDetail.push(a.workflowId);await detailGate;return {...other,params:wfFixture.params};}
+   if(n==='comfyui_ui_job_media')return {};
+   throw Error(n);
+ });
+ await f.getByRole('button',{name:'下一页任务'}).click();await f.getByText('TARGET older-job').waitFor();
+ await f.getByRole('button',{name:/生成资产/}).click();await f.getByRole('button',{name:'下一页资产'}).click();await f.getByText('late-only.png',{exact:true}).waitFor();
+ await f.getByPlaceholder('搜索文件名、模型或工作流...').fill('late-only');await t.waitFor(()=>assert.ok(calls.some(c=>c.arguments.assetSearch==='late-only'&&!c.arguments.assetOffset)));
+ await f.getByRole('button',{name:'复用参数'}).click();
+ const run=f.getByRole('button',{name:'一键运行'});await t.waitFor(()=>assert.ok(seenDetail.length));
+ try{assert.equal(await run.isDisabled(),true,'must not allow submitting the summary before the archived overrides load');}
+ finally{releaseDetails();}
+ const input=f.getByLabel('采样步数');await input.waitFor();
+ assert.equal(await input.inputValue(),'11','first visible input must already show the archived value');
+ assert.equal(await run.isEnabled(),true);
+ assert.ok(calls.some(c=>c.arguments.jobOffset===40));assert.ok(calls.some(c=>c.arguments.assetOffset===60));assert.deepEqual(errors,[]);
+});
+test('import preserves category/tags/notes; new notification policy requires a second explicit action; empty timeout not silently set',opts,async t=>{
+ let imported,saved;
+ const {frame:f,calls,errors}=await fixture(t,'studio.html',async(n,a)=>{
+   if(n==='comfyui_ui_state')return oneFlow({settings:{language:'zh-CN',notifyMode:'none',defaultTimeoutSec:300}});
+   if(a.action==='import_json'){imported=a;return {workflow:{id:'new-one'}};}
+   if(a.action==='save'){saved=a.settings;return {ok:true};}
+   throw Error(n);
+ });
+ await f.getByRole('button',{name:/工作流管理/}).click();await f.getByRole('button',{name:'导入 JSON'}).click();
+ await f.getByLabel('分类',{exact:true}).fill('产品摄影');await f.getByLabel('标签（逗号分隔）').fill('灯光，样品,灯光');
+ await f.getByLabel('工作流说明 / 使用经验').fill('正面布光');await f.getByPlaceholder('粘贴 ComfyUI UI 导出 JSON 或 API Prompt JSON...').fill('{"1":{}}');
+ await f.getByRole('button',{name:'导入并提取参数'}).click();await t.waitFor(()=>assert.ok(imported));
+ assert.deepEqual([imported.category,imported.tags,imported.description,imported.overwrite],['产品摄影',['灯光','样品'],'正面布光',false]);
+ await f.getByRole('button',{name:/^设置/}).click();
+ const timeout=f.getByLabel('默认等待超时 (秒)');await timeout.fill('');
+ await f.getByRole('button',{name:'保存设置'}).click();await f.getByText('等待超时须为 1–86400 的整数秒。').waitFor();assert.equal(saved,undefined);
+ await timeout.fill('42');
+ await f.getByLabel(/任务完成通知策略/).selectOption('sidecar_new_conversation');
+ await f.getByRole('button',{name:'保存设置'}).click();await f.getByRole('button',{name:'暂不开启'}).click();assert.equal(saved,undefined);
+ await f.getByRole('button',{name:'保存设置'}).click();await f.getByRole('button',{name:'确认保存完成通知策略'}).click();await t.waitFor(()=>assert.ok(saved));
+ assert.deepEqual(saved,{defaultTimeoutSec:42,notifyMode:'sidecar_new_conversation'});assert.equal(calls.filter(c=>c.arguments.action==='save').length,1);assert.deepEqual(errors,[]);
+});
+test('archive-only forget is ID-bound and separately confirmed; never routes to filesystem delete',opts,async t=>{
+  const a={id:'m-ref',outputId:'out-ref',jobId:'owned',workflowName:'f',filename:'voice.wav',kind:'audio',mimeType:'audio/wav'};
+  const buf=Buffer.from((await import('./ui/media-fixtures.mjs')).wave());
+  const {frame:f,calls,errors}=await fixture(t,'studio.html',async(n,x)=>{
+    if(n==='comfyui_ui_state')return oneFlow({assets:[a]});
+    if(n==='comfyui_get_media'){const stop=Math.min(x.offset+x.limit,buf.length);return {mime:a.mimeType,total:buf.length,data:buf.subarray(x.offset,stop).toString('base64'),offset:x.offset,nextOffset:stop<buf.length?stop:undefined};}
+    if(n==='comfyui_forget_asset')return {forgotten:true,deletedFile:false};throw Error(n);
+  });
+  await f.getByRole('button',{name:/生成资产/}).click();await f.getByRole('button',{name:'voice.wav'}).click();await f.getByRole('button',{name:'仅从资产库移除…'}).click();
+  assert.ok(!calls.some(c=>c.name==='comfyui_forget_asset'));await f.getByRole('button',{name:'确认仅移除索引'}).click();
+  await f.getByText('已移除索引；本机文件保留。').waitFor();
+  assert.deepEqual(calls.filter(c=>c.name==='comfyui_forget_asset').map(c=>c.arguments),[{jobId:'owned',outputId:'out-ref',confirm:true}]);
+  assert.ok(!calls.some(c=>c.name==='comfyui_ui_job_action'));assert.deepEqual(errors,[]);
 });

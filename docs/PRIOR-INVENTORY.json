@@ -1,0 +1,106 @@
+{
+  "original": {
+    "0.1.0": {
+      "installSha256": "1f8f4c3f4331dd236061ab621c8852f5e8e7e5def8a4709d05a1be28ac8d088b",
+      "sourceSha256": "b99acda35c80d1573e5c92ecee526549909dc65b6eb4a6bd4465ff6549486035",
+      "sourceEntries": 77,
+      "installEntries": 32,
+      "matchingInstallPayloadsInSource": 31,
+      "publicToolCount": 33,
+      "toolNames": [
+        "comfyui_bind_chat",
+        "comfyui_cancel_job",
+        "comfyui_connect",
+        "comfyui_create_receipt",
+        "comfyui_debug_log",
+        "comfyui_forget_asset",
+        "comfyui_get_job",
+        "comfyui_get_media",
+        "comfyui_get_outputs",
+        "comfyui_get_preview",
+        "comfyui_get_settings",
+        "comfyui_get_workflow",
+        "comfyui_import_workflow",
+        "comfyui_list_jobs",
+        "comfyui_list_models",
+        "comfyui_list_nodes",
+        "comfyui_list_workflows",
+        "comfyui_open_panel",
+        "comfyui_open_session",
+        "comfyui_output_path",
+        "comfyui_read_completion",
+        "comfyui_retry_job",
+        "comfyui_run_workflow",
+        "comfyui_side_panel",
+        "comfyui_snapshot",
+        "comfyui_studio",
+        "comfyui_system_info",
+        "comfyui_update_settings",
+        "comfyui_upload_media",
+        "comfyui_validate_workflow",
+        "comfyui_wait_job",
+        "comfyui_watch_job",
+        "comfyui_workflow_skill"
+      ],
+      "resources": [
+        "ui://agy-comfyui/studio.html"
+      ]
+    },
+    "0.1.1": {
+      "installSha256": "5aa1ae8b0d0e36b035dd01ee08f8a4395d98f462d25d6b78d802a3d20ce50c91",
+      "sourceSha256": "c44ba68ee4fd4ad4dfc5426bfeeee97ba1a3539bcf704f86312de99b1e8e246e",
+      "sourceEntries": 90,
+      "installEntries": 34,
+      "matchingInstallPayloadsInSource": 33,
+      "publicToolCount": 34,
+      "toolNames": [
+        "comfyui_bind_chat",
+        "comfyui_cancel_job",
+        "comfyui_connect",
+        "comfyui_create_receipt",
+        "comfyui_debug_log",
+        "comfyui_find_submission",
+        "comfyui_forget_asset",
+        "comfyui_get_job",
+        "comfyui_get_media",
+        "comfyui_get_outputs",
+        "comfyui_get_preview",
+        "comfyui_get_settings",
+        "comfyui_get_workflow",
+        "comfyui_import_workflow",
+        "comfyui_list_jobs",
+        "comfyui_list_models",
+        "comfyui_list_nodes",
+        "comfyui_list_workflows",
+        "comfyui_open_panel",
+        "comfyui_open_session",
+        "comfyui_output_path",
+        "comfyui_read_completion",
+        "comfyui_retry_job",
+        "comfyui_run_workflow",
+        "comfyui_side_panel",
+        "comfyui_snapshot",
+        "comfyui_studio",
+        "comfyui_system_info",
+        "comfyui_update_settings",
+        "comfyui_upload_media",
+        "comfyui_validate_workflow",
+        "comfyui_wait_job",
+        "comfyui_watch_job",
+        "comfyui_workflow_skill"
+      ],
+      "resources": [
+        "ui://agy-comfyui/studio.html"
+      ]
+    }
+  },
+  "sourceAndPublicCatalogDelta": {
+    "added": 13,
+    "removed": 0,
+    "changed": 42,
+    "toolsAdded": [
+      "comfyui_find_submission"
+    ],
+    "toolsRemoved": []
+  }
+}
