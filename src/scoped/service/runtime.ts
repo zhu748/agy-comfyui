@@ -1,5 +1,6 @@
 import { projectAssets,projectJob } from '../../merged/projection.js';
 import { newestFirst } from '../../mcp/catalog-page.js';
+import { formatJobTextView, parseJobTextView } from '../../shared/job-text-view.js';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { loopbackBase } from '../engine/transport.js';
@@ -9,8 +10,8 @@ import { EventEmitter } from 'node:events';
 import { spawn } from 'node:child_process';
 import { randomUUID, createHash, randomBytes, createHmac } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { JobEngine, OutputRangeUnsupported, type Job } from '../engine/index.js';
-import { WorkflowLibrary, inspectWorkflow, validateWorkflow, applyOverrides } from '../library/index.js';
+import { JobEngine, OutputRangeUnsupported, type CatalogJob, type Job } from '../engine/index.js';
+import { WorkflowLibrary, normalizedParameters, validateWorkflow, applyOverrides } from '../library/index.js';
 import {
   VERSION,
   KEY,
@@ -90,6 +91,11 @@ function wseq(b: EventEmitter, timeoutMs: number, signal?: AbortSignal, event = 
 }
 
 const hid = (j: string, o: string) => j + ':' + o;
+const projectedDate = (t: number) => Number.isFinite(t) && t >= 0 && t <= 8.64e15 ? new Date(t).toISOString() : undefined;
+const catalogStatuses = Object.fromEntries(
+  ['submitting', 'queued', 'running', 'succeeded', 'failed', 'cancelled', 'unknown']
+    .map(status => [status, projectJob({ status }).status]),
+);
 function uriSafeRelative(sub: string, name: string) {
   if (
     !name ||
@@ -296,36 +302,49 @@ export class Runtime {
       sidecarConnected: Date.now() - this.lastSidecar < 60000,
     };
   }
+  private params(s: Session, j: CatalogJob) {
+    return { ...(s.engine.effectiveParams(s.key, j.id) ?? s.state.effective?.[j.id] ?? {}), ...(j.params || {}) };
+  }
   private job(s: Session, j: Job) {
-    const outputs = j.outputs.filter((o) => !s.state.hidden.includes(hid(j.id, o.id)));
+    const hidden = new Set(s.state.hidden);
+    const outputs = j.outputs.filter((o) => !hidden.has(hid(j.id, o.id)));
     return {
       ...j,
       scope: undefined,
-      params: { ...(s.engine.effectiveParams(s.key, j.id) ?? s.state.effective?.[j.id] ?? {}), ...(j.params || {}) },
+      params: this.params(s, j),
       outputs,
     };
   }
-  private summary(s: Session, j: Job) {
-    const p = this.job(s, j);
+  private summary(s: Session, j: CatalogJob, hidden = new Set(s.state.hidden)) {
+    const outputs = [];
+    for (const o of j.outputs) {
+      if (!hidden.has(hid(j.id, o.id))) outputs.push(o);
+      if (outputs.length >= 10) break;
+    }
     return {
-      ...p,
-      label: p.label.slice(0, 160),
-      error: p.error?.slice(0, 450),
+      ...j,
+      scope: undefined,
+      label: j.label.slice(0, 160),
+      error: j.error?.slice(0, 450),
       params: Object.fromEntries(
-        Object.entries(p.params || {})
+        Object.entries(this.params(s, j))
           .slice(0, 10)
           .map(([k, v]) => [k.slice(0, 140), typeof v === 'string' ? v.slice(0, 180) : v]),
       ),
-      cachedNodes: p.cachedNodes.slice(0, 8),
-      outputs: p.outputs.slice(0, 10),
+      cachedNodes: j.cachedNodes.slice(0, 8),
+      outputs,
     };
   }
+  private snapshotRevision(s: Session) {
+    return { serverInstanceId: this.instance, revision: s.rev };
+  }
   private async snapshot(s: Session) {
-    const all = s.engine.list(s.key);
+    const all = s.engine.catalogJobs(s.key).sort((a, b) => b.createdAt - a.createdAt);
+    const hidden = new Set(s.state.hidden);
     const jobs = [];
     let used = 0;
     for (const row of all.slice(0, 100)) {
-      const j = this.summary(s, row),
+      const j = this.summary(s, row, hidden),
         n = Buffer.byteLength(JSON.stringify(j));
       if (used + n > 225000) break;
       used += n;
@@ -345,8 +364,7 @@ export class Runtime {
     return {
       sessionKey: s.key,
       version: VERSION,
-      serverInstanceId: this.instance,
-      revision: s.rev,
+      ...this.snapshotRevision(s),
       jobs,
       jobTotal: all.length,
       connection: s.engine.connection(),
@@ -354,10 +372,50 @@ export class Runtime {
       assets,
     };
   }
+  private catalogPage(s: Session, a: Obj) {
+    const offset = a.offset, limit = a.limit, kind = a.kind;
+    const query = String(a.search ?? '').toLowerCase().trim();
+    if (!['assets', 'jobs'].includes(a.collection) || !Number.isSafeInteger(offset) || offset < 0 ||
+      !Number.isSafeInteger(limit) || limit < 1 || limit > 250 || query.length > 512)
+      fail('无效的分页请求。');
+    const hidden = new Set(s.state.hidden);
+    const jobs = s.engine.catalogJobs(s.key, a.jobId);
+    if (a.collection === 'jobs') {
+      const keys = jobs.filter(j => !a.status || catalogStatuses[j.status] === a.status)
+        .map(j => ({ id: j.id, createdAt: projectedDate(j.createdAt), job: j })).sort(newestFirst);
+      return { total: keys.length, rows: keys.slice(offset, offset + limit).map(({ job }) => projectJob(this.summary(s, job, hidden))), revision: s.rev };
+    }
+
+    // All outputs from a job share a timestamp and a unique job-derived ID
+    // prefix. Sort those groups, then sort only output IDs in intersecting
+    // groups. Exact filtered totals still count all matches, without creating
+    // up to 256,000 projected asset/parameter objects for every page request.
+    const keys = jobs.filter(j => j.outputs.length)
+      .map(j => ({ id: 'm_' + j.id, createdAt: projectedDate(j.finishedAt ?? j.createdAt), job: j }))
+      .sort(newestFirst);
+    const rows: Obj[] = [];
+    let total = 0;
+    for (const { job } of keys) {
+      const fullParams = query ? this.params(s, job) : undefined;
+      const matchedJob = query && JSON.stringify([job.label, fullParams]).toLowerCase().includes(query);
+      const matches = job.outputs.filter(o => !hidden.has(hid(job.id, o.id)) && (!kind || o.kind === kind) &&
+        (!query || matchedJob || String(o.filename).toLowerCase().includes(query)));
+      const startInJob = Math.max(0, offset - total);
+      if (startInJob < matches.length && rows.length < limit) {
+        const params = Object.fromEntries(Object.entries(fullParams ?? this.params(s, job)).slice(0, 12)
+          .map(([k, v]) => [k.slice(0, 128), typeof v === 'string' ? v.slice(0, 240) : v]));
+        const outputs = matches.sort((x, y) => String(x.id).localeCompare(String(y.id), 'en'))
+          .slice(startInJob, startInJob + limit - rows.length);
+        rows.push(...projectAssets({ ...job, params, outputs }));
+      }
+      total += matches.length;
+    }
+    return { total, rows, revision: s.rev };
+  }
   private async prepare(s: Session, workflowId: string, overrides: Obj, signal?: AbortSignal) {
     await this.live(s);
     signal?.throwIfAborted();
-    const w = s.lib.get(workflowId),
+    const w = s.lib.executionSource(workflowId),
       info: Obj = {};
     const keys = [...new Set(Object.values(w.graph).map((n) => n.class_type))];
     for (let i = 0; i < keys.length; i += 4)
@@ -381,8 +439,8 @@ export class Runtime {
     const graph = applyOverrides(w.graph, overrides, info, options),
       v = validateWorkflow(graph, info, options);
     const effective = Object.fromEntries(
-      inspectWorkflow(graph, info)
-        .parameters.filter((x) => ['model', 'seed', 'width', 'height', 'steps', 'batch'].includes(x.kind))
+      normalizedParameters(graph, info)
+        .filter((x) => ['model', 'seed', 'width', 'height', 'steps', 'batch'].includes(x.kind))
         .slice(0, 48)
         .map((x) => [x.key, x.value]),
     );
@@ -413,8 +471,7 @@ export class Runtime {
       await s.engine.connect(s.state.settings.baseUrl);
   }
   private async issue(s: Session, id: string) {
-    const j = s.engine.get(s.key, id);
-    if (!terminal(j.status)) fail('只对终态任务签发只读回执。');
+    if (!terminal(s.engine.status(s.key, id))) fail('只对终态任务签发只读回执。');
     const dir = path.join(this.base, 'receipts');
     await fs.mkdir(dir, { recursive: true, mode: 0o700 });
     this.receiptSecret ??= (async () => {
@@ -530,7 +587,7 @@ export class Runtime {
         const mode = s.state.settings.notificationMode;
         if (mode === 'off') continue;
         const plans = new Map(Object.entries(s.state.armed));
-        for (const { jobId, tag } of s.engine.notificationPlans(s.key)) plans.set(jobId, tag);
+        for (const { jobId, tag } of s.engine.notificationPlans(s.key, true)) plans.set(jobId, tag);
         if (!plans.size) continue;
         let policy: Operator;
         try {
@@ -541,13 +598,13 @@ export class Runtime {
         if (mode !== policy.binding || !policy.bindingId) continue;
         for (const [id, armedMode] of plans) {
           if (!this.validDelivery(s, policy, armedMode, id) || s.state.delivered[id]) continue;
-          let job;
+          let status;
           try {
-            job = s.engine.get(s.key, id);
+            status = s.engine.status(s.key, id);
           } catch {
             continue;
           }
-          if (!terminal(job.status)) continue;
+          if (!terminal(status)) continue;
           // Claim durably BEFORE the external hand-off. Never launch a second AI turn after an uncertain delivery.
           let receipt;
           try {
@@ -589,7 +646,7 @@ export class Runtime {
             notice: {
               sessionKey: s.key,
               jobId: id,
-              status: job.status,
+              status,
               mode,
               receipt,
               claimId,
@@ -710,11 +767,11 @@ export class Runtime {
         return { ok: true };
       }
       case 'snapshot':
-        return this.snapshot(s);
+        return a.internalRevisionOnly === true ? this.snapshotRevision(s) : this.snapshot(s);
       case 'connect': {
         const old = s.state.settings.baseUrl,
           target = a.url ? safeURL(a.url) : old,
-          hasJobs = s.engine.list(s.key).length > 0;
+          hasJobs = s.engine.hasJobs(s.key);
         if (hasJobs && target !== old) fail('工作室已有任务，不能改绑端点；请创建新工作室。');
         const con = await this.changeEndpoint(s, async () => {
           const connected = await (a.detect && !hasJobs ? s.engine.detect() : s.engine.connect(target));
@@ -749,13 +806,11 @@ export class Runtime {
         return { models: rows.slice(offset, offset + (a.limit || 100)), offset, total: rows.length };
       }
       case 'list_workflows': {
-        const rows = s.lib.list(a),
-          offset = a.offset || 0;
-        return { workflows: rows.slice(offset, offset + (a.limit || 100)), offset, total: rows.length };
+        return s.lib.page(a, a.offset || 0, a.limit || 100);
       }
       case 'get_workflow': {
-        const w = s.lib.get(a.id);
-        return { workflow: { ...w, graph: a.includeGraph ? w.graph : undefined, skill: undefined } };
+        const w = s.lib.describe(a.id);
+        return { workflow: { ...w, graph: a.includeGraph ? w.graph : undefined } };
       }
       case 'workflow_skill':
         return a.reference
@@ -802,6 +857,22 @@ export class Runtime {
         return { found: !!j, job: j ? this.job(s, j) : undefined };
       }
       case 'get_job': {
+        if (a.textView !== undefined) {
+          const request = parseJobTextView(a.textView);
+          const { status, text } = await s.engine.readCapturedText(s.key, a.jobId);
+          signal?.throwIfAborted();
+          const { payload, isError } = formatJobTextView({
+            jobId: a.jobId,
+            status,
+            entries: text?.entries,
+            catalogEvidence: text?.evidence,
+            textRetention: text && {
+              olderEvictions: text.overflow,
+              legacyUnknown: text.evidence !== 'authoritative_terminal_history',
+            },
+          }, request);
+          return isError ? { ...payload, isError: true } : payload;
+        }
         const j = s.engine.get(s.key, a.jobId);
         return {
           job: this.job(s, j),
@@ -810,34 +881,17 @@ export class Runtime {
           notificationClaimedAt: s.state.claims?.[j.id]?.at,
         };
       }
-      case 'internal_catalog_page': {
-        const offset=a.offset,limit=a.limit,kind=a.kind,query=String(a.search??'').toLowerCase().trim();
-        if(!['assets','jobs'].includes(a.collection)||!Number.isSafeInteger(offset)||offset<0||
-          !Number.isSafeInteger(limit)||limit<1||limit>250||query.length>512) fail('无效的分页请求。');
-        const rows:Obj[]=[];
-        for(const original of s.engine.list(s.key)){
-          if(a.jobId&&original.id!==a.jobId)continue;
-          if(a.collection==='jobs'){
-            const j=projectJob(this.summary(s,original));if(!a.status||j.status===a.status)rows.push(j);
-          }else{
-            const j=this.job(s,original);
-            const params=Object.fromEntries(Object.entries(j.params||{}).slice(0,12).map(([k,v])=>[k.slice(0,128),typeof v==='string'?v.slice(0,240):v]));
-            const fullSearch=query?JSON.stringify([j.label,j.params]).toLowerCase():'';
-            for(const asset of projectAssets({...j,params})){
-              if((!kind||asset.kind===kind)&&(!query||fullSearch.includes(query)||String(asset.filename).toLowerCase().includes(query)))rows.push(asset);
-            }
-          }
-        }
-        rows.sort(newestFirst);
-        return {total:rows.length,rows:rows.slice(offset,offset+limit),revision:s.rev};
-      }
+      case 'internal_catalog_page':
+        return this.catalogPage(s, a);
       case 'list_jobs': {
-        const rows = s.engine.list(s.key).filter((j) => !a.status || j.status === a.status),
+        const rows = s.engine.catalogJobs(s.key).filter((j) => !a.status || j.status === a.status)
+            .sort((a, b) => b.createdAt - a.createdAt),
           offset = a.offset || 0;
+        const hidden = new Set(s.state.hidden);
         let n = 0;
         const jobs = [];
         for (const row of rows.slice(offset, offset + (a.limit || 80))) {
-          const v = this.summary(s, row);
+          const v = this.summary(s, row, hidden);
           n += Buffer.byteLength(JSON.stringify(v));
           if (n > 350000) break;
           jobs.push(v);
@@ -850,7 +904,7 @@ export class Runtime {
         };
       }
       case 'watch_job': {
-        if (a.jobId) s.engine.get(s.key, a.jobId);
+        if (a.jobId) s.engine.status(s.key, a.jobId);
         const revision = () => (a.jobId ? s.jobRev.get(a.jobId) || 0 : s.rev);
         if (a.after === revision() && (!a.serverInstanceId || a.serverInstanceId === this.instance))
           await wseq(
@@ -859,6 +913,8 @@ export class Runtime {
             signal,
             a.jobId ? 'job:' + a.jobId : 'wake',
           );
+        const changed = () => a.after !== revision() || (!!a.serverInstanceId && a.serverInstanceId !== this.instance);
+        if (!a.jobId && a.internalRevisionOnly === true) return { ...this.snapshotRevision(s), changed: changed() };
         return {
           ...(a.jobId
             ? {
@@ -867,19 +923,20 @@ export class Runtime {
                 revision: revision(),
               }
             : await this.snapshot(s)),
-          changed: a.after !== revision() || (!!a.serverInstanceId && a.serverInstanceId !== this.instance),
+          changed: changed(),
         };
       }
       case 'wait_job': {
         const deadline = Date.now() + Math.min(a.timeoutMs ?? s.state.settings.waitTimeoutMs, 110000);
-        let job = s.engine.get(s.key, a.jobId);
-        while (!terminal(job.status) && job.status !== 'unknown' && Date.now() < deadline) {
+        let status = s.engine.status(s.key, a.jobId);
+        while (!terminal(status) && status !== 'unknown' && Date.now() < deadline) {
           if (this.closing || signal?.aborted) fail('等待已终止；ComfyUI 任务不被取消。');
           await sig(signal, () =>
             wseq(s.bus, Math.max(1, deadline - Date.now()), signal, 'job:' + a.jobId),
           );
-          job = s.engine.get(s.key, a.jobId);
+          status = s.engine.status(s.key, a.jobId);
         }
+        const job = s.engine.get(s.key, a.jobId);
         return { job: this.job(s, job), timedOut: !terminal(job.status) && Date.now() >= deadline };
       }
       case 'cancel_job':
@@ -1031,7 +1088,7 @@ export class Runtime {
         const stagedVote: { grant?: Store['grant']; clearLegacy?: boolean } = {};
         if (a.baseUrl) {
           const u = safeURL(a.baseUrl);
-          if (u !== cfg.baseUrl && s.engine.list(s.key).length) fail('已有任务的工作室不能改绑 ComfyUI。');
+          if (u !== cfg.baseUrl && s.engine.hasJobs(s.key)) fail('已有任务的工作室不能改绑 ComfyUI。');
           cfg.baseUrl = u;
         }
         for (const k of ['modelsDirectory', 'workflowsDirectory', 'outputDirectory'] as const) {

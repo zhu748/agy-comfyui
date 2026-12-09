@@ -5,6 +5,7 @@ import { performance } from "node:perf_hooks";
 import path from "node:path";
 import { logger } from "../shared/logger.js";
 import { persistBatchTerminal } from "../jobs/batch-terminal.js";
+import { archiveJobText } from "../jobs/text-retention.js";
 import type {
   AssetRecord,
   ComfyJob,
@@ -492,11 +493,33 @@ export class PluginStore {
         delete job.pendingPromptAck;
         job.promptId = current.promptId;
       }
+      if (current && (current.revision ?? 0) !== (job.revision ?? 0)) {
+        // Ordinary stale progress writes cannot remove freshly captured text
+        // from another process. Text observations use updateActiveJobText.
+        job.textOutputs = current.textOutputs;
+        job.textRetention = current.textRetention;
+      }
       job.revision = (current?.revision ?? 0) + 1;
       if (current?.notifiedAgent) job.notifiedAgent = true;
       this.state.jobs[job.id] = job;
       this.save();
       return true;
+    });
+  }
+
+  /** Serialize a text-state merge with the other runtime writer, using the real prompt identity. */
+  updateActiveJobText(observed: ComfyJob, merge: (job: ComfyJob) => boolean): ComfyJob | undefined {
+    return this.change(() => {
+      const live = this.state.jobs[observed.id];
+      if (!live || live.promptId !== observed.promptId || live.comfyUrl !== observed.comfyUrl ||
+          live.studioScope !== observed.studioScope || live.status === "completed" ||
+          live.status === "failed" || live.status === "canceled") return;
+      const job = { ...live };
+      if (!merge(job)) return;
+      job.revision = (live.revision ?? 0) + 1;
+      this.state.jobs[job.id] = job;
+      this.save();
+      return job;
     });
   }
 
@@ -541,6 +564,7 @@ export class PluginStore {
           this.state.jobs[old.id] = {
             ...old, archiveIndexOnly: true, outputs: kept,
             promptGraph: undefined, paramsUsed: undefined, preview: undefined, textOutputs: undefined,
+            textRetention: archiveJobText(old),
             progress: { label: old.progress.label, percent: old.progress.percent, isDeterminate: old.progress.isDeterminate },
           };
         }
@@ -683,14 +707,23 @@ export class PluginStore {
   finishJob(
     job: ComfyJob, assets: AssetRecord[] = [],
     observed?: { revision: number; promptId: string; comfyUrl?: string },
+    mergeText?: (job: ComfyJob) => void,
   ): ComfyJob {
     return this.change(() => {
       const prev = this.state.jobs[job.id];
       if (!prev || ["completed", "failed", "canceled"].includes(prev.status))
         return prev || job;
+      if (prev.promptId !== job.promptId || (job.comfyUrl !== undefined && prev.comfyUrl !== job.comfyUrl) ||
+          prev.studioScope !== job.studioScope)
+        return prev;
       if (observed && ((prev.revision ?? 0) !== observed.revision ||
         prev.promptId !== observed.promptId || prev.comfyUrl !== observed.comfyUrl))
         return prev;
+      if (mergeText || (prev.revision ?? 0) !== (job.revision ?? 0)) {
+        job.textOutputs = prev.textOutputs;
+        job.textRetention = prev.textRetention;
+      }
+      mergeText?.(job);
       job.revision = (prev.revision ?? 0) + 1;
       job.notifiedAgent ||= prev.notifiedAgent;
       this.state.jobs[job.id] = job;

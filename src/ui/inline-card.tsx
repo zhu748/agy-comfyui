@@ -4,6 +4,7 @@ import type { ComfyJob, MediaKind, WsStatusSnapshot } from "../shared/types.js";
 import { formatDuration } from "./i18n.js";
 import { callServerJson, connectStudioApp, createStudioApp, ServerToolError } from "./rpc.js";
 import { controlReadback, controlReceipt } from "./operator-readback.js";
+import { JobTextPreviews } from "./job-text-output.js";
 import { RetryJob, type RetryLedger } from "./job-tools.js";
 import { IconStudio, IconStop, IconSend } from "./icons.js";
 import "./styles.css";
@@ -16,7 +17,7 @@ function InlineJobCard() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [actionMessage,setActionMessage] = useState<string|null>(null);
   const appRef = useRef<ReturnType<typeof createStudioApp> | null>(null);
-  const selectRef = useRef<(id: string, data?: ComfyJob, watchProof?: string) => void>(() => {});
+  const selectRef = useRef<(id: string, data?: ComfyJob, watchProof?: string, initialProgressOnly?:boolean) => void>(() => {});
   const targetRef = useRef("");
   const actionLock = useRef(false);
   const rerunLedger = useRef<RetryLedger>(new Map());
@@ -129,7 +130,7 @@ function InlineJobCard() {
       };
       void watch(true);
     };
-    const select = (id: string, data?: ComfyJob, watchProof?: string) => {
+    const select = (id: string, data?: ComfyJob, watchProof?: string, initialProgressOnly=false) => {
       if (closed || typeof id !== "string" || !id || id.length > 256 || (data && data.id !== id)) {
         return;
       }
@@ -149,6 +150,7 @@ function InlineJobCard() {
         setActionMessage(null);
         setJob(data || null);
       } else if (data) setJob(data);
+      if(initialProgressOnly){readOnly=true;setProgressOnly(true);}
       if (watchProof) proof = watchProof;
       start();
     };
@@ -162,7 +164,8 @@ function InlineJobCard() {
         const data = params.structuredContent || JSON.parse(text || "{}");
         const watchProof = params._meta?.["agy-comfyui/inline-watch"];
         if (data.job?.id) select(data.job.id, data.job,
-          typeof watchProof === "string" && /^[1-9][0-9]{12}\.[a-f0-9]{64}$/.test(watchProof) ? watchProof : undefined);
+          typeof watchProof === "string" && /^[1-9][0-9]{12}\.[a-f0-9]{64}$/.test(watchProof) ? watchProof : undefined,
+          data.progressOnly===true);
       } catch {
         /* No verified job to display yet. */
       }
@@ -341,16 +344,7 @@ function InlineJobCard() {
           </div>
         )}
 
-        {job?.textOutputs && job.textOutputs.length > 0 && (
-          <div class="text-output-box">
-            {job.textOutputs.map((txt) => (
-              <div key={txt.nodeId} style={{ marginBottom: "4px" }}>
-                <strong class="muted">{txt.nodeTitle || `Node #${txt.nodeId}`}:</strong>{" "}
-                <span style={{ whiteSpace: "pre-wrap" }}>{txt.text.slice(0, 500)}</span>
-              </div>
-            ))}
-          </div>
-        )}
+        {job && !progressOnly && <JobTextPreviews items={job.textOutputs} status={job.status} maxItems={20} maxUnits={500} />}
 
         {job?.error && <div class="error-callout">错误: {job.error.message}</div>}
 

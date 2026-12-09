@@ -119,3 +119,26 @@ test('canonical readback never treats a completed sampler in a linked workspace 
  const failed=await until(async()=>{const r=(await call('get_job',{jobId:job.id})).job;return r.status==='failed'&&r;});
  assert.equal(failed.progress.percent,null);assert.equal(failed.progress.label,'失败');assert.equal(m.posts.length,1);
 });
+
+test('linked and explicit compatibility text views round trip only stored node output without dispatching', {timeout:15000},async t=>{
+ const {m,call,raw}=await fixture(t);
+ const {sessionKey}=await call('open_session');await call('connect',{sessionKey,url:m.base});
+ const f=await call('import_workflow',{sessionKey,name:'local text protocol fixture',graph});
+ const run=await call('run_workflow',{sessionKey,workflowId:f.workflow.id,mode:'async',idempotencyKey:'one-text-execution'});
+ const id=run.job.id,pid=m.posts[0].id;
+ m.finish(pid,{outputs:{2:{text:['A short caption','第二行 🚲']}}});
+ await call('wait_job',{sessionKey,jobId:id,timeoutMs:3000});
+ await call('restore_legacy',{sessionKey,confirm:true});
+ for(const auth of [{sessionKey},{}]){
+   const meta=await call('get_job',{...auth,jobId:id,textView:{kind:'catalog'}});
+   assert.equal(meta.job,undefined);assert.equal(meta.jobId,id);
+   assert.equal(meta.status,auth.sessionKey?'succeeded':'completed');
+   assert.ok(!JSON.stringify(meta).includes('A short caption'));
+   assert.ok(meta.textView.items.some(n=>n.nodeId==='2'));
+   const read=await call('get_job',{...auth,jobId:id,textView:{kind:'chunk',nodeId:'2'}});
+   assert.equal(read.textView.text,'A short caption\n第二行 🚲');assert.equal(read.textView.completeness,'complete');
+   const no=await raw('get_job',{...auth,jobId:id,textView:{kind:'catalog'},reconcile:true});
+   assert.equal(no.isError,true);
+ }
+ assert.equal(m.posts.length,1);
+});

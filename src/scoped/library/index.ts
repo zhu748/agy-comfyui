@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants, closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync, readdirSync } from 'node:fs';
 import { mkdir, readdir, writeFile, lstat, realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative, sep } from 'node:path';
-import { applyOverrides, inspectWorkflow, MAX_GRAPH_BYTES, normalizeWorkflow, record, validateWorkflow, type ObjectInfo, type ValidationResult, type ValidationOptions, type WorkflowGraph, type WorkflowParameter } from './graph.js';
+import { applyOverrides, MAX_GRAPH_BYTES, normalizeWorkflow, normalizedParameters, record, validateWorkflow, type ObjectInfo, type ValidationResult, type ValidationOptions, type WorkflowGraph, type WorkflowParameter } from './graph.js';
 export * from './graph.js';
 export interface ImportWorkflow {
     name: string;
@@ -33,6 +33,7 @@ export interface WorkflowDetail extends WorkflowSummary {
     skill: string;
     referenceNames: string[];
 }
+type WorkflowFilter = { query?: string; category?: string; tag?: string };
 const idPattern = /^wf_[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 function boundedText(v: unknown, name: string, max: number, nonempty = false): string {
     if (typeof v !== 'string' || v.length > max || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(v) || (nonempty && !v.trim()))
@@ -158,14 +159,14 @@ export class WorkflowLibrary {
         }
         return lib;
     }
-    list(filter: {
-        query?: string;
-        category?: string;
-        tag?: string;
-    } = {}): WorkflowSummary[] {
+    list(filter: WorkflowFilter = {}): WorkflowSummary[] {
+        return this.page(filter, 0, this.summaries.size).workflows;
+    }
+    page(filter: WorkflowFilter, offset: number, limit: number) {
         const q = line(filter.query ?? '', '搜索词', 160, false).toLocaleLowerCase();
-        return [...this.summaries.values()].filter(s => (!filter.category || s.category === filter.category) && (!filter.tag || s.tags.includes(filter.tag)) &&
-            (!q || [s.name, s.category, s.description, ...s.tags].join(' ').toLocaleLowerCase().includes(q))).sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id)).map(summaryOf);
+        const rows = [...this.summaries.values()].filter(s => (!filter.category || s.category === filter.category) && (!filter.tag || s.tags.includes(filter.tag)) &&
+            (!q || [s.name, s.category, s.description, ...s.tags].join(' ').toLocaleLowerCase().includes(q))).sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
+        return { workflows: rows.slice(offset, offset + limit).map(summaryOf), offset, total: rows.length };
     }
     private meta(id: string): WorkflowSummary { if (typeof id !== 'string' || !idPattern.test(id) || !this.summaries.has(id))
         throw Error('本工作区没有这个工作流 ID。'); return this.summaries.get(id)!; }
@@ -190,7 +191,7 @@ export class WorkflowLibrary {
                 names.add(n.toLowerCase());
                 boundedText(txt, '参考正文', 8192);
             }
-            const graph = normalizeWorkflow(input.graph), ps = inspectWorkflow(graph).parameters;
+            const graph = normalizeWorkflow(input.graph), ps = normalizedParameters(graph);
             const serialized = JSON.stringify(graph);
             const s: WorkflowSummary = { id: 'wf_' + randomUUID(), name, category, tags, createdAt: Date.now(), description, format: 'api', nodeCount: Object.keys(graph).length, sha256: createHash('sha256').update(serialized).digest('hex') };
             const dir = join(this.root, s.id);
@@ -216,14 +217,24 @@ export class WorkflowLibrary {
             this.pending--;
         }
     }
-    get(id: string): WorkflowDetail {
+    private source(id: string) {
         const s = this.meta(id), bytes = readText(this.root, [id, 'workflow.json'], MAX_GRAPH_BYTES * 5);
         if (createHash('sha256').update(bytes).digest('hex') !== s.sha256)
             throw Error('工作流文件与导入快照不一致；请从源码重新导入新副本。');
-        const graph = normalizeWorkflow(JSON.parse(bytes));
+        return { summary: s, graph: normalizeWorkflow(JSON.parse(bytes)) };
+    }
+    executionSource(id: string) {
+        const { summary, graph } = this.source(id);
+        return { id: summary.id, name: summary.name, graph };
+    }
+    describe(id: string): Omit<WorkflowDetail, 'skill'> {
+        const { summary, graph } = this.source(id);
         const refPath = referencePath(this.root, [id, 'references']);
         const names = readdirSyncSafe(refPath).filter(validReferenceName).sort().slice(0, 18);
-        return { ...summaryOf(s), graph, parameters: inspectWorkflow(graph).parameters, skill: this.skill(id), referenceNames: names };
+        return { ...summaryOf(summary), graph, parameters: normalizedParameters(graph), referenceNames: names };
+    }
+    get(id: string): WorkflowDetail {
+        return { ...this.describe(id), skill: this.skill(id) };
     }
     skill(id: string): string { this.meta(id); return readText(this.root, [id, 'SKILL.md'], 256 * 1024); }
     reference(id: string, name: string): string { this.meta(id); if (!validReferenceName(name))

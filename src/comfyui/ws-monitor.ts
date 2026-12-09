@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import WebSocket from "ws";
 import { logger } from "../shared/logger.js";
+import { isTextOutputNodeId, TEXT_OUTPUT_LIMITS } from "../shared/text-output.js";
 import type { WsStatusSnapshot } from "../shared/types.js";
 import { assertAllowedComfyUrl } from "./discovery.js";
 
@@ -10,6 +11,9 @@ const BINARY_PREVIEW_IMAGE = 1;
 const BINARY_TEXT = 3;
 const BINARY_PREVIEW_IMAGE_WITH_METADATA = 4;
 const MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024;
+// A UTF-16 unit needs at most three UTF-8 bytes; leave room to detect a
+// complete boundary and disclose that any undisclosed bytes existed.
+const MAX_BINARY_TEXT_READ_BYTES = TEXT_OUTPUT_LIMITS.maxUnits * 3 + 4;
 
 export interface ComfyWsEventMap {
   open: [];
@@ -76,7 +80,7 @@ export interface ComfyWsEventMap {
       metadata?: Record<string, unknown>;
     },
   ];
-  text_output: [{ promptId?: string; nodeId: string; text: string }];
+  text_output: [{ promptId?: string; nodeId: string; text: string; sourceTruncated?: boolean }];
   feature_flags: [Record<string, unknown>];
 }
 
@@ -103,7 +107,6 @@ export class ComfyWsMonitor extends EventEmitter {
   private lastEventAt?: string;
   private lastError?: string;
   private serverFeatures?: Record<string, unknown>;
-  private activePromptId?: string;
   private runningIds = new Set<string>();
   private runningRevision = 0;
   private unambiguous(): string | undefined {
@@ -115,7 +118,6 @@ export class ComfyWsMonitor extends EventEmitter {
     if (!id) return;
     this.runningRevision++;
     this.runningIds.delete(id);
-    if (this.activePromptId === id) this.activePromptId = undefined;
   }
   syncRunningIds(ids: string[]): void {
     this.runningRevision++;
@@ -123,7 +125,6 @@ export class ComfyWsMonitor extends EventEmitter {
     for (const id of ids) {
       if (id) this.runningIds.add(id);
     }
-    this.activePromptId = ids.length === 1 ? ids[0] : undefined;
   }
 
   /** A reconnect's HTTP snapshot may seed identity only if its socket and
@@ -290,7 +291,6 @@ export class ComfyWsMonitor extends EventEmitter {
   private teardownSocket(): void {
     this.clearHeartbeatTimers();
     this.connected = false;
-    this.activePromptId = undefined;
     this.runningIds.clear();
     this.queueRemaining = 0;
     this.serverFeatures = undefined;
@@ -426,7 +426,6 @@ export class ComfyWsMonitor extends EventEmitter {
       const wasConnected = this.connected;
       this.clearHeartbeatTimers();
       this.connected = false;
-      this.activePromptId = undefined;
       this.runningIds.clear();
       this.queueRemaining = 0;
       this.serverFeatures = undefined;
@@ -492,7 +491,6 @@ export class ComfyWsMonitor extends EventEmitter {
         const promptId = String(data.prompt_id || "");
         if (promptId) {
           this.runningRevision++;
-          this.activePromptId = promptId;
           this.runningIds.add(promptId);
           this.emit("execution_start", {
             promptId,
@@ -529,7 +527,6 @@ export class ComfyWsMonitor extends EventEmitter {
           this.finishPrompt(promptId);
         } else if (promptId && nodeId !== null) {
           this.runningRevision++;
-          this.activePromptId = promptId;
           this.runningIds.add(promptId);
         }
         this.emit("executing", {
@@ -668,13 +665,18 @@ export class ComfyWsMonitor extends EventEmitter {
 
     if (eventType === BINARY_TEXT) {
       const nodeIdLen = buf.readUInt32BE(4);
-      if (buf.length < 8 + nodeIdLen) return;
+      // This legacy packet has no prompt ID. Never guess which simultaneous
+      // execution produced private generated text.
+      const promptId = this.unambiguous();
+      if (!promptId || nodeIdLen > 240 || buf.length < 8 + nodeIdLen) return;
       const nodeId = buf.subarray(8, 8 + nodeIdLen).toString("utf8");
-      const text = buf.subarray(8 + nodeIdLen).toString("utf8");
+      if (!isTextOutputNodeId(nodeId)) return;
+      const start = 8 + nodeIdLen;
+      const end = Math.min(buf.length, start + MAX_BINARY_TEXT_READ_BYTES);
+      const sourceTruncated = end < buf.length;
+      const text = new TextDecoder("utf8", { ignoreBOM: true }).decode(buf.subarray(start, end), { stream: sourceTruncated });
       this.emit("text_output", {
-        promptId: this.unambiguous() || this.activePromptId,
-        nodeId,
-        text,
+        promptId, nodeId, text, sourceTruncated,
       });
       return;
     }

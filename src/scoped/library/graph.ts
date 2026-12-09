@@ -259,7 +259,8 @@ function classify(cls: string, k: string, val: Primitive, role: Set<string> | un
         return 'number';
     return undefined;
 }
-function parameters(g: WorkflowGraph, info?: ObjectInfo): WorkflowParameter[] {
+/** Internal inspection of a graph already passed through normalizeWorkflow. */
+export function normalizedParameters(g: WorkflowGraph, info?: ObjectInfo): WorkflowParameter[] {
     const roles = promptRoles(g), res: WorkflowParameter[] = [];
     for (const [id, n] of Object.entries(g)) {
         const { fields } = schemaInputs(nodeSchema(info, n.class_type), n.inputs);
@@ -290,7 +291,7 @@ export function inspectWorkflow(raw: unknown, info?: ObjectInfo): {
     parameters: WorkflowParameter[];
 } {
     const format = workflowFormat(raw);
-    return { format, parameters: format === 'api' ? parameters(normalizeWorkflow(raw), info) : [] };
+    return { format, parameters: format === 'api' ? normalizedParameters(normalizeWorkflow(raw), info) : [] };
 }
 function compatible(output: unknown, input: unknown): boolean {
     // The object_info wire format may expose a legacy choice list instead of "COMBO".
@@ -384,7 +385,7 @@ export function applyOverrides(raw: unknown, overrides: unknown = {}, info?: Obj
     if (!record(overrides) || Object.keys(overrides).length > 256)
         throw Error('参数覆盖必须是最多 256 项的对象。');
     // First check inherent local limits, then live limits after every selector is applied.
-    const byKey = new Map(parameters(g).map(p => [p.key, p]));
+    const byKey = new Map(normalizedParameters(g).map(p => [p.key, p]));
     const previous = new Map<string, {inputs: Record<string, unknown>;schema: ReturnType<typeof schemaInputs>}>();
     for (const [k, v] of Object.entries(overrides)) {
         const p = byKey.get(k);
@@ -409,7 +410,7 @@ export function applyOverrides(raw: unknown, overrides: unknown = {}, info?: Obj
         }
     }
     g = alignInstalledModelOptions(g, info);
-    const finalByKey = new Map(parameters(g, info).map(p => [p.key, p]));
+    const finalByKey = new Map(normalizedParameters(g, info).map(p => [p.key, p]));
     for (const k of Object.keys(overrides)) {
         const p = finalByKey.get(k) ?? byKey.get(k)!, n = g[p.nodeId]!, v=n.inputs[p.input], def = nodeSchema(info, n.class_type), { fields } = schemaInputs(def, n.inputs), receipt = managedMedia(n.class_type, p.input, v, options);
         const err = checkParam(p, v);
@@ -544,7 +545,7 @@ export function validateWorkflow(raw: unknown, info?: ObjectInfo, options: Valid
     }
     if (liveValidated && outputMeta && !outputSeen)
         add('没有 ComfyUI 声明的输出节点。');
-    for (const p of parameters(g, info)) {
+    for (const p of normalizedParameters(g, info)) {
         const err = checkParam(p, p.value);
         if (err)
             add(p.key + '：' + err);

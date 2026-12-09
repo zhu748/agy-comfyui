@@ -112,11 +112,14 @@ test('idempotency (concurrent + persisted); errors and safe explicit retry; canc
   assert.equal(m.requests.includes('POST /interrupt'), false);
   await e.close();
   const restored = await JobEngine.open(config);
-  t.after(() => restored.close());
-  const old = await restored.run(input());
-  assert.equal(old.id, a.id);
-  assert.equal(old.status, 'failed');
-  assert.equal(m.posts.length, 2);
+  try {
+    const old = await restored.run(input());
+    assert.equal(old.id, a.id);
+    assert.equal(old.status, 'failed');
+    assert.equal(m.posts.length, 2);
+  } finally {
+    await restored.close();
+  }
 });
 test('unknown submission never re-POSTs; old server-generated ID recovered from local queue marker', async (t) => {
   const { e, m } = await setup(t, {
@@ -169,12 +172,17 @@ test('WS drop mid task recovers via /history, and restored client ID resumes que
   await e.close();
   m.finish(j2.promptId, { notify: false });
   const restart = await JobEngine.open(config);
-  t.after(() => restart.close());
-  assert.equal(restart.connection().clientId, old);
-  const second = await restart.wait('s', j2.id, { timeoutMs: 3500 });
-  assert.equal(second.status, 'succeeded');
-  assert.equal(second.outputs.length, 1);
-  assert.equal(m.posts.length, 2);
+  try {
+    assert.equal(restart.connection().clientId, old);
+    const second = await restart.wait('s', j2.id, { timeoutMs: 3500 });
+    assert.equal(second.status, 'succeeded');
+    assert.equal(second.outputs.length, 1);
+    assert.equal(m.posts.length, 2);
+  } finally {
+    // setup() owns the first cleanup hook, including removing the common
+    // directory. Flush this restored engine BEFORE that hook can remove it.
+    await restart.close();
+  }
 });
 test('isolation: two prompt IDs interleave independently, no foreign/legacy preview or cross-scope reads', async (t) => {
   const { m, e } = await setup(t);

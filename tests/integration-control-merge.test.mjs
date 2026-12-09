@@ -208,3 +208,17 @@ test("saved parameter discovery pages through real device choices, never include
   assert.equal((await call("get_workflow",{workflowId:id,liveChoices:false})).notes,secret);
   assert.equal(m.posts.length,0);
 });
+
+test("Studio snapshot advertises bounded editor access and omits the big row before detail is requested", async t=>{
+  const {m,open}=await fixture(t);const {call}=await open();
+  const huge="sensitive-template-note-"+("n".repeat(12000));
+  const {workflow}=await call("import_workflow",{name:"Large native row",workflowJson:graph,notes:huge,autoValidate:false});
+  for(const tool of ["ui_state","snapshot"]){
+    const snap=await call(tool,{jobLimit:1,assetLimit:1});
+    const row=snap.workflows.find(w=>w.id===workflow.id);
+    assert.equal(row.lazyDetails,true);assert.equal(row.editorPaging,true);
+    assert.equal(row.parameterCount,workflow.params.length);
+    assert.deepEqual(row.params,[]);assert.equal(JSON.stringify(row).includes("sensitive-template-note-"),false);
+  }
+  assert.equal(m.posts.length,0);
+});

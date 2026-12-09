@@ -4,13 +4,23 @@ import { randomUUID, createHash } from 'node:crypto';
 import type { BytesMedia, StoredJob, Workflow } from './types.js';
 import { validNotificationTag } from './types.js';
 import { imageMime, loopbackBase, safePart, safeSub, isObj } from './transport.js';
+import { parseScopedTextArchive, SCOPED_TEXT_RECORD_LIMIT, type ScopedTextArchive } from './text-output.js';
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
-async function small(path: string, limit: number) {
+async function smallFileSize(path: string, limit: number) {
   const s = await lstat(path);
   if (!s.isFile() || s.size > limit)
     throw Error('Unsafe or oversized engine state: ' + path.split(/[\\/]/).at(-1));
-  return readFile(path);
+  return s.size;
 }
+async function small(path: string, limit: number) {
+  await smallFileSize(path, limit);
+  const bytes = await readFile(path);
+  if (bytes.length > limit) throw Error('Unsafe or oversized engine state: ' + path.split(/[\\/]/).at(-1));
+  return bytes;
+}
+const GRAPH_LIMIT = 4 * 1024 * 1024;
+const terminal = new Set(['succeeded', 'failed', 'cancelled']);
+export type IndexedStoredJob = Omit<StoredJob, 'graph'> & { graph?: Workflow; localText?: ScopedTextArchive };
 export async function atom(path: string, b: Buffer | string): Promise<void> {
   const tmp = path + '.' + randomUUID() + '.new';
   const h = await open(tmp, 'wx', 0o600);
@@ -26,6 +36,9 @@ export async function atom(path: string, b: Buffer | string): Promise<void> {
   }
 }
 export class Store {
+  // The archive itself is a weak key: completed jobs do not pin the stored
+  // UTF-16 payload in the coordinator once its separate file is written.
+  private readonly writtenText = new WeakSet<ScopedTextArchive>();
   private constructor(
     readonly dir: string,
     readonly clientId: string,
@@ -56,17 +69,29 @@ export class Store {
     return new Store(dir, id);
   }
   async load(): Promise<StoredJob[]> {
+    return (await this.readRows(false)).map(({ row }) => {
+      if (!row.graph) throw Error('Invalid job shape.');
+      return { ...row, graph: row.graph };
+    });
+  }
+  /** Catalog startup only needs graphs for jobs with live events. */
+  async loadIndex() {
+    return this.readRows(true);
+  }
+  private async readRows(deferTerminalGraphs: boolean) {
     const names = (await readdir(this.dir)).filter(
       (x) => uuid.test(x.replace(/\.job\.json$/, '')) && x.endsWith('.job.json'),
     );
     if (names.length > 2000) throw Error('Job store limit exceeded.');
-    const out: StoredJob[] = [];
+    const out: { row: IndexedStoredJob; graphBytes: number }[] = [];
     let total = 0;
     for (const file of names) {
       const id = file.slice(0, -9);
       const record = JSON.parse((await small(join(this.dir, file), 2 * 1024 * 1024)).toString());
       if (
+        !isObj(record) ||
         record.version !== 1 ||
+        !isObj(record.job) ||
         record.job?.id !== id ||
         typeof record.job?.scope !== 'string' ||
         !Array.isArray(record.job?.outputs) ||
@@ -75,11 +100,12 @@ export class Store {
         )
       )
         throw Error('Invalid stored job; no source files have been deleted.');
-      const graphBytes = await small(join(this.dir, id + '.input.json'), 4 * 1024 * 1024);
-      total += graphBytes.length;
+      // Terminal graph files still count toward the original quota and must
+      // be ordinary bounded files, but metadata reads do not parse them.
+      const graphBytes = await smallFileSize(join(this.dir, id + '.input.json'), GRAPH_LIMIT);
+      total += graphBytes;
       if (total > 192 * 1024 * 1024) throw Error('Saved workflows exceed engine memory quota.');
-      const graph = JSON.parse(graphBytes.toString());
-      if (!isObj(graph) || !isObj(record.job)) throw Error('Invalid job shape.');
+      const graph = deferTerminalGraphs && terminal.has(record.job.status) ? undefined : await this.readGraph(id);
       loopbackBase(record.server);
       if (record.notificationTag !== undefined && !validNotificationTag(record.notificationTag))
         throw Error('Invalid stored notification grant; no notification has been sent.');
@@ -93,9 +119,29 @@ export class Store {
         )
       )
         throw Error('Invalid saved output reference.');
-      out.push({ ...record, graph });
+      const text = deferTerminalGraphs && !terminal.has(record.job.status) && record.textCaptureVersion === 1
+        ? await this.readText(id) : undefined;
+      if (text) this.writtenText.add(text);
+      out.push({ row: { ...(record as IndexedStoredJob), graph, localText: text }, graphBytes });
     }
     return out;
+  }
+  async readGraph(id: string): Promise<Workflow> {
+    if (!uuid.test(id)) throw Error('Invalid job ID.');
+    const graph = JSON.parse((await small(join(this.dir, id + '.input.json'), GRAPH_LIMIT)).toString());
+    if (!isObj(graph)) throw Error('Invalid job shape.');
+    return graph;
+  }
+  async readText(id: string): Promise<ScopedTextArchive | undefined> {
+    if (!uuid.test(id)) throw Error('Invalid job ID.');
+    try {
+      const bytes = await small(join(this.dir, id + '.text.json'), SCOPED_TEXT_RECORD_LIMIT);
+      return parseScopedTextArchive(JSON.parse(bytes.toString('utf8')));
+    } catch {
+      // An unavailable or interrupted auxiliary archive is unknown, not an
+      // empty result and not a reason to block the job's metadata or media.
+      return undefined;
+    }
   }
   async initial(s: StoredJob) {
     const input = join(this.dir, s.job.id + '.input.json');
@@ -111,9 +157,25 @@ export class Store {
       throw e;
     }
   }
-  async save(s: StoredJob) {
-    const { graph, ...metadata } = s;
-    await atom(join(this.dir, s.job.id + '.job.json'), JSON.stringify({ ...metadata, version: 1 }));
+  async save(s: IndexedStoredJob) {
+    const { graph, localText, ...metadata } = s;
+    const terminalSave = terminal.has(s.job.status);
+    try {
+      await atom(join(this.dir, s.job.id + '.job.json'), JSON.stringify({ ...metadata, version: 1 }));
+      if (localText && !this.writtenText.has(localText)) {
+        try {
+          await atom(join(this.dir, s.job.id + '.text.json'), JSON.stringify(localText));
+          this.writtenText.add(localText);
+        } catch {
+          // Text loss does not undo the task's durable status.
+        }
+      }
+    } finally {
+      // Active jobs may try again on their next normal save. Even if the
+      // main metadata write failed, never retain a large terminal capture
+      // indefinitely; future reads use older retained evidence or unknown.
+      if (terminalSave && localText && s.localText === localText) delete s.localText;
+    }
   }
   async hasPreview(id: string, max: number): Promise<boolean> {
     if (!uuid.test(id)) return false;

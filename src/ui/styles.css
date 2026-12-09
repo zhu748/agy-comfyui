@@ -909,6 +909,14 @@ input[type="checkbox"] {
   line-height: 1.45;
 }
 
+.job-text-plain {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 22rem;
+  overflow: auto;
+  margin: 0.35em 0 0.6em;
+}
+
 .error-callout {
   margin-top: 8px;
   padding: 7px 10px;

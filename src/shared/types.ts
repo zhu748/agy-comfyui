@@ -116,6 +116,25 @@ export interface JobProgress {
   nodeStates?: Record<string, JobNodeProgressState>;
 }
 
+export interface JobNodeText {
+  nodeId: string;
+  nodeTitle?: string;
+  text: string;
+  updatedAt: string;
+  completeness?: "complete" | "truncated"; // absent in older snapshots
+  sourceUnits?: number; // exact observed source length, when available
+  source?: "websocket" | "history";
+  conflictingSnapshot?: true;
+}
+
+export interface JobTextRetention {
+  version: 1;
+  /** Bounded exact IDs whose captured text was not kept or was archived away. */
+  evictedNodeIds: string[];
+  olderEvictions: boolean;
+  legacyUnknown?: true;
+}
+
 export interface ComfyJob {
   managedBatchId?: string; // internal linkage used to retain terminal evidence through pruning
   archiveIndexOnly?: boolean; // limited identity retained for archived assets after job-history pruning
@@ -143,12 +162,8 @@ export interface ComfyJob {
   paramsUsed?: Record<string, unknown>;
   promptGraph?: Record<string, any>;
   outputs: JobOutputMedia[];
-  textOutputs?: Array<{
-    nodeId: string;
-    nodeTitle?: string;
-    text: string;
-    updatedAt: string;
-  }>;
+  textOutputs?: JobNodeText[];
+  textRetention?: JobTextRetention;
   preview?: JobPreviewFrame;
   error?: {
     message: string;

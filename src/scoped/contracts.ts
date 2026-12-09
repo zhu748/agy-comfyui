@@ -1,6 +1,7 @@
 // The same strict schemas are advertised over MCP and applied before dispatch.
 import { z } from 'zod';
 import { KEY, type ToolName } from './service/common.js';
+import { jobTextViewSchema } from '../mcp/job-text-schema.js';
 const key = z.string().regex(KEY).describe('工作室能力键。新会话先 open_session；不要与其他项目共享。'),
   session = { sessionKey: key },
   opt = { sessionKey: key.optional() };
@@ -128,7 +129,11 @@ export const definitions: Record<ToolName, [z.ZodType, string, boolean]> = {
     '按原幂等键只读找回本工作室已登记的提交（断线/答复丢失时优先用）。不访问 Comfy、不生成；未找到不代表可以自动重试。',
     true,
   ],
-  get_job: [object(job), '按当前工作室的任务 ID 查看准确状态及通知投递结果。', true],
+  get_job: [
+    object({ ...job, textView: jobTextViewSchema.optional() }),
+    '按当前工作室的任务 ID 查看状态或有界本机文字输出。textView 不请求设备，也不重新运行。',
+    true,
+  ],
   watch_job: [
     object({
       ...session,

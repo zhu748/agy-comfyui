@@ -6,6 +6,7 @@ import { callServerJson, ServerToolError, type createStudioApp } from "./rpc.js"
 import { classifySubmission, jobSubmissionState, recordedRejection, type SubmissionLookup } from "./submission-recovery.js";
 import { t, formatDuration } from "./i18n.js";
 import { IconRefresh, IconAssets } from "./icons.js";
+import { JobTextPreviews, JobTextReader } from "./job-text-output.js";
 
 type App = ReturnType<typeof createStudioApp>;
 type RetryStage = "ready" | "confirm" | "pending" | "unknown" | "unrecorded";
@@ -185,6 +186,7 @@ export function JobDetails({ app, id, summary, lang, onClose, onAsset }: DetailP
     summary?.status === "canceled",
   ]);
   const job = summary ?? reply?.job;
+  const textJob=reply?.job?.id===id && reply.job.textOutputs?.length ? reply.job : job;
   const show = lang === "en";
   const p = job?.progress;
   const all = new Map<string, AssetRecord>();
@@ -312,16 +314,9 @@ export function JobDetails({ app, id, summary, lang, onClose, onAsset }: DetailP
               </details>
             )}
 
-            {job.textOutputs && job.textOutputs.length > 0 && (
-              <details open class="migration" style={{ marginTop: "10px" }}>
-                <summary>{show ? "Text node outputs" : "文本节点输出"}</summary>
-                {job.textOutputs.map((txt) => (
-                  <pre key={txt.nodeId} style={{ margin: "6px 0 0" }}>
-                    {txt.nodeTitle || `#${txt.nodeId}`}: {txt.text}
-                  </pre>
-                ))}
-              </details>
-            )}
+            <JobTextPreviews items={textJob?.textOutputs} status={job.status==="completed" ? textJob?.status??job.status : job.status}
+              lang={lang} maxItems={20} maxUnits={400} legacyPages />
+            <JobTextReader key={id} app={app} id={id} status={job.status} lang={lang} />
 
             {job.error && <div class="error-callout">{job.error.message}</div>}
 

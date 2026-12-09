@@ -14,7 +14,8 @@ import { callScoped, type ScopedCallContext } from './scoped-calls.js';
 import { checkNativeTicket } from '../scoped/service/classic-route.js';
 import { callScopes, visibleJob, visibleAsset } from './call-scope.js';
 import { StudioContexts, inlineWatchMeta } from '../merged/context.js';
-import { projectJob,projectFlow,projectAssets,parseAsset } from '../merged/projection.js';
+import { projectJob,projectJobStatus,projectFlow,projectAssets,parseAsset } from '../merged/projection.js';
+import { studioTextPreview } from './job-text-preview.js';
 import { mergeCatalogPage, type CatalogPage } from './catalog-page.js';
 import { assertNativeNodePolicy } from '../merged/node-policy.js';
 import { findSubmission,replaySubmission,reserveSubmission } from '../merged/submissions.js';
@@ -42,7 +43,7 @@ function boundedStudio(snapshot:Obj){
   for(const [name,budget] of [['jobs',290000],['workflows',280000],['assets',150000]] as const){
     const rows:Obj[]=snapshot[name]??[];const visible:Obj[]=[];let used=0,shortened=0;
     for(let row of rows){let bytes=cost(row);
-      if(name==='workflows'&&bytes>6500){row={id:row.id,name:String(row.name).slice(0,180),category:String(row.category||'').slice(0,100),tags:(row.tags??[]).slice(0,12).map((s:unknown)=>String(s).slice(0,64)),sourceFormat:row.sourceFormat,nodeCount:row.nodeCount,verified:row.verified,guarded:row.guarded,updatedAt:row.updatedAt,params:[],loadArea:[],skillFiles:[],lazyDetails:true};bytes=cost(row);}
+      if(name==='workflows'&&bytes>6500){row={id:row.id,name:String(row.name).slice(0,180),category:String(row.category||'').slice(0,100),tags:(row.tags??[]).slice(0,12).map((s:unknown)=>String(s).slice(0,64)),sourceFormat:row.sourceFormat,nodeCount:row.nodeCount,verified:row.verified,guarded:row.guarded,updatedAt:row.updatedAt,params:[],loadArea:[],skillFiles:[],lazyDetails:true,...(!row.guarded?{editorPaging:true,parameterCount:row.parameterCount??row.params?.length??0,loadAreaCount:row.loadAreaCount??row.loadArea?.length??0}:{})};bytes=cost(row);}
       if(name==='jobs'&&bytes>60000){row=catalogJob(row);bytes=cost(row);}
       if(name==='assets'&&bytes>12000){row={id:row.id,jobId:row.jobId,outputId:row.outputId,filename:String(row.filename??'').slice(0,512),kind:row.kind,mimeType:row.mimeType,sizeBytes:row.sizeBytes,workflowName:String(row.workflowName??'').slice(0,180),createdAt:row.createdAt,guarded:row.guarded};bytes=cost(row);}
       if(used+bytes>budget){shortened=rows.length-visible.length;break;}visible.push(row);used+=bytes;
@@ -136,13 +137,19 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     }
     if(k==='open_session')return callScoped(broker,'open_session',raw,e);
     if(explicit && (!has(k)||k==='read_completion'))throw Error('该操作不接受旧工作区密钥。');
-    const unsupportedLegacyRead = () => raw.expectedWorkflowUpdatedAt !== undefined || raw.parameterView !== undefined;
+    const unsupportedLegacyRead = () => raw.expectedWorkflowUpdatedAt !== undefined || raw.parameterView !== undefined || raw.editorView !== undefined || (k==='ui_workflow_action' && raw.action==='read_editor');
     const legacyReadError = () => text({ code:'WORKFLOW_OPTION_UNSUPPORTED', submitted:false,
       error:'旧工作室不支持原生模板版本条件或参数分页；未执行。请导入原生工作流库后再使用。' },true);
+    if(k==='get_job' && raw.textView!==undefined && raw.reconcile===true)
+      return text({code:'JOB_TEXT_READ_ONLY',error:'textView 仅读取已保存的本地文字；不能同时要求联网核对。'},true);
     if(explicit && has(k)){
       // Previous programmatic clients retain exact input/output semantics.
       if(!KEY.test(raw.sessionKey||''))throw Error('旧工作区密钥无效。');
       if(unsupportedLegacyRead())return legacyReadError();
+      if(k==='get_job' && raw.textView!==undefined){
+        const {reconcile:_readOnly,...args}=raw;
+        return callScoped(broker,k,args,e);
+      }
       if(k==='validate_workflow' && raw.includePlan!==undefined){
         if(raw.includePlan)throw unsupportedLegacyPlan();
         const {includePlan:_includePlan,...compatible}=raw;
@@ -154,6 +161,14 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       throw Error('includeImage 与 includeImageBlocks 不一致；请仅指定一个开关。');
     if(k==='import_workflow'&&raw.graph!==undefined&&raw.workflowJson!==undefined)
       throw Error('只可指定一个工作流导入源。');
+    if(k==='ui_workflow_action'&&(raw.action==='read_editor'||raw.editorView!==undefined)){
+      const editorArgs=new Set(['action','workflowId','expectedWorkflowUpdatedAt','editorView']);
+      // The combined app action schema fills these neutral defaults even on a
+      // read. They never authorize another operation or affect the projection.
+      const neutral=(name:string)=>name==='batchCount'&&raw[name]===1||name==='overwrite'&&raw[name]===false;
+      if(raw.action!=='read_editor'||Object.keys(raw).some(name=>!editorArgs.has(name)&&!neutral(name)))
+        return text({ok:false,code:'WORKFLOW_EDITOR_INVALID_REQUEST',error:'编辑器只读视图不接受运行、编辑、导入或导出选项。'},true);
+    }
     const scope=await contexts.resolve(e);
     const trustedConversation=contexts.trustedConversationId(e);
     if(k==='watch_job' && raw.inlineWatch!==undefined){
@@ -205,7 +220,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       if(h){
         if(h.origin==='legacy')requiredKey(key);
         const pinned = raw.expectedWorkflowUpdatedAt !== undefined && (k==='run_workflow'||k==='validate_workflow'||
-          k==='ui_workflow_action' && (raw.action==='run'||raw.action==='validate'));
+          k==='ui_workflow_action' && (raw.action==='run'||raw.action==='validate'||raw.action==='read_editor'||raw.action==='update_params'));
         // A previously dispatched pinned request can be replayed even after the
         // template was removed. The exact native route owns replay vs stale errors.
         if(h.origin==='native' && !pinned && ctx.store.getWorkflow(fid)?.id!==fid)throw Error('当前原生工作流不存在。');
@@ -329,11 +344,20 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
           if(raw.action&&raw.action!=='read')throw Error('旧工作流资料不可变；不会修改。');
           args={id:raw.id??raw.workflowId,reference:raw.reference??(raw.relPath==='SKILL.md'?undefined:raw.relPath?.replace(/^references\//,''))};
         }
-        if(k==='get_job'||k==='cancel_job')args={jobId:raw.jobId};
+        if(k==='get_job')args=keep({jobId:raw.jobId,textView:raw.textView});
+        if(k==='cancel_job')args={jobId:raw.jobId};
         if(k==='watch_job')args={jobId:raw.jobId,after:raw.afterRevision??raw.after,timeoutMs:raw.timeoutMs??raw.waitMs,serverInstanceId:raw.serverInstanceId};
         if(k==='wait_job')args={jobId:raw.jobId,timeoutMs:raw.timeoutMs??(raw.timeoutSec?Math.min(110000,raw.timeoutSec*1000):undefined)};
         if(k==='get_outputs')args={jobId:raw.jobId,includeImage:raw.includeImage??raw.includeImageBlocks??true};
-        const r=await privateCall(k,args);if(r.isError)return r;
+        const r=await privateCall(k,args);
+        if(k==='get_job' && raw.textView!==undefined){
+          if(r.isError && !r.structuredContent?.status)return r;
+          const d=unpack(r);
+          if(d.jobId!==raw.jobId || (!r.isError && !d.textView))
+            return text({code:'JOB_TEXT_UNSUPPORTED',error:'旧工作室没有返回指定任务的文字页。'},true);
+          return text({...d,status:projectJobStatus(d.status)},!!r.isError);
+        }
+        if(r.isError)return r;
         const d=unpack(r);delete d.sessionKey;
         if(d.job){
           d.job=projectJob(d.job);
@@ -405,7 +429,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     const nativeArgs=app?keep({jobLimit:1,assetLimit:1,includePreviews:false}):
       isFlows?keep({category:a.category,search:a.search??a.query,tag:a.tag,includeComfyUserData:a.includeComfyUserData,offset:a.offset,limit:a.limit}):
       isJobs?keep({status:a.status,currentConversationOnly:a.currentConversationOnly,limit:a.limit}):isOutputs?keep({jobId:a.jobId,kind:a.kind,search:a.search,limit:a.limit,includeImageBlocks:a.includeImage??a.includeImageBlocks}):rest;
-    const guardSnapshot=()=>key?broker.call('snapshot',{sessionKey:key},e.signal):Promise.resolve(undefined);
+    const guardSnapshot=()=>key?broker.call('snapshot',{sessionKey:key,internalRevisionOnly:true},e.signal):Promise.resolve(undefined);
     const batchesDir=path.join(ctx.store.paths.dataDir,'managed-batches');
     let old=app?await guardSnapshot():undefined;
     function nativeStamp(){
@@ -430,11 +454,14 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
           try{if(fs.existsSync(batchesDir))batchWatcher=fs.watch(batchesDir,{persistent:false},()=>wake());}catch{}
           const events=['open','close','status'];events.forEach(n=>ctx.ws.on(n,wake));ctx.jobManager.on('job_updated',wake);ctx.batches?.on('changed',wake);
           return ()=>{watcher.close();batchWatcher?.close();ctx.batches?.off('changed',wake);ctx.jobManager.off('job_updated',wake);events.forEach(n=>ctx.ws.off(n,wake));};
-        }, watchGuarded:key?async(signal)=>{old=await broker.call('watch_job',{sessionKey:key,after:before?.revision,serverInstanceId:before?.serverInstanceId,timeoutMs:watchMs},signal);}:undefined});
+        }, watchGuarded:key?async(signal)=>{old=await broker.call('watch_job',{sessionKey:key,internalRevisionOnly:true,after:before?.revision,serverInstanceId:before?.serverInstanceId,timeoutMs:watchMs},signal);}:undefined});
       old=await guardSnapshot();
     }
     const rev=hash(old);
-    const base=(app||isFlows)?await callback(nativeName,nativeArgs,e):text({});
+    // merged() will read, authorize and page jobs/assets below. Don't sort both
+    // full native collections just to serialize a single row and discard it.
+    const base=app ? await callScopes.run({...callScopes.getStore()!,mergeStudioBase:true},()=>callback(nativeName,nativeArgs,e))
+      : isFlows ? await callback(nativeName,nativeArgs,e) : text({});
     if(base.isError)return base;const s=unpack(base);
     const read=(collection:'assets'|'jobs',filters:Obj)=>key?(async(offset:number,limit:number)=>
       await broker.call('internal_catalog_page',keep({sessionKey:key,collection,offset,limit,...filters}),e.signal) as CatalogPage):undefined;
@@ -449,7 +476,8 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       const page=await mergeCatalogPage(jobs,allowed&&!a.currentConversationOnly?read('jobs',{status}):undefined,offset,limit);
       s.jobs=page.rows.map(row=>{
         const j=row.nativeJob as ComfyJob|undefined;
-        const view=j?{...summarizeJobForModel({...j,outputs:j.outputs.slice(0,10)}),outputCount:j.outputs.length}:row;
+        const view=j?{...summarizeJobForModel({...j,textOutputs:undefined,outputs:j.outputs.slice(0,10)}),outputCount:j.outputs.length,
+          ...(app?studioTextPreview(j.textOutputs):{textOutputCount:j.textOutputs?.length??0})}:row;
         return isJobs?catalogJob(view):view;
       });s.jobTotal=page.total;s.jobOffset=offset;
       // Only the selected, authorized page may contribute small live thumbnails.

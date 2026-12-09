@@ -336,11 +336,12 @@ test('a changed catalog revision replaces lazy workflow parameters before anothe
  let releaseNewDetail;
  const detailGate=new Promise(r=>{releaseNewDetail=r;});
  t.after(releaseNewDetail);
- const {frame:f,page,calls,errors}=await fixture(t,'studio.html',async(n)=>{
-   if(n==='comfyui_ui_state')return oneFlow({workflows:[{...wfFixture,updatedAt:rev,lazyDetails:true,params:[]}]});
-   if(n==='comfyui_get_workflow'){
+ const {frame:f,page,calls,errors}=await fixture(t,'studio.html',async(n,a)=>{
+   if(n==='comfyui_ui_state')return oneFlow({workflows:[{...wfFixture,updatedAt:rev,lazyDetails:true,editorPaging:true,params:[]}]});
+   if(n==='comfyui_ui_workflow_action' && a.action==='read_editor'){
      if(steps===22)await detailGate;
-     return {...wfFixture,updatedAt:rev,params:wfFixture.params.map(p=>p.key==='sampler.steps'?{...p,currentValue:steps}:p)};
+     return {id:wfFixture.id,updatedAt:rev,parameterPage:{offset:0,total:wfFixture.params.length,limit:16,
+       items:wfFixture.params.map(p=>p.key==='sampler.steps'?{...p,currentValue:steps}:p)}};
    }
    throw Error(n);
  });
@@ -358,7 +359,8 @@ test('a changed catalog revision replaces lazy workflow parameters before anothe
  releaseNewDetail();
  await input.waitFor();
  assert.equal(await input.inputValue(),'22');
- assert.ok(calls.filter(c=>c.name==='comfyui_get_workflow').length>=2);
+ assert.ok(calls.filter(c=>c.arguments.action==='read_editor').length>=2);
+ assert.equal(calls.filter(c=>c.name==='comfyui_get_workflow').length,0);
  assert.equal(await f.getByRole('button',{name:'一键运行',exact:true}).isEnabled(),true);
  assert.deepEqual(errors,[]);
 });
@@ -378,6 +380,9 @@ test('history pages and asset search use full authorized server collections; reu
  await f.getByRole('button',{name:/生成资产/}).click();await f.getByRole('button',{name:'下一页资产'}).click();await f.getByText('late-only.png',{exact:true}).waitFor();
  await f.getByPlaceholder('搜索文件名、模型或工作流...').fill('late-only');await t.waitFor(()=>assert.ok(calls.some(c=>c.arguments.assetSearch==='late-only'&&!c.arguments.assetOffset)));
  await f.getByRole('button',{name:'复用参数'}).click();
+ await f.getByRole('button',{name:'读取完整旧版详情'}).waitFor();
+ assert.equal(seenDetail.length,0,'older broad reads are never automatic');
+ await f.getByRole('button',{name:'读取完整旧版详情'}).click();
  const run=f.getByRole('button',{name:'一键运行'});await t.waitFor(()=>assert.ok(seenDetail.length));
  try{assert.equal(await run.isDisabled(),true,'must not allow submitting the summary before the archived overrides load');}
  finally{releaseDetails();}

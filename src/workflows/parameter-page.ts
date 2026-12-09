@@ -1,4 +1,5 @@
 import type { ParamKind, WorkflowParamSpec } from "../shared/types.js";
+import { seedInteger } from "./seed.js";
 
 export const WORKFLOW_PARAMETER_PAGE_LIMITS = Object.freeze({
   searchLength: 160,
@@ -15,6 +16,15 @@ export interface WorkflowParameterPageOptions {
   includeChoices?: boolean;
   choiceOffset?: number;
   choiceLimit?: number;
+}
+
+export const WORKFLOW_EDITOR_LIMITS = Object.freeze({
+  rows: 16, choiceLimit: 32, pageValueBytes: 2048, valueBytes: 64 * 1024, exactKeyLimit: 32,
+});
+
+export interface WorkflowEditorPageOptions extends WorkflowParameterPageOptions {
+  exactKeys?: readonly string[];
+  kind?: ParamKind;
 }
 
 const identifiers = ["key", "nodeId", "inputName", "nodeType"] as const;
@@ -97,25 +107,33 @@ function ownValue(object: unknown, key: string): unknown {
     ? (object as Record<string, unknown>)[key] : undefined;
 }
 
+function parameterInputSpec(param: WorkflowParamSpec | undefined, catalog?: Record<string, unknown>) {
+  if (catalog && typeof param?.nodeType === "string" && typeof param.inputName === "string") {
+    const input = ownValue(ownValue(catalog, param.nodeType), "input");
+    for (const section of ["required", "optional"]) {
+      const fields = ownValue(input, section);
+      if (fields !== null && typeof fields === "object" && Object.hasOwn(fields, param.inputName))
+        return { spec: ownValue(fields, param.inputName) };
+    }
+  }
+  return undefined;
+}
+
 function parameterChoices(param: WorkflowParamSpec | undefined, catalog?: Record<string, unknown>): {
   source?: WorkflowParameterPageItem["choiceSource"];
   values?: readonly unknown[];
   dynamicKeys?: boolean;
 } {
-  if (catalog && typeof param?.nodeType === "string" && typeof param.inputName === "string") {
-    const input = ownValue(ownValue(catalog, param.nodeType), "input");
-    for (const section of ["required", "optional"]) {
-      const fields = ownValue(input, section);
-      if (fields === null || typeof fields !== "object" || !Object.hasOwn(fields, param.inputName)) continue;
-      const spec = ownValue(fields, param.inputName);
-      if (!Array.isArray(spec)) return { source: "live" };
-      const [type, metadata] = spec;
-      if (Array.isArray(type)) return { source: "live", values: type };
-      const options = type === "COMBO" || type === "COMFY_DYNAMICCOMBO_V3" ? ownValue(metadata, "options") : undefined;
-      return Array.isArray(options)
-        ? { source: "live", values: options, dynamicKeys: type === "COMFY_DYNAMICCOMBO_V3" }
-        : { source: "live" };
-    }
+  const input = parameterInputSpec(param, catalog);
+  if (input) {
+    const { spec } = input;
+    if (!Array.isArray(spec)) return { source: "live" };
+    const [type, metadata] = spec;
+    if (Array.isArray(type)) return { source: "live", values: type };
+    const options = type === "COMBO" || type === "COMFY_DYNAMICCOMBO_V3" ? ownValue(metadata, "options") : undefined;
+    return Array.isArray(options)
+      ? { source: "live", values: options, dynamicKeys: type === "COMFY_DYNAMICCOMBO_V3" }
+      : { source: "live" };
   }
   return Array.isArray(param?.choices)
     ? { source: "saved", values: param.choices }
@@ -132,18 +150,34 @@ export function workflowParameterPage(
   options: WorkflowParameterPageOptions = {},
   catalog?: Record<string, unknown>,
 ): WorkflowParameterPage {
+  return projectParameterPage(params, options, catalog, WORKFLOW_PARAMETER_PAGE_LIMITS.limit, (_param, row) => row);
+}
+
+function projectParameterPage<T>(
+  params: readonly WorkflowParamSpec[],
+  options: WorkflowEditorPageOptions,
+  catalog: Record<string, unknown> | undefined,
+  maxRows: number,
+  decorate: (param: WorkflowParamSpec, row: WorkflowParameterPageItem) => T,
+): Omit<WorkflowParameterPage, "items"> & { items: T[] } {
   const { identifierBytes, choiceBytes, searchLength } = WORKFLOW_PARAMETER_PAGE_LIMITS;
   if (options.search !== undefined && (typeof options.search !== "string" || options.search.length > searchLength))
     throw new RangeError("Workflow parameter search is too long.");
   const search = options.search?.trim().toLowerCase();
   const offset = pageInteger(options.offset, 0, 0);
-  const limit = pageInteger(options.limit, 16, 1, WORKFLOW_PARAMETER_PAGE_LIMITS.limit);
+  const limit = pageInteger(options.limit, 16, 1, maxRows);
   const choiceOffset = pageInteger(options.choiceOffset, 0, 0);
   const choiceLimit = pageInteger(options.choiceLimit, 4, 1, WORKFLOW_PARAMETER_PAGE_LIMITS.choiceLimit);
-  const items: WorkflowParameterPageItem[] = [];
+  if (options.exactKeys && options.exactKeys.length > WORKFLOW_EDITOR_LIMITS.exactKeyLimit)
+    throw new RangeError("Too many exact workflow parameter keys.");
+  const exactKeys = options.exactKeys ? new Set(options.exactKeys) : undefined;
+  const items: T[] = [];
   let total = 0;
 
   for (const param of params) {
+    if (!param || typeof param !== "object") continue;
+    if (exactKeys && !exactKeys.has(param?.key)) continue;
+    if (options.kind && options.kind !== param?.kind) continue;
     const kind = typeof param?.kind === "string" && Object.hasOwn(semanticLabels, param.kind) ? param.kind : "unknown";
     const [semanticLabel, semanticLabelZh] = semanticLabels[kind];
     const valueType = valueTypes.has(param?.valueType) ? param.valueType : "unknown";
@@ -178,9 +212,118 @@ export function workflowParameterPage(
         };
       }
     }
-    items.push(row);
+    items.push(decorate(param, row));
   }
 
   const end = offset + items.length;
   return { total, offset, limit, ...(end < total ? { nextOffset: end } : {}), items };
+}
+
+type EditorScalar = string | number | boolean;
+type EditorValueKey = "currentValue" | "defaultValue";
+export type WorkflowEditorScalarValues = Partial<Record<EditorValueKey, EditorScalar>> & {
+  omittedValues?: EditorValueKey[];
+};
+export type WorkflowEditorPageItem = Omit<WorkflowParameterPageItem, "choicePage" | "choiceValuesOmitted" | "semanticLabel" | "semanticLabelZh"> &
+  WorkflowEditorScalarValues & {
+    label: string;
+    labelZh: string;
+    editable: boolean;
+    min?: number;
+    max?: number;
+    step?: number;
+    loadAreaSlot?: string;
+  };
+
+function isExactEditorValue(value: unknown, param: WorkflowParamSpec, bytes: number): value is EditorScalar {
+  if (param.kind === "seed") return seedInteger(value) !== undefined;
+  if (typeof value === "number") return (param.valueType === "number" || param.valueType === "integer") &&
+    Number.isFinite(value) && (!(Number.isInteger(value) || param.valueType === "integer") || Number.isSafeInteger(value));
+  if (typeof value === "boolean") return param.valueType === "boolean";
+  // Multiline prompts are valid in the app editor. Check the escaped JSON bytes
+  // without replacing newlines or returning a non-executable clipped value.
+  return param.valueType === "string" && typeof value === "string" && value.length <= bytes &&
+    !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/u.test(value) && Buffer.byteLength(JSON.stringify(value)) <= bytes;
+}
+
+function activeEditorInput(param: WorkflowParamSpec, apiPrompt?: Record<string, unknown>) {
+  const inputs = ownValue(ownValue(apiPrompt, param.nodeId), "inputs");
+  return apiPrompt
+    ? { hasNode: inputs !== null && typeof inputs === "object", current: ownValue(inputs, param.inputName) }
+    : { hasNode: true, current: param.currentValue };
+}
+
+function editableEditorInput(param: WorkflowParamSpec, active: ReturnType<typeof activeEditorInput>) {
+  return active.hasNode && valueTypes.has(param.valueType) &&
+    (active.current === undefined || ["string", "number", "boolean"].includes(typeof active.current)) &&
+    ([param.key, param.nodeId, param.inputName] as const).every(id => boundedLiteral(id, WORKFLOW_PARAMETER_PAGE_LIMITS.identifierBytes));
+}
+
+function editorValues(param: WorkflowParamSpec, current: unknown, bytes: number): WorkflowEditorScalarValues {
+  const values: WorkflowEditorScalarValues = {};
+  for (const [key, raw] of [["currentValue", current], ["defaultValue", param.defaultValue]] as const) {
+    if (raw === undefined) continue;
+    if (isExactEditorValue(raw, param, bytes)) values[key] = raw;
+    else (values.omittedValues ??= []).push(key);
+  }
+  return values;
+}
+
+/** App-only values; never use this projection for model-visible parameterView. */
+export function workflowEditorParameterPage(
+  params: readonly WorkflowParamSpec[], options: WorkflowEditorPageOptions = {},
+  catalog?: Record<string, unknown>, apiPrompt?: Record<string, unknown>,
+): Omit<WorkflowParameterPage, "items"> & { items: WorkflowEditorPageItem[] } {
+  return projectParameterPage(params, { ...options, includeChoices: false }, catalog, WORKFLOW_EDITOR_LIMITS.rows, (param, row) => {
+    const { semanticLabel, semanticLabelZh, choicePage: _choices, choiceValuesOmitted: _prompt, ...visible } = row;
+    const active = activeEditorInput(param, apiPrompt);
+    const editable = editableEditorInput(param, active);
+    const result: WorkflowEditorPageItem = { ...visible, editable, label: semanticLabel, labelZh: semanticLabelZh };
+    if (!editable) return result;
+    Object.assign(result, editorValues(param, active.current, WORKFLOW_EDITOR_LIMITS.pageValueBytes));
+    if (boundedLiteral(param.loadAreaSlot, WORKFLOW_PARAMETER_PAGE_LIMITS.identifierBytes)) result.loadAreaSlot = param.loadAreaSlot;
+    const spec = parameterInputSpec(param, catalog)?.spec;
+    const metadata: unknown = Array.isArray(spec) ? spec[1] : undefined;
+    for (const bound of ["min", "max", "step"] as const) {
+      const live = ownValue(metadata, bound);
+      const n = live === undefined ? param[bound] : live;
+      if (typeof n === "number" && Number.isFinite(n) && (!(param.kind === "seed" || Number.isInteger(n)) || Number.isSafeInteger(n)))
+        result[bound] = n;
+    }
+    return result;
+  });
+}
+
+function findEditorParam(params: readonly WorkflowParamSpec[], key: string) {
+  if (!boundedLiteral(key, WORKFLOW_PARAMETER_PAGE_LIMITS.identifierBytes)) return undefined;
+  return params.find(param => param?.key === key);
+}
+
+/** Exact-key app-only fetch for a value which did not fit in the parameter page. */
+export function workflowEditorValue(params: readonly WorkflowParamSpec[], key: string, apiPrompt?: Record<string, unknown>) {
+  const param = findEditorParam(params, key);
+  if (!param) return undefined;
+  const active = activeEditorInput(param, apiPrompt);
+  if (!editableEditorInput(param, active)) return undefined;
+  return { key, editable: true, ...editorValues(param, active.current, WORKFLOW_EDITOR_LIMITS.valueBytes) };
+}
+
+export function workflowEditorChoices(
+  params: readonly WorkflowParamSpec[], key: string, options: {offset?: number; limit?: number} = {},
+  catalog?: Record<string, unknown>, apiPrompt?: Record<string, unknown>,
+) {
+  const param = findEditorParam(params, key);
+  if (!param || !editableEditorInput(param, activeEditorInput(param, apiPrompt))) return undefined;
+  const choices = parameterChoices(param, catalog);
+  const total = choices.values?.length ?? 0;
+  const offset = pageInteger(options.offset, 0, 0);
+  const limit = pageInteger(options.limit, 16, 1, WORKFLOW_EDITOR_LIMITS.choiceLimit);
+  const source = choices.source ?? "unavailable";
+  if (param.kind === "positive_prompt" || param.kind === "negative_prompt")
+    return { key, total, offset, limit, items: [], omittedCount: 0, source, ...(total ? { choiceValuesOmitted: "prompt" as const } : {}) };
+  const window = choices.values?.slice(offset, offset + limit) ?? [];
+  const literals = choices.dynamicKeys ? window.map(option => ownValue(option, "key")) : window;
+  const items = literals.filter(value => boundedLiteral(value, WORKFLOW_PARAMETER_PAGE_LIMITS.choiceBytes, true));
+  const end = offset + window.length;
+  return { key, total, offset, limit, items, omittedCount: window.length - items.length, source, ...(end < total ? { nextOffset: end } : {}) };
 }

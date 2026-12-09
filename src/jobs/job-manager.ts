@@ -16,6 +16,8 @@ import {
   guessMimeType,
 } from "../config/paths.js";
 import { logger } from "../shared/logger.js";
+import { captureTextOutput, isTextOutputNodeId, type CapturedTextOutput } from "../shared/text-output.js";
+import { mergeHistoryText, mergeJobText, newTextRetention } from "./text-retention.js";
 import type {
   AssetRecord,
   ComfyJob,
@@ -407,6 +409,12 @@ export class JobManager extends EventEmitter {
         exceptionType: clip(ev.exceptionType, 160),
         exceptionMessage: clip(ev.exceptionMessage, 1600),
       }]);
+    } else if (type === "executed" || type === "text_output") {
+      if (!isTextOutputNodeId(ev.nodeId)) return;
+      const captured = captureTextOutput(type === "executed" ? ev.output?.text : ev.text,
+        { sourceTruncated: ev.sourceTruncated });
+      if (!captured) return;
+      slot.events.push(["captured_text", { promptId: pid, nodeId: ev.nodeId, captured }]);
     }
     if (slot.events.length > 12) slot.events.shift();
     this.early.set(pid, slot);
@@ -418,7 +426,10 @@ export class JobManager extends EventEmitter {
     if (!slot || slot.endpoint !== j.comfyUrl || Date.now() - slot.at > 125000)
       return;
     this.early.delete(j.promptId);
-    for (const [type, ev] of slot.events) this.ws.emit(type, ev);
+    for (const [type, ev] of slot.events) {
+      if (type === "captured_text") this.recordLiveText(ev.promptId, ev.nodeId, ev.captured);
+      else this.ws.emit(type, ev);
+    }
     if (this.externalExecution?.promptId === j.promptId)
       this.externalExecution = null;
   }
@@ -712,6 +723,8 @@ export class JobManager extends EventEmitter {
       "execution_success",
       "execution_error",
       "execution_interrupted",
+      "executed",
+      "text_output",
     ])
       this.ws.on(name, (ev) => this.rememberEarly(name, ev));
     const stopRecoveries = () => {
@@ -960,22 +973,14 @@ export class JobManager extends EventEmitter {
           `Incremental executed output on job ${job.id}: ${refs.length} files`,
         );
       }
-      const rawText = (output as any)?.text;
-      if (Array.isArray(rawText)) {
-        const joined = rawText.map((x) => String(x ?? "")).filter(Boolean).join("\n");
-        if (joined) {
-          this.appendTextOutput(job, nodeId, joined);
-        }
-      } else if (typeof rawText === "string" && rawText.trim()) {
-        this.appendTextOutput(job, nodeId, rawText);
-      }
+      const captured = captureTextOutput(output?.text);
+      if (captured) this.recordLiveText(promptId, nodeId, captured, job);
     });
 
-    this.ws.on("text_output", ({ promptId, nodeId, text }) => {
-      if (!promptId || !text) return;
-      const job = this.find(promptId);
-      if (!job || isTerminal(job.status)) return;
-      this.appendTextOutput(job, nodeId, text);
+    this.ws.on("text_output", ({ promptId, nodeId, text, sourceTruncated }) => {
+      if (!promptId) return;
+      const captured = captureTextOutput(text, { sourceTruncated });
+      if (captured) this.recordLiveText(promptId, nodeId, captured);
     });
 
     this.ws.on("preview", ({ promptId, nodeId, mimeType, data }) => {
@@ -1114,6 +1119,7 @@ export class JobManager extends EventEmitter {
       promptGraph: opts.prompt,
       outputNodes: opts.outputNodes,
       outputs: [],
+      textRetention: newTextRetention(),
       createdAt: submittedAt,
       requeuedFromJobId: opts.requeuedFromJobId,
     };
@@ -1365,7 +1371,7 @@ export class JobManager extends EventEmitter {
     const newJob = this.store.adoptExternalJob({
       id: `job_${Date.now().toString(36)}_${randomUUID().slice(0, 6)}`,
       origin: "external", comfyUrl: endpoint, promptId, clientId, studioScope, status, mode: "async",
-      workflowName: name || "外部 ComfyUI 任务", outputs: [], createdAt: new Date().toISOString(),
+      workflowName: name || "外部 ComfyUI 任务", outputs: [], textRetention: newTextRetention(), createdAt: new Date().toISOString(),
       progress: { percent: 0, isDeterminate: false, label: "已关联外部任务",
         queuePosition: rank >= 0 ? rank + 1 : undefined },
     });
@@ -1737,7 +1743,7 @@ export class JobManager extends EventEmitter {
         (m: any) => Array.isArray(m) && m[0] === "execution_interrupted",
       )
     ) {
-      this.finalizeCanceled(job, "ComfyUI execution interrupted (history)");
+      this.finalizeCanceled(job, "ComfyUI execution interrupted (history)", undefined, entry.outputs);
       return;
     }
     if (statusStr === "error") {
@@ -1756,7 +1762,7 @@ export class JobManager extends EventEmitter {
         exceptionType: errPayload.exception_type
           ? String(errPayload.exception_type)
           : undefined,
-      });
+      }, entry.outputs);
       return;
     }
 
@@ -1893,18 +1899,6 @@ export class JobManager extends EventEmitter {
         conversationId: job.conversationId,
       }));
 
-      if (entry.outputs && typeof entry.outputs === "object") {
-        for (const [nodeId, outObj] of Object.entries<any>(entry.outputs)) {
-          const rawText = outObj?.text;
-          const textVal = Array.isArray(rawText)
-            ? rawText.map((x) => String(x ?? "")).filter(Boolean).join("\n")
-            : typeof rawText === "string"
-              ? rawText
-              : "";
-          if (textVal.trim()) this.appendTextOutput(job, nodeId, textVal, false);
-        }
-      }
-
       const durationMs = Math.max(0, Date.parse(now) - Date.parse(job.startedAt || job.createdAt));
       job.status = "completed";
       job.completedAt = now;
@@ -1917,7 +1911,7 @@ export class JobManager extends EventEmitter {
         queuePosition: 0,
         label: `已完成 · 耗时 ${(durationMs / 1000).toFixed(1)} 秒`,
       };
-      this.commitTerminal(job, "job_completed", assets, () => { committed = true; });
+      this.commitTerminal(job, "job_completed", assets, () => { committed = true; }, undefined, entry.outputs);
       if (committed) this.store.pruneOldJobs(120);
     } finally {
       stage?.dispose(committed);
@@ -2001,35 +1995,20 @@ export class JobManager extends EventEmitter {
     return archived;
   }
 
-  private appendTextOutput(
-    job: ComfyJob,
-    nodeId: string,
-    rawText: string,
-    notify = true,
-  ): void {
-    const trimmed = String(rawText ?? "").slice(0, 8192);
-    if (!trimmed) return;
-    const nodeMeta = job.promptGraph?.[nodeId];
-    const nodeTitle =
-      (typeof nodeMeta?._meta?.title === "string" && nodeMeta._meta.title) ||
-      (nodeMeta?.class_type ? String(nodeMeta.class_type) : undefined);
-    const updatedAt = new Date().toISOString();
-    const list = [...(job.textOutputs || [])];
-    const existingIdx = list.findIndex((t) => t.nodeId === nodeId);
-    const entry = { nodeId, ...(nodeTitle ? { nodeTitle } : {}), text: trimmed, updatedAt };
-    if (existingIdx >= 0) {
-      list[existingIdx] = entry;
-    } else if (list.length < 20) {
-      list.push(entry);
-    } else {
-      list.shift();
-      list.push(entry);
+  private recordLiveText(promptId: string, nodeId: string, captured: CapturedTextOutput, found?: ComfyJob): void {
+    const job = found ?? this.find(promptId);
+    if (!job || isTerminal(job.status)) return;
+    try {
+      const updated = this.store.updateActiveJobText(job, row => mergeJobText(row, nodeId, captured, "websocket"));
+      if (updated) this.emit("job_updated", updated);
+    } catch {
+      // A local capture failure is not a generation error or an excuse to
+      // advance the job; exact history may still be available at completion.
+      logger.warn("job-manager", "ComfyUI text output could not be retained.");
     }
-    job.textOutputs = list;
-    if (notify) this.persistAndNotify(job);
   }
 
-  private finalizeError(job: ComfyJob, error: ComfyJob["error"]): void {
+  private finalizeError(job: ComfyJob, error: ComfyJob["error"], historyOutputs?: unknown): void {
     const completedAt = new Date().toISOString();
     const startMs = Date.parse(job.startedAt || job.createdAt);
     job.status = "failed";
@@ -2041,10 +2020,10 @@ export class JobManager extends EventEmitter {
       isDeterminate: false,
       label: `执行失败: ${error?.message || "未知错误"}`,
     };
-    this.commitTerminal(job, "job_failed");
+    this.commitTerminal(job, "job_failed", [], undefined, undefined, historyOutputs);
   }
 
-  private finalizeCanceled(job: ComfyJob, reason: string, observed?: JobObservation): boolean {
+  private finalizeCanceled(job: ComfyJob, reason: string, observed?: JobObservation, historyOutputs?: unknown): boolean {
     const completedAt = new Date().toISOString();
     const startMs = Date.parse(job.startedAt || job.createdAt);
     job.status = "canceled";
@@ -2055,7 +2034,7 @@ export class JobManager extends EventEmitter {
       isDeterminate: false,
       label: reason,
     };
-    return this.commitTerminal(job, "job_canceled", [], undefined, observed);
+    return this.commitTerminal(job, "job_canceled", [], undefined, observed, historyOutputs);
   }
 
   private commitTerminal(
@@ -2064,10 +2043,12 @@ export class JobManager extends EventEmitter {
     assets: AssetRecord[] = [],
     onCommitted?: () => void,
     observed?: JobObservation,
+    historyOutputs?: unknown,
   ): boolean {
     delete job.pendingPromptAck;
     delete job.pendingAckSearchStoppedAt;
-    const actual = this.store.finishJob(job, assets, observed);
+    const actual = this.store.finishJob(job, assets, observed,
+      historyOutputs === undefined ? undefined : row => mergeHistoryText(row, historyOutputs));
     const committed = actual === job && this.store.getJob(job.id) === actual;
     // Failed compare-and-swap must not clear recovery timers or resolve an
     // active waiter with this stale cancellation snapshot.
@@ -2142,7 +2123,7 @@ export function extractMediaRefsFromOutputMap(
     const first = ["images", "gifs", "videos", "audio", "audios"];
     for (const field of [
       ...first,
-      ...Object.keys(nodeOut).filter((k) => !first.includes(k)),
+      ...Object.keys(nodeOut).filter((k) => k !== "text" && !first.includes(k)),
     ]) {
       const items = nodeOut[field];
       if (!Array.isArray(items)) continue;

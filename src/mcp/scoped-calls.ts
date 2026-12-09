@@ -96,6 +96,17 @@ export async function callScoped(broker: Broker, k: ToolName, raw: Obj, extra: S
         out = { job: full, timedOut: !terminal(full.status) && Date.now() >= until };
       }
     } else out = await broker.call(k, a, extra.signal);
+    if(k==='get_job' && a.textView!==undefined) {
+      // An older coordinator can ignore a newly introduced argument and return
+      // a whole job (including params). Never forward that as a text-only reply.
+      if(out.isError===true && !out.job && typeof out.code==='string' && out.code.startsWith('JOB_TEXT_')){
+        const {isError:_,...detail}=out;
+        return {...result(detail),isError:true};
+      }
+      if(out.job || out.jobId!==a.jobId || !out.textView || !['catalog','chunk'].includes(out.textView.kind))
+        return {...result({code:'JOB_TEXT_UNSUPPORTED',error:'旧工作室协调器不支持文字分页；未返回整条任务。'}),isError:true};
+      return result({jobId:out.jobId,status:out.status,textView:out.textView});
+    }
     if (k === 'run_workflow' || k === 'wait_job') out = { ...out, sessionKey: a.sessionKey };
     const imageData = out._image;
     delete out._image;

@@ -4,13 +4,14 @@ const date=(t:unknown)=>typeof t==='number' && Number.isFinite(t) && t>=0 && t<=
 const jobPattern='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}',refRe=new RegExp('^m_('+jobPattern+')_([0-9a-f]{24})$','i');
 export function parseAsset(id:unknown):{jobId:string;outputId:string}|undefined{const m=typeof id==='string'?refRe.exec(id):null;return m?{jobId:m[1],outputId:m[2]}:undefined;}
 const mappedStatus:Record<string,string>={submitting:'queued',queued:'queued',running:'running',succeeded:'completed',failed:'failed',cancelled:'canceled',unknown:'unresolved'};
+export const projectJobStatus=(status:unknown)=>typeof status==='string'&&Object.hasOwn(mappedStatus,status)?mappedStatus[status]:'unresolved';
 export function projectAssets(j:Any):Any[]{return (Array.isArray(j.outputs)?j.outputs:[]).map((o:Any)=>({
   id:'m_'+j.id+'_'+o.id,assetId:'m_'+j.id+'_'+o.id,outputId:o.id,jobId:j.id,promptId:j.promptId||'',
   filename:o.filename,subfolder:o.subfolder||'',type:o.type,kind:o.kind,mimeType:o.mime,nodeId:o.nodeId,workflowId:j.workflowId,
   workflowName:j.label,createdAt:date(j.finishedAt??j.createdAt),paramsSummary:j.params,guarded:true,
 }));}
 export function projectJob(j:Any):Any{
-  const status=mappedStatus[j.status]||'unresolved',finished=status==='completed';
+  const status=projectJobStatus(j.status),finished=status==='completed';
   // Legacy progress.value/max describes one node, not the entire graph. Reaching
   // max may be followed by additional sampling, decoding, saving, or an error.
   const steps=status==='running' && Number.isFinite(j.step) && Number.isFinite(j.totalSteps)

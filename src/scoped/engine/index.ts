@@ -2,7 +2,8 @@ import { wirePromptSeeds } from "../../workflows/seed.js";
 import { EventEmitter } from 'node:events';
 import { createHash, randomUUID } from 'node:crypto';
 import WebSocket, { type RawData } from 'ws';
-import { Store } from './store.js';
+import { Store, type IndexedStoredJob } from './store.js';
+import { addScopedTextOutput, completeScopedTextOutputs } from './text-output.js';
 import { readPortLocks } from '../../comfyui/discovery.js';
 import {
   fetchBytes,
@@ -35,13 +36,13 @@ export { loopbackBase };
 export class OutputRangeUnsupported extends Error {}
 const clone = <T>(x: T): T => structuredClone(x);
 const done = (s: Job['status']) => ['succeeded', 'failed', 'cancelled'].includes(s);
-const active = (s: StoredJob) => !done(s.job.status);
+const active = (s: IndexedStoredJob) => !done(s.job.status);
 const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 const RECOVERY_HISTORY_LIMIT = 4;
 const ARCHIVE_HISTORY_LIMIT = 2;
 const ARCHIVE_BATCH = 16;
 const ARCHIVE_RECHECK_MS = 30000;
-type RecoveryOptions = { target?: StoredJob; offline?: boolean; explicit?: boolean; scope?: string };
+type RecoveryOptions = { target?: IndexedStoredJob; offline?: boolean; explicit?: boolean; scope?: string };
 const idOk = (x: unknown): x is string =>
   typeof x === 'string' && /^[a-zA-Z0-9._-]{1,160}$/.test(x) && x !== '.' && x !== '..';
 // Node IDs are not paths. Exported ComfyUI subgraphs may use colon-delimited identifiers.
@@ -120,12 +121,18 @@ export interface Connection {
   lastEventAt?: number;
   lastError?: string;
 }
+/** Internal, clone-free catalog rows. Callers may project, not mutate these views. */
+export type CatalogJob = Readonly<Omit<Job, 'outputs' | 'params' | 'cachedNodes'>> & {
+  readonly outputs: readonly Readonly<OutputRef>[];
+  readonly params?: Readonly<Record<string, unknown>>;
+  readonly cachedNodes: readonly string[];
+};
 export class JobEngine extends EventEmitter {
-  private jobs = new Map<string, StoredJob>();
+  private jobs = new Map<string, IndexedStoredJob>();
   private keys = new Map<string, string>();
   private prompts = new Map<string, string>();
   private reserving = 0;
-  private revisions = new WeakMap<StoredJob, number>();
+  private revisions = new WeakMap<IndexedStoredJob, number>();
   private pendingHttp = new Set<string>();
   private submitFlights = new Map<string, { signature: string; promise: Promise<Job> }>();
   private cancelFlights = new Map<string, Promise<Job>>();
@@ -141,8 +148,8 @@ export class JobEngine extends EventEmitter {
   private recoveryArchive: (() => void)[] = [];
   private historyRunning = 0;
   private archiveRunning = 0;
-  private archiveFlights = new WeakSet<StoredJob>();
-  private archiveCheckedAt = new WeakMap<StoredJob, number>();
+  private archiveFlights = new WeakSet<IndexedStoredJob>();
+  private archiveCheckedAt = new WeakMap<IndexedStoredJob, number>();
   private early = new Map<string, { at: number; messages: any[] }>();
   private graphBytes = 0;
   private readonly submissions = new Set<Promise<Job>>();
@@ -155,6 +162,7 @@ export class JobEngine extends EventEmitter {
   private tries = 0;
   private alive = true;
   private closed = false;
+  private shutdown?: Promise<void>;
   private auto = false;
   private lastError?: string;
   private queueRemaining?: number;
@@ -178,9 +186,9 @@ export class JobEngine extends EventEmitter {
   static async open(opts: EngineOptions): Promise<JobEngine> {
     const store = await Store.open(opts.dataDir, opts.projectId ?? 'default');
     const e = new JobEngine(store, opts);
-    for (const s of await store.load()) {
+    for (const { row: s, graphBytes } of await store.loadIndex()) {
       e.index(s);
-      e.graphBytes += Buffer.byteLength(JSON.stringify(s.graph));
+      e.graphBytes += graphBytes;
       if (s.job.hasPreview) {
         s.job.hasPreview = await store.hasPreview(s.job.id, e.maxPreview);
       }
@@ -191,7 +199,7 @@ export class JobEngine extends EventEmitter {
     }
     return e;
   }
-  private index(s: StoredJob) {
+  private index(s: IndexedStoredJob) {
     this.jobs.set(s.job.id, s);
     if (s.job.promptId) this.prompts.set(s.server + '|' + s.job.promptId, s.job.id);
     if (s.key) this.keys.set(this.k(s.job.scope, s.key), s.job.id);
@@ -204,7 +212,7 @@ export class JobEngine extends EventEmitter {
       ? this.jobs.get(this.prompts.get(this.base + '|' + pid) ?? '')
       : undefined;
   }
-  private identify(s: StoredJob, pid: string): boolean {
+  private identify(s: IndexedStoredJob, pid: string): boolean {
     const target = s.server + '|' + pid,
       other = this.prompts.get(target);
     if (other && other !== s.job.id) return false;
@@ -215,16 +223,16 @@ export class JobEngine extends EventEmitter {
     }
     return true;
   }
-  private matchingMeta(s: StoredJob, meta: any) {
+  private matchingMeta(s: IndexedStoredJob, meta: any) {
     return (
       (!meta?.client_id || meta.client_id === this.store.clientId) &&
       (!meta?.agy_comfyui_job_id || meta.agy_comfyui_job_id === s.job.id)
     );
   }
-  notificationPlans(scope: string): { jobId: string; tag: string }[] {
+  notificationPlans(scope: string, terminalOnly = false): { jobId: string; tag: string }[] {
     requireScope(scope);
     return [...this.jobs.values()]
-      .filter((s) => s.job.scope === scope && validNotificationTag(s.notificationTag))
+      .filter((s) => s.job.scope === scope && (!terminalOnly || done(s.job.status)) && validNotificationTag(s.notificationTag))
       .map((s) => ({ jobId: s.job.id, tag: s.notificationTag! }));
   }
   /** Only committed local reservations; a miss is not permission to submit again. */
@@ -246,15 +254,37 @@ export class JobEngine extends EventEmitter {
   get(scope: string, id: string) {
     return clone(this.owned(scope, id).job);
   }
+  status(scope: string, id: string) {
+    return this.owned(scope, id).job.status;
+  }
+  async readCapturedText(scope: string, id: string) {
+    const stored = this.owned(scope, id);
+    const text = stored.textCaptureVersion === 1
+      ? stored.localText ?? await this.store.readText(id) : undefined;
+    return { status: stored.job.status, text: stored.localText ?? text };
+  }
+  hasJobs(scope: string) {
+    requireScope(scope);
+    for (const s of this.jobs.values()) if (s.job.scope === scope) return true;
+    return false;
+  }
+  catalogJobs(scope: string, onlyId?: string): CatalogJob[] {
+    requireScope(scope);
+    if (onlyId) {
+      const s = this.jobs.get(onlyId);
+      return s?.job.scope === scope ? [s.job] : [];
+    }
+    const views: CatalogJob[] = [];
+    for (const s of this.jobs.values()) if (s.job.scope === scope) views.push(s.job);
+    return views;
+  }
   effectiveParams(scope: string, id: string) {
     return clone(this.owned(scope, id).effectiveParams);
   }
   list(scope: string) {
-    requireScope(scope);
-    return [...this.jobs.values()]
-      .filter((s) => s.job.scope === scope)
-      .map((s) => clone(s.job))
-      .sort((a, b) => b.createdAt - a.createdAt);
+    return this.catalogJobs(scope)
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .map((j) => this.get(scope, j.id));
   }
   connection(): Connection {
     return {
@@ -272,12 +302,12 @@ export class JobEngine extends EventEmitter {
       lastError: this.lastError,
     };
   }
-  private sendJob(s: StoredJob) {
+  private sendJob(s: IndexedStoredJob) {
     this.revisions.set(s, (this.revisions.get(s) ?? 0) + 1);
     s.job.updatedAt = Date.now();
     this.emit('job', clone(s.job));
   }
-  private save(s: StoredJob) {
+  private save(s: IndexedStoredJob) {
     const prev = this.saves.get(s.job.id) ?? Promise.resolve();
     const p = prev.catch(() => {}).then(() => this.store.save(s));
     this.saves.set(s.job.id, p);
@@ -289,7 +319,7 @@ export class JobEngine extends EventEmitter {
     });
     return p;
   }
-  private changed(s: StoredJob, immediate = false) {
+  private changed(s: IndexedStoredJob, immediate = false) {
     this.sendJob(s);
     if (this.closed) return;
     if (immediate) {
@@ -306,7 +336,7 @@ export class JobEngine extends EventEmitter {
       this.dirty.set(s.job.id, t);
     }
   }
-  private updatePreview(s: StoredJob, p: BytesMedia) {
+  private updatePreview(s: IndexedStoredJob, p: BytesMedia) {
     if (this.previews.size >= 16 && !this.previews.has(s.job.id))
       this.previews.delete(this.previews.keys().next().value!);
     this.previews.set(s.job.id, p);
@@ -333,15 +363,17 @@ export class JobEngine extends EventEmitter {
       .finally(() => this.previewWriters.delete(id));
     this.previewWriters.set(id, task);
   }
-  private setTerminal(s: StoredJob, status: 'succeeded' | 'failed' | 'cancelled', message?: string) {
+  private setTerminal(s: IndexedStoredJob, status: 'succeeded' | 'failed' | 'cancelled', message?: string) {
     if (done(s.job.status)) return;
     s.job.status = status;
     s.job.finishedAt = Date.now();
     s.job.error = message;
     delete s.job.cancelRequested;
+    // Progress and node types are now durable metadata; the input lives on disk.
+    delete s.graph;
     this.changed(s, true);
   }
-  private mergeOutputs(s: StoredJob, refs: OutputRef[]) {
+  private mergeOutputs(s: IndexedStoredJob, refs: OutputRef[]) {
     const set = new Set(s.job.outputs.map((o) => o.id));
     for (const o of refs) {
       if (!set.has(o.id) && s.job.outputs.length < 256) {
@@ -350,13 +382,13 @@ export class JobEngine extends EventEmitter {
       }
     }
   }
-  private setNode(s: StoredJob, node: unknown, reportedClass?: unknown) {
+  private setNode(s: IndexedStoredJob, node: unknown, reportedClass?: unknown) {
     const id = typeof node === 'number' ? String(node) : node;
     if (!nodeOk(id)) return;
     const j = s.job;
     if (j.nodeId !== id) {
       j.nodeId = id;
-      j.nodeType = s.graph[id]?.class_type;
+      j.nodeType = s.graph?.[id]?.class_type;
       delete j.step;
       delete j.totalSteps;
       delete j.nodePercent;
@@ -747,6 +779,7 @@ export class JobEngine extends EventEmitter {
       signature: sig,
       server: this.base,
       requestSent: true,
+      textCaptureVersion: 1,
       effectiveParams: input.effectiveParams,
       notificationTag: input.notificationTag,
     };
@@ -945,6 +978,10 @@ export class JobEngine extends EventEmitter {
         running();
         this.setNode(s, d.node);
         if (nodeOk(String(d.node))) this.mergeOutputs(s, outputs(String(d.node), d.output));
+        if (s.textCaptureVersion === 1) {
+          const nodeId = Number.isSafeInteger(d.node) ? String(d.node) : d.node;
+          if (nodeOk(nodeId)) s.localText = addScopedTextOutput(s.localText, nodeId, d.output);
+        }
         break;
       case 'execution_success':
         this.checkTerminal(s, true);
@@ -967,7 +1004,7 @@ export class JobEngine extends EventEmitter {
     }
     this.changed(s);
   }
-  private async history(s: StoredJob, enrich = false, timeoutMs = this.httpMs, signal?: AbortSignal): Promise<boolean> {
+  private async history(s: IndexedStoredJob, enrich = false, timeoutMs = this.httpMs, signal?: AbortSignal): Promise<boolean> {
     if (!s.job.promptId || (done(s.job.status) && !enrich) || s.server !== this.base)
       return done(s.job.status);
     const pid = s.job.promptId;
@@ -986,7 +1023,7 @@ export class JobEngine extends EventEmitter {
       enrich,
     );
   }
-  private applyHistory(s: StoredJob, pid: string, h: unknown, enrich = false): boolean {
+  private applyHistory(s: IndexedStoredJob, pid: string, h: unknown, enrich = false): boolean {
     if (
       this.closed ||
       this.base !== s.server ||
@@ -1026,6 +1063,13 @@ export class JobEngine extends EventEmitter {
       }
       return true;
     }
+    // An ordinary status/history match allows older metadata/media, but
+    // text capture requires *both* original markers and an exact prompt ID.
+    if (s.textCaptureVersion === 1 && (interrupt || st?.status_str === 'error' || issue || success) &&
+      isObj(h.outputs) && Array.isArray(h.prompt) && h.prompt[1] === pid &&
+      h.prompt[3]?.client_id === this.store.clientId && h.prompt[3]?.agy_comfyui_job_id === s.job.id) {
+      s.localText = completeScopedTextOutputs(s.localText, h.outputs);
+    }
     if (interrupt) this.setTerminal(s, 'cancelled', 'Execution interrupted.');
     else if (st?.status_str === 'error' || issue) {
       this.setNode(s, issue?.[1]?.node_id, issue?.[1]?.node_type);
@@ -1040,7 +1084,7 @@ export class JobEngine extends EventEmitter {
     } else return false;
     return true;
   }
-  private checkTerminal(s: StoredJob, hint: boolean) {
+  private checkTerminal(s: IndexedStoredJob, hint: boolean) {
     if (done(s.job.status) || this.closed) return;
     const prior = this.terminalChecks.get(s.job.id);
     if (prior) {
@@ -1115,7 +1159,7 @@ export class JobEngine extends EventEmitter {
     if (!group.length || (options.offline && group.every(s => s.job.status === 'unknown'))) return;
     const current = () => !this.closed && this.base === base && !signal.aborted;
     const observed = new Map(group.map((s) => [s, this.revisions.get(s) ?? 0]));
-    const unchanged = (s: StoredJob) => current() && active(s) && !this.pendingHttp.has(s.job.id) &&
+    const unchanged = (s: IndexedStoredJob) => current() && active(s) && !this.pendingHttp.has(s.job.id) &&
       observed.get(s) === (this.revisions.get(s) ?? 0) && !this.terminalChecks.has(s.job.id);
     const promise = (async () => {
       let queue: any;
@@ -1145,8 +1189,8 @@ export class JobEngine extends EventEmitter {
       }
       // Match current queue entries first. No slow history lookup (including
       // legacy ID recovery) should hide that another job is already running.
-      const missing: StoredJob[] = [];
-      const absent = new Set<StoredJob>();
+      const missing: IndexedStoredJob[] = [];
+      const absent = new Set<IndexedStoredJob>();
       for (const s of group) {
         if (!unchanged(s)) continue;
         const fromPrompt = byPid.get(s.job.promptId ?? '');
@@ -1230,7 +1274,7 @@ export class JobEngine extends EventEmitter {
           );
         }
       })();
-      const probe = async (s: StoredJob, archive: boolean) => {
+      const probe = async (s: IndexedStoredJob, archive: boolean) => {
         // Original IDs for unknown legacy jobs are only definitive after an
         // observed alternate ID is considered; known jobs need not wait on it.
         if (uncertain.has(s.job.id)) await legacy;
@@ -1345,7 +1389,7 @@ export class JobEngine extends EventEmitter {
       this.cancelFlights.delete(id);
     }
   }
-  private async cancelOnce(s: StoredJob): Promise<Job> {
+  private async cancelOnce(s: IndexedStoredJob): Promise<Job> {
     const id = s.job.id;
     if (!s.job.promptId || s.server !== this.base || this.pendingHttp.has(id))
       throw Error('Cannot cancel a job with unconfirmed server or identity.');
@@ -1437,7 +1481,7 @@ export class JobEngine extends EventEmitter {
       );
     return this.run({
       scope,
-      workflow: s.graph,
+      workflow: s.graph ?? await this.store.readGraph(id),
       workflowId: s.job.workflowId,
       label: s.job.label,
       params: s.job.params,
@@ -1554,9 +1598,16 @@ export class JobEngine extends EventEmitter {
       end: Number(m[2]),
     };
   }
-  async close() {
-    if (this.closed) return;
-    this.closed = true;
+  close(): Promise<void> {
+    if (!this.shutdown) {
+      this.closed = true;
+      // Publish the barrier before emitting any close event. Every caller,
+      // including a reentrant listener, waits for the same persistence flush.
+      this.shutdown = Promise.resolve().then(() => this.finishClose());
+    }
+    return this.shutdown;
+  }
+  private async finishClose() {
     this.auto = false;
     this.recoveryAbort.abort();
     this.reconnectRecoveryAbort.abort();

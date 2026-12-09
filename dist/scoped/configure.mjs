@@ -1302,6 +1302,36 @@ function persistBatchTerminal(dataDir, job) {
   }
 }
 
+// src/shared/text-output.ts
+var TEXT_OUTPUT_LIMITS = Object.freeze({ maxUnits: 8192, maxNodes: 20, chunkUnits: 2048 });
+var isTextOutputNodeId = (id) => typeof id == "string" && /^[A-Za-z0-9._:-]{1,240}$/.test(id) && ![".", "..", "__proto__", "prototype", "constructor"].includes(id);
+
+// src/jobs/text-retention.ts
+var newTextRetention = () => ({ version: 1, evictedNodeIds: [], olderEvictions: !1 });
+function retentionOf(job) {
+  let state = job.textRetention;
+  return state?.version !== 1 || !Array.isArray(state.evictedNodeIds) ? { ...newTextRetention(), legacyUnknown: !0 } : {
+    version: 1,
+    evictedNodeIds: state.evictedNodeIds.slice(-TEXT_OUTPUT_LIMITS.maxNodes).filter(isTextOutputNodeId),
+    olderEvictions: state.olderEvictions === !0 || state.evictedNodeIds.length > TEXT_OUTPUT_LIMITS.maxNodes,
+    ...state.legacyUnknown ? { legacyUnknown: !0 } : {}
+  };
+}
+function recordEviction(state, nodeId) {
+  if (!isTextOutputNodeId(nodeId)) {
+    state.olderEvictions = !0;
+    return;
+  }
+  state.evictedNodeIds.includes(nodeId) || (state.evictedNodeIds.length >= TEXT_OUTPUT_LIMITS.maxNodes && (state.evictedNodeIds.shift(), state.olderEvictions = !0), state.evictedNodeIds.push(nodeId));
+}
+function archiveJobText(job) {
+  if (!job.textOutputs?.length && !job.textRetention) return;
+  let state = retentionOf(job);
+  for (let entry of job.textOutputs?.slice(0, TEXT_OUTPUT_LIMITS.maxNodes) ?? [])
+    recordEviction(state, entry.nodeId);
+  return (job.textOutputs?.length ?? 0) > TEXT_OUTPUT_LIMITS.maxNodes && (state.olderEvictions = !0), state;
+}
+
 // src/store/store.ts
 var MAX_WORKFLOW_TIME = Date.parse("9999-12-31T23:59:59.999Z"), workflowTime = (v) => {
   let n = typeof v == "string" ? Date.parse(v) : NaN;
@@ -1565,7 +1595,17 @@ var PluginStore = class {
   saveJob(job, observed) {
     return this.change(() => {
       let current = this.state.jobs[job.id];
-      return observed && (!current || (current.revision ?? 0) !== observed.revision || current.promptId !== observed.promptId || current.comfyUrl !== observed.comfyUrl) ? !1 : current && ["canceled", "failed", "completed"].includes(current.status) ? (job.notifiedAgent && !current.notifiedAgent && (current.notifiedAgent = !0, this.save()), !1) : (current && !current.pendingPromptAck && job.pendingPromptAck && (delete job.pendingPromptAck, job.promptId = current.promptId), job.revision = (current?.revision ?? 0) + 1, current?.notifiedAgent && (job.notifiedAgent = !0), this.state.jobs[job.id] = job, this.save(), !0);
+      return observed && (!current || (current.revision ?? 0) !== observed.revision || current.promptId !== observed.promptId || current.comfyUrl !== observed.comfyUrl) ? !1 : current && ["canceled", "failed", "completed"].includes(current.status) ? (job.notifiedAgent && !current.notifiedAgent && (current.notifiedAgent = !0, this.save()), !1) : (current && !current.pendingPromptAck && job.pendingPromptAck && (delete job.pendingPromptAck, job.promptId = current.promptId), current && (current.revision ?? 0) !== (job.revision ?? 0) && (job.textOutputs = current.textOutputs, job.textRetention = current.textRetention), job.revision = (current?.revision ?? 0) + 1, current?.notifiedAgent && (job.notifiedAgent = !0), this.state.jobs[job.id] = job, this.save(), !0);
+    });
+  }
+  /** Serialize a text-state merge with the other runtime writer, using the real prompt identity. */
+  updateActiveJobText(observed, merge) {
+    return this.change(() => {
+      let live = this.state.jobs[observed.id];
+      if (!live || live.promptId !== observed.promptId || live.comfyUrl !== observed.comfyUrl || live.studioScope !== observed.studioScope || live.status === "completed" || live.status === "failed" || live.status === "canceled") return;
+      let job = { ...live };
+      if (merge(job))
+        return job.revision = (live.revision ?? 0) + 1, this.state.jobs[job.id] = job, this.save(), job;
     });
   }
   /**
@@ -1590,6 +1630,7 @@ var PluginStore = class {
           paramsUsed: void 0,
           preview: void 0,
           textOutputs: void 0,
+          textRetention: archiveJobText(old),
           progress: { label: old.progress.label, percent: old.progress.percent, isDeterminate: old.progress.isDeterminate }
         } : persistBatchTerminal(this.paths.dataDir, old) ? delete this.state.jobs[old.id] : this.state.jobs[old.id] = {
           archiveIndexOnly: !0,
@@ -1665,14 +1706,14 @@ var PluginStore = class {
     });
   }
   /** One atomic durable terminal transition including output index + wakeup, shared by all readers. */
-  finishJob(job, assets = [], observed) {
+  finishJob(job, assets = [], observed, mergeText) {
     return this.change(() => {
       let prev = this.state.jobs[job.id];
       if (!prev || ["completed", "failed", "canceled"].includes(prev.status))
         return prev || job;
-      if (observed && ((prev.revision ?? 0) !== observed.revision || prev.promptId !== observed.promptId || prev.comfyUrl !== observed.comfyUrl))
+      if (prev.promptId !== job.promptId || job.comfyUrl !== void 0 && prev.comfyUrl !== job.comfyUrl || prev.studioScope !== job.studioScope || observed && ((prev.revision ?? 0) !== observed.revision || prev.promptId !== observed.promptId || prev.comfyUrl !== observed.comfyUrl))
         return prev;
-      job.revision = (prev.revision ?? 0) + 1, job.notifiedAgent ||= prev.notifiedAgent, this.state.jobs[job.id] = job;
+      (mergeText || (prev.revision ?? 0) !== (job.revision ?? 0)) && (job.textOutputs = prev.textOutputs, job.textRetention = prev.textRetention), mergeText?.(job), job.revision = (prev.revision ?? 0) + 1, job.notifiedAgent ||= prev.notifiedAgent, this.state.jobs[job.id] = job;
       for (let asset of assets) this.state.assets[asset.id] = asset;
       return (job.status !== "canceled" || job.noticePlan) && !job.notifiedAgent && !this.state.pendingWakeups.some((w) => w.jobId === job.id) && this.state.pendingWakeups.push({
         jobId: job.id,

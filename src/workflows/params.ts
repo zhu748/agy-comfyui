@@ -510,15 +510,21 @@ export function extractWorkflowParams(apiPrompt: Record<string, any>): {
 function resolveChoicesFromObjectInfoSpec(spec: unknown): string[] | undefined {
   if (!Array.isArray(spec) || spec.length === 0) return undefined;
   if (Array.isArray(spec[0])) {
-    return spec[0].map((v) => String(v)).slice(0, 500);
+    return spec[0].slice(0, 500).map((v) => String(v));
   }
   const typeStr = String(spec[0] || "").toUpperCase();
   const opts = spec[1];
   if (typeStr === "COMBO" && opts && typeof opts === "object" && Array.isArray((opts as any).options)) {
-    return (opts as any).options.map((v: unknown) => String(v)).slice(0, 500);
+    return (opts as any).options.slice(0, 500).map((v: unknown) => String(v));
   }
   if (typeStr === "COMFY_DYNAMICCOMBO_V3" && opts && typeof opts === "object" && Array.isArray((opts as any).options)) {
-    return (opts as any).options.flatMap((v: any) => typeof v?.key === "string" ? [v.key] : []).slice(0, 500);
+    const choices: string[] = [];
+    for (const option of (opts as any).options) {
+      if (typeof option?.key !== "string") continue;
+      choices.push(option.key);
+      if (choices.length === 500) break;
+    }
+    return choices;
   }
   return undefined;
 }

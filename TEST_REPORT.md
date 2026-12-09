@@ -117,3 +117,21 @@ agy plugin validate release/agy-comfyui-0.2.0.zip --strict --json
 - `tests/ui-revision-r7.test.mjs`、`tests/scoped/review/r7-legacy-metadata.test.mjs`：Chromium 验证过期、缺少匹配回显、确认阶段改版均不自动运行新版，已有键还能只读找回；真实 MCP stdio 的旧工作区拒绝不支持的版本条件/参数页，而原有显式旧流程仍可运行。
 
 以上浏览器连接真实插件页面，ComfyUI 和宿主调用仍用本地协议替身；十个外部条件跳过依旧是官方 agy CLI、上游安装目录和历史正式安装产物。没有将其记作真实 Windows、硬件、节点包或已发布版本上的推理测试。
+
+## 第八轮：大型工作区读取
+
+在已推送的基线 `b510a3a` 上独立验收。最低支持版本 Node 22.15.0 重跑 16 项新核心回归，**16/16 通过**。Node 24.22.3 + Chromium 158.0.8127.0 全库 **384 项：374 通过、0 失败、10 条件跳过**。两个 ZIP 均校验逐文件哈希、运行内容一致性与独立握手，官方 CLI / 旧正式产物及真实 Windows/GPU 的限制不变。验证命令仍为 `npm run typecheck`、`npm run build`、带 `AGY_CHROMIUM` 的 `node scripts/test.mjs`、`npm run package` 与 `node scripts/verify/packages.mjs`。
+
+- `tests/mcp-editor-r8.test.mjs`：真实 stdio 加模拟设备，8 行编辑页 2,232 字节，对照完整详情 809,061 字节；可读第 500 个以后的真实候选，目录或模板版本变化不混页。显式保存只动已编辑键，落盘时核对版本，不触发上传/生成。
+- `tests/ui-editor-r8.test.mjs` 和现有 UI 回归：实际 Chromium 编辑跨页数值、精确 Seed、可选目标、归档映射并按原版本保存；去掉最后一个输出需显式确认。旧服务只在操作人点击后读全量，不在打开模板或翻页时触发。
+- `tests/jobs-list-r8.test.mjs`、`tests/studio-workflow-row-r8.test.mjs`：合成 48 个批次，热操作的完整计划读取从 19,144,872 降到 0 字节（不含文件属性读取）。2,000 个参数的模板摘要不读取当前值、也不枚举技能文件。
+- `tests/scoped/review/r8-bounded-catalog.test.mjs`、`tests/workflow-editor-r8.test.mjs`：旧工作室 110 个任务/3,520 个资源分页，检查顺序、总数、作用域、显式重试的单图读取；只读投影按实际窗口读取当前文本和候选。没有把合成数据结果外推为真实设备耗时。
+
+## 第九轮：文字输出留存和只读分页
+
+本轮在第八轮已封存结果上继续，完整双轮补丁以 `b510a3a` 为基线。最终 Node 24.22.3 + Chromium 158.0.8127.0 全库 **414 项：404 通过、0 失败、10 条件跳过**。最低 Node 22.15.0 无 Chromium 另一次全量 **414 项：364 通过、0 失败、50 条件跳过**。构建、类型检查、运行/源码 ZIP 独立解包、哈希和 MCP 握手均通过。外部官方 CLI、旧正式包、真实 Windows 宿主和 GPU 仍未在本轮验证。
+
+- **真实协议，无额外生成。** `tests/mcp-text-r9.test.mjs`、`tests/integration-mcp-parity.test.mjs` 和兼容引擎专项通过实际 MCP stdio、回环 HTTP/WS 收集文字。检查目录不含正文/图/参数，按原任务和节点读取，跨作用域拒绝，旧 Broker 回全条任务时不转发；读操作不增加设备请求。
+- **保留与完整性。** `tests/text-output-core-r9.test.mjs`、`tests/jobs-text-r9.test.mjs` 覆盖长文本、UTF‑16 代理对、20 节点上限、已淘汰/未知、旧记录、实时与历史冲突。相同文本的重复观察不破坏读游标；真实变化会使旧版本失效。无法明确分配给两个活动任务的文字不落入任一任务。
+- **旧工作室、故障和关闭。** `tests/scoped/review/r9-text-output.test.mjs` 验证断线恢复、显式和关联读取、校验原请求归属、归档未知、回执不能读正文。首次全库验收暴露重启测试清理顺序问题：删除临时工作区前必须等待恢复引擎停止。产品端现在让并发关闭共享同一持久化等待；终态文字写失败也释放内存。故障回归和关停用例均实际执行，不以增加超时时间替代。
+- **UI 与包体。** `tests/ui-text-r9.test.mjs` 在 Chromium 检查精确分页、冲突、界面预览和留存范围区别、旧记录、Unicode 和纯文本渲染；仅进度卡片不读正文。验包时发现为内部只读入口引入完整 schema 库会让 Sidecar 达 1,344,117 字节。拆开公开协议 schema 与内部小型校验后，最终产物是 **589,272 字节**，未捆绑 Zod；与公开输入的校验一致性另有专项测试。第八轮独立快照为 564,393 字节。

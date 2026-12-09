@@ -26,6 +26,17 @@ type Batch = {
   id: string; scope: string; title: string; endpoint: string; createdAt: string;
   paused: boolean; canceled: boolean; entries: Entry[];
 };
+type BatchIdentity = Pick<Batch, "id" | "scope" | "endpoint">;
+type EntryIdentity = Pick<Entry, "jobId" | "claimedAt">;
+type BatchProjection = Omit<Batch, "entries"> & {
+  entries: (EntryIdentity & Pick<Entry, "skipped" | "dispatchFailed" | "problem"> & {
+    params: Record<string, unknown>;
+  })[];
+};
+const MAX_BATCH_BYTES = 8 * 1024 * 1024;
+const MAX_CACHED_BATCH_PROJECTIONS = 4096;
+const MAX_CACHED_BATCH_PROJECTION_BYTES = 16 * 1024 * 1024;
+const MAX_ONE_PROJECTION_BYTES = 16 * 1024;
 type Diagnostics = {
   blockingJobId?: string;
   nextJobId?: string;
@@ -61,6 +72,21 @@ function summarizeEntryParams(params?: Record<string, unknown>) {
   return out;
 }
 
+function projectBatch(batch: Batch): BatchProjection {
+  return {
+    id: batch.id, scope: batch.scope, title: batch.title, endpoint: batch.endpoint,
+    createdAt: batch.createdAt, paused: batch.paused, canceled: batch.canceled,
+    entries: batch.entries.map(entry => ({
+      jobId: entry.jobId,
+      claimedAt: entry.claimedAt ? 1 : undefined,
+      skipped: !!entry.skipped,
+      dispatchFailed: !!entry.dispatchFailed,
+      problem: typeof entry.problem === "string" ? entry.problem.slice(0, 420) : undefined,
+      params: summarizeEntryParams(entry.plan.paramsUsed),
+    })),
+  };
+}
+
 /** Stores admission plans independently of high-frequency job/preview snapshots. */
 export class ManagedBatches extends EventEmitter {
   private readonly folder: string;
@@ -69,6 +95,10 @@ export class ManagedBatches extends EventEmitter {
   private running = false;
   private refreshRequested = false;
   private closed = false;
+  // Cache only the read-side projection of unchanged files, never raw
+  // prompts/catalogs or a previous view of live job state.
+  private projections = new Map<string, { stamp: string; value: BatchProjection; bytes: number }>();
+  private projectionBytes = 0;
 
   constructor(private store: PluginStore, private jobs: JobManager, private client: ComfyClient, private ws: ComfyWsMonitor) {
     super();
@@ -122,7 +152,7 @@ export class ManagedBatches extends EventEmitter {
     const file = this.file(id);
     try {
       const stat = fs.lstatSync(file);
-      if (!stat.isFile() || stat.size > 8 * 1024 * 1024) throw Error("批次计划不可读取。");
+      if (!stat.isFile() || stat.size > MAX_BATCH_BYTES) throw Error("批次计划不可读取。");
       const batch = JSON.parse(fs.readFileSync(file, "utf8")) as Batch;
       if (!batch || batch.id !== id || typeof batch.scope !== "string" ||
           typeof batch.title !== "string" || typeof batch.endpoint !== "string" ||
@@ -142,18 +172,61 @@ export class ManagedBatches extends EventEmitter {
   }
 
   private ids() {
-    if (!fs.existsSync(this.folder)) return [];
-    return fs.readdirSync(this.folder).filter(file => /^batch_[a-f0-9]{32}\.json$/.test(file)).map(file => file.slice(0, -5));
+    const ids = fs.existsSync(this.folder)
+      ? fs.readdirSync(this.folder).filter(file => /^batch_[a-f0-9]{32}\.json$/.test(file)).map(file => file.slice(0, -5))
+      : [];
+    if (this.projections.size) {
+      const present = new Set(ids);
+      for (const id of this.projections.keys()) if (!present.has(id)) this.dropProjection(id);
+    }
+    return ids;
   }
 
-  private ownedJob(batch: Batch, entry: Entry): ComfyJob | undefined {
+  private dropProjection(id: string) {
+    this.projectionBytes -= this.projections.get(id)?.bytes ?? 0;
+    this.projections.delete(id);
+  }
+
+  private projectionStamp(file: string) {
+    const st = fs.lstatSync(file, { bigint: true });
+    if (!st.isFile() || st.size > MAX_BATCH_BYTES) throw Error("批次计划不可读取。");
+    // Atomic writers can replace an equally long document within the same
+    // millisecond; using only mtime or file size would reuse its stale scope.
+    return `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+  }
+
+  private readProjection(id: string): BatchProjection | undefined {
+    const file = this.file(id);
+    try {
+      const stamp = this.projectionStamp(file);
+      const cached = this.projections.get(id);
+      if (cached?.stamp === stamp) return cached.value;
+      if (cached) this.dropProjection(id);
+      const batch = this.read(id);
+      if (!batch) return;
+      const value = projectBatch(batch);
+      const bytes = Buffer.byteLength(JSON.stringify(value));
+      if (bytes <= MAX_ONE_PROJECTION_BYTES && this.projections.size < MAX_CACHED_BATCH_PROJECTIONS &&
+          this.projectionBytes + bytes <= MAX_CACHED_BATCH_PROJECTION_BYTES && this.projectionStamp(file) === stamp) {
+        this.projections.set(id, { stamp, value, bytes });
+        this.projectionBytes += bytes;
+      }
+      return value;
+    } catch (error) {
+      this.dropProjection(id);
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+  }
+
+  private ownedJob(batch: BatchIdentity, entry: Pick<Entry, "jobId">): ComfyJob | undefined {
     const job = this.store.getJob(entry.jobId);
     if (job?.id === entry.jobId && job.studioScope === batch.scope && job.comfyUrl === batch.endpoint &&
       (!job.managedBatchId || job.managedBatchId === batch.id))
       return job;
   }
 
-  private terminalEvidence(batch: Batch, entry: Entry) {
+  private terminalEvidence(batch: BatchIdentity, entry: EntryIdentity) {
     if (!entry.claimedAt) return;
     return readBatchTerminal(this.store.paths.dataDir, {
       batchId: batch.id, jobId: entry.jobId, scope: batch.scope, endpoint: batch.endpoint,
@@ -161,6 +234,10 @@ export class ManagedBatches extends EventEmitter {
   }
 
   private view(batch: Batch) {
+    return this.viewProjection(projectBatch(batch));
+  }
+
+  private viewProjection(batch: BatchProjection) {
     const entries = batch.entries.map((entry, index) => {
       const job = this.ownedJob(batch, entry);
       const status = job?.status ?? this.terminalEvidence(batch, entry) ??
@@ -171,7 +248,9 @@ export class ManagedBatches extends EventEmitter {
         status,
         skipped: !!entry.skipped,
         problem: entry.problem,
-        params: summarizeEntryParams(entry.plan.paramsUsed),
+        // Return a fresh bounded DTO; downstream formatting must not be able
+        // to mutate the projection shared with a later snapshot.
+        params: { ...entry.params },
       };
     });
     const waitingForDevice = this.client.getBaseUrl() !== batch.endpoint;
@@ -202,14 +281,16 @@ export class ManagedBatches extends EventEmitter {
   list(scope: string) {
     this.store.syncIfModifiedExternally();
     return this.ids().flatMap(id => {
-      try { const b = this.read(id); return b?.scope === scope ? [b] : []; }
+      try { const b = this.readProjection(id); return b?.scope === scope ? [b] : []; }
       catch { return []; }
-    }).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 16).map(batch => this.view(batch));
+    }).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 16).map(batch => this.viewProjection(batch));
   }
 
   details(scope: string, id: string) {
     this.store.syncIfModifiedExternally();
-    return this.view(this.get(scope, id));
+    const batch = this.readProjection(id);
+    if (!batch || batch.scope !== scope) throw Error("当前 Studio 中找不到该批次。");
+    return this.viewProjection(batch);
   }
 
   private get(scope: string, id: string) {
@@ -334,7 +415,7 @@ export class ManagedBatches extends EventEmitter {
       for (const id of this.ids()) {
         if (this.closed) break;
         try {
-          const snapshot = this.read(id);
+          const snapshot = this.readProjection(id);
           if (!snapshot || snapshot.paused || snapshot.canceled ||
               snapshot.endpoint !== this.client.getBaseUrl() ||
               !snapshot.entries.some(entry => !entry.claimedAt && !entry.skipped))
@@ -354,7 +435,7 @@ export class ManagedBatches extends EventEmitter {
     }
   }
 
-  private async dispatchOne(snapshot: Batch) {
+  private async dispatchOne(snapshot: BatchIdentity) {
     const { id, scope } = snapshot;
     let claim: Entry | undefined;
     await this.change(scope, id, batch => {

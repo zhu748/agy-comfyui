@@ -21,6 +21,8 @@ import { batchReadback, type BatchView } from "./batch-readback.js";
 import { BatchPreview, draftReadback, type DraftReadback, type ValidationReply } from "./workflow-readback.js";
 import { controlReadback, controlReceipt, type OperatorAction } from "./operator-readback.js";
 import { workflowRevision, workflowRevisionRefusal } from "./workflow-revision.js";
+import { useWorkflowEditor, type EditorParameter } from "./workflow-editor.js";
+import { JobTextPreviews } from "./job-text-output.js";
 import { LiveFrame, readBlob } from "./media.js";
 import { JobDetails,RetryJob,type RetryLedger } from "./job-tools.js";
 import {
@@ -56,6 +58,8 @@ import "./styles.css";
 interface UiWorkflowSummary {
   guarded?: boolean;
   lazyDetails?:boolean;
+  editorPaging?:boolean;
+  parameterCount?:number;
   /** Stamp actually returned with hydrated details, rather than copied from a list summary. */
   detailUpdatedAt?: string;
   id: string;
@@ -131,7 +135,7 @@ interface StudioStatePayload {
   externalExecution?: ExternalExecutionSnapshot | null;
   pluginInfo?: PluginInfoView;
   settings: PluginSettings;
-  jobs: (ComfyJob & {hasPreview?:boolean;previewRevision?:string|number;guarded?:boolean})[];
+  jobs: (ComfyJob & {hasPreview?:boolean;previewRevision?:string|number;guarded?:boolean;textOutputCount?:number})[];
   workflows: UiWorkflowSummary[];
   batches?: BatchView[];
   assets: AssetRecord[];
@@ -225,16 +229,21 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const scopeEpoch=useRef(0);
   const skillRead=useRef(0);
   const [flowDetail,setFlowDetail]=useState<UiWorkflowSummary|null>(null);
+  const [legacyLargeEditor,setLegacyLargeEditor]=useState<{id:string;revision?:string}|null>(null);
   const [templateReview,setTemplateReview]=useState<ReadonlyMap<string,string>>(()=>new Map());
   const [selectedWfId, setSelectedWfId] = useState<string | null>(null);
   const [draftIdentity,setDraftIdentity]=useState('');
   const [paramDraft, setParamDraft] = useState<Record<string, unknown>>({});
+  const editedSpecs = useRef(new Map<string, WorkflowParamSpec>());
+  const [editorValues,setEditorValues] = useState<ReadonlyMap<string,EditorParameter>>(()=>new Map());
+  const [archiveGap,setArchiveGap]=useState<{form:string;message:string}|null>(null);
   const [batchCount, setBatchCount] = useState<number>(1);
   const [seedStrategy, setSeedStrategy] = useState<"" | "fixed" | "increment" | "random">("");
   const [seedKey, setSeedKey] = useState("");
   const [startPaused, setStartPaused] = useState(false);
   const [frontPriority, setFrontPriority] = useState(false);
   const [outputNodes,setOutputNodes] = useState<string[]>([]);
+  const [clearOutputsConfirm,setClearOutputsConfirm]=useState(false);
   const [availableOutputs,setAvailableOutputs] = useState<{id:string;title:string}[]>([]);
   const [queuePeek, setQueuePeek] = useState<{ running: any[]; pending: any[]; history?: any[] } | null>(null);
   const [wfTopology, setWfTopology] = useState<{ wfId: string; nodes: any[] } | null>(null);
@@ -256,6 +265,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [importJsonText, setImportJsonText] = useState("");
   const [skillPath,setSkillPath]=useState("SKILL.md");
   const [working,setWorking]=useState(false), runLock=useRef(false);
+  const [savingDefaults,setSavingDefaults]=useState(false), saveDefaultsLock=useRef(false);
   const [uploadBlocks,setUploadBlocks]=useState<Record<string,string>>({});
   const uploading=useRef(new Map<string,symbol>());
   type WorkflowIntent = { key: string; identity: string; workflowRevision?: string };
@@ -504,12 +514,15 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     ? "The selected workflow is not in the current catalog. Choose an available workflow before continuing."
     : "当前列表中没有所选工作流，请明确选择一个可用工作流。";
 
+  const largeNative = !!listedWf && !listedWf.guarded && !!(listedWf.lazyDetails || listedWf.editorPaging);
+  const legacyLarge = largeNative && legacyLargeEditor?.id===listedWf?.id && legacyLargeEditor?.revision===listedWf?.updatedAt;
+  const pagedWorkflow = largeNative && !legacyLarge;
   const detailMatches = !!listedWf && !!flowDetail && flowDetail.id===listedWf.id && flowDetail.updatedAt===listedWf.updatedAt;
-  const selectedWf = (listedWf?.guarded||listedWf?.lazyDetails) && detailMatches ? flowDetail : listedWf;
+  const selectedWf = (listedWf?.guarded || legacyLarge) && detailMatches ? flowDetail : listedWf;
   useEffect(()=>{
-    if(!appRef.current || !(listedWf?.guarded||listedWf?.lazyDetails) || tab!=='workflows')return;
+    if(!appRef.current || !listedWf || !(listedWf.guarded || legacyLarge) || tab!=='workflows')return;
     const ac=new AbortController();
-    void callServerJson<UiWorkflowSummary>(appRef.current,'comfyui_get_workflow',{workflowId:listedWf.id,...(!listedWf.guarded?{includeOutputNodes:true}:{})},ac.signal)
+    void callServerJson<UiWorkflowSummary>(appRef.current,'comfyui_get_workflow',{workflowId:listedWf.id,...(legacyLarge?{includeOutputNodes:true}:{})},ac.signal)
       .then(w=>{
         if(!ac.signal.aborted && w.id===listedWf.id){
           setFlowDetail({...listedWf,...w,detailUpdatedAt:workflowRevision(w.updatedAt)});
@@ -517,19 +530,18 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       })
       .catch(e=>{if(!ac.signal.aborted)setStatusBanner(String(e));});
     return()=>ac.abort();
-  },[listedWf?.id,listedWf?.updatedAt,listedWf?.guarded,listedWf?.lazyDetails,tab]);
+  },[listedWf?.id,listedWf?.updatedAt,listedWf?.guarded,legacyLarge,tab]);
 
   useLayoutEffect(() => {
-    setOutputNodes([]); setAvailableOutputs([]); setStartPaused(false); setSeedStrategy(""); setSeedKey(""); setBatchCount(1);
+    setOutputNodes([]); setClearOutputsConfirm(false);setAvailableOutputs([]); setStartPaused(false); setSeedStrategy(""); setSeedKey(""); setBatchCount(1);
     setFrontPriority(false); setWfTopology(null); setLiveChoicesState(null); setAdvOverrides({}); setAdvKey(""); setAdvVal(""); setWfConfirmDelete(null); setWfConfirmPush(null);
   }, [listedWf?.id,listedWf?.updatedAt]);
 
   // The catalog can render a summary before the detail tool returns. A tab
   // transition must not expose inputs from the previous flow or accept a run
   // with an empty/default override set while archived values are hydrating.
-  const detailsPending=!!listedWf && !!(listedWf.guarded||listedWf.lazyDetails) && !detailMatches;
-  const formIdentity=selectedWf && !detailsPending ? JSON.stringify([selectedWf.id,selectedWf.updatedAt,assetParamEpoch]) : '';
-  const formReady=!!formIdentity && draftIdentity===formIdentity;
+  const detailsPending=(!!listedWf?.guarded || legacyLarge) && !detailMatches;
+  const formIdentity=selectedWf && !detailsPending ? JSON.stringify([selectedWf.id,selectedWf.updatedAt,assetParamEpoch,pagedWorkflow]) : '';
   const selectedWorkflowRef = useRef<string | undefined>();
   selectedWorkflowRef.current = selectedWf?.id;
   const showWorkflowFeedback = (id: string) => selectedWorkflowRef.current === id;
@@ -553,22 +565,67 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   },[listedWf?.id,listedWf?.updatedAt,listedWf?.guarded]);
   const reviewRevision=selectedWf && templateReview.get(selectedWf.id);
   const staleTemplate=!!reviewRevision && selectedWf?.updatedAt===reviewRevision;
+  const pagedRevision=pagedWorkflow && listedWf?.editorPaging ? workflowRevision(listedWf.updatedAt) : undefined;
+  const editor=useWorkflowEditor(appRef.current,pagedRevision && listedWf
+    ? {id:listedWf.id,revision:pagedRevision,scope:scopeEpoch.current} : undefined,
+    tab==="workflows" && !staleTemplate,(id,prior)=>{noteTemplateReview(id,prior);void loadSnapshot();});
+  const formReady=!!formIdentity && draftIdentity===formIdentity && (!pagedWorkflow || !!editor.page);
+  const archivePending=!!pagedWorkflow && !!selectedWf && applyAssetParams.current?.id===selectedWf.id;
+  const archiveBlocked=archivePending || archiveGap?.form===formIdentity;
+  const editingBlocked=savingDefaults || archiveBlocked || clearOutputsConfirm ||
+    pagedWorkflow && !!editor.window && (editor.windowLoading || !!editor.windowError ||
+      editor.window.kind==="outputs" && editor.outputs?.catalogState==="unavailable");
   const unresolved = selectedWf && attempt.current.get(selectedWf.id);
   const uncertain = unresolved && unresolved.stage !== "sending" ? unresolved.key : "";
   useLayoutEffect(() => {
     if (!selectedWf || !formIdentity) {setDraftIdentity('');return;}
     skillRead.current++;setSkillLoaded(false);uploadEpoch.current++;editEpoch.current++;setUploadBlocks({});setSkillOpen(false);setSkillPath("SKILL.md");setSkillContent('');
+    editedSpecs.current.clear();setEditorValues(new Map());setArchiveGap(null);
     const draft: Record<string, unknown> = {};
-    for (const p of selectedWf.params) {
+    for (const p of pagedWorkflow ? [] : selectedWf.params) {
       draft[p.key] = p.currentValue ?? p.defaultValue ?? "";
     }
     const restore=applyAssetParams.current;
-    if(restore?.id===selectedWf.id){
+    if(!pagedWorkflow && restore?.id===selectedWf.id){
       for(const p of selectedWf.params)if(Object.hasOwn(restore.values,p.key))draft[p.key]=restore.values[p.key];
       if(!(selectedWf.guarded||selectedWf.lazyDetails)||flowDetail?.id===selectedWf.id)applyAssetParams.current=null;
     }
     setParamDraft(draft);setDraftIdentity(formIdentity);
   }, [formIdentity]);
+
+  useEffect(()=>{
+    const restore=applyAssetParams.current,w=selectedWf;
+    if(!pagedWorkflow || !editor.page || !editor.identity || !w || restore?.id!==w.id || draftIdentity!==formIdentity ||
+      tab!=="workflows" || staleTemplate)return;
+    const abort=new AbortController();
+    const entries=Object.entries(restore.values);
+    const keys=entries.filter(([key,value])=>key.length>0 && key.length<=256 &&
+      (typeof value==="string" || typeof value==="boolean" || typeof value==="number" && Number.isFinite(value)))
+      .map(([key])=>key).slice(0,32);
+    const valid = new Map<string,EditorParameter>();
+    void (async()=>{
+      for(let offset=0;offset<keys.length;offset+=16){
+        const exactKeys=keys.slice(offset,offset+16);
+        const response=await editor.read({kind:"parameters",exactKeys,offset:0,limit:16},abort.signal);
+        for(const parameter of response.parameterPage?.items??[]){
+          if(parameter.editable!==false && exactKeys.includes(parameter.key))valid.set(parameter.key,parameter);
+        }
+      }
+      if(abort.signal.aborted || !editor.current() || applyAssetParams.current!==restore)return;
+      const edits = entries.filter(([key])=>valid.has(key));
+      for(const [key] of edits)editedSpecs.current.set(key,valid.get(key)!);
+      applyAssetParams.current=null;
+      setParamDraft(value=>({...value,...Object.fromEntries(edits)}));
+      if(edits.length<entries.length)setArchiveGap({form:formIdentity,message:lang==="en"
+        ? `${entries.length-edits.length} archived values could not be matched exactly. They have not been applied.`
+        : `${entries.length-edits.length} 个归档参数未能与当前模板精确匹配，未套用。`});
+    })().catch(error=>{
+      if(abort.signal.aborted || !editor.current() || applyAssetParams.current!==restore)return;
+      applyAssetParams.current=null;
+      setArchiveGap({form:formIdentity,message:(lang==="en"?"Could not verify the archived values. None were applied. ":"未能核对归档参数，未套用。 ")+String(error)});
+    });
+    return()=>abort.abort();
+  },[editor.identity,!!editor.page,formIdentity,draftIdentity,tab,staleTemplate]);
 
   const thumbSeen=useRef(new Map<string,number>()), thumbBusy=useRef(new Set<string>());
   // Bounded lazy image fetches; a missing or oversized thumbnail is not polled at each progress update.
@@ -817,7 +874,33 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     }
   };
 
-  const handleMediaParamUpload = async (paramKey: string, e: Event) => {
+  const setFieldValue = (p:WorkflowParamSpec,value:unknown) => {
+    if(pagedWorkflow)editedSpecs.current.set(p.key,p);
+    setParamDraft(d=>({...d,[p.key]:value}));
+  };
+  const fieldValue = (p:WorkflowParamSpec) => Object.hasOwn(paramDraft,p.key)
+    ? paramDraft[p.key] : p.currentValue ?? p.defaultValue ?? "";
+  const resetFieldValue = (p:WorkflowParamSpec) => {
+    if(!pagedWorkflow){setFieldValue(p,p.currentValue??p.defaultValue);return;}
+    editedSpecs.current.delete(p.key);
+    setParamDraft(d=>Object.fromEntries(Object.entries(d).filter(([key])=>key!==p.key)));
+  };
+  const readExactFieldValue = async (p:EditorParameter) => {
+    try{
+      const result=await editor.read({kind:"value",key:p.key});
+      if(result.value?.key!==p.key)throw Error("未取得此参数的精确值。");
+      const value=result.value;
+      const changed:EditorParameter={...p,...result.parameter,
+        currentValue:value.currentValue,defaultValue:value.defaultValue,omittedValues:value.omittedValues};
+      if(editor.current()){
+        setEditorValues(old=>new Map([...Array.from(old).filter(([key])=>key!==p.key).slice(-7),[p.key,changed]]));
+        if(value.omittedValues?.includes("currentValue") && value.currentValue===undefined)
+          setStatusBanner(lang==="en"?"The saved value exceeds the readback bound. It remains unchanged.":"保存值超出读取上限，仍保留原值。");
+      }
+    }catch(error){if(editor.current())setStatusBanner(error instanceof Error?error.message:String(error));}
+  };
+  const handleMediaParamUpload = async (parameter:WorkflowParamSpec, e: Event) => {
+    const paramKey=parameter.key;
     const input = e.target as HTMLInputElement;
     const file = input.files?.[0];
     const app=appRef.current, workflowId=selectedWf?.id, scope=scopeEpoch.current;
@@ -841,7 +924,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       );
       if(!fresh())return;
       if(!res.comfyRef)throw Error("服务未返回有效的 ComfyUI 输入文件名。");
-      setParamDraft((d) => ({ ...d, [paramKey]: res.comfyRef }));
+      setFieldValue(parameter,res.comfyRef);
       setUploadBlocks(prev=>{const n={...prev};delete n[paramKey];return n;});
       setStatusBanner(`已上传 ${file.name} 至 ComfyUI input (${res.comfyRef})`);
     } catch (err: any) {
@@ -931,8 +1014,10 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   };
 
   const readWorkflowDraft = (w: UiWorkflowSummary) => {
-    const params: Record<string, unknown> = {};
-    for (const p of w.params) {
+    const params: Record<string, unknown> = Object.create(null);
+    const source = pagedWorkflow ? editedSpecs.current.values() : w.params;
+    for (const p of source) {
+      if(pagedWorkflow && !Object.hasOwn(paramDraft,p.key))continue;
       let val = paramDraft[p.key] ?? p.currentValue ?? p.defaultValue;
       if (p.kind==='seed' && !w.guarded) {
         if (typeof val==='string' && !/^(?:[0-9]{1,20}|-1|random)$/.test(val)) throw Error(p.labelZh+' 需要精确的十进制种子');
@@ -950,12 +1035,56 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     return {params,...targets};
   };
 
+  const saveWorkflowDefaults = async () => {
+    const app=appRef.current,w=selectedWf;
+    if(!app || !w || w.guarded || !formReady || editingBlocked || staleTemplate || runLock.current ||
+      saveDefaultsLock.current || Object.keys(uploadBlocks).length)return;
+    const expected=pagedWorkflow?pagedRevision:undefined;
+    const scope=scopeEpoch.current;
+    const current=()=>appRef.current===app && scope===scopeEpoch.current && showWorkflowFeedback(w.id);
+    try{
+      saveDefaultsLock.current=true;setSavingDefaults(true);
+      const params=pagedWorkflow ? readWorkflowDraft(w).params : {...paramDraft,...advOverrides};
+      if(pagedWorkflow && !Object.keys(params).length){
+        setStatusBanner(lang==="en"?"No changed parameters to save.":"没有修改的参数可保存。");return;
+      }
+      const res=await callServerJson<{ok?:boolean;workflow?:{id?:string;updatedAt?:string}}>(app,"comfyui_ui_workflow_action",{
+        action:"update_params",workflowId:w.id,params,...(expected?{expectedWorkflowUpdatedAt:expected}:{}),
+      });
+      if(!current())return;
+      if(expected){
+        const confirmed=workflowRevision(res.workflow?.updatedAt);
+        if(res.ok!==true || res.workflow?.id!==w.id || !confirmed || confirmed===expected){
+          setStatusBanner(lang==="en"
+            ?"The saved revision could not be confirmed. Reload the template before making further edits."
+            :"未确认保存后的模板版本。请重新读取模板再继续编辑。");
+          noteTemplateReview(w.id,expected);
+          await loadSnapshot();
+          return;
+        }
+        // Refresh the catalog and bounded first page; saving never starts a run.
+        noteTemplateReview(w.id,expected);
+        await loadSnapshot();
+      }
+      if(current())setStatusBanner(t(lang,"parametersSaved"));
+    }catch(error){
+      if(!current())return;
+      if(expected && error instanceof ServerToolError && workflowRevisionRefusal(error.data,w.id,expected)){
+        noteTemplateReview(w.id,expected);
+        setStatusBanner(lang==="en"?"The old template revision was not saved. Review the current template."
+          :"未保存旧版本的修改。请复核当前模板。");
+        await loadSnapshot();
+      }else setStatusBanner(error instanceof Error?error.message:String(error));
+    }finally{saveDefaultsLock.current=false;setSavingDefaults(false);}
+  };
+
   const workflowActions = (w: UiWorkflowSummary) => {
     const draft = readWorkflowDraft(w);
     const managed = !w.guarded && batchCount>1;
     // A native eager row carries its own parameters, but a lazy row's display
     // must be tied to the revision returned with the hydrated parameters.
-    const expectedRevision = w.guarded ? undefined : workflowRevision(listedWf?.lazyDetails ? w.detailUpdatedAt : w.updatedAt);
+    const expectedRevision = w.guarded ? undefined : pagedWorkflow ? pagedRevision :
+      workflowRevision(legacyLarge ? w.detailUpdatedAt : w.updatedAt);
     const customSeeds = managed && !!seedStrategy;
     const seedOptions = customSeeds ? {seedStrategy,
       ...(seedKey && (seedStrategy==="increment" || seedStrategy==="random") ? {seedKey} : {}),
@@ -983,7 +1112,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [draftCheck, setDraftCheck] = useState<({ fresh: () => boolean } & DraftReadback) | null>(null);
   const validateDraft = async () => {
     const app=appRef.current,w=selectedWf;
-    if(!app || !w || !formReady || staleTemplate || runLock.current || Object.keys(uploadBlocks).length) return;
+    if(!app || !w || !formReady || editingBlocked || staleTemplate || runLock.current || Object.keys(uploadBlocks).length) return;
     const request=++validationRead.current, before=editEpoch.current, scope=scopeEpoch.current;
     const endpoint=telemetry.current?.settings?.comfyUrl;
     const fresh=()=>request===validationRead.current && before===editEpoch.current && scope===scopeEpoch.current &&
@@ -1020,7 +1149,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
 
   const doRun = async () => {
     const app=appRef.current,w=selectedWf;
-    if(!app||!w||!formReady||staleTemplate||runLock.current||Object.keys(uploadBlocks).length||attempt.current.has(w.id))return;
+    if(!app||!w||!formReady||editingBlocked||staleTemplate||runLock.current||Object.keys(uploadBlocks).length||attempt.current.has(w.id))return;
     const before = editEpoch.current, retry = retryIntent.current.get(w.id);
     const key = retry?.key ?? crypto.randomUUID();
     const scope = scopeEpoch.current;
@@ -1130,6 +1259,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const chooseOutputs = async () => {
     const app = appRef.current, flow = selectedWf, before = editEpoch.current;
     if (!app || !flow || flow.guarded) return;
+    if(pagedWorkflow){editor.showOutputs();return;}
     try {
       const result = await callServerJson<UiWorkflowSummary>(app, "comfyui_get_workflow", {workflowId:flow.id,includeOutputNodes:true});
       if (before !== editEpoch.current || result.id!==flow.id) return;
@@ -1222,10 +1352,21 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const activeJobCount =
     state?.jobs.filter((j) => j.status === "running" || j.status === "queued").length || 0;
   const tone = statusBanner ? bannerTone(statusBanner) : "info";
-  const activeParams =
+  const activeParams: EditorParameter[] = pagedWorkflow ? (editor.page?.items??[]).map(p=>editorValues.get(p.key)??p) :
     selectedWf && liveChoicesState?.wfId === selectedWf.id
       ? liveChoicesState.params
       : selectedWf?.params || [];
+  const shownOutputs=pagedWorkflow ? editor.outputs?.items??[] : availableOutputs;
+  const toggleOutput=(id:string,checked:boolean)=>{
+    if(pagedWorkflow && !checked && outputNodes.length===1 && outputNodes[0]===id){
+      editEpoch.current++;setClearOutputsConfirm(true);return;
+    }
+    if(checked && outputNodes.length>=24){
+      setStatusBanner(lang==="en"?"Select up to 24 output nodes.":"最多显式选择 24 个输出节点。");return;
+    }
+    editEpoch.current++;
+    setOutputNodes(value=>checked ? [...new Set([...value,id])] : value.filter(node=>node!==id));
+  };
 
   return (
     <div class="studio-shell">
@@ -1897,34 +2038,11 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                       </small>
                     )}
 
-                    {job.textOutputs && job.textOutputs.length > 0 && (
-                      <div class="text-output-box">
-                        {job.textOutputs.slice(0, 3).map((txt) => (
-                          <div
-                            key={txt.nodeId}
-                            class="row"
-                            style={{ alignItems: "flex-start", gap: "6px", marginBottom: "3px" }}
-                          >
-                            <div style={{ whiteSpace: "pre-wrap", flex: 1, minWidth: 0 }}>
-                              <strong>{txt.nodeTitle || `#${txt.nodeId}`}:</strong>{" "}
-                              {txt.text.slice(0, 240)}
-                            </div>
-                            <button
-                              type="button"
-                              class="btn ghost sm icon-only"
-                              title={t(lang, "copyPath")}
-                              onClick={() => {
-                                void navigator.clipboard
-                                  ?.writeText(txt.text)
-                                  .then(() => setStatusBanner("已复制文本节点输出。"))
-                                  .catch(() => {});
-                              }}
-                            >
-                              <IconCopy size={11} />
-                            </button>
-                          </div>
-                        ))}
-                      </div>
+                    <JobTextPreviews items={job.textOutputs} status={job.status} lang={lang} onCopied={setStatusBanner}/>
+                    {!!job.textOutputCount && !job.textOutputs?.length && (
+                      <button class="btn sm" onClick={()=>setDetailJob(job.id)}>
+                        {lang==="en"?"Open text details":"查看文字详情"}
+                      </button>
                     )}
 
                     {job.error && (
@@ -2129,7 +2247,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
 
                 {missingWorkflow && <p class="card empty-state" role="status">{missingWorkflowMessage}</p>}
                 {selectedWf && (
-                  <section class="card wf-editor">
+                  <section class="card wf-editor" inert={savingDefaults} aria-busy={savingDefaults}>
                     <div class="wf-editor-head">
                       <div style={{ minWidth: 0, flex: "1 1 200px" }}>
                         <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
@@ -2145,13 +2263,13 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                       <div class="toolbar-group" style={{ flexWrap: "wrap" }}>
                         <button
                           class="btn sm"
-                          disabled={!formReady || staleTemplate || working || Object.keys(uploadBlocks).length>0}
+                          disabled={!formReady || editingBlocked || staleTemplate || working || Object.keys(uploadBlocks).length>0}
                           onClick={() => void validateDraft()}
                         >
                           <IconCheck size={12} />
                           {t(lang, "validate")}
                         </button>
-                        {!selectedWf.guarded && (
+                        {!selectedWf.guarded && !pagedWorkflow && (
                           <button
                             class="btn sm"
                             onClick={() =>
@@ -2186,7 +2304,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                             {t(lang, "refreshChoices")}
                           </button>
                         )}
-                        <button
+                        {!pagedWorkflow && <button
                           class={`btn sm ${wfTopology?.wfId === selectedWf.id ? "primary" : ""}`}
                           onClick={() => {
                             if (wfTopology && wfTopology.wfId === selectedWf.id) {
@@ -2210,7 +2328,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                         >
                           <IconTopology size={12} />
                           {t(lang, "topology")}
-                        </button>
+                        </button>}
                         <button class="btn sm" onClick={() => void handleExportZip(selectedWf.id)}>
                           <IconDownload size={12} />
                           {t(lang, "exportZip")}
@@ -2339,10 +2457,86 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                     <div class="section-heading">
                       <span>{t(lang, "paramsTitle")}</span>
                       <span class="mono" style={{ fontWeight: 500 }}>
-                        {activeParams.length}
+                        {pagedWorkflow ? editor.page?.total ?? selectedWf.parameterCount ?? "…" : activeParams.length}
                       </span>
                     </div>
 
+                    {pagedWorkflow && (
+                      <div class="panel-section">
+                        <p class="muted">
+                          {lang==="en"?"Only the current page is displayed. Edits on other pages stay in the draft; unedited fields keep their saved values."
+                            :"仅显示当前参数页。跨页修改会保留，未修改项使用模板保存值。"}
+                        </p>
+                        {(!listedWf?.editorPaging || (editor.pageError && /read_editor|unsupported|未知操作|不支持|Invalid arguments/i.test(editor.pageError))) &&
+                          !Object.keys(paramDraft).length && !Object.keys(advOverrides).length && !outputNodes.length && (
+                          <div class="row">
+                            <span class="muted">{lang==="en"?"This older service may need to load a large full editor response.":"旧服务可能需要读取体积较大的完整详情，不会自动读取。"}</span>
+                            <button class="btn sm" onClick={()=>setLegacyLargeEditor({id:selectedWf.id,revision:selectedWf.updatedAt})}>
+                              {lang==="en"?"Load full legacy details":"读取完整旧版详情"}
+                            </button>
+                          </div>
+                        )}
+                        {editor.identity && (
+                          <div class="row">
+                            <input class="input" aria-label={lang==="en"?"Find workflow parameters":"查找工作流参数"}
+                              value={editor.search} maxLength={160} onInput={e=>editor.searchParams(e.currentTarget.value)}/>
+                            <div class="toolbar-group">
+                              <button class="btn sm" disabled={!editor.paramPrevious || !editor.page} onClick={()=>editor.pageParams("previous")}>
+                                {lang==="en"?"Previous parameters":"上一页参数"}
+                              </button>
+                              <button class="btn sm" disabled={!editor.paramNext} onClick={()=>editor.pageParams("next")}>
+                                {lang==="en"?"More parameters":"下一页参数"}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                        {editor.pageError && <p role="status">{editor.pageError}{" "}
+                          <button class="btn sm" onClick={editor.reload}>{lang==="en"?"Retry page":"重新读取本页"}</button>
+                        </p>}
+                        {editor.page?.items.length===0 && <p class="muted">{lang==="en"?"No parameters on this page.":"此页无匹配参数。"}</p>}
+                        {archivePending && <p role="status">{lang==="en"?"Checking archived inputs…":"正在核对归档参数…"}</p>}
+                        {archiveGap?.form===formIdentity && (
+                          <p role="status">{archiveGap.message}{" "}
+                            <button class="btn sm" onClick={()=>setArchiveGap(null)}>
+                              {lang==="en"?"Continue without the unmatched values":"不套用未匹配项，继续编辑"}
+                            </button>
+                          </p>
+                        )}
+                        {editor.window?.kind==="choices" && (
+                          <div class="panel-section">
+                            <div class="row">
+                              <span>{lang==="en"?"Choices: ":"候选："}<code>{editor.window.key}</code></span>
+                              <button class="btn sm" onClick={editor.closeWindow}>{lang==="en"?"Close choices":"关闭候选"}</button>
+                            </div>
+                            {editor.windowLoading && <p class="muted">{lang==="en"?"Loading choices…":"正在加载候选…"}</p>}
+                            {editor.windowError && <p role="status">{editor.windowError}</p>}
+                            {editor.choices && (
+                              <>
+                                <p class="muted">{editor.choices.source==="live"?(lang==="en"?"Live device choices":"当前设备候选")
+                                  : editor.choices.source==="saved"?(lang==="en"?"Saved choices (may not reflect the current device)":"模板保存的候选，可能与当前设备不同。")
+                                  : (lang==="en"?"No verified choices available.":"没有可核对的候选。")}</p>
+                                {!!editor.choices.omittedCount && <p class="muted">{lang==="en"?"Some oversized options were omitted.":"部分过长候选未显示。"}</p>}
+                                <div class="toolbar-group">
+                                  {editor.choices.items.map((choice,index)=>(
+                                    <button class="btn sm" key={index} onClick={()=>{
+                                      const p=activeParams.find(item=>item.key===editor.choices?.key && item.editable!==false);
+                                      if(p){editEpoch.current++;setFieldValue(p,choice);}
+                                    }}>{choice || (lang==="en"?"(empty)":"（空值）")}</button>
+                                  ))}
+                                </div>
+                                <div class="toolbar-group">
+                                  <button class="btn sm" disabled={!editor.windowPrevious} onClick={()=>editor.pageWindow("previous")}>{lang==="en"?"Previous choices":"上一页候选"}</button>
+                                  <button class="btn sm" disabled={!editor.windowNext} onClick={()=>editor.pageWindow("next")}>{lang==="en"?"More choices":"下一页候选"}</button>
+                                </div>
+                              </>
+                            )}
+                            <button class="btn sm" disabled={editor.windowLoading} onClick={()=>editor.showChoices(editor.window!.key!,true)}>
+                              {lang==="en"?"Read current device choices":"读取当前设备候选"}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
                     <div
                       onInput={() => {
                         editEpoch.current++;
@@ -2351,17 +2545,23 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                         editEpoch.current++;
                       }}
                     >
-                      {selectedWf.params.length > 256 && (
+                      {!pagedWorkflow && selectedWf.params.length > 256 && (
                         <p class="muted">仅展示前 256 项可编辑参数，未显示项保留原值。</p>
                       )}
-                      {!formReady && (
+                      {!formReady && (!pagedWorkflow || !!editor.identity && !editor.pageError && !staleTemplate) && (
                         <p class="muted" role="status">
                           {lang === "en" ? "Loading workflow parameters…" : "正在加载工作流参数…"}
                         </p>
                       )}
-                      {formReady && (
+                      {formReady && !archivePending && (
                         <div class="param-grid">
                           {activeParams.slice(0, 256).map((p) => {
+                            const val=fieldValue(p);
+                            const valueOmitted=pagedWorkflow && !Object.hasOwn(paramDraft,p.key) &&
+                              Boolean(p.omittedValues?.includes("currentValue") || (p.currentValue===undefined && p.omittedValues?.includes("defaultValue")));
+                            if(pagedWorkflow && (p.editable===false || typeof p.key!=="string"))return (
+                              <p class="muted">{p.labelZh}: {lang==="en"?"This field cannot be edited safely in the paged view.":"此参数不能在分页编辑器中安全修改。"}</p>
+                            );
                             const isMedia =
                               p.kind === "image" || p.kind === "video" || p.kind === "audio";
                             const wide = isWideParam(p) || activeParams.length <= 2;
@@ -2371,6 +2571,16 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                                   <label class="param-label">
                                     {p.labelZh} <span class="param-key">({p.key})</span>
                                   </label>
+                                  {pagedWorkflow && !archiveBlocked && p.kind==="seed" && (seedStrategy==="increment" || seedStrategy==="random") && (
+                                    <button class="btn sm" onClick={()=>{editEpoch.current++;setSeedKey(p.key);}}>
+                                      {lang==="en"?"Use for batch Seed":"选为批量种子"}
+                                    </button>
+                                  )}
+                                  {pagedWorkflow && !archiveBlocked && (p.choiceCount!==undefined || p.hasChoices || ["model","sampler","scheduler","vae","lora"].includes(p.kind)) && (
+                                    <button class="btn sm" onClick={()=>editor.showChoices(p.key,false)}>
+                                      {lang==="en"?"Browse choices":"浏览候选"}
+                                    </button>
+                                  )}
                                   {uploadBlocks[p.key] && (
                                     <span role="status" class="muted" style={{ fontSize: "11px" }}>
                                       {uploadBlocks[p.key]}{" "}
@@ -2384,10 +2594,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                                             delete n[p.key];
                                             return n;
                                           });
-                                          setParamDraft((prev) => ({
-                                            ...prev,
-                                            [p.key]: p.currentValue ?? p.defaultValue,
-                                          }));
+                                          resetFieldValue(p);
                                         }}
                                       >
                                         恢复原输入
@@ -2408,23 +2615,24 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                                               : "audio/*"
                                         }
                                         style={{ display: "none" }}
-                                        onChange={(e) => void handleMediaParamUpload(p.key, e)}
+                                        onChange={(e) => void handleMediaParamUpload(p, e)}
                                       />
                                     </label>
                                   )}
                                 </div>
 
-                                {p.choices && p.choices.length > 0 ? (
+                                {valueOmitted ? (
+                                  <p class="muted">{lang==="en"?"Saved value not included in this page; keeping it unchanged.":"保存值未在本页返回；不修改原值。"}{" "}
+                                    <button class="btn sm" onClick={()=>void readExactFieldValue(p)}>
+                                      {lang==="en"?"Read exact saved value":"读取完整保存值"}
+                                    </button>
+                                  </p>
+                                ) : p.choices && p.choices.length > 0 && !pagedWorkflow ? (
                                   <select
                                     class="select"
                                     aria-label={p.labelZh}
-                                    value={String(paramDraft[p.key] ?? "")}
-                                    onChange={(e) =>
-                                      setParamDraft((d) => ({
-                                        ...d,
-                                        [p.key]: (e.target as HTMLSelectElement).value,
-                                      }))
-                                    }
+                                    value={String(val)}
+                                    onChange={(e)=>setFieldValue(p,e.currentTarget.value)}
                                   >
                                     {isMedia &&
                                       typeof paramDraft[p.key] === "string" &&
@@ -2444,25 +2652,17 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                                     <input
                                       type="checkbox"
                                       aria-label={p.labelZh}
-                                      checked={paramDraft[p.key] === true}
-                                      onChange={(e) => {
-                                        const v = e.currentTarget.checked;
-                                        setParamDraft((d) => ({ ...d, [p.key]: v }));
-                                      }}
+                                      checked={val === true}
+                                      onChange={(e)=>setFieldValue(p,e.currentTarget.checked)}
                                     />
-                                    <span>{paramDraft[p.key] === true ? "true" : "false"}</span>
+                                    <span>{val === true ? "true" : "false"}</span>
                                   </label>
                                 ) : p.kind === "positive_prompt" || p.kind === "negative_prompt" ? (
                                   <textarea
                                     class="textarea"
                                     aria-label={p.labelZh}
-                                    value={String(paramDraft[p.key] ?? "")}
-                                    onInput={(e) =>
-                                      setParamDraft((d) => ({
-                                        ...d,
-                                        [p.key]: (e.target as HTMLTextAreaElement).value,
-                                      }))
-                                    }
+                                    value={String(val)}
+                                    onInput={(e)=>setFieldValue(p,e.currentTarget.value)}
                                   />
                                 ) : p.kind === "seed" ? (
                                   <div class="seed-input-row">
@@ -2471,13 +2671,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                                       aria-label={p.labelZh}
                                       type="text"
                                       inputMode="numeric"
-                                      value={String(paramDraft[p.key] ?? "")}
-                                      onInput={(e) =>
-                                        setParamDraft((d) => ({
-                                          ...d,
-                                          [p.key]: (e.target as HTMLInputElement).value,
-                                        }))
-                                      }
+                                      value={String(val)}
+                                      onInput={(e)=>setFieldValue(p,e.currentTarget.value)}
                                     />
                                     <button
                                       type="button"
@@ -2486,10 +2681,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                                       aria-label={lang === "en" ? "Randomize seed" : "生成随机种子"}
                                       onClick={() => {
                                         editEpoch.current++;
-                                        setParamDraft((d) => ({
-                                          ...d,
-                                          [p.key]: randomSeedString(),
-                                        }));
+                                        setFieldValue(p,randomSeedString());
                                       }}
                                     >
                                       <IconDice size={14} />
@@ -2507,13 +2699,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                                     min={p.min}
                                     max={p.max}
                                     step={p.step ?? (p.valueType === "integer" ? 1 : "any")}
-                                    value={String(paramDraft[p.key] ?? "")}
-                                    onInput={(e) =>
-                                      setParamDraft((d) => ({
-                                        ...d,
-                                        [p.key]: (e.target as HTMLInputElement).value,
-                                      }))
-                                    }
+                                    value={String(val)}
+                                    onInput={(e)=>setFieldValue(p,e.currentTarget.value)}
                                   />
                                 )}
                               </div>
@@ -2617,23 +2804,45 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                             {t(lang, "frontQueue")}
                           </label>
                         </div>
-                        {!!availableOutputs.length && (
+                        {pagedWorkflow && editor.window?.kind==="outputs" && (
+                          <div class="toolbar-group">
+                            <button class="btn sm" disabled={!editor.windowPrevious || editor.windowLoading} onClick={()=>editor.pageWindow("previous")}>
+                              {lang==="en"?"Previous outputs":"上一页输出"}
+                            </button>
+                            <button class="btn sm" disabled={!editor.windowNext} onClick={()=>editor.pageWindow("next")}>
+                              {lang==="en"?"More outputs":"下一页输出"}
+                            </button>
+                            <button class="btn sm" onClick={editor.closeWindow}>{lang==="en"?"Close outputs":"关闭输出选择"}</button>
+                            {editor.windowLoading && <span role="status">{lang==="en"?"Loading outputs…":"正在读取输出…"}</span>}
+                            {editor.windowError && <span role="status">{editor.windowError}</span>}
+                            {editor.outputs?.catalogState==="unavailable" && <span role="status">{lang==="en"
+                              ?"Live output catalog unavailable; keeping the current selection.":"未取得当前设备输出目录，保留现有选择。"}</span>}
+                          </div>
+                        )}
+                        {pagedWorkflow && !!outputNodes.length && (
+                          <p class="muted">{lang==="en"?"Selected output IDs: ":"已选输出 ID："}<code>{outputNodes.join(", ")}</code>{" "}
+                            <button class="btn sm" onClick={()=>{editEpoch.current++;setClearOutputsConfirm(true);}}>
+                              {lang==="en"?"Change to all outputs…":"改为运行全部输出…"}
+                            </button>
+                          </p>
+                        )}
+                        {clearOutputsConfirm && (
+                          <p role="status">{lang==="en"?"Removing the last selection changes the next run to all outputs.":"取消最后的选择后，下次运行将执行所有输出。"}{" "}
+                            <button class="btn sm" onClick={()=>setClearOutputsConfirm(false)}>{t(lang,"goBack")}</button>{" "}
+                            <button class="btn danger sm" onClick={()=>{editEpoch.current++;setOutputNodes([]);setClearOutputsConfirm(false);}}>
+                              {lang==="en"?"Confirm all outputs":"确认改为全部输出"}
+                            </button>
+                          </p>
+                        )}
+                        {!!shownOutputs.length && (
                           <fieldset class="options-fieldset">
                             <legend>输出节点（留空运行全部）</legend>
-                            {availableOutputs.map((node) => (
+                            {shownOutputs.map((node) => (
                               <label key={node.id} class="check-chip">
                                 <input
                                   type="checkbox"
                                   checked={outputNodes.includes(node.id)}
-                                  onChange={(e) => {
-                                    const checked = e.currentTarget.checked;
-                                    editEpoch.current++;
-                                    setOutputNodes((value) =>
-                                      checked
-                                        ? [...value, node.id]
-                                        : value.filter((id) => id !== node.id),
-                                    );
-                                  }}
+                                  onChange={(e)=>toggleOutput(node.id,e.currentTarget.checked)}
                                 />
                                 {node.title} · {node.id}
                               </label>
@@ -2653,7 +2862,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                               />
                               先暂停提交
                             </label>
-                            {!!selectedWf.params.some((p) => p.kind === "seed") && (
+                            {(pagedWorkflow || selectedWf.params.some((p) => p.kind === "seed")) && (
                               <label class="inline-select-label">
                                 批量 Seed
                                 <select
@@ -2674,7 +2883,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                               </label>
                             )}
                             {["random", "increment"].includes(seedStrategy) &&
-                              selectedWf.params.filter((p) => p.kind === "seed").length > 1 && (
+                              (pagedWorkflow || selectedWf.params.filter((p) => p.kind === "seed").length > 1) && (
                                 <label class="inline-select-label">
                                   Seed 输入
                                   <select
@@ -2689,7 +2898,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                                     <option value="__ALL__">
                                       {lang === "en" ? "All samplers" : "全部 Seed (同步)"}
                                     </option>
-                                    {selectedWf.params
+                                    {pagedWorkflow && seedKey && seedKey!=="__ALL__" && <option value={seedKey}>{seedKey}</option>}
+                                    {!pagedWorkflow && selectedWf.params
                                       .filter((p) => p.kind === "seed")
                                       .map((p) => (
                                         <option key={p.key} value={p.key}>
@@ -2805,21 +3015,14 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                     <div class="run-dock">
                       <div class="toolbar-group">
                         <button
-                          disabled={!formReady || selectedWf.guarded}
+                          disabled={!formReady || editingBlocked || staleTemplate || selectedWf.guarded || working || Object.keys(uploadBlocks).length>0}
                           title={
                             selectedWf.guarded
                               ? "原版本模板为只读，可以调整本次参数运行。"
                               : undefined
                           }
                           class="btn sm"
-                          onClick={() =>
-                            void callServerJson(appRef.current!, "comfyui_ui_workflow_action", {
-                              action: "update_params",
-                              workflowId: selectedWf.id,
-                              params: { ...paramDraft, ...advOverrides },
-                            }).then(() => setStatusBanner(t(lang,"parametersSaved")))
-                              .catch(error => setStatusBanner(error instanceof Error ? error.message : String(error)))
-                          }
+                          onClick={()=>void saveWorkflowDefaults()}
                         >
                           {t(lang, "saveParams")}
                         </button>
@@ -2886,6 +3089,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                           class="btn primary run-cta"
                           disabled={
                             !formReady ||
+                            editingBlocked ||
                             staleTemplate ||
                             working ||
                             !!uncertain ||

@@ -274,19 +274,22 @@ test('notification tag is reserved before dispatch, never sent upstream; replays
   assert.deepEqual(e.notificationPlans('A'), [{ jobId: a.id, tag: key }]);
   await e.close();
   const restored = await JobEngine.open(config);
-  t.after(() => restored.close());
-  assert.deepEqual(restored.notificationPlans('A'), [{ jobId: a.id, tag: key }]);
-  opts.onSubmit = undefined;
-  await restored.connect();
-  m.event(a.promptId, 'execution_error', { exception_message: 'missing input' });
-  await until(() => restored.get('A', a.id).status === 'failed');
-  const unarmed = await restored.retry('A', a.id, 'retry-without');
-  assert.ok(!restored.notificationPlans('A').some((p) => p.jobId === unarmed.id));
-  const newTag = 'existing-session:second';
-  const armed = await restored.retry('A', a.id, 'retry-with', newTag);
-  assert.ok(restored.notificationPlans('A').some((p) => p.jobId === armed.id && p.tag === newTag));
-  assert.equal(JSON.stringify(m.posts).includes(newTag), false);
-  await assert.rejects(restored.run(job('invalid', { notificationTag: 'not valid\n' })), /tag/i);
+  try {
+    assert.deepEqual(restored.notificationPlans('A'), [{ jobId: a.id, tag: key }]);
+    opts.onSubmit = undefined;
+    await restored.connect();
+    m.event(a.promptId, 'execution_error', { exception_message: 'missing input' });
+    await until(() => restored.get('A', a.id).status === 'failed');
+    const unarmed = await restored.retry('A', a.id, 'retry-without');
+    assert.ok(!restored.notificationPlans('A').some((p) => p.jobId === unarmed.id));
+    const newTag = 'existing-session:second';
+    const armed = await restored.retry('A', a.id, 'retry-with', newTag);
+    assert.ok(restored.notificationPlans('A').some((p) => p.jobId === armed.id && p.tag === newTag));
+    assert.equal(JSON.stringify(m.posts).includes(newTag), false);
+    await assert.rejects(restored.run(job('invalid', { notificationTag: 'not valid\n' })), /tag/i);
+  } finally {
+    await restored.close();
+  }
 });
 
 test('legacy acknowledgement was lost after completion: targeted history of observed WS ID proves client AND reservation marker, no repost or global history scan', async (t) => {

@@ -81,6 +81,8 @@ export interface StoredJob {
   server: string;
   requestSent?: boolean;
   acknowledged?: boolean;
+  /** Only jobs admitted by a text-capable engine persist its separate text record. */
+  textCaptureVersion?: 1;
   effectiveParams?: Record<string, unknown>;
   historyComplete?: boolean;
   queuedCancel?: boolean;
