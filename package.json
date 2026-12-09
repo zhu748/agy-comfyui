@@ -1,0 +1,37 @@
+{
+  "name": "agy-comfyui",
+  "version": "0.1.0",
+  "description": "Google Antigravity plugin for local ComfyUI Desktop: real-time WebSocket progress, async background jobs, Sidecar wakeup, workflow skill packs, and MCP Apps Studio UI.",
+  "author": "zhu748",
+  "homepage": "https://github.com/zhu748/agy-comfyui#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zhu748/agy-comfyui.git"
+  },
+  "license": "MIT",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build.mjs",
+    "test": "npm run build && node --test tests/*.test.mjs",
+    "validate": "npm run build && node scripts/validate-plugin.mjs",
+    "package": "npm run validate && node scripts/package.mjs",
+    "verify": "npm run typecheck && npm test && npm run package"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "fflate": "^0.8.4",
+    "preact": "^10.26.4",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "esbuild": "^0.25.1",
+    "typescript": "^5.8.2"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "display_name": "ComfyUI WebSocket Watcher",
+  "description": "Monitors local ComfyUI WebSocket events in the background, archives outputs on completion, reconciles interrupted jobs, and handles optional opt-in agent notifications.",
+  "command": "node",
+  "args": ["../../dist/sidecar.mjs"],
+  "restart_policy": "always"
+}

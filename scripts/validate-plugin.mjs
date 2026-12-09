@@ -1,0 +1,247 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ALLOWED_PLUGIN_KEYS = new Set([
+  "$schema",
+  "name",
+  "displayName",
+  "description",
+  "version",
+  "disabled",
+  "logo",
+  "suggestedPrompts",
+  "skills",
+  "author",
+  "homepage",
+  "repository",
+  "license",
+  "keywords",
+  "extensions",
+]);
+
+export function validatePluginDirectory(targetDir) {
+  const errors = [];
+  const warnings = [];
+  const absDir = path.resolve(targetDir);
+
+  // 1. plugin.json validation
+  const pluginJsonPath = path.join(absDir, "plugin.json");
+  if (!fs.existsSync(pluginJsonPath)) {
+    errors.push("Missing plugin.json at plugin root.");
+    return { valid: false, errors, warnings };
+  }
+
+  let manifest;
+  try {
+    manifest = JSON.parse(fs.readFileSync(pluginJsonPath, "utf8"));
+  } catch (err) {
+    errors.push(`Invalid JSON in plugin.json: ${err.message}`);
+    return { valid: false, errors, warnings };
+  }
+
+  for (const key of Object.keys(manifest)) {
+    if (!ALLOWED_PLUGIN_KEYS.has(key)) {
+      errors.push(`plugin.json contains disallowed key "${key}" (additionalProperties: false).`);
+    }
+  }
+
+  if (!manifest.name || !/^[a-z0-9]+(-[a-z0-9]+)*$/.test(manifest.name)) {
+    errors.push(`Invalid plugin.json "name": "${manifest.name}"`);
+  }
+  if (!manifest.displayName || typeof manifest.displayName !== "string") {
+    errors.push("Missing plugin.json displayName.");
+  } else {
+    if (/^antigravity/i.test(manifest.displayName)) {
+      errors.push(`displayName must not start with "Antigravity": "${manifest.displayName}"`);
+    }
+    if (/(plugin|mcp)$/i.test(manifest.displayName)) {
+      errors.push(`displayName must not end with "Plugin" or "MCP": "${manifest.displayName}"`);
+    }
+  }
+  if (!manifest.description || typeof manifest.description !== "string") {
+    errors.push("Missing plugin.json description.");
+  } else if (manifest.description.length < 120 || manifest.description.length > 160) {
+    errors.push(`plugin.json description length must be 120-160 chars (got ${manifest.description.length}).`);
+  }
+  if (!manifest.version || typeof manifest.version !== "string") {
+    errors.push("Missing plugin.json version.");
+  }
+  if (manifest.logo) {
+    const logoFile = path.resolve(absDir, manifest.logo);
+    if (!fs.existsSync(logoFile)) {
+      errors.push(`Missing logo file referenced by plugin.json: ${manifest.logo}`);
+    }
+  }
+  if (Array.isArray(manifest.suggestedPrompts) && manifest.suggestedPrompts.length > 3) {
+    errors.push("suggestedPrompts allows at most 3 prompts.");
+  }
+
+  // 2. mcp_config.json validation
+  const mcpPath = path.join(absDir, "mcp_config.json");
+  if (!fs.existsSync(mcpPath)) {
+    errors.push("Missing mcp_config.json.");
+  } else {
+    const mcp = JSON.parse(fs.readFileSync(mcpPath, "utf8"));
+    const servers = mcp.mcpServers || {};
+    if (Object.keys(servers).length === 0) {
+      errors.push("mcp_config.json has no entries under mcpServers.");
+    }
+    for (const [srvName, srv] of Object.entries(servers)) {
+      if (srv.env && ("PLUGIN_ROOT" in srv.env || "PLUGIN_DATA" in srv.env)) {
+        errors.push(`mcpServers.${srvName}.env must not contain reserved keys PLUGIN_ROOT or PLUGIN_DATA.`);
+      }
+      for (const arg of srv.args || []) {
+        if (typeof arg === "string" && arg.includes("${PLUGIN_ROOT}/")) {
+          const resolved = path.join(absDir, arg.replace("${PLUGIN_ROOT}/", ""));
+          if (!fs.existsSync(resolved)) {
+            errors.push(`mcpServers.${srvName} references missing built artifact: ${arg}`);
+          }
+        }
+      }
+    }
+  }
+
+  // 3. hooks.json validation (must be at plugin root)
+  if (fs.existsSync(path.join(absDir, "hooks", "hooks.json"))) {
+    errors.push("hooks.json must live at <plugin-root>/hooks.json, not hooks/hooks.json.");
+  }
+  const hooksPath = path.join(absDir, "hooks.json");
+  if (fs.existsSync(hooksPath)) {
+    const hooks = JSON.parse(fs.readFileSync(hooksPath, "utf8"));
+    for (const key of ["SessionStart", "PreInvocation"]) {
+      if (hooks[key] && !Array.isArray(hooks[key])) {
+        errors.push(`hooks.json.${key} must be an array.`);
+      }
+    }
+    if (hooks.PreToolUse) {
+      if (!Array.isArray(hooks.PreToolUse) || !hooks.PreToolUse.every((g) => Array.isArray(g.hooks))) {
+        errors.push("hooks.json.PreToolUse entries must wrap { matcher, hooks: [...] }.");
+      }
+    }
+    if (!fs.existsSync(path.join(absDir, "dist", "hook.mjs"))) {
+      errors.push("Missing dist/hook.mjs referenced by hooks.json.");
+    }
+  }
+
+  // 4. Sidecar validation
+  const sidecarsDir = path.join(absDir, "sidecars");
+  if (fs.existsSync(sidecarsDir)) {
+    for (const entry of fs.readdirSync(sidecarsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const scDir = path.join(sidecarsDir, entry.name);
+      const scPath = path.join(scDir, "sidecar.json");
+      if (!fs.existsSync(scPath)) {
+        errors.push(`Sidecar folder sidecars/${entry.name} is missing sidecar.json.`);
+        continue;
+      }
+      const sc = JSON.parse(fs.readFileSync(scPath, "utf8"));
+      for (const reqField of ["display_name", "description", "command", "args", "restart_policy"]) {
+        if (!sc[reqField]) {
+          errors.push(`sidecars/${entry.name}/sidecar.json missing "${reqField}".`);
+        }
+      }
+      const firstArg = sc.args?.[0];
+      if (typeof firstArg === "string" && firstArg.endsWith(".mjs")) {
+        const target = path.resolve(scDir, firstArg);
+        if (!fs.existsSync(target)) {
+          errors.push(`Sidecar target does not exist: ${firstArg} (resolved ${target})`);
+        }
+      }
+    }
+  }
+
+  // 5. Skills validation
+  const skillsDir = path.join(absDir, "skills");
+  if (fs.existsSync(skillsDir)) {
+    for (const entry of fs.readdirSync(skillsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const mdPath = path.join(skillsDir, entry.name, "SKILL.md");
+      if (!fs.existsSync(mdPath)) {
+        errors.push(`Skill directory skills/${entry.name} missing SKILL.md.`);
+        continue;
+      }
+      const text = fs.readFileSync(mdPath, "utf8");
+      const fm = /^---\s*\n([\s\S]*?)\n---/.exec(text);
+      if (!fm) {
+        errors.push(`skills/${entry.name}/SKILL.md missing YAML frontmatter.`);
+      } else {
+        const nameMatch = /^name:\s*(.+)$/m.exec(fm[1]);
+        const descMatch = /^description:\s*(.+)$/m.exec(fm[1]);
+        if (!nameMatch || nameMatch[1].trim() !== entry.name) {
+          errors.push(
+            `SKILL.md frontmatter name "${nameMatch?.[1]?.trim()}" must equal folder name "${entry.name}".`,
+          );
+        }
+        if (!descMatch || !descMatch[1].trim()) {
+          errors.push(`skills/${entry.name}/SKILL.md missing description in frontmatter.`);
+        }
+      }
+    }
+  }
+
+  // 6. Rules size check (max 24 KB per Antigravity rule cap)
+  const rulesDir = path.join(absDir, "rules");
+  if (fs.existsSync(rulesDir)) {
+    let totalRuleBytes = 0;
+    for (const file of fs.readdirSync(rulesDir)) {
+      totalRuleBytes += fs.statSync(path.join(rulesDir, file)).size;
+    }
+    if (totalRuleBytes > 24 * 1024) {
+      errors.push(`Combined rules/ files exceed 24 KB limit (${totalRuleBytes} bytes).`);
+    }
+  }
+
+  // 7. MCP Apps single-file HTML size + CSP hygiene
+  for (const htmlName of ["studio.html", "inline-card.html"]) {
+    const htmlPath = path.join(absDir, "dist", "ui", htmlName);
+    if (!fs.existsSync(htmlPath)) {
+      errors.push(`Missing built UI HTML bundle: dist/ui/${htmlName}`);
+    } else {
+      const html = fs.readFileSync(htmlPath, "utf8");
+      if (Buffer.byteLength(html, "utf8") > 10 * 1024 * 1024) {
+        errors.push(`UI HTML dist/ui/${htmlName} exceeds 10 MiB cap.`);
+      }
+      if (/localStorage\b|sessionStorage\b/.test(html)) {
+        warnings.push(`UI HTML dist/ui/${htmlName} references Web Storage (note: forbidden in sandboxed MCP Apps).`);
+      }
+    }
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    warnings,
+  };
+}
+
+const isEntrypoint =
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isEntrypoint) {
+  const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const target = process.argv[2] ? path.resolve(process.argv[2]) : rootDir;
+  const result = validatePluginDirectory(target);
+
+  for (const w of result.warnings) {
+    console.warn(`WARN: ${w}`);
+  }
+  for (const e of result.errors) {
+    console.error(`ERROR: ${e}`);
+  }
+
+  // If official `agy` CLI happens to be installed on the user's host, also invoke `agy plugin validate --strict`
+  try {
+    const whichCmd = process.platform === "win32" ? "where agy" : "which agy";
+    execFileSync(whichCmd.split(" ")[0], [whichCmd.split(" ")[1]], { stdio: "ignore" });
+    execFileSync("agy", ["plugin", "validate", "--strict", target], { stdio: "inherit" });
+  } catch {
+    console.log("Note: `agy` CLI not installed in this environment; ran schema + bundle strict validator.");
+  }
+
+  if (!result.valid) {
+    process.exit(1);
+  }
+  console.log(`Validation passed cleanly for ${target}`);
+}

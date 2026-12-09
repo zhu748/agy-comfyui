@@ -1,0 +1,18 @@
+THIRD-PARTY NOTICES AND ATTRIBUTIONS
+
+1. dsh-comfyui (https://github.com/fandc520/dsh-comfyui)
+   License: MIT License
+   Copyright (c) fandc520 / dsh-comfyui contributors
+   Architectural patterns, workflow parameter extraction heuristics, ComfyUI UI-graph
+   to API-prompt conversion concepts, Set/Get virtual node resolution, DynamicCombo
+   V3 flattening concepts, Load Area slot assignment, and per-workflow skill pack
+   structures in src/workflows/ and src/comfyui/ are informed by and adapted from
+   dsh-comfyui under the terms of the MIT License.
+
+2. Clean-room Protocol Notes
+   - ComfyUI HTTP & WebSocket protocol constants follow ComfyUI's official protocol
+     specification (Comfy-Org/ComfyUI) and Antigravity's plugin/MCP/MCP Apps/Sidecar
+     specifications.
+   - Windows ComfyUI Desktop port-lock discovery (`port-locks/port-*.json`) follows
+     the documented local Comfy Desktop file convention without incorporating any
+     AGPL-licensed code from Comfy-Org/comfy-mcp.

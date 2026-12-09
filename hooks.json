@@ -1,0 +1,28 @@
+{
+  "SessionStart": [
+    {
+      "type": "command",
+      "command": "node ./dist/hook.mjs",
+      "timeout": 5
+    }
+  ],
+  "PreInvocation": [
+    {
+      "type": "command",
+      "command": "node ./dist/hook.mjs",
+      "timeout": 5
+    }
+  ],
+  "PreToolUse": [
+    {
+      "matcher": "run_command|shell|bash|powershell",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "node ./dist/hook.mjs",
+          "timeout": 5
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,460 @@
+import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { logger } from "../shared/logger.js";
+import type { WsStatusSnapshot } from "../shared/types.js";
+import { assertAllowedComfyUrl } from "./discovery.js";
+
+// ComfyUI protocol.py BinaryEventTypes
+const BINARY_PREVIEW_IMAGE = 1;
+const BINARY_TEXT = 3;
+const BINARY_PREVIEW_IMAGE_WITH_METADATA = 4;
+
+export interface ComfyWsEventMap {
+  open: [];
+  close: [{ code?: number; reason?: string }];
+  reconnected: [];
+  error: [Error];
+  status: [{ queueRemaining: number; sid?: string }];
+  execution_start: [{ promptId: string; timestamp?: number }];
+  execution_cached: [{ promptId: string; nodes: string[]; timestamp?: number }];
+  executing: [{ promptId?: string; nodeId: string | null; displayNodeId?: string }];
+  progress: [{ promptId?: string; nodeId?: string; value: number; max: number }];
+  progress_state: [{ promptId: string; nodes: Record<string, { value: number; max: number; state: string; display_node_id?: string; real_node_id?: string }> }];
+  executed: [{ promptId: string; nodeId: string; displayNodeId?: string; output: Record<string, unknown> }];
+  execution_success: [{ promptId: string; timestamp?: number }];
+  execution_error: [{
+    promptId: string;
+    nodeId?: string;
+    nodeType?: string;
+    exceptionMessage?: string;
+    exceptionType?: string;
+    traceback?: string[];
+  }];
+  execution_interrupted: [{ promptId: string; nodeId?: string; nodeType?: string; executed?: string[] }];
+  preview: [{ promptId?: string; nodeId?: string; mimeType: string; data: Buffer; metadata?: Record<string, unknown> }];
+  text_output: [{ nodeId: string; text: string }];
+  feature_flags: [Record<string, unknown>];
+}
+
+export class ComfyWsMonitor extends EventEmitter {
+  private readonly clientId: string;
+  private httpUrl: string;
+  private allowRemote: boolean;
+  private ws: WebSocket | null = null;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private closedExplicitly = false;
+  private connected = false;
+  private reconnecting = false;
+  private hasEverConnected = false;
+  private reconnectAttempt = 0;
+  private maxReconnectDelayMs: number;
+  private queueRemaining = 0;
+  private lastEventAt?: string;
+  private lastError?: string;
+  private serverFeatures?: Record<string, unknown>;
+  private activePromptId?: string;
+
+  constructor(options: {
+    httpUrl?: string;
+    allowRemote?: boolean;
+    clientId?: string;
+    maxReconnectDelayMs?: number;
+  } = {}) {
+    super();
+    this.clientId = options.clientId || randomUUID();
+    this.allowRemote = options.allowRemote ?? false;
+    this.httpUrl = assertAllowedComfyUrl(options.httpUrl || "http://127.0.0.1:8188", this.allowRemote);
+    this.maxReconnectDelayMs = options.maxReconnectDelayMs ?? 15000;
+  }
+
+  getClientId(): string {
+    return this.clientId;
+  }
+
+  getStatus(): WsStatusSnapshot {
+    return {
+      connected: this.connected,
+      reconnecting: this.reconnecting,
+      url: this.buildWsUrl(),
+      clientId: this.clientId,
+      queueRemaining: this.queueRemaining,
+      lastEventAt: this.lastEventAt,
+      lastError: this.lastError,
+      reconnectAttempt: this.reconnectAttempt,
+      serverFeatures: this.serverFeatures,
+    };
+  }
+
+  setEndpoint(httpUrl: string, allowRemote = this.allowRemote): void {
+    const nextUrl = assertAllowedComfyUrl(httpUrl, allowRemote);
+    this.allowRemote = allowRemote;
+    if (nextUrl === this.httpUrl && (this.connected || this.ws)) {
+      return;
+    }
+    this.httpUrl = nextUrl;
+    if (!this.closedExplicitly) {
+      this.reconnectNow();
+    }
+  }
+
+  private buildWsUrl(): string {
+    const parsed = new URL(this.httpUrl);
+    const proto = parsed.protocol === "https:" ? "wss:" : "ws:";
+    const basePath = parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "");
+    return `${proto}//${parsed.host}${basePath}/ws?clientId=${encodeURIComponent(this.clientId)}`;
+  }
+
+  start(): void {
+    this.closedExplicitly = false;
+    this.clearReconnectTimer();
+    this.openSocket();
+  }
+
+  reconnectNow(): void {
+    this.closedExplicitly = false;
+    this.clearReconnectTimer();
+    this.teardownSocket();
+    this.reconnectAttempt = 0;
+    this.openSocket();
+  }
+
+  stop(): void {
+    this.closedExplicitly = true;
+    this.reconnecting = false;
+    this.clearReconnectTimer();
+    this.teardownSocket();
+    this.connected = false;
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private teardownSocket(): void {
+    if (this.ws) {
+      const sock = this.ws;
+      this.ws = null;
+      sock.onopen = null;
+      sock.onmessage = null;
+      sock.onerror = null;
+      sock.onclose = null;
+      try {
+        sock.close();
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+
+  private openSocket(): void {
+    if (this.closedExplicitly) return;
+    this.teardownSocket();
+
+    const wsUrl = this.buildWsUrl();
+    logger.debug("ws-monitor", `Connecting to ${wsUrl}`);
+
+    let sock: WebSocket;
+    try {
+      sock = new WebSocket(wsUrl);
+      sock.binaryType = "arraybuffer";
+    } catch (err: any) {
+      this.lastError = err?.message || String(err);
+      this.scheduleReconnect();
+      return;
+    }
+
+    this.ws = sock;
+
+    sock.onopen = () => {
+      if (this.ws !== sock) return;
+      const wasReconnect = this.hasEverConnected;
+      this.hasEverConnected = true;
+      this.connected = true;
+      this.reconnecting = false;
+      this.reconnectAttempt = 0;
+      this.lastError = undefined;
+      this.lastEventAt = new Date().toISOString();
+
+      // Negotiate preview metadata support per ComfyUI feature_flags protocol
+      try {
+        sock.send(
+          JSON.stringify({
+            type: "feature_flags",
+            data: {
+              supports_preview_metadata: true,
+              max_upload_size: 100 * 1024 * 1024,
+            },
+          }),
+        );
+      } catch {
+        // older servers ignore or don't support client messages
+      }
+
+      logger.info("ws-monitor", wasReconnect ? "WebSocket reconnected" : "WebSocket connected", {
+        url: wsUrl,
+      });
+      this.emit("open");
+      if (wasReconnect) {
+        this.emit("reconnected");
+      }
+    };
+
+    sock.onmessage = (event) => {
+      if (this.ws !== sock) return;
+      this.lastEventAt = new Date().toISOString();
+      if (typeof event.data === "string") {
+        this.handleTextMessage(event.data);
+      } else if (event.data instanceof ArrayBuffer) {
+        this.handleBinaryMessage(Buffer.from(event.data));
+      } else if (ArrayBuffer.isView(event.data)) {
+        this.handleBinaryMessage(
+          Buffer.from(event.data.buffer, event.data.byteOffset, event.data.byteLength),
+        );
+      }
+    };
+
+    sock.onerror = () => {
+      if (this.ws !== sock) return;
+      this.lastError = `WebSocket error connecting to ${wsUrl}`;
+      logger.warn("ws-monitor", this.lastError);
+    };
+
+    sock.onclose = (ev) => {
+      if (this.ws !== sock) return;
+      const wasConnected = this.connected;
+      this.connected = false;
+      this.ws = null;
+      this.emit("close", { code: ev.code, reason: ev.reason });
+      if (!this.closedExplicitly) {
+        if (wasConnected) {
+          logger.warn("ws-monitor", `WebSocket disconnected (code=${ev.code}), scheduling reconnect`);
+        }
+        this.scheduleReconnect();
+      }
+    };
+  }
+
+  private scheduleReconnect(): void {
+    if (this.closedExplicitly || this.reconnectTimer) return;
+    this.reconnecting = true;
+    const delay = Math.min(500 * Math.pow(2, this.reconnectAttempt), this.maxReconnectDelayMs);
+    this.reconnectAttempt += 1;
+    logger.debug("ws-monitor", `Scheduling reconnect attempt ${this.reconnectAttempt} in ${delay}ms`);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.openSocket();
+    }, delay);
+  }
+
+  private handleTextMessage(raw: string): void {
+    let msg: { type?: string; data?: any };
+    try {
+      msg = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    const type = msg?.type;
+    const data = msg?.data ?? {};
+
+    switch (type) {
+      case "feature_flags":
+        this.serverFeatures = data;
+        this.emit("feature_flags", data);
+        break;
+
+      case "status": {
+        const remaining = Number(data?.status?.exec_info?.queue_remaining ?? 0);
+        this.queueRemaining = Number.isFinite(remaining) ? remaining : 0;
+        this.emit("status", {
+          queueRemaining: this.queueRemaining,
+          sid: typeof data?.sid === "string" ? data.sid : undefined,
+        });
+        break;
+      }
+
+      case "execution_start": {
+        const promptId = String(data.prompt_id || "");
+        if (promptId) {
+          this.activePromptId = promptId;
+          this.emit("execution_start", {
+            promptId,
+            timestamp: typeof data.timestamp === "number" ? data.timestamp : undefined,
+          });
+        }
+        break;
+      }
+
+      case "execution_cached": {
+        const promptId = String(data.prompt_id || "");
+        if (promptId) {
+          this.emit("execution_cached", {
+            promptId,
+            nodes: Array.isArray(data.nodes) ? data.nodes.map(String) : [],
+            timestamp: typeof data.timestamp === "number" ? data.timestamp : undefined,
+          });
+        }
+        break;
+      }
+
+      case "executing": {
+        const promptId = typeof data.prompt_id === "string" ? data.prompt_id : this.activePromptId;
+        const nodeId = data.node === null || data.node === undefined ? null : String(data.node);
+        if (promptId && nodeId === null && this.activePromptId === promptId) {
+          this.activePromptId = undefined;
+        } else if (promptId && nodeId !== null) {
+          this.activePromptId = promptId;
+        }
+        this.emit("executing", {
+          promptId,
+          nodeId,
+          displayNodeId: typeof data.display_node === "string" ? data.display_node : undefined,
+        });
+        break;
+      }
+
+      case "progress": {
+        const promptId = typeof data.prompt_id === "string" ? data.prompt_id : this.activePromptId;
+        this.emit("progress", {
+          promptId,
+          nodeId: data.node !== undefined ? String(data.node) : undefined,
+          value: Number(data.value ?? 0),
+          max: Number(data.max ?? 0),
+        });
+        break;
+      }
+
+      case "progress_state": {
+        const promptId = String(data.prompt_id || this.activePromptId || "");
+        if (promptId && data.nodes && typeof data.nodes === "object") {
+          this.emit("progress_state", { promptId, nodes: data.nodes });
+        }
+        break;
+      }
+
+      case "executed": {
+        const promptId = String(data.prompt_id || this.activePromptId || "");
+        if (promptId) {
+          this.emit("executed", {
+            promptId,
+            nodeId: String(data.node ?? ""),
+            displayNodeId: typeof data.display_node === "string" ? data.display_node : undefined,
+            output: (data.output && typeof data.output === "object" ? data.output : {}) as Record<string, unknown>,
+          });
+        }
+        break;
+      }
+
+      case "execution_success": {
+        const promptId = String(data.prompt_id || this.activePromptId || "");
+        if (this.activePromptId === promptId) this.activePromptId = undefined;
+        if (promptId) {
+          this.emit("execution_success", {
+            promptId,
+            timestamp: typeof data.timestamp === "number" ? data.timestamp : undefined,
+          });
+        }
+        break;
+      }
+
+      case "execution_error": {
+        const promptId = String(data.prompt_id || this.activePromptId || "");
+        if (this.activePromptId === promptId) this.activePromptId = undefined;
+        if (promptId) {
+          this.emit("execution_error", {
+            promptId,
+            nodeId: data.node_id !== undefined ? String(data.node_id) : undefined,
+            nodeType: typeof data.node_type === "string" ? data.node_type : undefined,
+            exceptionMessage: typeof data.exception_message === "string" ? data.exception_message : undefined,
+            exceptionType: typeof data.exception_type === "string" ? data.exception_type : undefined,
+            traceback: Array.isArray(data.traceback) ? data.traceback.map(String) : undefined,
+          });
+        }
+        break;
+      }
+
+      case "execution_interrupted": {
+        const promptId = String(data.prompt_id || this.activePromptId || "");
+        if (this.activePromptId === promptId) this.activePromptId = undefined;
+        if (promptId) {
+          this.emit("execution_interrupted", {
+            promptId,
+            nodeId: data.node_id !== undefined ? String(data.node_id) : undefined,
+            nodeType: typeof data.node_type === "string" ? data.node_type : undefined,
+            executed: Array.isArray(data.executed) ? data.executed.map(String) : undefined,
+          });
+        }
+        break;
+      }
+
+      default:
+        break;
+    }
+  }
+
+  private handleBinaryMessage(buf: Buffer): void {
+    if (buf.length < 8) return;
+    const eventType = buf.readUInt32BE(0);
+
+    if (eventType === BINARY_PREVIEW_IMAGE) {
+      const imageType = buf.readUInt32BE(4);
+      const mimeType = imageType === 2 ? "image/png" : "image/jpeg";
+      const data = buf.subarray(8);
+      if (data.length > 0) {
+        this.emit("preview", {
+          promptId: this.activePromptId,
+          mimeType,
+          data,
+        });
+      }
+      return;
+    }
+
+    if (eventType === BINARY_TEXT) {
+      const nodeIdLen = buf.readUInt32BE(4);
+      if (buf.length < 8 + nodeIdLen) return;
+      const nodeId = buf.subarray(8, 8 + nodeIdLen).toString("utf8");
+      const text = buf.subarray(8 + nodeIdLen).toString("utf8");
+      this.emit("text_output", { nodeId, text });
+      return;
+    }
+
+    if (eventType === BINARY_PREVIEW_IMAGE_WITH_METADATA) {
+      const metaLen = buf.readUInt32BE(4);
+      if (buf.length < 8 + metaLen) return;
+      let metadata: Record<string, unknown> = {};
+      try {
+        metadata = JSON.parse(buf.subarray(8, 8 + metaLen).toString("utf8")) as Record<string, unknown>;
+      } catch {
+        metadata = {};
+      }
+      const data = buf.subarray(8 + metaLen);
+      const rawType = String(metadata.image_type || metadata.mime_type || "image/jpeg").toLowerCase();
+      const mimeType =
+        rawType === "png" || rawType === "2" || rawType === "image/png"
+          ? "image/png"
+          : rawType.startsWith("image/")
+            ? rawType
+            : "image/jpeg";
+      const promptId =
+        typeof metadata.prompt_id === "string" ? metadata.prompt_id : this.activePromptId;
+      const nodeId =
+        typeof metadata.display_node_id === "string"
+          ? metadata.display_node_id
+          : typeof metadata.node_id === "string"
+            ? metadata.node_id
+            : undefined;
+      if (data.length > 0) {
+        this.emit("preview", {
+          promptId,
+          nodeId,
+          mimeType,
+          data,
+          metadata,
+        });
+      }
+    }
+  }
+}

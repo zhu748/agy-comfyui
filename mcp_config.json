@@ -1,0 +1,33 @@
+{
+  "mcpServers": {
+    "comfyui": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/dist/mcp-server.mjs"],
+      "env": {
+        "AGY_COMFYUI_PLUGIN_DATA": "${PLUGIN_DATA}"
+      },
+      "timeoutSeconds": 1800,
+      "tools": {
+        "comfyui_connect": {
+          "eager": true
+        },
+        "comfyui_list_workflows": {
+          "eager": true
+        },
+        "comfyui_run_workflow": {
+          "eager": true
+        },
+        "comfyui_wait_job": {
+          "eager": true,
+          "background": "always"
+        },
+        "comfyui_get_outputs": {
+          "eager": true
+        },
+        "comfyui_open_panel": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

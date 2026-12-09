@@ -1,0 +1,260 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { ComfyEndpointDiscovery } from "../shared/types.js";
+
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+const COMMON_PORTS = [8188, 8000, 8189, 8190];
+
+export interface PortLockInfo {
+  port: number;
+  pid?: number;
+  installationName?: string;
+  timestamp?: number;
+  filePath: string;
+}
+
+export function normalizeBaseUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+  const parsed = new URL(withProto);
+  return `${parsed.protocol}//${parsed.host}${parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "")}`;
+}
+
+export function isLoopbackUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(normalizeBaseUrl(rawUrl));
+    return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export function assertAllowedComfyUrl(rawUrl: string, allowRemote = false): string {
+  const normalized = normalizeBaseUrl(rawUrl);
+  const parsed = new URL(normalized);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Unsupported protocol "${parsed.protocol}" for ComfyUI URL. Only http/https allowed.`);
+  }
+  if (!allowRemote && !LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+    throw new Error(
+      `SecurityError: Refusing non-loopback ComfyUI URL "${normalized}" while allowRemote is false.`,
+    );
+  }
+  return normalized;
+}
+
+export function getPortLockDirs(): string[] {
+  const dirs: string[] = [];
+  if (process.env.COMFY_PORT_LOCK_DIR) {
+    dirs.push(path.resolve(process.env.COMFY_PORT_LOCK_DIR));
+  }
+  if (process.platform === "win32") {
+    const appData = process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming");
+    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+    dirs.push(path.join(appData, "Comfy Desktop", "port-locks"));
+    dirs.push(path.join(localAppData, "Comfy Desktop", "port-locks"));
+  } else if (process.platform === "darwin") {
+    dirs.push(path.join(os.homedir(), "Library", "Application Support", "Comfy Desktop", "port-locks"));
+  } else {
+    const xdg = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
+    dirs.push(path.join(xdg, "Comfy Desktop", "port-locks"));
+  }
+  return Array.from(new Set(dirs));
+}
+
+export function isPidAlive(pid: number | undefined): boolean {
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    // EPERM means process exists but owned by another user; ESRCH means no such process
+    return err?.code === "EPERM";
+  }
+}
+
+export function readPortLocks(lockDirs = getPortLockDirs()): PortLockInfo[] {
+  const results: PortLockInfo[] = [];
+
+  for (const dir of lockDirs) {
+    if (!fs.existsSync(dir)) continue;
+    let entries: string[] = [];
+    try {
+      entries = fs.readdirSync(dir);
+    } catch {
+      continue;
+    }
+
+    for (const file of entries) {
+      const match = /^port-(\d+)\.json$/i.exec(file);
+      if (!match) continue;
+      const port = Number(match[1]);
+      if (!Number.isInteger(port) || port <= 0 || port > 65535) continue;
+
+      const filePath = path.join(dir, file);
+      try {
+        const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as {
+          pid?: unknown;
+          installationName?: unknown;
+          timestamp?: unknown;
+        };
+        const pid = typeof raw.pid === "number" ? raw.pid : undefined;
+        // Skip clearly stale locks if PID is present and dead
+        if (pid !== undefined && !isPidAlive(pid)) {
+          continue;
+        }
+        results.push({
+          port,
+          pid,
+          installationName: typeof raw.installationName === "string" ? raw.installationName : undefined,
+          timestamp: typeof raw.timestamp === "number" ? raw.timestamp : undefined,
+          filePath,
+        });
+      } catch {
+        // ignore unreadable or malformed lock files
+      }
+    }
+  }
+
+  // Sort newest timestamp first
+  results.sort((a, b) => (b.timestamp ?? 0) - (a.timestamp ?? 0));
+  return results;
+}
+
+export async function probeComfyEndpoint(
+  url: string,
+  timeoutMs = 1500,
+): Promise<{ reachable: boolean; latencyMs?: number; error?: string }> {
+  const start = Date.now();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const cleanUrl = normalizeBaseUrl(url);
+    const res = await fetch(`${cleanUrl}/system_stats`, {
+      method: "GET",
+      signal: controller.signal,
+    });
+    if (res.ok) {
+      return { reachable: true, latencyMs: Date.now() - start };
+    }
+    // Some reverse proxies or older builds expose /queue without /system_stats
+    const qRes = await fetch(`${cleanUrl}/queue`, {
+      method: "GET",
+      signal: controller.signal,
+    });
+    if (qRes.ok) {
+      return { reachable: true, latencyMs: Date.now() - start };
+    }
+    return { reachable: false, error: `HTTP ${res.status}` };
+  } catch (err: any) {
+    return { reachable: false, error: err?.message || String(err) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export interface DiscoverOptions {
+  preferredUrl?: string;
+  allowRemote?: boolean;
+  lockDirs?: string[];
+  timeoutMs?: number;
+}
+
+export async function discoverComfyEndpoints(
+  options: DiscoverOptions = {},
+): Promise<ComfyEndpointDiscovery[]> {
+  const timeoutMs = options.timeoutMs ?? 1200;
+  const allowRemote = options.allowRemote ?? false;
+  const candidates: Array<{
+    url: string;
+    source: ComfyEndpointDiscovery["source"];
+    pid?: number;
+    installationName?: string;
+    timestamp?: number;
+  }> = [];
+  const seenUrls = new Set<string>();
+
+  const pushCandidate = (
+    rawUrl: string | undefined,
+    source: ComfyEndpointDiscovery["source"],
+    meta: Partial<PortLockInfo> = {},
+  ) => {
+    if (!rawUrl) return;
+    try {
+      const safeUrl = assertAllowedComfyUrl(rawUrl, allowRemote);
+      if (seenUrls.has(safeUrl)) return;
+      seenUrls.add(safeUrl);
+      candidates.push({
+        url: safeUrl,
+        source,
+        pid: meta.pid,
+        installationName: meta.installationName,
+        timestamp: meta.timestamp,
+      });
+    } catch {
+      // skip invalid or disallowed candidate
+    }
+  };
+
+  // 1. Environment variable overrides
+  pushCandidate(process.env.COMFYUI_URL || process.env.COMFY_URL, "env");
+
+  // 2. Comfy Desktop port-locks
+  for (const lock of readPortLocks(options.lockDirs)) {
+    pushCandidate(`http://127.0.0.1:${lock.port}`, "port_lock", lock);
+  }
+
+  // 3. Explicit manual/configured URL
+  if (options.preferredUrl) {
+    pushCandidate(options.preferredUrl, "manual");
+  }
+
+  // 4. Standard local port probes
+  for (const port of COMMON_PORTS) {
+    pushCandidate(`http://127.0.0.1:${port}`, "probe");
+  }
+
+  const probed = await Promise.all(
+    candidates.map(async (c): Promise<ComfyEndpointDiscovery> => {
+      const probe = await probeComfyEndpoint(c.url, timeoutMs);
+      const parsed = new URL(c.url);
+      const port = Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80));
+      return {
+        url: c.url,
+        source: c.source,
+        port,
+        ...(c.pid !== undefined ? { pid: c.pid } : {}),
+        ...(c.installationName ? { installationName: c.installationName } : {}),
+        ...(c.timestamp !== undefined ? { timestamp: c.timestamp } : {}),
+        reachable: probe.reachable,
+        ...(probe.latencyMs !== undefined ? { latencyMs: probe.latencyMs } : {}),
+        ...(probe.error ? { error: probe.error } : {}),
+      };
+    }),
+  );
+
+  return probed;
+}
+
+export async function selectBestComfyEndpoint(
+  options: DiscoverOptions = {},
+): Promise<{ selected?: ComfyEndpointDiscovery; candidates: ComfyEndpointDiscovery[] }> {
+  const candidates = await discoverComfyEndpoints(options);
+  const reachable = candidates.filter((c) => c.reachable);
+  // Prefer: active port_lock > env > manual > probe
+  const priority: Record<ComfyEndpointDiscovery["source"], number> = {
+    port_lock: 0,
+    env: 1,
+    manual: 2,
+    probe: 3,
+  };
+  // However, if user explicitly specified preferredUrl and no port_lock conflicts, keep reachable order or manual if explicit
+  reachable.sort((a, b) => priority[a.source] - priority[b.source]);
+  return {
+    selected: reachable[0],
+    candidates,
+  };
+}
