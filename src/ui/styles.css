@@ -69,6 +69,42 @@ body {
   z-index: 20;
 }
 
+.telemetry-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 16px;
+  background: var(--agy-surface-alt);
+  border-bottom: 1px solid var(--agy-border);
+  font-size: 12px;
+}
+
+.vram-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.vram-track {
+  width: 96px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--agy-border);
+  overflow: hidden;
+}
+
+.vram-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #22c55e, #38bdf8);
+  transition: width 0.3s ease;
+}
+
+.vram-fill.high {
+  background: linear-gradient(90deg, #f59e0b, #ef4444);
+}
+
 .brand {
   display: flex;
   align-items: center;
@@ -105,6 +141,7 @@ body {
   cursor: pointer;
   font-size: 13px;
   font-weight: 500;
+  white-space: nowrap;
 }
 
 .tab-btn.active {
@@ -118,6 +155,9 @@ body {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  max-width: 1360px;
+  width: 100%;
+  margin: 0 auto;
 }
 
 .card {
@@ -217,13 +257,19 @@ body {
 
 .grid-2 {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 12px;
+}
+
+.jobs-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
   gap: 12px;
 }
 
 .assets-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(185px, 1fr));
   gap: 10px;
 }
 

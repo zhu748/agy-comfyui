@@ -1,11 +1,12 @@
 {
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agy-comfyui",
   "displayName": "ComfyUI Studio",
   "description": "Real-time local ComfyUI Desktop integration with WebSocket progress, background wait tasks, workflow skill packs, and Studio UI.",
   "version": "0.1.0",
-  "logo": "./assets/logo.svg",
+  "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "连接本地 ComfyUI 并查看可用工作流与显存状态",
+    "连接本地 ComfyUI、同步桌面端工作流并查看显存与队列状态",
     "用已保存工作流生成图片，实时跟踪采样进度并展示结果",
     "打开 ComfyUI Studio 面板管理后台任务队列与生成资产"
   ],

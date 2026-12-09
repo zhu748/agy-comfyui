@@ -221,6 +221,22 @@ export class ComfyClient {
     return { action: "not_found" };
   }
 
+  async clearPendingQueue(): Promise<void> {
+    await this.requestJson("/queue", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clear: true }),
+    });
+  }
+
+  async interruptActive(promptId?: string): Promise<void> {
+    await this.requestJson("/interrupt", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(promptId ? { prompt_id: promptId } : {}),
+    });
+  }
+
   async freeMemory(unloadModels = true, freeMemory = true): Promise<void> {
     await this.requestJson("/free", {
       method: "POST",

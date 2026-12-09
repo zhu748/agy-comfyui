@@ -278,3 +278,14 @@ export interface WsStatusSnapshot {
   reconnectAttempt: number;
   serverFeatures?: Record<string, unknown>;
 }
+
+export interface ExternalExecutionSnapshot {
+  promptId: string;
+  currentNodeId?: string;
+  step?: number;
+  maxSteps?: number;
+  percent: number | null;
+  label: string;
+  startedAt: string;
+  updatedAt: string;
+}

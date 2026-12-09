@@ -337,6 +337,10 @@ export async function startMockComfyServer(options = {}) {
 
     if (req.method === "POST" && pathname === "/queue") {
       const body = JSON.parse((await readBody()).toString("utf8"));
+      if (body.clear === true) {
+        pending.length = 0;
+        broadcastStatus();
+      }
       if (Array.isArray(body.delete)) {
         for (const pid of body.delete) {
           const idx = pending.findIndex((p) => p[1] === pid);
@@ -442,6 +446,23 @@ export async function startMockComfyServer(options = {}) {
     if (req.method === "GET" && pathname === "/api/v2/userdata") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify([{ path: "demo.json" }]));
+      return;
+    }
+
+    if (req.method === "GET" && pathname.startsWith("/api/userdata/")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          "1": { class_type: "CheckpointLoaderSimple", inputs: { ckpt_name: "sdxl_base_v1.safetensors" } },
+          "2": { class_type: "CLIPTextEncode", inputs: { text: "from comfy desktop", clip: ["1", 1] } },
+          "3": {
+            class_type: "KSampler",
+            inputs: { seed: 99, steps: 20, cfg: 7, sampler_name: "euler", scheduler: "normal", model: ["1", 0], positive: ["2", 0], negative: ["2", 0], latent_image: ["4", 0], denoise: 1 },
+          },
+          "4": { class_type: "EmptyLatentImage", inputs: { width: 512, height: 512, batch_size: 1 } },
+          "5": { class_type: "SaveImage", inputs: { images: ["3", 0], filename_prefix: "userdata_demo" } },
+        }),
+      );
       return;
     }
 

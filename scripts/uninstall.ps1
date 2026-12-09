@@ -11,15 +11,15 @@ Write-Host "=== agy-comfyui Windows 卸载脚本 ===" -ForegroundColor Cyan
 $agyCmd = Get-Command agy -ErrorAction SilentlyContinue
 if ($agyCmd) {
   try {
-    & agy plugin remove agy-comfyui
+    & agy plugin uninstall agy-comfyui
   } catch {
-    Write-Host "agy plugin remove 未找到已安装记录或已移除，继续清理目录..." -ForegroundColor DarkGray
+    Write-Host "agy plugin uninstall 未找到已安装记录或已移除，继续清理目录..." -ForegroundColor DarkGray
   }
 }
 
 # 2. Remove plugin folder cleanly
 if (-not $TargetDir) {
-  $TargetDir = Join-Path $env:USERPROFILE ".antigravity\plugins\agy-comfyui"
+  $TargetDir = Join-Path $env:USERPROFILE ".gemini\config\plugins\agy-comfyui"
 }
 if (Test-Path $TargetDir) {
   Remove-Item -Path $TargetDir -Recurse -Force

@@ -14,6 +14,9 @@
         "comfyui_list_workflows": {
           "eager": true
         },
+        "comfyui_import_workflow": {
+          "eager": true
+        },
         "comfyui_run_workflow": {
           "eager": true
         },
@@ -22,6 +25,9 @@
           "background": "always"
         },
         "comfyui_get_outputs": {
+          "eager": true
+        },
+        "comfyui_control": {
           "eager": true
         },
         "comfyui_open_panel": {

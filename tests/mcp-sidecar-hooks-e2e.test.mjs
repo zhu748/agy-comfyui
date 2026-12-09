@@ -82,6 +82,8 @@ describe("MCP Stdio Server, MCP Apps Resources, Sidecar AgentAPI & Hooks E2E", (
         "comfyui_list_workflows",
         "comfyui_get_workflow",
         "comfyui_validate_workflow",
+        "comfyui_import_workflow",
+        "comfyui_control",
         "comfyui_run_workflow",
         "comfyui_get_job",
         "comfyui_watch_job",
@@ -100,7 +102,9 @@ describe("MCP Stdio Server, MCP Apps Resources, Sidecar AgentAPI & Hooks E2E", (
 
       const openPanelTool = toolsRes.tools.find((t) => t.name === "comfyui_open_panel");
       assert.equal(openPanelTool._meta?.["ui/resourceUri"], "ui://agy-comfyui/studio.html");
-      assert.ok(openPanelTool._meta?.["com.google.antigravity/ui"]?.entrypoints?.length >= 1);
+      const entrypoints = openPanelTool._meta?.["com.google.antigravity/ui"]?.entrypoints || [];
+      assert.ok(entrypoints.some((e) => e.type === "global" && e.title === "ComfyUI Studio"));
+      assert.ok(entrypoints.some((e) => e.type === "aux_pane" && e.title === "ComfyUI Studio"));
 
       const resList = await client.listResources();
       assert.ok(resList.resources.some((r) => r.uri === "ui://agy-comfyui/studio.html"));
@@ -111,10 +115,35 @@ describe("MCP Stdio Server, MCP Apps Resources, Sidecar AgentAPI & Hooks E2E", (
       assert.ok(studioHtmlRes.contents[0].text.includes("ComfyUI Studio"));
       assert.ok(studioHtmlRes.contents[0].text.length < 10 * 1024 * 1024);
 
-      // 2. Connect & Async Run + Background Wait with Progress Notification
+      // 2. Connect, manual sidebar open ({}), sync userdata workflow & control ComfyUI
       const conn = await client.callTool({ name: "comfyui_connect", arguments: { url: mock.url, autoDetect: false } });
       assert.equal(Boolean(conn.isError), false);
 
+      const openedEmpty = await client.callTool({ name: "comfyui_open_panel", arguments: {} });
+      assert.equal(Boolean(openedEmpty.isError), false);
+
+      const synced = await client.callTool({
+        name: "comfyui_control",
+        arguments: { action: "sync_userdata_workflows" },
+      });
+      const syncedParsed = JSON.parse(synced.content[0].text);
+      assert.equal(syncedParsed.ok, true);
+      assert.equal(syncedParsed.imported.length, 1);
+
+      const importedDirect = await client.callTool({
+        name: "comfyui_import_workflow",
+        arguments: { fromComfyUserData: "demo.json", name: "Demo Imported" },
+      });
+      assert.equal(JSON.parse(importedDirect.content[0].text).imported, true);
+
+      const freed = await client.callTool({
+        name: "comfyui_control",
+        arguments: { action: "free_vram" },
+      });
+      assert.equal(JSON.parse(freed.content[0].text).ok, true);
+      assert.ok(mock.getFreeMemoryCalls() >= 1);
+
+      // 3. Async Run + Background Wait with Progress Notification
       const runAsync = await client.callTool({
         name: "comfyui_run_workflow",
         arguments: {
@@ -142,10 +171,37 @@ describe("MCP Stdio Server, MCP Apps Resources, Sidecar AgentAPI & Hooks E2E", (
       assert.ok(waited.content.some((b) => b.type === "image"));
       assert.ok(progressEvents.length > 0, "Expected real-time MCP progress notifications during wait_job");
 
-      // 3. Verify App UI State & Bounded Media Result (< 1 MiB)
+      // 4. Multi-seed Batch Run (batchCount=2)
+      const batchRes = await client.callTool({
+        name: "comfyui_run_workflow",
+        arguments: {
+          workflowId: wf.id,
+          batchCount: 2,
+          mode: "async",
+        },
+      });
+      const batchParsed = JSON.parse(batchRes.content[0].text);
+      assert.equal(batchParsed.batchCount, 2);
+      assert.equal(batchParsed.jobs.length, 2);
+      await Promise.all(
+        batchParsed.jobs.map((j) =>
+          client.callTool({ name: "comfyui_wait_job", arguments: { jobId: j.id, timeoutSec: 15 } }),
+        ),
+      );
+
+      // 5. Verify App UI State (with GPU telemetry) & Load Area direct upload
       const uiState = await client.callTool({ name: "comfyui_ui_state", arguments: {} });
       const uiBytes = Buffer.byteLength(uiState.content[0].text, "utf8");
       assert.ok(uiBytes < 1024 * 1024, `comfyui_ui_state payload must stay below 1 MiB (got ${uiBytes})`);
+      const uiUpload = await client.callTool({
+        name: "comfyui_ui_workflow_action",
+        arguments: {
+          action: "upload_media",
+          filename: "ref_ui.png",
+          mediaBase64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+        },
+      });
+      assert.equal(JSON.parse(uiUpload.content[0].text).comfyRef, "ref_ui.png");
     } finally {
       await client.close().catch(() => {});
       await transport.close().catch(() => {});

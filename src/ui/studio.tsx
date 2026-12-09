@@ -3,6 +3,8 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type {
   AssetRecord,
   ComfyJob,
+  ComfySystemStats,
+  ExternalExecutionSnapshot,
   LogEntry,
   PluginSettings,
   UiLanguage,
@@ -10,7 +12,7 @@ import type {
   WorkflowRecord,
   WsStatusSnapshot,
 } from "../shared/types.js";
-import { formatDuration, t } from "./i18n.js";
+import { formatBytesGb, formatDuration, t } from "./i18n.js";
 import { callServerJson, connectStudioApp, createStudioApp } from "./rpc.js";
 import "./styles.css";
 
@@ -31,6 +33,8 @@ interface UiWorkflowSummary {
 
 interface StudioStatePayload {
   ws: WsStatusSnapshot;
+  systemStats?: ComfySystemStats | null;
+  externalExecution?: ExternalExecutionSnapshot | null;
   settings: PluginSettings;
   jobs: ComfyJob[];
   workflows: UiWorkflowSummary[];
@@ -40,11 +44,26 @@ interface StudioStatePayload {
 
 type TabKey = "queue" | "workflows" | "assets" | "settings";
 
+function toBase64(bytes: Uint8Array): string {
+  let bin = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(bin);
+}
+
+function toFileUri(localPath: string): string {
+  const norm = localPath.replace(/\\/g, "/");
+  return norm.startsWith("/") ? `file://${norm}` : `file:///${norm}`;
+}
+
 function StudioApp() {
   const [tab, setTab] = useState<TabKey>("queue");
   const [lang, setLang] = useState<UiLanguage>("zh-CN");
   const [state, setState] = useState<StudioStatePayload | null>(null);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
+  const [supportsCurrentChatMessage, setSupportsCurrentChatMessage] = useState<boolean>(true);
 
   // Queue filter
   const [jobFilter, setJobFilter] = useState<"all" | ComfyJob["status"]>("all");
@@ -54,6 +73,7 @@ function StudioApp() {
   const [wfCategory, setWfCategory] = useState("all");
   const [selectedWfId, setSelectedWfId] = useState<string | null>(null);
   const [paramDraft, setParamDraft] = useState<Record<string, unknown>>({});
+  const [batchCount, setBatchCount] = useState<number>(1);
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [importName, setImportName] = useState("");
   const [importJsonText, setImportJsonText] = useState("");
@@ -109,6 +129,9 @@ function StudioApp() {
 
     let timer: number | undefined;
     void connectStudioApp(app).then(async () => {
+      const caps = app.getHostCapabilities() as Record<string, any> | undefined;
+      // In Antigravity `global` full-page sidebar mode, conversation-only `message` capability is omitted
+      setSupportsCurrentChatMessage(Boolean(caps?.message));
       await loadSnapshot();
       timer = window.setInterval(() => {
         void loadSnapshot();
@@ -189,7 +212,15 @@ function StudioApp() {
   }, [state?.assets, assetFilter, assetSearch]);
 
   const runJobAction = async (
-    action: "cancel" | "retry" | "delete_asset" | "open_dir" | "free_memory" | "clear_logs",
+    action:
+      | "cancel"
+      | "retry"
+      | "clear_pending_queue"
+      | "interrupt_current"
+      | "delete_asset"
+      | "open_dir"
+      | "free_memory"
+      | "clear_logs",
     extraArgs: Record<string, unknown> = {},
   ) => {
     if (!appRef.current) return;
@@ -198,6 +229,43 @@ function StudioApp() {
       await loadSnapshot();
     } catch (err: any) {
       setStatusBanner(err?.message || String(err));
+    }
+  };
+
+  const handleSendJobToAgent = async (job: ComfyJob, forceNewThread = false) => {
+    if (!appRef.current) return;
+    const text = `ComfyUI 任务 ${job.id} (${job.workflowName}) 已完成，输出: ${job.outputs
+      .map((o) => o.localPath || o.filename)
+      .join(", ")}。请查看结果并继续处理。`;
+    const useNew = forceNewThread || !supportsCurrentChatMessage;
+    try {
+      const params: any = {
+        role: "user",
+        content: [{ type: "text", text }],
+        ...(useNew ? { _meta: { "com.google.antigravity/message": { target: "new" } } } : {}),
+      };
+      const res = await appRef.current.sendMessage(params);
+      if (res?.isError) {
+        setStatusBanner("宿主拒绝了消息发送（请先复制文件路径或在对话中引用任务 ID）。");
+      }
+    } catch (err: any) {
+      setStatusBanner(`当前界面不支持直接发消息：${err?.message || err}`);
+    }
+  };
+
+  const handleOpenFileInAntigravity = async (localPath?: string) => {
+    if (!appRef.current || !localPath) return;
+    try {
+      await (appRef.current as any).request({
+        method: "com.google.antigravity/toggle-aux-pane",
+        params: {
+          tabType: "fileView",
+          uri: toFileUri(localPath),
+        },
+      });
+    } catch {
+      // Fallback: open containing folder natively
+      await runJobAction("open_dir");
     }
   };
 
@@ -223,20 +291,35 @@ function StudioApp() {
     }
   };
 
+  const handleSyncFromComfy = async () => {
+    if (!appRef.current) return;
+    try {
+      const res = await callServerJson<{ found: number; importedCount: number; imported: string[] }>(
+        appRef.current,
+        "comfyui_ui_workflow_action",
+        { action: "sync_all_comfy_userdata" },
+      );
+      setStatusBanner(
+        res.importedCount > 0
+          ? `已从 ComfyUI Desktop 同步 ${res.importedCount} 个新工作流：${res.imported.join("、")}`
+          : `已检查 ComfyUI Desktop（共 ${res.found} 个文件，均已同步或为空）。`,
+      );
+      await loadSnapshot();
+    } catch (err: any) {
+      setStatusBanner(err?.message || String(err));
+    }
+  };
+
   const handleFileImport = async (e: Event) => {
     const input = e.target as HTMLInputElement;
     const file = input.files?.[0];
     if (!file || !appRef.current) return;
     try {
       if (file.name.endsWith(".zip")) {
-        const buf = await file.arrayBuffer();
-        const bytes = new Uint8Array(buf);
-        let bin = "";
-        for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
-        const b64 = btoa(bin);
+        const bytes = new Uint8Array(await file.arrayBuffer());
         await callServerJson(appRef.current, "comfyui_ui_workflow_action", {
           action: "import_zip",
-          zipBase64: b64,
+          zipBase64: toBase64(bytes),
         });
       } else {
         const text = await file.text();
@@ -247,6 +330,30 @@ function StudioApp() {
         });
       }
       await loadSnapshot();
+    } catch (err: any) {
+      setStatusBanner(err?.message || String(err));
+    } finally {
+      input.value = "";
+    }
+  };
+
+  const handleMediaParamUpload = async (paramKey: string, e: Event) => {
+    const input = e.target as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file || !appRef.current) return;
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const res = await callServerJson<{ comfyRef: string }>(
+        appRef.current,
+        "comfyui_ui_workflow_action",
+        {
+          action: "upload_media",
+          filename: file.name,
+          mediaBase64: toBase64(bytes),
+        },
+      );
+      setParamDraft((d) => ({ ...d, [paramKey]: res.comfyRef }));
+      setStatusBanner(`已上传 ${file.name} 至 ComfyUI input (${res.comfyRef})`);
     } catch (err: any) {
       setStatusBanner(err?.message || String(err));
     } finally {
@@ -307,6 +414,13 @@ function StudioApp() {
     ...settingsDraft,
   };
 
+  // GPU telemetry calculation
+  const primaryGpu = state?.systemStats?.devices?.[0];
+  const vramTotal = primaryGpu?.vram_total || 0;
+  const vramFree = primaryGpu?.vram_free || 0;
+  const vramUsed = Math.max(0, vramTotal - vramFree);
+  const vramPct = vramTotal > 0 ? Math.min(100, Math.round((vramUsed / vramTotal) * 100)) : 0;
+
   return (
     <div class="studio-shell">
       <header class="topbar">
@@ -327,12 +441,22 @@ function StudioApp() {
         <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
           <button
             class="btn sm"
-            onClick={() => void callServerJson(appRef.current!, "comfyui_ui_settings_action", { action: "auto_detect" }).then(loadSnapshot)}
+            onClick={() =>
+              void callServerJson(appRef.current!, "comfyui_ui_settings_action", {
+                action: "auto_detect",
+              }).then(loadSnapshot)
+            }
           >
             {t(lang, "autoDetect")}
           </button>
           <button class="btn sm" onClick={() => void runJobAction("free_memory")}>
             {t(lang, "freeVram")}
+          </button>
+          <button class="btn danger sm" onClick={() => void runJobAction("interrupt_current")}>
+            {t(lang, "interruptNow")}
+          </button>
+          <button class="btn sm" onClick={() => void runJobAction("clear_pending_queue")}>
+            {t(lang, "clearQueue")}
           </button>
           <button
             class="btn sm"
@@ -342,6 +466,39 @@ function StudioApp() {
           </button>
         </div>
       </header>
+
+      {/* Live Hardware Telemetry Strip */}
+      <div class="telemetry-bar">
+        <div style={{ display: "flex", alignItems: "center", gap: "12px", flexWrap: "wrap" }}>
+          {primaryGpu ? (
+            <>
+              <span style={{ fontWeight: 600 }}>{primaryGpu.name}</span>
+              <span class="vram-meter">
+                <span class="muted">VRAM</span>
+                <span class="vram-track">
+                  <span
+                    class={`vram-fill ${vramPct >= 85 ? "high" : ""}`}
+                    style={{ width: `${vramPct}%` }}
+                  />
+                </span>
+                <span class="mono">
+                  {formatBytesGb(vramUsed)} / {formatBytesGb(vramTotal)} ({vramPct}%)
+                </span>
+              </span>
+            </>
+          ) : (
+            <span class="muted">
+              {wsConnected ? "已连接本地 ComfyUI" : `等待连接 ${state?.settings.comfyUrl || "http://127.0.0.1:8188"}`}
+            </span>
+          )}
+          {state?.systemStats?.system?.comfyui_version && (
+            <span class="muted mono">ComfyUI {state.systemStats.system.comfyui_version}</span>
+          )}
+        </div>
+        <span class="muted mono" style={{ fontSize: "11px" }}>
+          {state?.settings.comfyUrl}
+        </span>
+      </div>
 
       <nav class="tabs">
         {(
@@ -376,6 +533,29 @@ function StudioApp() {
         {/* TAB 1: TASK QUEUE */}
         {tab === "queue" && (
           <>
+            {state?.externalExecution && (
+              <div class="card" style={{ borderColor: "var(--agy-accent)" }}>
+                <div class="row">
+                  <div>
+                    <strong>ComfyUI Desktop 外部任务运行中</strong>
+                    <span class="muted mono" style={{ marginLeft: "8px", fontSize: "11px" }}>
+                      {state.externalExecution.promptId.slice(0, 12)}
+                    </span>
+                  </div>
+                  <button class="btn danger sm" onClick={() => void runJobAction("interrupt_current")}>
+                    {t(lang, "interruptNow")}
+                  </button>
+                </div>
+                <div class="progress-track">
+                  <div
+                    class={`progress-fill ${state.externalExecution.percent === null ? "indeterminate" : ""}`}
+                    style={{ width: `${state.externalExecution.percent ?? 0}%` }}
+                  />
+                </div>
+                <div class="muted">{state.externalExecution.label}</div>
+              </div>
+            )}
+
             <div class="row">
               <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
                 {(["all", "running", "queued", "completed", "failed", "canceled"] as const).map((f) => (
@@ -388,105 +568,99 @@ function StudioApp() {
                   </button>
                 ))}
               </div>
-              <span class="muted mono" style={{ fontSize: "11px" }}>
-                {state?.settings.comfyUrl}
-              </span>
             </div>
 
             {filteredJobs.length === 0 ? (
               <div class="card muted">{t(lang, "noJobs")}</div>
             ) : (
-              filteredJobs.map((job) => (
-                <div class="card" key={job.id}>
-                  <div class="row">
-                    <div>
-                      <strong>{job.workflowName}</strong>
-                      <span class="muted mono" style={{ marginLeft: "8px", fontSize: "11px" }}>
-                        {job.id}
-                      </span>
+              <div class="jobs-grid">
+                {filteredJobs.map((job) => (
+                  <div class="card" key={job.id}>
+                    <div class="row">
+                      <div>
+                        <strong>{job.workflowName}</strong>
+                        <span class="muted mono" style={{ marginLeft: "8px", fontSize: "11px" }}>
+                          {job.id}
+                        </span>
+                      </div>
+                      <span class={`pill ${job.status}`}>{t(lang, job.status)}</span>
                     </div>
-                    <span class={`pill ${job.status}`}>{t(lang, job.status)}</span>
-                  </div>
 
-                  <div class="progress-track">
-                    <div
-                      class={`progress-fill ${
-                        job.status === "completed"
-                          ? "done"
-                          : !job.progress.isDeterminate && job.status === "running"
-                            ? "indeterminate"
-                            : ""
-                      }`}
-                      style={{
-                        width: `${job.status === "completed" ? 100 : (job.progress.percent ?? 0)}%`,
-                      }}
-                    />
-                  </div>
-
-                  <div class="row">
-                    <span class="muted">
-                      {job.status === "queued" && job.progress.queuePosition
-                        ? `${t(lang, "waitingGpu")} (#${job.progress.queuePosition})`
-                        : job.progress.label}
-                    </span>
-                    <span class="mono muted" style={{ fontSize: "11px" }}>
-                      {job.progress.percent !== null ? `${job.progress.percent}%` : ""}
-                      {job.durationMs ? ` · ${t(lang, "elapsed")} ${formatDuration(job.durationMs)}` : ""}
-                    </span>
-                  </div>
-
-                  {job.preview?.dataUrl && job.status === "running" && (
-                    <div style={{ marginTop: "8px" }}>
-                      <img
-                        src={job.preview.dataUrl}
-                        alt="Live preview"
-                        style={{ maxHeight: "160px", borderRadius: "6px" }}
+                    <div class="progress-track">
+                      <div
+                        class={`progress-fill ${
+                          job.status === "completed"
+                            ? "done"
+                            : !job.progress.isDeterminate && job.status === "running"
+                              ? "indeterminate"
+                              : ""
+                        }`}
+                        style={{
+                          width: `${job.status === "completed" ? 100 : (job.progress.percent ?? 0)}%`,
+                        }}
                       />
                     </div>
-                  )}
 
-                  {job.error && (
-                    <div style={{ marginTop: "6px", color: "var(--agy-danger)", fontSize: "12px" }}>
-                      {job.error.nodeType ? `[${job.error.nodeType}] ` : ""}
-                      {job.error.message}
+                    <div class="row">
+                      <span class="muted">
+                        {job.status === "queued" && job.progress.queuePosition
+                          ? `${t(lang, "waitingGpu")} (#${job.progress.queuePosition})`
+                          : job.progress.label}
+                      </span>
+                      <span class="mono muted" style={{ fontSize: "11px" }}>
+                        {job.progress.percent !== null ? `${job.progress.percent}%` : ""}
+                        {job.durationMs ? ` · ${t(lang, "elapsed")} ${formatDuration(job.durationMs)}` : ""}
+                      </span>
                     </div>
-                  )}
 
-                  <div class="row" style={{ marginTop: "8px", justifyContent: "flex-end" }}>
-                    {(job.status === "running" || job.status === "queued") && (
-                      <button class="btn danger sm" onClick={() => void runJobAction("cancel", { jobId: job.id })}>
-                        {t(lang, "cancel")}
-                      </button>
+                    {job.preview?.dataUrl && job.status === "running" && (
+                      <div style={{ marginTop: "8px" }}>
+                        <img
+                          src={job.preview.dataUrl}
+                          alt="Live preview"
+                          style={{ maxHeight: "180px", borderRadius: "6px" }}
+                        />
+                      </div>
                     )}
-                    {(job.status === "failed" || job.status === "canceled" || job.status === "completed") && (
-                      <button class="btn sm" onClick={() => void runJobAction("retry", { jobId: job.id })}>
-                        {t(lang, "retry")}
-                      </button>
+
+                    {job.error && (
+                      <div style={{ marginTop: "6px", color: "var(--agy-danger)", fontSize: "12px" }}>
+                        {job.error.nodeType ? `[${job.error.nodeType}] ` : ""}
+                        {job.error.message}
+                      </div>
                     )}
-                    {job.status === "completed" && job.outputs.length > 0 && (
-                      <button
-                        class="btn primary sm"
-                        onClick={() => {
-                          if (!appRef.current) return;
-                          void appRef.current.sendMessage({
-                            role: "user",
-                            content: [
-                              {
-                                type: "text",
-                                text: `ComfyUI 任务 ${job.id} (${job.workflowName}) 已完成，输出: ${job.outputs
-                                  .map((o) => o.localPath || o.filename)
-                                  .join(", ")}。请继续处理。`,
-                              },
-                            ],
-                          });
-                        }}
-                      >
-                        {t(lang, "sendToChat")}
-                      </button>
-                    )}
+
+                    <div class="row" style={{ marginTop: "10px", justifyContent: "flex-end" }}>
+                      {(job.status === "running" || job.status === "queued") && (
+                        <button class="btn danger sm" onClick={() => void runJobAction("cancel", { jobId: job.id })}>
+                          {t(lang, "cancel")}
+                        </button>
+                      )}
+                      {(job.status === "failed" || job.status === "canceled" || job.status === "completed") && (
+                        <button class="btn sm" onClick={() => void runJobAction("retry", { jobId: job.id })}>
+                          {t(lang, "retry")}
+                        </button>
+                      )}
+                      {job.status === "completed" && job.outputs?.[0]?.localPath && (
+                        <button
+                          class="btn sm"
+                          onClick={() => void handleOpenFileInAntigravity(job.outputs[0].localPath)}
+                        >
+                          {t(lang, "openInSidePane")}
+                        </button>
+                      )}
+                      {job.status === "completed" && job.outputs.length > 0 && (
+                        <button
+                          class="btn primary sm"
+                          onClick={() => void handleSendJobToAgent(job)}
+                        >
+                          {supportsCurrentChatMessage ? t(lang, "sendToChat") : t(lang, "startNewChat")}
+                        </button>
+                      )}
+                    </div>
                   </div>
-                </div>
-              ))
+                ))}
+              </div>
             )}
           </>
         )}
@@ -515,8 +689,11 @@ function StudioApp() {
                   <option value="audio">audio</option>
                 </select>
               </div>
-              <div style={{ display: "flex", gap: "6px" }}>
-                <button class="btn primary sm" onClick={() => setImportModalOpen(true)}>
+              <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+                <button class="btn primary sm" onClick={() => void handleSyncFromComfy()}>
+                  {t(lang, "syncComfyWf")}
+                </button>
+                <button class="btn sm" onClick={() => setImportModalOpen(true)}>
                   {t(lang, "importJson")}
                 </button>
                 <label class="btn sm" style={{ cursor: "pointer" }}>
@@ -553,6 +730,7 @@ function StudioApp() {
                       </div>
                       <div class="muted" style={{ marginTop: "4px" }}>
                         {wf.category} · {wf.nodeCount} 节点 · {wf.params.length} 参数
+                        {wf.verified ? " · 已验证" : ""}
                       </div>
                     </div>
                   ))}
@@ -588,95 +766,133 @@ function StudioApp() {
                     <p class="muted">{selectedWf.description}</p>
 
                     <div style={{ fontWeight: 600, margin: "8px 0 6px" }}>{t(lang, "paramsTitle")}</div>
-                    {selectedWf.params.map((p) => (
-                      <div key={p.key} style={{ marginBottom: "8px" }}>
-                        <label class="muted" style={{ display: "block", marginBottom: "2px" }}>
-                          {p.labelZh} <span class="mono">({p.key})</span>
-                        </label>
-                        {p.choices && p.choices.length > 0 ? (
-                          <select
-                            class="select"
-                            value={String(paramDraft[p.key] ?? "")}
-                            onChange={(e) =>
-                              setParamDraft((d) => ({
-                                ...d,
-                                [p.key]: (e.target as HTMLSelectElement).value,
-                              }))
-                            }
-                          >
-                            {p.choices.map((c) => (
-                              <option key={c} value={c}>{c}</option>
-                            ))}
-                          </select>
-                        ) : p.kind === "positive_prompt" || p.kind === "negative_prompt" ? (
-                          <textarea
-                            class="textarea"
-                            value={String(paramDraft[p.key] ?? "")}
-                            onInput={(e) =>
-                              setParamDraft((d) => ({
-                                ...d,
-                                [p.key]: (e.target as HTMLTextAreaElement).value,
-                              }))
-                            }
-                          />
-                        ) : (
-                          <input
-                            class="input"
-                            value={String(paramDraft[p.key] ?? "")}
-                            onInput={(e) =>
-                              setParamDraft((d) => ({
-                                ...d,
-                                [p.key]: (e.target as HTMLInputElement).value,
-                              }))
-                            }
-                          />
-                        )}
-                      </div>
-                    ))}
+                    {selectedWf.params.map((p) => {
+                      const isMedia = p.kind === "image" || p.kind === "video" || p.kind === "audio";
+                      return (
+                        <div key={p.key} style={{ marginBottom: "8px" }}>
+                          <div class="row" style={{ marginBottom: "2px" }}>
+                            <label class="muted">
+                              {p.labelZh} <span class="mono">({p.key})</span>
+                            </label>
+                            {isMedia && (
+                              <label class="btn sm" style={{ cursor: "pointer" }}>
+                                {t(lang, "uploadMedia")}
+                                <input
+                                  type="file"
+                                  accept={
+                                    p.kind === "image"
+                                      ? "image/*"
+                                      : p.kind === "video"
+                                        ? "video/*"
+                                        : "audio/*"
+                                  }
+                                  style={{ display: "none" }}
+                                  onChange={(e) => void handleMediaParamUpload(p.key, e)}
+                                />
+                              </label>
+                            )}
+                          </div>
+                          {p.choices && p.choices.length > 0 ? (
+                            <select
+                              class="select"
+                              value={String(paramDraft[p.key] ?? "")}
+                              onChange={(e) =>
+                                setParamDraft((d) => ({
+                                  ...d,
+                                  [p.key]: (e.target as HTMLSelectElement).value,
+                                }))
+                              }
+                            >
+                              {p.choices.map((c) => (
+                                <option key={c} value={c}>{c}</option>
+                              ))}
+                            </select>
+                          ) : p.kind === "positive_prompt" || p.kind === "negative_prompt" ? (
+                            <textarea
+                              class="textarea"
+                              value={String(paramDraft[p.key] ?? "")}
+                              onInput={(e) =>
+                                setParamDraft((d) => ({
+                                  ...d,
+                                  [p.key]: (e.target as HTMLTextAreaElement).value,
+                                }))
+                              }
+                            />
+                          ) : (
+                            <input
+                              class="input"
+                              value={String(paramDraft[p.key] ?? "")}
+                              onInput={(e) =>
+                                setParamDraft((d) => ({
+                                  ...d,
+                                  [p.key]: (e.target as HTMLInputElement).value,
+                                }))
+                              }
+                            />
+                          )}
+                        </div>
+                      );
+                    })}
 
-                    <div class="row" style={{ marginTop: "10px" }}>
-                      <button
-                        class="btn sm"
-                        onClick={() =>
-                          void callServerJson(appRef.current!, "comfyui_ui_workflow_action", {
-                            action: "update_params",
-                            workflowId: selectedWf.id,
-                            params: paramDraft,
-                          }).then(() => setStatusBanner("参数默认配置已保存"))
-                        }
-                      >
-                        {t(lang, "saveParams")}
-                      </button>
-                      <button
-                        class="btn sm"
-                        onClick={() => {
-                          void callServerJson<{ content: string }>(
-                            appRef.current!,
-                            "comfyui_ui_workflow_action",
-                            { action: "read_skill", workflowId: selectedWf.id },
-                          ).then((r) => {
-                            setSkillContent(r.content || "");
-                            setSkillOpen((v) => !v);
-                          });
-                        }}
-                      >
-                        {t(lang, "skillTitle")}
-                      </button>
-                      <button
-                        class="btn primary sm"
-                        onClick={() => {
-                          void callServerJson(appRef.current!, "comfyui_ui_workflow_action", {
-                            action: "run",
-                            workflowId: selectedWf.id,
-                            params: paramDraft,
-                          }).then(async () => {
-                            setTab("queue");
-                            await loadSnapshot();
-                          });
-                        }}
-                      >
-                        {t(lang, "runNow")}
-                      </button>
+                    <div class="row" style={{ marginTop: "12px" }}>
+                      <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+                        <button
+                          class="btn sm"
+                          onClick={() =>
+                            void callServerJson(appRef.current!, "comfyui_ui_workflow_action", {
+                              action: "update_params",
+                              workflowId: selectedWf.id,
+                              params: paramDraft,
+                            }).then(() => setStatusBanner("参数默认配置已保存"))
+                          }
+                        >
+                          {t(lang, "saveParams")}
+                        </button>
+                        <button
+                          class="btn sm"
+                          onClick={() => {
+                            void callServerJson<{ content: string }>(
+                              appRef.current!,
+                              "comfyui_ui_workflow_action",
+                              { action: "read_skill", workflowId: selectedWf.id },
+                            ).then((r) => {
+                              setSkillContent(r.content || "");
+                              setSkillOpen((v) => !v);
+                            });
+                          }}
+                        >
+                          {t(lang, "skillTitle")}
+                        </button>
+                      </div>
+                      <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+                        <span class="muted">{t(lang, "batchCount")}</span>
+                        <select
+                          class="select"
+                          style={{ width: "62px", padding: "3px 6px" }}
+                          value={String(batchCount)}
+                          onChange={(e) => setBatchCount(Number((e.target as HTMLSelectElement).value) || 1)}
+                        >
+                          {[1, 2, 3, 4, 6, 8].map((n) => (
+                            <option key={n} value={n}>{n}</option>
+                          ))}
+                        </select>
+                        <button
+                          class="btn primary sm"
+                          onClick={() => {
+                            void callServerJson(appRef.current!, "comfyui_ui_workflow_action", {
+                              action: "run",
+                              workflowId: selectedWf.id,
+                              params: paramDraft,
+                              batchCount,
+                            }).then(async () => {
+                              setTab("queue");
+                              await loadSnapshot();
+                            });
+                          }}
+                        >
+                          {t(lang, "runNow")}
+                        </button>
+                      </div>
                     </div>
 
                     {skillOpen && (
@@ -724,7 +940,7 @@ function StudioApp() {
                   </button>
                 ))}
               </div>
-              <div style={{ display: "flex", gap: "6px", flex: 1, maxWidth: "320px" }}>
+              <div style={{ display: "flex", gap: "6px", flex: 1, maxWidth: "340px" }}>
                 <input
                   class="input"
                   placeholder="搜索文件名、模型或工作流..."
@@ -766,17 +982,20 @@ function StudioApp() {
                       {a.workflowName}
                     </div>
                     <div class="row" style={{ marginTop: "6px" }}>
-                      <button
-                        class="btn sm"
-                        onClick={() => {
-                          if (a.localPath && navigator.clipboard) {
-                            void navigator.clipboard.writeText(a.localPath);
-                            setStatusBanner(`已复制路径: ${a.localPath}`);
-                          }
-                        }}
-                      >
-                        {t(lang, "copyPath")}
-                      </button>
+                      {a.workflowId && (
+                        <button
+                          class="btn sm"
+                          onClick={() => {
+                            setSelectedWfId(a.workflowId!);
+                            if (a.paramsSummary) {
+                              setParamDraft({ ...a.paramsSummary });
+                            }
+                            setTab("workflows");
+                          }}
+                        >
+                          {t(lang, "reuseParams")}
+                        </button>
+                      )}
                       {confirmDeleteId === a.id ? (
                         <button
                           class="btn danger sm"
@@ -986,6 +1205,14 @@ function StudioApp() {
               {lightboxAsset.localPath && <div>本地路径: {lightboxAsset.localPath}</div>}
             </div>
             <div class="row" style={{ marginTop: "10px", justifyContent: "flex-end" }}>
+              {lightboxAsset.localPath && (
+                <button
+                  class="btn sm"
+                  onClick={() => void handleOpenFileInAntigravity(lightboxAsset.localPath)}
+                >
+                  {t(lang, "openInSidePane")}
+                </button>
+              )}
               {lightboxDataUrl && (
                 <button
                   class="btn sm"

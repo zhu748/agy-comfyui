@@ -37,6 +37,7 @@ export class JobManager extends EventEmitter {
   private waiters = new Map<string, Set<(job: ComfyJob) => void>>();
   private activeReconcilePromise: Promise<void> | null = null;
   private boundHandlers = false;
+  private externalExecution: import("../shared/types.js").ExternalExecutionSnapshot | null = null;
 
   constructor(
     private readonly store: PluginStore,
@@ -45,6 +46,33 @@ export class JobManager extends EventEmitter {
   ) {
     super();
     this.bindWsEvents();
+  }
+
+  getExternalExecution(): import("../shared/types.js").ExternalExecutionSnapshot | null {
+    return this.externalExecution ? { ...this.externalExecution } : null;
+  }
+
+  async clearPendingQueue(): Promise<{ clearedQueuedJobs: number }> {
+    await this.client.clearPendingQueue();
+    let count = 0;
+    for (const job of this.store.listJobs({ status: "queued" })) {
+      this.finalizeCanceled(job, "已清空等待队列");
+      count += 1;
+    }
+    return { clearedQueuedJobs: count };
+  }
+
+  async interruptActive(): Promise<{ interruptedJobId?: string; interruptedExternalPromptId?: string }> {
+    const runningJob = this.store.listJobs({ status: "running" })[0];
+    if (runningJob) {
+      await this.client.interruptActive(runningJob.promptId);
+      this.finalizeCanceled(runningJob, "已中断当前执行任务");
+      return { interruptedJobId: runningJob.id };
+    }
+    const extId = this.externalExecution?.promptId;
+    await this.client.interruptActive(extId);
+    this.externalExecution = null;
+    return { ...(extId ? { interruptedExternalPromptId: extId } : {}) };
   }
 
   private bindWsEvents(): void {
@@ -58,12 +86,25 @@ export class JobManager extends EventEmitter {
     });
 
     this.ws.on("status", ({ queueRemaining }) => {
+      if (queueRemaining === 0) {
+        this.externalExecution = null;
+      }
       this.emit("ws_status", { queueRemaining });
     });
 
     this.ws.on("execution_start", ({ promptId }) => {
       const job = this.store.getJobByPromptId(promptId);
-      if (!job) return;
+      if (!job) {
+        const now = new Date().toISOString();
+        this.externalExecution = {
+          promptId,
+          percent: null,
+          label: "ComfyUI 外部任务执行中...",
+          startedAt: now,
+          updatedAt: now,
+        };
+        return;
+      }
       if (job.status === "queued" || job.status === "running") {
         job.status = "running";
         job.startedAt = job.startedAt || new Date().toISOString();
@@ -90,7 +131,24 @@ export class JobManager extends EventEmitter {
     this.ws.on("executing", ({ promptId, nodeId, displayNodeId }) => {
       if (!promptId) return;
       const job = this.store.getJobByPromptId(promptId);
-      if (!job || isTerminal(job.status)) return;
+      if (!job) {
+        if (nodeId === null) {
+          if (this.externalExecution?.promptId === promptId) this.externalExecution = null;
+          return;
+        }
+        const now = new Date().toISOString();
+        const targetId = displayNodeId || nodeId;
+        this.externalExecution = {
+          promptId,
+          currentNodeId: targetId,
+          percent: null,
+          label: `ComfyUI 外部任务 · Node #${targetId}`,
+          startedAt: (this.externalExecution?.promptId === promptId && this.externalExecution?.startedAt) || now,
+          updatedAt: now,
+        };
+        return;
+      }
+      if (isTerminal(job.status)) return;
 
       if (nodeId === null) {
         // Execution of nodes finished; execution_success will normally follow immediately
@@ -128,7 +186,22 @@ export class JobManager extends EventEmitter {
     this.ws.on("progress", ({ promptId, nodeId, value, max }) => {
       if (!promptId) return;
       const job = this.store.getJobByPromptId(promptId);
-      if (!job || isTerminal(job.status)) return;
+      if (!job) {
+        const now = new Date().toISOString();
+        const pct = max > 0 ? Math.min(100, Math.max(0, Math.round((value / max) * 100))) : null;
+        this.externalExecution = {
+          promptId,
+          currentNodeId: nodeId || this.externalExecution?.currentNodeId,
+          step: value,
+          maxSteps: max,
+          percent: pct,
+          label: max > 0 ? `ComfyUI 外部任务 · ${value}/${max} Steps (${pct}%)` : "ComfyUI 外部任务执行中...",
+          startedAt: (this.externalExecution?.promptId === promptId && this.externalExecution?.startedAt) || now,
+          updatedAt: now,
+        };
+        return;
+      }
+      if (isTerminal(job.status)) return;
 
       const targetId = nodeId || job.progress.currentNodeId;
       const nodeMeta = targetId ? job.promptGraph?.[targetId] : undefined;
@@ -218,12 +291,18 @@ export class JobManager extends EventEmitter {
     });
 
     this.ws.on("execution_success", ({ promptId }) => {
+      if (this.externalExecution?.promptId === promptId) {
+        this.externalExecution = null;
+      }
       void this.handlePromptSuccess(promptId).catch((err) => {
         logger.error("job-manager", `handlePromptSuccess error for ${promptId}: ${err?.message || err}`);
       });
     });
 
     this.ws.on("execution_error", (ev) => {
+      if (this.externalExecution?.promptId === ev.promptId) {
+        this.externalExecution = null;
+      }
       const job = this.store.getJobByPromptId(ev.promptId);
       if (!job || isTerminal(job.status)) return;
       this.finalizeError(job, {
@@ -236,6 +315,9 @@ export class JobManager extends EventEmitter {
     });
 
     this.ws.on("execution_interrupted", (ev) => {
+      if (this.externalExecution?.promptId === ev.promptId) {
+        this.externalExecution = null;
+      }
       const job = this.store.getJobByPromptId(ev.promptId);
       if (!job || isTerminal(job.status)) return;
       this.finalizeCanceled(job, "ComfyUI execution interrupted");

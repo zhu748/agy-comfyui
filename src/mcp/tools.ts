@@ -625,13 +625,177 @@ export function registerComfyTools(server: McpServer, ctx: ToolRuntimeContext): 
     },
   );
 
+  server.registerTool(
+    "comfyui_import_workflow",
+    {
+      title: "Import or Sync ComfyUI Workflow",
+      description:
+        "Register a ComfyUI UI or API workflow from a local file path, raw JSON, or ComfyUI Desktop's saved userdata workflows directory. Extracts editable parameters, Load Area slots, and initializes its isolated Skill Pack without overwriting existing workflows by default.",
+      inputSchema: z.object({
+        name: z.string().optional().describe("Human-readable workflow name"),
+        filePath: z.string().optional().describe("Local authorized path to a ComfyUI .json workflow file"),
+        workflowJson: z.union([z.string(), z.record(z.string(), z.any())]).optional(),
+        fromComfyUserData: z
+          .string()
+          .optional()
+          .describe("Filename inside ComfyUI Desktop userdata/workflows/ (e.g. 'flux_product.json')"),
+        category: z.string().optional(),
+        tags: z.array(z.string()).optional(),
+        description: z.string().optional(),
+        overwrite: z.boolean().optional().default(false),
+        autoValidate: z.boolean().optional().default(true),
+      }),
+    },
+    async ({
+      name,
+      filePath,
+      workflowJson,
+      fromComfyUserData,
+      category,
+      tags,
+      description,
+      overwrite,
+      autoValidate,
+    }) => {
+      ctx.store.syncIfModifiedExternally();
+      let raw: Record<string, any>;
+      let inferredName = name;
+
+      if (fromComfyUserData) {
+        const cleanFile = fromComfyUserData.replace(/^workflows\//i, "");
+        const text = await ctx.client.getUserDataFile(`workflows/${cleanFile}`);
+        raw = JSON.parse(text) as Record<string, any>;
+        inferredName = inferredName || path.basename(cleanFile, ".json");
+      } else if (filePath) {
+        const safePath = assertPathAuthorized(filePath, ctx.store.getAuthorizedDirs());
+        if (!fs.existsSync(safePath)) {
+          return jsonTextResult({ error: `Workflow file not found: ${safePath}` }, [], true);
+        }
+        raw = JSON.parse(fs.readFileSync(safePath, "utf8")) as Record<string, any>;
+        inferredName = inferredName || path.basename(safePath, ".json");
+      } else if (workflowJson) {
+        raw = parseWorkflowInput(workflowJson);
+        inferredName = inferredName || "Imported Workflow";
+      } else {
+        return jsonTextResult(
+          { error: "Provide filePath, workflowJson, or fromComfyUserData." },
+          [],
+          true,
+        );
+      }
+
+      const analyzeCtx = await gatherAnalyzeContext(ctx.client, autoValidate ? undefined : []).catch(
+        () => ({}),
+      );
+      const validation = autoValidate ? validateWorkflow(raw, analyzeCtx) : undefined;
+      const saved = importWorkflowJson(
+        ctx.store,
+        raw,
+        {
+          name: inferredName || "Imported Workflow",
+          category,
+          tags,
+          description,
+          overwrite,
+          verified: validation ? validation.valid : false,
+        },
+        analyzeCtx,
+      );
+
+      return jsonTextResult({
+        imported: true,
+        workflow: summarizeWorkflowForUi(
+          saved,
+          listSkillPackFiles(ctx.store.paths.skillsDir, saved.id),
+        ),
+        ...(validation
+          ? {
+              validation: {
+                valid: validation.valid,
+                missingNodes: validation.missingNodes,
+                missingModels: validation.missingModels,
+                issues: validation.issues,
+              },
+            }
+          : {}),
+      });
+    },
+  );
+
+  server.registerTool(
+    "comfyui_control",
+    {
+      title: "Control Local ComfyUI Engine & Queue",
+      description:
+        "Direct hardware & queue control for local ComfyUI Desktop: free VRAM, unload models, clear pending queue, interrupt active generation, reconnect WebSocket, or sync workflows saved inside ComfyUI Desktop.",
+      inputSchema: z.object({
+        action: z.enum([
+          "free_vram",
+          "unload_models",
+          "clear_pending_queue",
+          "interrupt_current",
+          "reconnect_ws",
+          "sync_userdata_workflows",
+        ]),
+      }),
+    },
+    async ({ action }) => {
+      if (action === "free_vram") {
+        await ctx.client.freeMemory(true, true);
+        return jsonTextResult({ ok: true, action, message: "Requested ComfyUI to unload models and free VRAM/RAM." });
+      }
+      if (action === "unload_models") {
+        await ctx.client.freeMemory(true, false);
+        return jsonTextResult({ ok: true, action, message: "Requested ComfyUI to unload cached models." });
+      }
+      if (action === "clear_pending_queue") {
+        const res = await ctx.jobManager.clearPendingQueue();
+        return jsonTextResult({ ok: true, action, ...res });
+      }
+      if (action === "interrupt_current") {
+        const res = await ctx.jobManager.interruptActive();
+        return jsonTextResult({ ok: true, action, ...res });
+      }
+      if (action === "reconnect_ws") {
+        ctx.ws.reconnectNow();
+        await ctx.jobManager.reconcileActiveJobs().catch(() => {});
+        return jsonTextResult({ ok: true, action, ws: ctx.ws.getStatus() });
+      }
+      if (action === "sync_userdata_workflows") {
+        const files = await ctx.client.listUserDataWorkflows();
+        const existingNames = new Set(ctx.store.listWorkflows().map((w) => w.name.toLowerCase()));
+        const analyzeCtx = await gatherAnalyzeContext(ctx.client, []).catch(() => ({}));
+        const imported: Array<{ id: string; name: string; file: string }> = [];
+        const skipped: string[] = [];
+        for (const file of files) {
+          const cleanName = path.basename(file, ".json");
+          if (existingNames.has(cleanName.toLowerCase())) {
+            skipped.push(file);
+            continue;
+          }
+          try {
+            const rel = file.startsWith("workflows/") ? file : `workflows/${file}`;
+            const raw = JSON.parse(await ctx.client.getUserDataFile(rel)) as Record<string, any>;
+            const wf = importWorkflowJson(ctx.store, raw, { name: cleanName, overwrite: false }, analyzeCtx);
+            imported.push({ id: wf.id, name: wf.name, file });
+            existingNames.add(cleanName.toLowerCase());
+          } catch (err: any) {
+            logger.warn("comfyui_control", `Skipped userdata workflow ${file}: ${err?.message || err}`);
+          }
+        }
+        return jsonTextResult({ ok: true, action, found: files.length, imported, skipped });
+      }
+      return jsonTextResult({ error: `Unsupported control action: ${action}` }, [], true);
+    },
+  );
+
   registerAppTool(
     server,
     "comfyui_run_workflow",
     {
       title: "Run ComfyUI Workflow",
       description:
-        "Execute a saved workflow (recommended) or raw workflow JSON on local ComfyUI with parameter overrides and Load Area media uploads. Supports mode='sync' (real-time WebSocket wait with progress) and mode='async' (immediate return of jobId; follow up with background comfyui_wait_job).",
+        "Execute a saved workflow (recommended) or raw workflow JSON on local ComfyUI with parameter overrides, batchCount (1-8 multi-seed runs), and Load Area media uploads. Supports mode='sync' (real-time WebSocket wait with progress) and mode='async' (immediate return of jobId; follow up with background comfyui_wait_job).",
       inputSchema: z.object({
         workflowId: z.string().optional().describe("ID or name of registered workflow to execute"),
         workflowJson: z
@@ -647,6 +811,14 @@ export function registerComfyTools(server: McpServer, ctx: ToolRuntimeContext): 
           .record(z.string(), z.string())
           .optional()
           .describe("Media overrides mapped by slotId e.g. { image_1: '/path/to/photo.png' }"),
+        batchCount: z
+          .number()
+          .int()
+          .min(1)
+          .max(8)
+          .optional()
+          .default(1)
+          .describe("Submit 1..8 runs in queue (auto-randomizes seed per run when batchCount > 1)"),
         mode: z.enum(["sync", "async"]).optional().default("sync"),
         waitTimeoutSec: z.number().min(5).max(3600).optional().default(180),
       }),
@@ -656,7 +828,7 @@ export function registerComfyTools(server: McpServer, ctx: ToolRuntimeContext): 
         },
       },
     },
-    async ({ workflowId, workflowJson, workflowName, params, loadArea, mode, waitTimeoutSec }, extra) => {
+    async ({ workflowId, workflowJson, workflowName, params, loadArea, batchCount, mode, waitTimeoutSec }, extra) => {
       ctx.store.syncIfModifiedExternally();
       const conversationId = getRootConversationId(extra);
       let wf: WorkflowRecord | undefined;
@@ -682,30 +854,42 @@ export function registerComfyTools(server: McpServer, ctx: ToolRuntimeContext): 
       }
 
       const resolvedLoadArea = await resolveLoadAreaMedia(ctx, loadArea);
-      const mergedOverrides = { ...(params || {}), ...resolvedLoadArea };
-      const { prompt, resolvedParams } = applyWorkflowParams(basePrompt, paramSpecs, mergedOverrides);
+      const count = Math.min(8, Math.max(1, batchCount || 1));
+      const submittedJobs: ComfyJob[] = [];
 
-      const job = await ctx.jobManager.submitWorkflow({
-        prompt,
-        workflowId: wf?.id,
-        workflowName: labelName,
-        mode,
-        conversationId,
-        paramsUsed: resolvedParams,
-      });
+      for (let i = 0; i < count; i += 1) {
+        const overrides: Record<string, unknown> = { ...(params || {}), ...resolvedLoadArea };
+        if (count > 1 && overrides.seed === undefined && paramSpecs.some((p) => p.kind === "seed")) {
+          overrides.seed = -1;
+        }
+        const { prompt, resolvedParams } = applyWorkflowParams(basePrompt, paramSpecs, overrides);
+        const job = await ctx.jobManager.submitWorkflow({
+          prompt,
+          workflowId: wf?.id,
+          workflowName: count > 1 ? `${labelName} (${i + 1}/${count})` : labelName,
+          mode: count > 1 ? "async" : mode,
+          conversationId,
+          paramsUsed: resolvedParams,
+        });
+        submittedJobs.push(job);
+      }
 
-      if (mode === "async") {
+      const primaryJob = submittedJobs[0];
+
+      if (mode === "async" || count > 1) {
         return jsonTextResult({
           submitted: true,
-          mode: "async",
-          job: summarizeJobForModel(job),
+          mode: count > 1 ? "async_batch" : "async",
+          batchCount: count,
+          job: summarizeJobForModel(primaryJob),
+          ...(count > 1 ? { jobs: submittedJobs.map((j) => summarizeJobForModel(j)) } : {}),
           nextStep:
-            "Task is actively monitored over WebSocket. Call comfyui_wait_job({ jobId }) to await completion silently without polling, or open ComfyUI Studio.",
+            "Task(s) actively monitored over WebSocket. Call comfyui_wait_job({ jobId }) to await completion silently without polling, or open ComfyUI Studio.",
         });
       }
 
       try {
-        const finished = await ctx.jobManager.waitForJob(job.id, {
+        const finished = await ctx.jobManager.waitForJob(primaryJob.id, {
           timeoutMs: waitTimeoutSec * 1000,
           signal: extra.signal,
           onProgress: (updated) => {
@@ -727,7 +911,7 @@ export function registerComfyTools(server: McpServer, ctx: ToolRuntimeContext): 
         );
       } catch (err: any) {
         // Timeout or aborted wait — report live state cleanly without losing background job
-        const latest = ctx.store.getJob(job.id) || job;
+        const latest = ctx.store.getJob(primaryJob.id) || primaryJob;
         return jsonTextResult({
           mode: "sync_timed_out_still_running",
           message: err?.message || "Sync wait timed out; generation continues in background.",
@@ -1037,13 +1221,37 @@ export function registerComfyTools(server: McpServer, ctx: ToolRuntimeContext): 
     },
   );
 
+  let cachedSystemStats: import("../shared/types.js").ComfySystemStats | null = null;
+  let lastStatsFetchMs = 0;
+  let statsFetchInFlight = false;
+
+  const refreshSystemStatsAsync = (force = false) => {
+    const now = Date.now();
+    if (statsFetchInFlight) return;
+    if (!force && now - lastStatsFetchMs < 4000) return;
+    statsFetchInFlight = true;
+    lastStatsFetchMs = now;
+    void ctx.client
+      .getSystemStats()
+      .then((s) => {
+        cachedSystemStats = s;
+      })
+      .catch(() => {
+        // leave last known stats or clear when disconnected
+        if (!ctx.ws.getStatus().connected) cachedSystemStats = null;
+      })
+      .finally(() => {
+        statsFetchInFlight = false;
+      });
+  };
+
   registerAppTool(
     server,
     "comfyui_open_panel",
     {
-      title: "Open ComfyUI Studio Panel",
+      title: "ComfyUI Studio",
       description:
-        "Open the interactive Antigravity ComfyUI Studio UI (Task Queue, Real-Time WebSocket Progress, Workflow Manager, Assets Gallery, Settings).",
+        "Open the interactive Antigravity ComfyUI Studio UI (Sidebar Full Page & Side Panel: Task Queue, Live GPU/VRAM, Real-Time WebSocket Progress, Workflow Manager, Assets Gallery, Settings).",
       inputSchema: z.object({
         initialTab: z.enum(["queue", "workflows", "assets", "settings"]).optional().default("queue"),
         jobId: z.string().optional(),
@@ -1055,14 +1263,40 @@ export function registerComfyTools(server: McpServer, ctx: ToolRuntimeContext): 
         },
         "com.google.antigravity/ui": {
           entrypoints: [
-            { type: "aux_pane", title: "ComfyUI Studio" },
             { type: "global", title: "ComfyUI Studio" },
+            { type: "aux_pane", title: "ComfyUI Studio" },
           ],
         },
       },
     },
     async ({ initialTab, jobId, workflowId }) => {
       ctx.store.syncIfModifiedExternally();
+      const settings = ctx.store.getSettings();
+      if (!ctx.ws.getStatus().connected) {
+        if (settings.autoDetect) {
+          void selectBestComfyEndpoint({
+            preferredUrl: settings.comfyUrl,
+            allowRemote: settings.allowRemote,
+          })
+            .then((res) => {
+              if (res.selected) {
+                ctx.client.setEndpoint(res.selected.url, settings.allowRemote);
+                ctx.ws.setEndpoint(res.selected.url, settings.allowRemote);
+                ctx.store.updateSettings({ comfyUrl: res.selected.url });
+              }
+              ctx.ws.start();
+              refreshSystemStatsAsync(true);
+            })
+            .catch(() => {
+              ctx.ws.start();
+            });
+        } else {
+          ctx.ws.start();
+        }
+      } else {
+        refreshSystemStatsAsync(true);
+      }
+
       const jobs = ctx.store.listJobs({ limit: 8 });
       const workflows = ctx.store.listWorkflows();
       return jsonTextResult({
@@ -1072,6 +1306,7 @@ export function registerComfyTools(server: McpServer, ctx: ToolRuntimeContext): 
         focusWorkflowId: workflowId,
         ws: ctx.ws.getStatus(),
         url: ctx.client.getBaseUrl(),
+        systemStats: cachedSystemStats,
         summary: {
           activeJobs: jobs.filter((j) => !isTerminal(j.status)).length,
           recentJobs: jobs.map((j) => summarizeJobForModel(j)),
@@ -1089,7 +1324,7 @@ export function registerComfyTools(server: McpServer, ctx: ToolRuntimeContext): 
     "comfyui_ui_state",
     {
       title: "UI Snapshot State",
-      description: "Internal app-only snapshot of ComfyUI connection, jobs, workflows, assets, settings, and debug logs.",
+      description: "Internal app-only snapshot of ComfyUI connection, GPU/VRAM telemetry, jobs, external ComfyUI activity, workflows, assets, settings, and debug logs.",
       inputSchema: z.object({
         jobLimit: z.number().int().min(1).max(100).optional().default(30),
         assetLimit: z.number().int().min(1).max(200).optional().default(60),
@@ -1104,6 +1339,9 @@ export function registerComfyTools(server: McpServer, ctx: ToolRuntimeContext): 
     },
     async ({ jobLimit, assetLimit, includePreviews }) => {
       ctx.store.syncIfModifiedExternally();
+      if (ctx.ws.getStatus().connected) {
+        refreshSystemStatsAsync(false);
+      }
       const jobs = ctx.store.listJobs({ limit: jobLimit });
       const workflows = ctx.store.listWorkflows();
       const assets = ctx.store.listAssets({ limit: assetLimit });
@@ -1133,6 +1371,8 @@ export function registerComfyTools(server: McpServer, ctx: ToolRuntimeContext): 
 
       return jsonTextResult({
         ws: ctx.ws.getStatus(),
+        systemStats: cachedSystemStats,
+        externalExecution: ctx.jobManager.getExternalExecution(),
         settings,
         jobs: uiJobs,
         workflows: uiWorkflows,
@@ -1227,9 +1467,18 @@ export function registerComfyTools(server: McpServer, ctx: ToolRuntimeContext): 
     "comfyui_ui_job_action",
     {
       title: "UI Job & Asset Action",
-      description: "App-only action handler to cancel/retry jobs, delete assets with confirmation, free VRAM, or open output folders.",
+      description: "App-only action handler to cancel/retry jobs, clear queue, interrupt running execution, delete assets with confirmation, free VRAM, or open output folders.",
       inputSchema: z.object({
-        action: z.enum(["cancel", "retry", "delete_asset", "open_dir", "free_memory", "clear_logs"]),
+        action: z.enum([
+          "cancel",
+          "retry",
+          "clear_pending_queue",
+          "interrupt_current",
+          "delete_asset",
+          "open_dir",
+          "free_memory",
+          "clear_logs",
+        ]),
         jobId: z.string().optional(),
         assetId: z.string().optional(),
         confirm: z.boolean().optional(),
@@ -1249,6 +1498,14 @@ export function registerComfyTools(server: McpServer, ctx: ToolRuntimeContext): 
       if (action === "retry" && jobId) {
         const job = await ctx.jobManager.retryJob(jobId, getRootConversationId(extra));
         return jsonTextResult({ ok: true, job: summarizeJobForModel(job) });
+      }
+      if (action === "clear_pending_queue") {
+        const res = await ctx.jobManager.clearPendingQueue();
+        return jsonTextResult({ ok: true, ...res });
+      }
+      if (action === "interrupt_current") {
+        const res = await ctx.jobManager.interruptActive();
+        return jsonTextResult({ ok: true, ...res });
       }
       if (action === "delete_asset" && assetId) {
         const ok = ctx.store.deleteAsset(assetId, {
@@ -1271,6 +1528,7 @@ export function registerComfyTools(server: McpServer, ctx: ToolRuntimeContext): 
       }
       if (action === "free_memory") {
         await ctx.client.freeMemory(true, true);
+        refreshSystemStatsAsync(true);
         return jsonTextResult({ ok: true });
       }
       if (action === "clear_logs") {
@@ -1286,7 +1544,7 @@ export function registerComfyTools(server: McpServer, ctx: ToolRuntimeContext): 
     "comfyui_ui_workflow_action",
     {
       title: "UI Workflow Manager Action",
-      description: "App-only action handler for importing/validating/running workflows, editing parameters, managing skills, and exporting/importing .zip presets.",
+      description: "App-only action handler for importing/validating/running workflows, batch execution, Load Area uploads, syncing ComfyUI Desktop workflows, editing parameters/skills, and .zip presets.",
       inputSchema: z.object({
         action: z.enum([
           "import_json",
@@ -1299,6 +1557,9 @@ export function registerComfyTools(server: McpServer, ctx: ToolRuntimeContext): 
           "read_skill",
           "update_params",
           "import_comfy_userdata",
+          "list_comfy_userdata",
+          "sync_all_comfy_userdata",
+          "upload_media",
         ]),
         workflowId: z.string().optional(),
         name: z.string().optional(),
@@ -1307,6 +1568,9 @@ export function registerComfyTools(server: McpServer, ctx: ToolRuntimeContext): 
         description: z.string().optional(),
         jsonText: z.string().optional(),
         zipBase64: z.string().optional(),
+        mediaBase64: z.string().optional(),
+        filename: z.string().optional(),
+        batchCount: z.number().int().min(1).max(8).optional().default(1),
         overwrite: z.boolean().optional().default(false),
         params: z.record(z.string(), z.unknown()).optional(),
         relPath: z.string().optional(),
@@ -1373,6 +1637,24 @@ export function registerComfyTools(server: McpServer, ctx: ToolRuntimeContext): 
         });
       }
 
+      if (args.action === "upload_media") {
+        if (!args.mediaBase64 || !args.filename) {
+          return jsonTextResult({ error: "Missing mediaBase64 or filename" }, [], true);
+        }
+        const buf = Buffer.from(args.mediaBase64, "base64");
+        if (buf.length > 15 * 1024 * 1024) {
+          return jsonTextResult({ error: "File too large for inline UI upload (max 15 MiB)." }, [], true);
+        }
+        const uploaded = await ctx.client.uploadMedia(buf, path.basename(args.filename), {
+          type: "input",
+          overwrite: false,
+        });
+        const comfyRef = uploaded.subfolder
+          ? `${uploaded.subfolder}/${uploaded.name}`
+          : uploaded.name;
+        return jsonTextResult({ ok: true, uploaded, comfyRef });
+      }
+
       if (args.action === "validate") {
         const wf = args.workflowId ? ctx.store.getWorkflow(args.workflowId) : undefined;
         const raw = args.jsonText ? JSON.parse(args.jsonText) : wf?.rawWorkflow;
@@ -1408,21 +1690,30 @@ export function registerComfyTools(server: McpServer, ctx: ToolRuntimeContext): 
       if (args.action === "run" && args.workflowId) {
         const wf = ctx.store.getWorkflow(args.workflowId);
         if (!wf) return jsonTextResult({ error: "Workflow not found." }, [], true);
-        const resolvedLoad = await resolveLoadAreaMedia(ctx, undefined);
-        const { prompt, resolvedParams } = applyWorkflowParams(
-          wf.apiPrompt,
-          wf.params,
-          { ...(args.params || {}), ...resolvedLoad },
-        );
-        const job = await ctx.jobManager.submitWorkflow({
-          prompt,
-          workflowId: wf.id,
-          workflowName: wf.name,
-          mode: "async",
-          conversationId: getRootConversationId(extra),
-          paramsUsed: resolvedParams,
+        const count = Math.min(8, Math.max(1, args.batchCount || 1));
+        const submittedJobs: ComfyJob[] = [];
+        for (let i = 0; i < count; i += 1) {
+          const overrides: Record<string, unknown> = { ...(args.params || {}) };
+          if (count > 1 && wf.params.some((p) => p.kind === "seed")) {
+            overrides.seed = -1;
+          }
+          const { prompt, resolvedParams } = applyWorkflowParams(wf.apiPrompt, wf.params, overrides);
+          const job = await ctx.jobManager.submitWorkflow({
+            prompt,
+            workflowId: wf.id,
+            workflowName: count > 1 ? `${wf.name} (${i + 1}/${count})` : wf.name,
+            mode: "async",
+            conversationId: getRootConversationId(extra),
+            paramsUsed: resolvedParams,
+          });
+          submittedJobs.push(job);
+        }
+        return jsonTextResult({
+          ok: true,
+          batchCount: count,
+          job: summarizeJobForModel(submittedJobs[0]),
+          jobs: submittedJobs.map((j) => summarizeJobForModel(j)),
         });
-        return jsonTextResult({ ok: true, job: summarizeJobForModel(job) });
       }
 
       if (args.action === "read_skill" && args.workflowId) {
@@ -1444,15 +1735,42 @@ export function registerComfyTools(server: McpServer, ctx: ToolRuntimeContext): 
         return jsonTextResult({ ok: true });
       }
 
+      if (args.action === "list_comfy_userdata") {
+        const files = await ctx.client.listUserDataWorkflows();
+        return jsonTextResult({ ok: true, files });
+      }
+
+      if (args.action === "sync_all_comfy_userdata") {
+        const files = await ctx.client.listUserDataWorkflows();
+        const existingNames = new Set(ctx.store.listWorkflows().map((w) => w.name.toLowerCase()));
+        const analyzeCtx = await gatherAnalyzeContext(ctx.client, []).catch(() => ({}));
+        const imported: string[] = [];
+        for (const file of files) {
+          const cleanName = path.basename(file, ".json");
+          if (existingNames.has(cleanName.toLowerCase())) continue;
+          try {
+            const rel = file.startsWith("workflows/") ? file : `workflows/${file}`;
+            const raw = JSON.parse(await ctx.client.getUserDataFile(rel)) as Record<string, any>;
+            const wf = importWorkflowJson(ctx.store, raw, { name: cleanName, overwrite: false }, analyzeCtx);
+            imported.push(wf.name);
+            existingNames.add(cleanName.toLowerCase());
+          } catch {
+            // skip incompatible file cleanly
+          }
+        }
+        return jsonTextResult({ ok: true, found: files.length, importedCount: imported.length, imported });
+      }
+
       if (args.action === "import_comfy_userdata" && args.userDataFile) {
-        const jsonText = await ctx.client.getUserDataFile(`workflows/${args.userDataFile}`);
+        const cleanFile = args.userDataFile.replace(/^workflows\//i, "");
+        const jsonText = await ctx.client.getUserDataFile(`workflows/${cleanFile}`);
         const raw = JSON.parse(jsonText) as Record<string, any>;
         const analyzeCtx = await gatherAnalyzeContext(ctx.client, []).catch(() => ({}));
         const wf = importWorkflowJson(
           ctx.store,
           raw,
           {
-            name: args.name || path.basename(args.userDataFile, ".json"),
+            name: args.name || path.basename(cleanFile, ".json"),
             overwrite: false,
           },
           analyzeCtx,

@@ -45,9 +45,9 @@ if ($agyCmd -and -not $TargetDir) {
   }
 } else {
   if (-not $TargetDir) {
-    $TargetDir = Join-Path $env:USERPROFILE ".antigravity\plugins\agy-comfyui"
+    $TargetDir = Join-Path $env:USERPROFILE ".gemini\config\plugins\agy-comfyui"
   }
-  Write-Host "复制插件到: $TargetDir (保留现有其他插件)" -ForegroundColor Yellow
+  Write-Host "复制插件到 Antigravity 全局插件目录: $TargetDir (保留现有其他插件)" -ForegroundColor Yellow
   if (Test-Path $TargetDir) {
     Remove-Item -Path $TargetDir -Recurse -Force
   }
