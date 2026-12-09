@@ -113,7 +113,8 @@ test('release 单工作台真实链路：显式恢复旧档、与 GitHub 工作�
     const t0=Date.now();
     sim.event(post.id,'execution_start',{});sim.event(post.id,'executing',{node:'5'});
     sim.event(post.id,'progress',{node:'5',value:18,max:28});sim.sockets.get(post.client_id).send(preview(post.id));
-    await card.getByText('64%',{exact:true}).waitFor();const progressMs=Date.now()-t0;
+    await card.getByText(/18\/28/).first().waitFor();const progressMs=Date.now()-t0;
+    assert.equal(await card.getByText('64%',{exact:true}).count(),0,'a node fraction is not overall workflow progress');
     await card.locator('img').evaluate(im=>im.decode());
     assert.equal(await card.locator('img').evaluate(im=>im.naturalWidth),1);
     if(process.env.AGY_UI_CAPTURE_PATH)await page.screenshot({path:process.env.AGY_UI_CAPTURE_PATH});

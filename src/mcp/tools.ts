@@ -20,7 +20,7 @@ import { callScope,visibleAsset,visibleJob } from "./call-scope.js";
 import { checkNativeNodePolicy } from "../merged/node-policy.js";
 import { findSubmission, replaySubmission, reserveSubmission } from "../merged/submissions.js";
 import { ComfyResponseTooLargeError, type ComfyClient } from "../comfyui/client.js";
-import { selectBestComfyEndpoint } from "../comfyui/discovery.js";
+import { assertAllowedComfyUrl, selectBestComfyEndpoint } from "../comfyui/discovery.js";
 import type { ComfyWsMonitor } from "../comfyui/ws-monitor.js";
 import { assertPathAuthorized, guessMimeType } from "../config/paths.js";
 import type { JobManager } from "../jobs/job-manager.js";
@@ -70,6 +70,17 @@ const batchRunFields = {
 };
 
 type PlannedSeedMap = Array<Record<string, number | string>>;
+
+function mergeOverrideLayers(...layers: Array<Record<string, unknown> | undefined>) {
+  const ordered = new Map<string, unknown>();
+  for (const layer of layers) for (const [key, value] of Object.entries(layer ?? {})) {
+    // Keep later layers last even when they repeat a spelling from the first
+    // layer: different spellings may address the same graph input.
+    ordered.delete(key);
+    ordered.set(key, value);
+  }
+  return Object.fromEntries(ordered);
+}
 
 function planBatchSeeds(
   prompt: Record<string, any>, specs: WorkflowRecord["params"], catalog: Record<string, unknown>,
@@ -287,6 +298,32 @@ function inspectWorkflowStructure(prompt:unknown) {
     active.delete(id);done.add(id);
   }
   for(const id of Object.keys(graph))visit(id);
+}
+
+const PLAN_ID_LIMIT = 24;
+const safePlanNodeId = /^[a-zA-Z0-9_:-]{1,96}$/;
+function summarizeParameterEffects(base: Record<string, any>, configured: Record<string, any>, selected?: Record<string, any>) {
+  let changedInputCount = 0, retainedChangedInputCount = 0, changedNodeCount = 0;
+  const changedNodeIds: string[] = [];
+  for (const [id, node] of Object.entries(configured)) {
+    let changed = false;
+    for (const [key, value] of Object.entries(node.inputs ?? {})) {
+      // Graph links are arrays and may have been cloned unchanged. Only scalar
+      // edits are allowed, and the summary never contains input names or values.
+      if (!['string', 'number', 'boolean'].includes(typeof value) || Object.is(value, base[id]?.inputs?.[key])) continue;
+      changed = true;
+      changedInputCount++;
+      if (selected && Object.hasOwn(selected, id)) retainedChangedInputCount++;
+    }
+    if (changed) {
+      changedNodeCount++;
+      if (changedNodeIds.length < PLAN_ID_LIMIT && safePlanNodeId.test(id)) changedNodeIds.push(id);
+    }
+  }
+  return { changedInputCount, changedNodeCount, changedNodeIds,
+    ...(changedNodeCount > changedNodeIds.length ? { changedNodeIdsTruncated: true } : {}),
+    ...(selected ? { retainedChangedInputCount, excludedChangedInputCount: changedInputCount - retainedChangedInputCount } : {}),
+  };
 }
 
 // Overrides only edit existing scalar inputs; structural graph changes require an explicit
@@ -508,15 +545,15 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       }
 
       checkCurrent(serial);
-      ctx.client.setEndpoint(targetUrl, useAllowRemote);
-      ctx.ws.setEndpoint(targetUrl, useAllowRemote);
-      ctx.ws.start();
-
+      const nextUrl = assertAllowedComfyUrl(targetUrl, useAllowRemote);
       ctx.store.updateSettings({
-        comfyUrl: ctx.client.getBaseUrl(),
+        comfyUrl: nextUrl,
         allowRemote: useAllowRemote,
         ...(autoDetect !== undefined ? { autoDetect } : {}),
       });
+      ctx.client.setEndpoint(nextUrl, useAllowRemote);
+      ctx.ws.setEndpoint(nextUrl, useAllowRemote);
+      ctx.ws.start();
 
       let systemStats;
       let reachable = false;
@@ -782,7 +819,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Search Installed ComfyUI Nodes",
       description:
-        "Search installed ComfyUI node types and custom nodes cleanly with bounded results (never floods context with full /object_info).",
+        "Search installed ComfyUI node types and custom nodes with bounded results. Use nextOffset to continue or nodeType for the exact schema of one node.",
       inputSchema: z.strictObject({
         search: z.string().optional().describe("Substring match against node type, display name, or category"),
         category: z.string().optional().describe("Exact or prefix category filter"),
@@ -792,11 +829,27 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       }),
     },
     async ({ search, category, nodeType, offset,limit }) => {
+      const serial = epoch.value;
+      const checkCatalogEndpoint = () => {
+        if (serial !== epoch.value) throw Error("读取节点期间连接已切换；请重试查看当前设备的节点。");
+      };
       if (nodeType) {
         const info = await ctx.client.getObjectInfo(nodeType);
+        checkCatalogEndpoint();
+        if (!info || typeof info !== "object" || Array.isArray(info)) {
+          return jsonTextResult({ code: "CATALOG_UNAVAILABLE", error: "ComfyUI did not return a node catalog." }, [], true);
+        }
+        if (!Object.hasOwn(info, nodeType)) return jsonTextResult({
+          code: "NODE_NOT_FOUND", nodeType,
+          error: "This exact node type is not installed on the current ComfyUI endpoint. Search for its classType or display name using search.",
+        }, [], true);
         return jsonTextResult(info);
       }
       const all = await ctx.client.getObjectInfo();
+      checkCatalogEndpoint();
+      if (!all || typeof all !== "object" || Array.isArray(all)) {
+        return jsonTextResult({ code: "CATALOG_UNAVAILABLE", error: "ComfyUI did not return a node catalog." }, [], true);
+      }
       const q = search?.toLowerCase();
       const cat = category?.toLowerCase();
       const matches: Array<{
@@ -826,10 +879,12 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         });
       }
 
+      const nodes = matches.slice(offset, offset + limit);
       return jsonTextResult({
         totalInstalled: Object.keys(all).length,
         matched: matches.length,
-        nodes: matches.slice(offset,offset+limit), offset, total:matches.length,
+        nodes, offset, total: matches.length,
+        ...(offset + nodes.length < matches.length ? { nextOffset: offset + nodes.length } : {}),
       });
     },
   );
@@ -921,11 +976,13 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       }
       const skillFiles = listSkillPackFiles(ctx.store.paths.skillsDir, wf.id);
       const components = findApiConnectedComponents(wf.apiPrompt);
-      const needObjectInfo = includeOutputNodes || (liveChoices && ctx.ws.getStatus().connected);
-      const objectInfo = needObjectInfo
-        ? await ctx.client.getObjectInfo().catch(() => ({}))
-        : undefined;
-      const params = objectInfo ? enrichWorkflowParamsLive(wf.params, objectInfo) : wf.params;
+      const needObjectInfo = !!(includeOutputNodes || liveChoices);
+      const serial = epoch.value;
+      // Node metadata comes from HTTP, independently of WebSocket progress.
+      const objectInfo = needObjectInfo ? await ctx.client.getObjectInfo().catch(() => undefined) : undefined;
+      if (serial !== epoch.value) throw Error("读取工作流期间连接已切换；请重试查看当前设备的参数。");
+      const liveCatalogAvailable = !!objectInfo && typeof objectInfo === "object" && !Array.isArray(objectInfo) && Object.keys(objectInfo).length > 0;
+      const params = liveChoices && liveCatalogAvailable ? enrichWorkflowParamsLive(wf.params, objectInfo) : wf.params;
 
       return jsonTextResult({
         id: wf.id,
@@ -935,11 +992,13 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         description: wf.description,
         sourceFormat: wf.sourceFormat,
         verified: wf.verified,
+        updatedAt: wf.updatedAt,
         notes: wf.notes,
         params,
+        ...(needObjectInfo ? { liveCatalogAvailable } : {}),
         loadArea: wf.loadArea,
         componentsCount: components.length,
-        ...(includeOutputNodes ? { outputNodes: listOutputNodes(wf.apiPrompt, objectInfo || {}) } : {}),
+        ...(includeOutputNodes ? { outputNodes: listOutputNodes(wf.apiPrompt, liveCatalogAvailable ? objectInfo : {}) } : {}),
         ...(includeTopology ? { topology: extractWorkflowTopology(wf.apiPrompt) } : {}),
         skillFiles,
         ...(includePromptGraph ? { apiPrompt: wf.apiPrompt } : {}),
@@ -1025,16 +1084,18 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Validate ComfyUI Workflow",
       description:
-        "Validate exactly one saved workflow or raw UI/API graph. By default checks live nodes, grants, model choices and output targets. checkRemoteServer:false checks structure only (staticValid); run is allowed only after live validation.",
+        "Validate exactly one saved workflow or raw UI/API graph without submitting. By default checks live nodes, grants, model choices and output targets. checkRemoteServer:false checks structure only (staticValid). includePlan:true summarizes the validated graph and parameter effects without echoing parameters. Running revalidates on the device.",
+      annotations: { readOnlyHint: true },
       inputSchema: z.strictObject({
         workflowId: z.string().optional(),
         workflowJson: z.union([z.string(), z.record(z.string(), z.any())]).optional(),
         checkRemoteServer: z.boolean().optional().default(true),
+        includePlan: z.boolean().optional().describe("Native workflows only. Return a bounded read-only execution summary: node counts, verified output IDs, and counts of changed inputs, without input values."),
         params:z.record(z.string(),z.union([z.string(),z.number(),z.boolean()])).optional(),
         outputNodes: outputNodesSchema,
       }),
     },
-    async ({ workflowId, workflowJson, checkRemoteServer, params, outputNodes }) => {
+    async ({ workflowId, workflowJson, checkRemoteServer, includePlan, params, outputNodes }) => {
       ctx.store.syncIfModifiedExternally();
       let raw: Record<string, any> | undefined;
       let saved: WorkflowRecord|undefined;
@@ -1054,42 +1115,83 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
 
       const priorUrl=ctx.client.getBaseUrl(),priorEpoch=epoch.value;
       const info=checkRemoteServer?await gatherAnalyzeContext(ctx.client):{};
+      if (priorEpoch !== epoch.value || priorUrl !== ctx.client.getBaseUrl()) throw Error("核对工作流期间连接已切换；请重新校验当前设备。");
+      const catalog = info.objectInfo && typeof info.objectInfo === 'object' && !Array.isArray(info.objectInfo) && Object.keys(info.objectInfo).length ? info.objectInfo : undefined;
       let inspected:ReturnType<typeof validateWorkflow>;
       try{inspected=validateWorkflow(raw!,info);}catch(error){
         return jsonTextResult({valid:false,staticValid:false,liveValidated:false,issues:[{severity:"error",code:"INVALID_WORKFLOW",message:String(error)}]});
       }
-      let effective=inspected.apiPrompt;
+      // Match run_workflow: saved API graphs are edited first and only then
+      // aligned to device model names; raw graphs are converted with live schemas.
+      const base = saved?.apiPrompt ?? inspected.apiPrompt;
+      let configured = base;
       if(params){
-        const specs=saved?.params??extractWorkflowParams(effective).params;
-        try{effective=configuredPrompt(effective,specs,params).prompt;}catch(error){
+        const specs=saved?.params??extractWorkflowParams(base).params;
+        try{configured=configuredPrompt(base,specs,params).prompt;}catch(error){
           return jsonTextResult({valid:false,staticValid:false,liveValidated:false,issues:[{severity:'error',code:'INVALID_OVERRIDE',message:String(error)}]});
         }
       }
-      if (outputNodes&&info.objectInfo&&Object.keys(info.objectInfo).length) {
+      let effective = configured;
+      const planEvidence = (selectionInvalid = false, structureOk = false) => {
+        if (!includePlan) return {};
+        const outputs = structureOk && catalog ? outputNodes ?? listOutputNodes(effective, catalog).map(n => n.id) : undefined;
+        const selectedGraph = !outputNodes || (catalog && !selectionInvalid) ? effective : undefined;
+        const savedRevision = saved?.updatedAt;
+        const parameterEffects = structureOk ? summarizeParameterEffects(
+          catalog && base !== configured ? alignInstalledModelOptions(base, catalog) : base,
+          catalog && base !== configured ? alignInstalledModelOptions(configured, catalog) : configured,
+          selectedGraph,
+        ) : undefined;
+        return { executionPlan: {
+          validationOnly: true,
+          revalidationRequired: true,
+          ...(savedRevision && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(savedRevision) ? { workflowUpdatedAt: savedRevision } : {}),
+          catalogState: catalog ? 'available' : checkRemoteServer ? 'unavailable' : 'not_requested',
+          outputSelection: {
+            mode: outputNodes ? 'explicit' : 'all',
+            status: selectionInvalid ? 'invalid' : !structureOk ? 'not_checked' : outputs ? 'verified' : 'unverified',
+            ...(outputs ? { outputCount: outputs.length, outputIds: outputs.slice(0, PLAN_ID_LIMIT),
+              ...(outputs.length > PLAN_ID_LIMIT ? { outputIdsTruncated: true } : {}) } : {}),
+          },
+          nodeCountBeforeSelection: Object.keys(base).length,
+          ...(structureOk && selectedGraph ? { nodeCountAfterSelection: Object.keys(selectedGraph).length } : {}),
+          ...(parameterEffects ? { parameterEffects } : {}),
+        } };
+      };
+      if (outputNodes && catalog) {
         try {
-          effective = selectOutputGraph(effective, info.objectInfo, outputNodes);
+          effective = selectOutputGraph(configured, catalog, outputNodes);
         } catch (error) {
-          return jsonTextResult({valid:false,staticValid:false,liveValidated:false,issues:[{ severity:"error",code:"INVALID_OUTPUT",message:String(error)}]});
+          return jsonTextResult({valid:false,staticValid:false,liveValidated:false,outputSelectionValidated:false,
+            ...planEvidence(true),issues:[{ severity:"error",code:"INVALID_OUTPUT",message:String(error)}]});
         }
       }
       try{inspectWorkflowStructure(effective);}catch(error){
-        return jsonTextResult({valid:false,staticValid:false,liveValidated:false,issues:[{severity:"error",code:"INVALID_STRUCTURE",message:String(error)}]});
+        return jsonTextResult({valid:false,staticValid:false,liveValidated:false,...planEvidence(),issues:[{severity:"error",code:"INVALID_STRUCTURE",message:String(error)}]});
       }
       const metadata={format:saved?.sourceFormat??inspected.format,nodeCount:Object.keys(effective).length};
+      const selectionEvidence = outputNodes ? {
+        outputSelectionValidated: !!catalog,
+        staticValidationScope: catalog ? 'selected_graph' : 'full_graph_only',
+      } : {};
       if(!checkRemoteServer){
         return jsonTextResult({valid:false,staticValid:true,liveValidated:false,...metadata,
-          ...(outputNodes?{outputSelectionValidated:false}:{}),
-          issues:[{severity:"warning",code:"LIVE_CHECK_REQUIRED",message:"图结构检查通过；节点、模型、授权与选定输出必须连接 ComfyUI 核对。"}]});
+          ...selectionEvidence, ...planEvidence(false, true),
+          issues:[{severity:"warning",code:"LIVE_CHECK_REQUIRED",message:outputNodes
+            ? "仅检查了完整图结构，尚未核对指定输出或计算依赖分支。请连接 ComfyUI 后重新校验。"
+            : "图结构检查通过；节点、模型与授权必须连接 ComfyUI 核对。"}]});
       }
       const result=await verifiedGraph(effective,checkRemoteServer,{url:priorUrl,serial:priorEpoch,info});
       return jsonTextResult({
         valid: result.valid,staticValid:true,liveValidated:result.liveValidated,...metadata,
-        ...(outputNodes?{outputSelectionValidated:!!info.objectInfo&&Object.keys(info.objectInfo).length>0}:{}),
+        ...selectionEvidence, ...planEvidence(false, true),
         missingNodes: result.missingNodes,
         missingModels: result.missingModels,
         ...(result.untrustedNodes?.length ? { untrustedNodes: result.untrustedNodes } : {}),
         detectedMediaOutputs: result.detectedMediaOutputs,
-        issues: result.issues,
+        issues: outputNodes && !catalog ? [...result.issues, {
+          severity:'warning',code:'OUTPUT_SELECTION_UNVERIFIED',message:'仅检查了完整图结构；当前设备未提供节点目录，未核对指定输出或计算依赖分支。',
+        }] : result.issues,
       });
     },
   );
@@ -1315,7 +1417,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           .max(8)
           .optional()
           .default(1)
-          .describe("Submit 1..8 runs in queue (auto-randomizes seed per run when batchCount > 1)"),
+          .describe("Submit 1..8 runs in queue (randomizes the primary seed per run unless explicitly overridden or a seedStrategy is provided)."),
         paramOverrides: z
           .array(z.record(z.string(), z.unknown()))
           .min(1)
@@ -1373,8 +1475,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       if ((workflowId!==undefined)===(workflowJson!==undefined))
         return jsonTextResult({error:"Provide exactly one of workflowId or workflowJson."},[],true);
       let wf: WorkflowRecord | undefined;
-      let basePrompt: Record<string, any>;
-      let paramSpecs = [] as WorkflowRecord["params"];
+      let raw: Record<string, any> | undefined;
       let labelName = workflowName || workflowId || "Ad-hoc Workflow";
 
       if (workflowId) {
@@ -1382,15 +1483,9 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         if (!wf) {
           return jsonTextResult({ error: `Workflow "${workflowId}" not found.` }, [], true);
         }
-        basePrompt = wf.apiPrompt;
-        paramSpecs = wf.params;
         labelName = wf.name;
       } else if (workflowJson) {
-        const raw = parseWorkflowInput(workflowJson);
-        const analyzeCtx = await gatherAnalyzeContext(ctx.client, []).catch(() => ({}));
-        const validation = validateWorkflow(raw, analyzeCtx);
-        basePrompt = validation.apiPrompt;
-        paramSpecs=extractWorkflowParams(basePrompt).params;
+        raw = parseWorkflowInput(workflowJson);
       } else {
         return jsonTextResult({ error: "Provide workflowId or workflowJson." }, [], true);
       }
@@ -1398,11 +1493,16 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       const uploadPlan=planLoadArea(ctx,loadArea);
       const simulateLoad=Object.fromEntries(uploadPlan.map(p=>[p.slot,p.value]));
       const info=await gatherAnalyzeContext(ctx.client);
+      checkCurrent(requestEpoch);
+      // Convert raw UI graphs and validate the effective graph against one device
+      // catalog, instead of downloading /object_info twice for an ad-hoc run.
+      const basePrompt = wf?.apiPrompt ?? validateWorkflow(raw!, info).apiPrompt;
+      const paramSpecs = wf?.params ?? extractWorkflowParams(basePrompt).params;
       let firstDry = basePrompt;
       const dryCheckCount = paramOverrides?.length ? count : 1;
       for (let i = 0; i < dryCheckCount; i++) {
         const dry = selectOutputGraph(
-          configuredPrompt(basePrompt, paramSpecs, { ...(params ?? {}), ...(paramOverrides?.[i] || {}), ...simulateLoad }).prompt,
+          configuredPrompt(basePrompt, paramSpecs, mergeOverrideLayers(params, paramOverrides?.[i], simulateLoad)).prompt,
           info.objectInfo || {},
           outputNodes,
         );
@@ -1426,11 +1526,12 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       const noticePlan = managed ? await captureNativeNoticePlan(ctx.store.getSettings().notifyMode,
         ctx.store.getNotificationEpoch(), conversationId, new Date().toISOString(), context.contextId) : undefined;
 
+      const primarySeed = paramSpecs.find(p => p.kind === "seed" && p.key === "seed");
       for (let i = 0; i < count; i += 1) {
-        const overrides: Record<string, unknown> = { ...(params || {}), ...(paramOverrides?.[i] || {}), ...resolvedLoadArea };
-        if (seedPlan?.[i]) Object.assign(overrides, seedPlan[i]);
-        if (!seedStrategy && count > 1 && overrides.seed === undefined && paramSpecs.some((p) => p.kind === "seed") && !paramOverrides?.[i]?.seed) {
-          overrides.seed = -1;
+        const overrides = mergeOverrideLayers(params, paramOverrides?.[i], resolvedLoadArea, seedPlan?.[i]);
+        if (!seedStrategy && count > 1 && primarySeed && ![primarySeed.key, primarySeed.inputName,
+          `${primarySeed.nodeId}.${primarySeed.inputName}`].some(k => Object.hasOwn(overrides, k))) {
+          overrides[primarySeed.key] = -1;
         }
         const { prompt, resolvedParams } = configuredPrompt(basePrompt, paramSpecs, overrides);
         checkBeforeWrite();
@@ -2567,18 +2668,18 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
             throw Error('共享数据目录须由本机操作人预先配置，工具不能扩大目录授权：' + k);
         }
         const nextAllowRemote = patch.allowRemote ?? current.allowRemote;
-        if (patch.comfyUrl || patch.allowRemote !== undefined) {
-          const url = patch.comfyUrl || current.comfyUrl;
+        const changesConnection = patch.comfyUrl !== undefined || patch.allowRemote !== undefined;
+        const nextUrl = changesConnection
+          ? assertAllowedComfyUrl(patch.comfyUrl ?? current.comfyUrl, nextAllowRemote)
+          : undefined;
+        const saved = ctx.store.updateSettings({ ...patch, ...(nextUrl ? { comfyUrl: nextUrl } : {}) });
+        if (nextUrl) {
           // Revoking non-loopback access while on a remote connection requires a new
           // allowed target in the same update; never persist false but keep a remote socket.
           ++epoch.value;
-          ctx.client.setEndpoint(url, nextAllowRemote);
-          ctx.ws.setEndpoint(url, nextAllowRemote);
+          ctx.client.setEndpoint(nextUrl, nextAllowRemote);
+          ctx.ws.setEndpoint(nextUrl, nextAllowRemote);
         }
-        const saved = ctx.store.updateSettings({
-          ...patch,
-          ...(patch.comfyUrl ? { comfyUrl: ctx.client.getBaseUrl() } : {}),
-        });
         return jsonTextResult({ ok: true, settings: saved, ws: ctx.ws.getStatus() });
       }
 
@@ -2591,10 +2692,10 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         });
         checkCurrent(serial);
         if (res.selected) {
+          ctx.store.updateSettings({ comfyUrl: res.selected.url });
           ctx.client.setEndpoint(res.selected.url, current.allowRemote);
           ctx.ws.setEndpoint(res.selected.url, current.allowRemote);
           ctx.ws.reconnectNow();
-          ctx.store.updateSettings({ comfyUrl: res.selected.url });
         }
         return jsonTextResult({ ok: true, ...res, ws: ctx.ws.getStatus() });
       }

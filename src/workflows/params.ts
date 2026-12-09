@@ -368,11 +368,12 @@ export function extractWorkflowParams(apiPrompt: Record<string, any>): {
     // 5. Media Load Nodes -> Load Area slot assignment
     for (const rule of MEDIA_LOAD_NODES) {
       if (!rule.types.test(classType)) continue;
+      const preferredInput = classType === "LoadVideo" ? "file" : rule.inputName;
       const actualInput =
-        rule.inputName in inputs
-          ? rule.inputName
+        Object.hasOwn(inputs, preferredInput)
+          ? preferredInput
           : Object.keys(inputs).find((k) => ["image", "video", "audio", "file"].includes(k)) ||
-            rule.inputName;
+            preferredInput;
       const val = inputs[actualInput];
       if (Array.isArray(val)) continue;
 
@@ -516,6 +517,9 @@ function resolveChoicesFromObjectInfoSpec(spec: unknown): string[] | undefined {
   if (typeStr === "COMBO" && opts && typeof opts === "object" && Array.isArray((opts as any).options)) {
     return (opts as any).options.map((v: unknown) => String(v)).slice(0, 500);
   }
+  if (typeStr === "COMFY_DYNAMICCOMBO_V3" && opts && typeof opts === "object" && Array.isArray((opts as any).options)) {
+    return (opts as any).options.flatMap((v: any) => typeof v?.key === "string" ? [v.key] : []).slice(0, 500);
+  }
   return undefined;
 }
 
@@ -525,13 +529,22 @@ export function enrichWorkflowParamsLive(
 ): WorkflowParamSpec[] {
   if (!objectInfo) return params;
   return params.map((param) => {
-    const nodeDef = objectInfo[param.nodeType];
+    const nodeDef = Object.hasOwn(objectInfo, param.nodeType) ? objectInfo[param.nodeType] : undefined;
     const spec =
       nodeDef?.input?.required?.[param.inputName] ||
       nodeDef?.input?.optional?.[param.inputName];
+    if (!Array.isArray(spec)) return param;
     const choices = resolveChoicesFromObjectInfoSpec(spec);
-    if (!choices || choices.length === 0) return param;
-    return { ...param, choices };
+    const enriched = { ...param };
+    if (choices) enriched.choices = choices;
+    else delete enriched.choices;
+    const options = spec[1];
+    for (const bound of ["min", "max", "step"] as const) {
+      const v = options?.[bound];
+      if (typeof v === "number" && Number.isFinite(v) && (param.kind !== "seed" || Number.isSafeInteger(v)))
+        enriched[bound] = v;
+    }
+    return enriched;
   });
 }
 

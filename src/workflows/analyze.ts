@@ -12,7 +12,7 @@ import { detectWorkflowFormat } from "./graph.js";
 import { alignInstalledModelOptions } from "../scoped/library/graph.js";
 export { alignInstalledModelOptions };
 import { isWindowsDeviceName } from "./reference-name.js";
-import { extractWorkflowParams } from "./params.js";
+import { enrichWorkflowParamsLive, extractWorkflowParams } from "./params.js";
 
 const OUTPUT_NODE_PATTERNS = /SaveImage|PreviewImage|SaveAnimated|SaveVideo|SaveAudio|PreviewAudio|VHS_VideoCombine/i;
 
@@ -122,6 +122,7 @@ export function validateWorkflow(
   const missingNodesSet = new Set<string>();
   const missingModels: WorkflowValidationResult["missingModels"] = [];
   const detectedMediaOutputs: string[] = [];
+  const hasCatalog = ctx.objectInfo !== undefined && Object.keys(ctx.objectInfo).length > 0;
   let knownOutput = false;
 
   const nodeEntries = Object.entries(apiPrompt);
@@ -150,7 +151,7 @@ export function validateWorkflow(
     knownOutput ||= mediaOutput || def?.output_node === true;
     if (mediaOutput) detectedMediaOutputs.push(`${classType}#${nodeId}`);
 
-    if (ctx.objectInfo && Object.keys(ctx.objectInfo).length > 0 && !def) {
+    if (hasCatalog && !def) {
       missingNodesSet.add(classType);
       issues.push({
         severity: "error",
@@ -239,21 +240,7 @@ export function enrichParamsWithObjectInfo(
   params: WorkflowParamSpec[],
   objectInfo?: Record<string, any>,
 ): WorkflowParamSpec[] {
-  if (!objectInfo) return params;
-  return params.map((p) => {
-    const def = objectInfo[p.nodeType];
-    const spec = def?.input?.required?.[p.inputName] || def?.input?.optional?.[p.inputName];
-    if (!Array.isArray(spec)) return p;
-    const updated = { ...p };
-    if (Array.isArray(spec[0])) {
-      updated.choices = spec[0].map(String);
-    } else if (spec[1] && typeof spec[1] === "object") {
-      if (typeof spec[1].min === "number") updated.min = spec[1].min;
-      if (typeof spec[1].max === "number") updated.max = spec[1].max;
-      if (typeof spec[1].step === "number") updated.step = spec[1].step;
-    }
-    return updated;
-  });
+  return enrichWorkflowParamsLive(params, objectInfo);
 }
 
 export function buildWorkflowRecord(options: {

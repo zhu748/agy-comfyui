@@ -82,3 +82,18 @@ agy plugin validate release/agy-comfyui-0.2.0.zip --strict --json
 ## 仍需本机验收
 
 在 Windows 的实际 Antigravity App 中：检查侧栏/全屏/内联卡；运行色卡后运行一个本机已有模型的任务；观察进度并取回真实输出；按需启用 Sidecar 并验证正确会话收件。必须区分“本地任务完成”“投递命令返回”“宿主接受消息”和“模型成功继续执行”。真实 Windows ACL/联接、各种自定义节点、特殊模型与硬件、长时断电/高压场景未完全覆盖。
+
+## 第四轮：执行前证据
+
+基于 `0fdc3a8` 上的第三轮审查改动继续，非官方发行。Node 24.22.3 + 无头 Chromium 158.0.8127.0，`npm run verify` 共 **309 项：299 通过、0 失败、10 条件跳过**。类型检查、结构校验、ZIP 打包和独立解包后 MCP 握手均通过。外部条件仍为旧正式包、清洁上游对照安装目录及官方 agy CLI；未连接 Windows/真实 GPU。完整重跑使用 `AGY_CHROMIUM=/你的/可执行文件 npm run verify`，再运行 `node scripts/verify/packages.mjs`。
+
+本轮新增证据：stdio `tests/mcp-execution-plan.test.mjs` 断言验证不发 POST、裁剪计划可以和后续真实传给模拟 ComfyUI 的图核对；`tests/ui-validation-readback.test.mjs` 通过 Chromium 核对参数/分支与缺失目标；`tests/workflow-conditioning-review-r4.test.mjs` 覆盖三个核心条件变换；原生 `tests/native-client-review.test.mjs` 验证并发核对只合并一次强查询。`tests/scoped/review/submission-media-reliability.test.mjs` 覆盖兼容执行预留前、预留后/派发前、派发后中止的三种边界。不将模拟服务或宿主标为实机。
+
+## 第五轮：提交后证据
+
+承接第四轮同一基线。Node 24.22.3 + Chromium 158.0.8127.0：`npm run verify` 共 **318 项：308 通过、0 失败、10 条件跳过**。最低支持版本 Node 22 也运行整套测试（未指定 Chromium）：**318 项，281 通过、0 失败、37 条件跳过**。后者比前者多跳过 27 个浏览器用例。两种 ZIP 都通过清单/校验和、源码与运行文件一致性及各自独立解包后的 stdio 握手。
+
+- **任务队列与恢复**：管理批次首项无媒体也能在清理→重启后留存终态；证据写入失败临时保留精简记录。覆盖工作流切换端点、WS 断开、已取号但未确认、暂停但只剩在途项等状态；只读查询不提交。
+- **MCP 与 SDK**：本轮打包产物的真实 stdio 入口，通过模拟 ComfyUI HTTP/WS 验证多项提交按原序区分 accepted/rejected/unconfirmed/reservation_only，记录清理后不捏造证据；不会再次 POST。兼容项目单节点 4/4 时整个任务不报 100%，随后发生 SaveImage 错误也能读到失败状态。
+- **Studio**：Chromium 检查九种批次状态的文案和可用操作，包括阻塞项的精确回读和证据不足时不提供重试；完整浏览器→stdio→模拟 ComfyUI 流程确认 18/28 只是节点步数而非全图 64%。
+- **本轮没有验证**：Windows Antigravity 实际宿主、官方 agy CLI、旧正式包与上游安装实物、真实 GPU/自定义模型推理。模拟 HTTP/WS 并不等于可在任意 ComfyUI 安装上执行。

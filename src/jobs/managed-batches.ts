@@ -5,14 +5,13 @@ import locks from "proper-lockfile";
 import { atomicWriteJson } from "../config/paths.js";
 import { logger } from "../shared/logger.js";
 import type { JobManager, SubmitJobOptions } from "./job-manager.js";
+import type { ComfyJob } from "../shared/types.js";
 import type { PluginStore } from "../store/store.js";
 import type { ComfyClient } from "../comfyui/client.js";
 import type { ComfyWsMonitor } from "../comfyui/ws-monitor.js";
+import { batchIdPattern, isBatchJobTerminal, managedJobIdPattern as jobIdPattern, readBatchTerminal } from "./batch-terminal.js";
 
-const batchIdPattern = /^batch_[a-f0-9]{32}$/;
-const jobIdPattern = /^job_[a-f0-9]{32}$/;
-const done = (status?: string) => status === "completed" || status === "failed" || status === "canceled";
-type StoredPlan = Omit<SubmitJobOptions, "signal" | "beforeDispatch">;
+type StoredPlan = Omit<SubmitJobOptions, "signal" | "beforeDispatch" | "managedBatchId">;
 class DispatchWithdrawn extends Error {}
 
 type Entry = {
@@ -27,6 +26,19 @@ type Batch = {
   id: string; scope: string; title: string; endpoint: string; createdAt: string;
   paused: boolean; canceled: boolean; entries: Entry[];
 };
+type Diagnostics = {
+  blockingJobId?: string;
+  nextJobId?: string;
+} & (
+  | { state: "canceled"; reason: "batch_canceled"; nextAction: "none" }
+  | { state: "done"; reason: "all_entries_terminal"; nextAction: "none" }
+  | { state: "wrong_endpoint"; reason: "endpoint_mismatch"; nextAction: "switch_endpoint" }
+  | { state: "unconfirmed"; reason: "claim_without_job" | "submission_unresolved"; nextAction: "verify_submission" }
+  | { state: "paused"; reason: "batch_paused"; nextAction: "resume_batch" }
+  | { state: "missing_ws"; reason: "websocket_disconnected"; nextAction: "restore_websocket" }
+  | { state: "active_job"; reason: "job_in_flight"; nextAction: "wait_for_job" }
+  | { state: "dispatchable"; reason: "ready_to_dispatch"; nextAction: "wait_for_dispatch" }
+);
 
 function summarizeEntryParams(params?: Record<string, unknown>) {
   if (!params) return {};
@@ -134,10 +146,25 @@ export class ManagedBatches extends EventEmitter {
     return fs.readdirSync(this.folder).filter(file => /^batch_[a-f0-9]{32}\.json$/.test(file)).map(file => file.slice(0, -5));
   }
 
+  private ownedJob(batch: Batch, entry: Entry): ComfyJob | undefined {
+    const job = this.store.getJob(entry.jobId);
+    if (job?.id === entry.jobId && job.studioScope === batch.scope && job.comfyUrl === batch.endpoint &&
+      (!job.managedBatchId || job.managedBatchId === batch.id))
+      return job;
+  }
+
+  private terminalEvidence(batch: Batch, entry: Entry) {
+    if (!entry.claimedAt) return;
+    return readBatchTerminal(this.store.paths.dataDir, {
+      batchId: batch.id, jobId: entry.jobId, scope: batch.scope, endpoint: batch.endpoint,
+    });
+  }
+
   private view(batch: Batch) {
     const entries = batch.entries.map((entry, index) => {
-      const job = this.store.getJob(entry.jobId);
-      const status = job?.status || (entry.skipped ? "skipped" : entry.dispatchFailed ? "failed" : entry.claimedAt ? "unconfirmed" : batch.canceled ? "skipped" : "staged");
+      const job = this.ownedJob(batch, entry);
+      const status = job?.status ?? this.terminalEvidence(batch, entry) ??
+        (entry.skipped ? "skipped" : entry.dispatchFailed ? "failed" : entry.claimedAt ? "unconfirmed" : batch.canceled ? "skipped" : "staged");
       return {
         index,
         jobId: entry.jobId,
@@ -147,8 +174,29 @@ export class ManagedBatches extends EventEmitter {
         params: summarizeEntryParams(entry.plan.paramsUsed),
       };
     });
+    const waitingForDevice = this.client.getBaseUrl() !== batch.endpoint;
+    const diagnostics = (): Diagnostics => {
+      if (batch.canceled) return { state: "canceled", reason: "batch_canceled", nextAction: "none" };
+      const nextJobId = entries.find(e => e.status === "staged")?.jobId;
+      const unconfirmed = entries.find(e => e.status === "unconfirmed" || e.status === "unresolved");
+      const active = entries.find(e => e.status === "queued" || e.status === "running");
+      if (!nextJobId && !unconfirmed && !active)
+        return { state: "done", reason: "all_entries_terminal", nextAction: "none" };
+      const next = nextJobId ? { nextJobId } : {};
+      if (waitingForDevice)
+        return { state: "wrong_endpoint", reason: "endpoint_mismatch", nextAction: "switch_endpoint", ...next };
+      if (unconfirmed)
+        return { state: "unconfirmed", reason: unconfirmed.status === "unconfirmed" ? "claim_without_job" : "submission_unresolved",
+          blockingJobId: unconfirmed.jobId, nextAction: "verify_submission", ...next };
+      if (batch.paused && nextJobId) return { state: "paused", reason: "batch_paused", nextAction: "resume_batch", ...next };
+      if (!this.ws.getStatus().connected)
+        return { state: "missing_ws", reason: "websocket_disconnected", nextAction: "restore_websocket", ...next };
+      if (active)
+        return { state: "active_job", reason: "job_in_flight", blockingJobId: active.jobId, nextAction: "wait_for_job", ...next };
+      return { state: "dispatchable", reason: "ready_to_dispatch", nextAction: "wait_for_dispatch", ...next };
+    };
     return { id: batch.id, name: batch.title, createdAt: batch.createdAt, paused: batch.paused, canceled: batch.canceled,
-      waitingForDevice: this.client.getBaseUrl() !== batch.endpoint, entries };
+      waitingForDevice, entries, diagnostics: diagnostics() };
   }
 
   list(scope: string) {
@@ -244,13 +292,13 @@ export class ManagedBatches extends EventEmitter {
     const results = [];
     for (const entry of batch.entries) {
       if (entry.skipped && !entry.claimedAt) continue;
-      const j = this.store.getJob(entry.jobId);
+      const j = this.ownedJob(batch, entry);
       if (!j) {
-        if (entry.claimedAt && !entry.dispatchFailed)
+        if (entry.claimedAt && !entry.dispatchFailed && !this.terminalEvidence(batch, entry))
           results.push({ jobId: entry.jobId, status: "unconfirmed" });
         continue;
       }
-      if (done(j.status)) continue;
+      if (isBatchJobTerminal(j.status)) continue;
       if (j.pendingPromptAck) {
         results.push({ jobId: j.id, status: "unconfirmed" });
         continue;
@@ -266,7 +314,7 @@ export class ManagedBatches extends EventEmitter {
     const batch = this.get(scope, id);
     const failed = batch.entries.filter(entry =>
       (!jobId || entry.jobId === jobId) &&
-      (entry.dispatchFailed || this.store.getJob(entry.jobId)?.status === "failed"),
+      (entry.dispatchFailed || (this.ownedJob(batch, entry)?.status ?? this.terminalEvidence(batch, entry)) === "failed"),
     );
     if (!failed.length) throw Error(jobId ? "指定的批次项未处于明确的失败状态。" : "此批次没有明确失败的任务。");
     return { endpoint: batch.endpoint, title: batch.title, entries: failed };
@@ -308,7 +356,8 @@ export class ManagedBatches extends EventEmitter {
       if (this.closed || batch.paused || batch.canceled || batch.endpoint !== this.client.getBaseUrl())
         return false;
       this.store.syncIfModifiedExternally();
-      if (batch.entries.some(entry => entry.claimedAt && !entry.dispatchFailed && !done(this.store.getJob(entry.jobId)?.status))) return false;
+      if (batch.entries.some(entry => entry.claimedAt && !entry.dispatchFailed &&
+        !isBatchJobTerminal(this.ownedJob(batch, entry)?.status ?? this.terminalEvidence(batch, entry)))) return false;
       const next = batch.entries.find(entry => !entry.claimedAt && !entry.skipped);
       if (!next) return false;
       next.claimedAt = Date.now();
@@ -320,6 +369,7 @@ export class ManagedBatches extends EventEmitter {
     try {
       const job = await this.jobs.submitWorkflow({
         ...picked.plan,
+        managedBatchId: id,
         beforeDispatch: () => {
           // Preflight can await the catalog/connection for seconds. Re-read
           // this admission at the last safe point before the durable write.
@@ -333,7 +383,7 @@ export class ManagedBatches extends EventEmitter {
       });
       if (job.submissionStatus === "rejected") {
         if (!this.get(scope, id).canceled) await this.pause(scope, id, true);
-      } else if (this.get(scope, id).canceled && !job.pendingPromptAck && !done(job.status)) {
+      } else if (this.get(scope, id).canceled && !job.pendingPromptAck && !isBatchJobTerminal(job.status)) {
         await this.jobs.cancelJob(job.id);
       }
     } catch (error) {
@@ -342,7 +392,9 @@ export class ManagedBatches extends EventEmitter {
         const attempted = row.entries.find(entry => entry.jobId === picked.jobId);
         if (!attempted || attempted.claimedAt !== picked.claimedAt) return false;
         this.store.syncIfModifiedExternally();
-        const noDurableJob = !this.store.getJob(attempted.jobId);
+        // Even an inconsistent store row occupying the reservation is not
+        // permission to mark it safe to retry.
+        const noDurableJob = !this.store.getJob(attempted.jobId) && !this.terminalEvidence(row, attempted);
         if (error instanceof DispatchWithdrawn && noDurableJob) {
           // This worker proved that no request was sent. A resumed batch may
           // claim this exact reservation again; never do this after a crash.

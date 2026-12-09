@@ -101,3 +101,21 @@ test('ambiguous key from formerly separate archives reports both original jobs a
  for(const workflowId of [wf.workflow.id,w.workflow.id])assert.ok((await raw('run_workflow',{workflowId,mode:'async',idempotencyKey:key})).isError);
  assert.equal(m.posts.length,2);
 });
+
+test('canonical readback never treats a completed sampler in a linked workspace as a completed job', {timeout:15000},async t=>{
+ const {m,call}=await fixture(t);
+ const {sessionKey}=await call('open_session');
+ await call('connect',{sessionKey,url:m.base});
+ const {workflow}=await call('import_workflow',{sessionKey,name:'stage progress',graph});
+ await call('restore_legacy',{sessionKey,confirm:true});
+ const {job}=await call('run_workflow',{workflowId:workflow.id,mode:'async',idempotencyKey:'one-guarded-stage'});
+ const pid=m.posts[0].id;
+ await until(()=>m.sockets.get(m.posts[0].client_id)?.readyState===1);
+ m.event(pid,'execution_start');m.event(pid,'executing',{node:'1'});m.event(pid,'progress',{node:'1',value:4,max:4});
+ const sample=await until(async()=>{const r=(await call('get_job',{jobId:job.id})).job;return r.progress.step===4&&r;});
+ assert.equal(sample.status,'running');assert.equal(sample.progress.percent,null);
+ assert.equal(sample.progress.isDeterminate,false);assert.equal(sample.progress.maxSteps,4);
+ m.event(pid,'executing',{node:'2'});m.finish(pid,{outputs:{},status:'error'});
+ const failed=await until(async()=>{const r=(await call('get_job',{jobId:job.id})).job;return r.status==='failed'&&r;});
+ assert.equal(failed.progress.percent,null);assert.equal(failed.progress.label,'失败');assert.equal(m.posts.length,1);
+});

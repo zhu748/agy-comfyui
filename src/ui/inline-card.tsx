@@ -369,7 +369,7 @@ function InlineJobCard() {
                 id={job.id}
                 ledger={rerunLedger.current}
                 app={appRef.current}
-                onSuccess={(next) => {
+                onRecorded={(next) => {
                   if (targetRef.current === job.id) selectRef.current(next.id);
                 }}
               />

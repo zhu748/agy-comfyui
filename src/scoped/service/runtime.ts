@@ -9,7 +9,7 @@ import { EventEmitter } from 'node:events';
 import { spawn } from 'node:child_process';
 import { randomUUID, createHash, randomBytes, createHmac } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { JobEngine, type Job } from '../engine/index.js';
+import { JobEngine, OutputRangeUnsupported, type Job } from '../engine/index.js';
 import { WorkflowLibrary, inspectWorkflow, validateWorkflow, applyOverrides } from '../library/index.js';
 import {
   VERSION,
@@ -41,6 +41,7 @@ const defaults: Settings = {
 };
 type Store = {
   settings: Settings;
+  // Legacy display metadata; new jobs reserve it with their individual graph/job record.
   effective?: Record<string, Obj>;
   uploaded?: { relativePath: string; mime: string; baseUrl: string }[];
   // 0.1.0 armed remains readable for pending jobs. New plans live with the engine's pre-POST reservation.
@@ -300,7 +301,7 @@ export class Runtime {
     return {
       ...j,
       scope: undefined,
-      params: { ...(s.state.effective?.[j.id] || {}), ...(j.params || {}) },
+      params: { ...(s.engine.effectiveParams(s.key, j.id) ?? s.state.effective?.[j.id] ?? {}), ...(j.params || {}) },
       outputs,
     };
   }
@@ -353,8 +354,9 @@ export class Runtime {
       assets,
     };
   }
-  private async prepare(s: Session, workflowId: string, overrides: Obj) {
+  private async prepare(s: Session, workflowId: string, overrides: Obj, signal?: AbortSignal) {
     await this.live(s);
+    signal?.throwIfAborted();
     const w = s.lib.get(workflowId),
       info: Obj = {};
     const keys = [...new Set(Object.values(w.graph).map((n) => n.class_type))];
@@ -362,14 +364,16 @@ export class Runtime {
       await Promise.all(
         keys.slice(i, i + 4).map(async (k) => {
           try {
-            const part = await s.engine.listNodes(k);
+            const part = await s.engine.listNodes(k, signal);
             if (part?.[k]) info[k] = part[k];
           } catch (e) {
+            signal?.throwIfAborted();
             if (!/404|not found|unknown/i.test((e as Error).message)) throw e;
           }
         }),
       );
     const p = await policyFor(s.dir);
+    signal?.throwIfAborted();
     const options = {
       trustedClasses: p.trustedClasses || [],
       uploadedMedia: (s.state.uploaded || []).filter((x) => x.baseUrl === s.state.settings.baseUrl),
@@ -456,7 +460,7 @@ export class Runtime {
     }
     return { receipt, expiresAt };
   }
-  private async redemption(a: Obj) {
+  private async redemption(a: Obj, signal?: AbortSignal) {
     if (typeof a.receipt !== 'string' || !/^[a-f0-9]{48}$/.test(a.receipt)) fail('回执无效或已过期。');
     const r = await json<null | { key: string; id: string; expiresAt: number }>(
       path.join(this.base, 'receipts', h(a.receipt) + '.json'),
@@ -476,16 +480,35 @@ export class Runtime {
       },
     };
     if (a.includeImage) {
-      const im = j.outputs.find((o) => o.kind === 'image');
-      if (im) {
-        const b = await this.dispatch('get_media', {
-          sessionKey: s.key,
-          jobId: j.id,
-          outputId: im.id,
-          limit: 320 * 1024,
-        });
-        if (!b.nextOffset && b.total <= 320 * 1024) result._image = { data: b.data, mimeType: b.mime };
+      const candidates = j.outputs.filter((o) => o.kind === 'image').slice(0, 3);
+      const maxBytes = 320 * 1024;
+      const timeout = AbortSignal.timeout(4500);
+      const budget = signal ? AbortSignal.any([timeout, signal]) : timeout;
+      for (const im of candidates) {
+        signal?.throwIfAborted();
+        if (budget.aborted) break;
+        if (s.state.hidden.includes(hid(j.id, im.id))) continue;
+        try {
+          let b;
+          try {
+            const part = await s.engine.readOutputRange(s.key, j.id, im.id, { start: 0, end: maxBytes - 1 }, budget);
+            if (part.end + 1 !== part.total) continue;
+            b = part;
+          } catch (e) {
+            if (!(e instanceof OutputRangeUnsupported)) throw e;
+            b = await s.engine.readOutput(s.key, j.id, im.id, { maxBytes, signal: budget });
+          }
+          if (b.bytes.length && !s.state.hidden.includes(hid(j.id, im.id))) {
+            result._image = { data: b.bytes.toString('base64'), mimeType: b.mime };
+            break;
+          }
+        } catch {
+          signal?.throwIfAborted();
+          // An archived file can disappear after completion. The receipt's
+          // job summary and permitted output types remain useful without it.
+        }
       }
+      if (candidates.length && !result._image) result.inlineImageUnavailable = true;
     }
     return result;
   }
@@ -578,7 +601,7 @@ export class Runtime {
     if (this.closing) fail('正在退出。');
     if (method === 'internal_take_notice') return this.notice(signal);
     if (signal?.aborted) fail('工作室请求已停止。');
-    if (method === 'read_completion') return this.redemption(a);
+    if (method === 'read_completion') return this.redemption(a, signal);
     if (method === 'open_session' || ['open_panel', 'studio', 'side_panel'].includes(method)) {
       const s = a.sessionKey ? await this.open(keyOf(a.sessionKey)) :
         await this.creationGate.with('write', () => this.create(), signal);
@@ -739,7 +762,7 @@ export class Runtime {
           const prior = this.replay(s, a.idempotencyKey, a.workflowId, overrides);
           if (prior) return { job: this.job(s, prior) };
         }
-        const { w, p, graph, v, effective } = await this.prepare(s, a.workflowId, overrides);
+        const { w, p, graph, v, effective } = await this.prepare(s, a.workflowId, overrides, signal);
         if (method === 'validate_workflow') return { ...v };
         if (!v.valid || !v.liveValidated) fail('工作流验证失败：' + v.errors.slice(0, 8).join('；'));
         const tag = this.grant(s, p);
@@ -748,15 +771,11 @@ export class Runtime {
           workflowId: w.id,
           label: a.label || w.name,
           params: overrides,
+          effectiveParams: effective,
           scope: s.key,
           idempotencyKey: a.idempotencyKey,
           notificationTag: tag,
-        });
-        if (!s.state.effective?.[job.id]) {
-          (s.state.effective ??= {})[job.id] = effective;
-          await this.persist(s);
-          this.bump(s, !!tag);
-        }
+        }, signal);
         return { job: this.job(s, job) };
       }
       case 'find_submission': {
@@ -852,7 +871,7 @@ export class Runtime {
           fail('仅对已失败或取消的工作流重试；成功任务请明确发起一次新的 run。');
         const prior = this.replay(s, a.idempotencyKey, old.workflowId, old.params ?? {});
         if (prior) return { job: this.job(s, prior) };
-        const { p, v, graph, effective } = await this.prepare(s, old.workflowId, old.params || {});
+        const { p, v, graph, effective } = await this.prepare(s, old.workflowId, old.params || {}, signal);
         if (!v.valid || !v.liveValidated)
           fail('当前本机策略或节点目录未通过重新验证：' + v.errors.slice(0, 5).join('；'));
         const tag = this.grant(s, p);
@@ -861,15 +880,11 @@ export class Runtime {
           workflowId: old.workflowId,
           label: old.label,
           params: old.params || {},
+          effectiveParams: effective,
           scope: s.key,
           idempotencyKey: a.idempotencyKey,
           notificationTag: tag,
-        });
-        if (!s.state.effective?.[job.id]) {
-          (s.state.effective ??= {})[job.id] = effective;
-          await this.persist(s);
-          this.bump(s, !!tag);
-        }
+        }, signal);
         return { job: this.job(s, job) };
       }
       case 'get_outputs':
@@ -906,7 +921,7 @@ export class Runtime {
             const part = await s.engine.readOutputRange(s.key, a.jobId, a.outputId, {
               start: offset,
               end: offset + limit - 1,
-            });
+            }, signal);
             return {
               mime: part.mime,
               filename: part.filename,
@@ -916,8 +931,8 @@ export class Runtime {
               data: part.bytes.toString('base64'),
             };
           } catch (e) {
-            if (!/requested safe byte range/.test((e as Error).message)) throw e;
-            media = await s.engine.readOutput(s.key, a.jobId, a.outputId);
+            if (!(e instanceof OutputRangeUnsupported)) throw e;
+            media = await s.engine.readOutput(s.key, a.jobId, a.outputId, { signal });
             this.fallbackMedia = { ...media, key: ck, at: Date.now() };
           }
         }

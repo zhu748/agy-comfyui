@@ -61,6 +61,8 @@ export interface RunInput {
   params?: Record<string, unknown>;
   scope: string;
   idempotencyKey?: string;
+  /** Display-only resolved settings; raw params remain the idempotency input. */
+  effectiveParams?: Record<string, unknown>;
   notificationTag?: string;
 }
 export interface EngineOptions {
@@ -79,6 +81,7 @@ export interface StoredJob {
   server: string;
   requestSent?: boolean;
   acknowledged?: boolean;
+  effectiveParams?: Record<string, unknown>;
   historyComplete?: boolean;
   queuedCancel?: boolean;
   notificationTag?: string;

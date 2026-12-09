@@ -31,6 +31,8 @@ import type {
 import { validNotificationTag } from './types.js';
 export * from './types.js';
 export { loopbackBase };
+/** A plain HTTP 200 means the local server ignored the Range request. */
+export class OutputRangeUnsupported extends Error {}
 const clone = <T>(x: T): T => structuredClone(x);
 const done = (s: Job['status']) => ['succeeded', 'failed', 'cancelled'].includes(s);
 const active = (s: StoredJob) => !done(s.job.status);
@@ -244,6 +246,9 @@ export class JobEngine extends EventEmitter {
   get(scope: string, id: string) {
     return clone(this.owned(scope, id).job);
   }
+  effectiveParams(scope: string, id: string) {
+    return clone(this.owned(scope, id).effectiveParams);
+  }
   list(scope: string) {
     requireScope(scope);
     return [...this.jobs.values()]
@@ -290,8 +295,7 @@ export class JobEngine extends EventEmitter {
     if (immediate) {
       clearTimeout(this.dirty.get(s.job.id));
       this.dirty.delete(s.job.id);
-      void this.save(s).catch(() => {});
-      return;
+      return this.save(s);
     }
     if (!this.dirty.has(s.job.id)) {
       const t = setTimeout(() => {
@@ -549,14 +553,15 @@ export class JobEngine extends EventEmitter {
         : [],
     };
   }
-  async listNodes(className?: string): Promise<Record<string, any>> {
+  async listNodes(className?: string, signal?: AbortSignal): Promise<Record<string, any>> {
     this.enforceOpen();
+    signal?.throwIfAborted();
     if (className !== undefined && !classOk(className)) throw Error('Invalid node class name.');
     if (className)
       return await json(
         this.base,
         '/object_info/' + encodeURIComponent(className),
-        {},
+        { signal },
         this.httpMs,
         4 * 1024 * 1024,
       );
@@ -629,8 +634,9 @@ export class JobEngine extends EventEmitter {
       relativePath: subfolder + '/' + result.name,
     };
   }
-  async run(input: RunInput): Promise<Job> {
+  async run(input: RunInput, signal?: AbortSignal): Promise<Job> {
     this.enforceOpen();
+    signal?.throwIfAborted();
     requireScope(input.scope);
     if (
       input.idempotencyKey !== undefined &&
@@ -652,6 +658,11 @@ export class JobEngine extends EventEmitter {
       (!isObj(input.params) || Buffer.byteLength(JSON.stringify(input.params)) > 65536)
     )
       throw Error('Invalid or oversized workflow parameters.');
+    if (
+      input.effectiveParams !== undefined &&
+      (!isObj(input.effectiveParams) || Buffer.byteLength(JSON.stringify(input.effectiveParams)) > 65536)
+    )
+      throw Error('Invalid or oversized effective workflow parameters.');
     checkGraph(input.workflow);
     const sig = fingerprint([input.workflow, input.workflowId ?? null, input.params ?? {}]);
     const key = input.idempotencyKey && this.k(input.scope, input.idempotencyKey);
@@ -668,7 +679,7 @@ export class JobEngine extends EventEmitter {
         return clone(old.job);
       }
     }
-    const p = this.submit(clone(input), sig);
+    const p = this.submit(clone(input), sig, signal);
     this.submissions.add(p);
     if (key) this.submitFlights.set(key, { signature: sig, promise: p });
     try {
@@ -678,7 +689,7 @@ export class JobEngine extends EventEmitter {
       if (key) this.submitFlights.delete(key);
     }
   }
-  private async submit(input: RunInput, sig: string): Promise<Job> {
+  private async submit(input: RunInput, sig: string, signal?: AbortSignal): Promise<Job> {
     const target = this.base;
     // Installed node catalogs may be tens of MiB. Check only the distinct classes in this
     // specific submission, including retries, with bounded fan-out and no whole-catalog clone.
@@ -686,7 +697,7 @@ export class JobEngine extends EventEmitter {
     for (let i = 0; i < classes.length; i += 4) {
       await Promise.all(
         classes.slice(i, i + 4).map(async (name) => {
-          const part = await this.listNodes(name);
+          const part = await this.listNodes(name, signal);
           const def = isObj(part) && Object.hasOwn(part, name) ? part[name] : undefined;
           if (!isObj(def)) throw Error('Missing local ComfyUI node: ' + safeError(name));
           if (
@@ -698,9 +709,11 @@ export class JobEngine extends EventEmitter {
         }),
       );
     }
+    signal?.throwIfAborted();
     if (this.base !== target) throw Error('ComfyUI endpoint changed; nothing was submitted.');
     await this.ensureWs();
     this.enforceOpen();
+    signal?.throwIfAborted();
     if (this.base !== target) throw Error('ComfyUI endpoint changed; nothing was submitted.');
     if (
       this.jobs.size + this.reserving >= 1000 ||
@@ -734,6 +747,7 @@ export class JobEngine extends EventEmitter {
       signature: sig,
       server: this.base,
       requestSent: true,
+      effectiveParams: input.effectiveParams,
       notificationTag: input.notificationTag,
     };
     // A creating record is not an accepted job: never expose an ID/grant until reservation succeeds.
@@ -750,13 +764,16 @@ export class JobEngine extends EventEmitter {
     this.pendingHttp.add(id);
     try {
       // Write the request identity BEFORE dispatch. A crash or timeout never replays POST /prompt.
-      if (this.closed || this.base !== target) {
+      if (this.closed || this.base !== target || signal?.aborted) {
+        if (signal?.aborted) delete s.notificationTag;
         this.setTerminal(s, 'failed', 'Request stopped before dispatch; no workflow was submitted.');
-        await this.save(s);
+        await this.save(s).catch(() => {});
         return clone(s.job);
       }
       this.sendJob(s);
       try {
+        // Once dispatch starts, a cancelled caller does not cancel the GPU job
+        // or stop observing its acknowledgement through the durable reservation.
         const result = await json(
           s.server,
           '/prompt',
@@ -788,8 +805,12 @@ export class JobEngine extends EventEmitter {
             'Submission acknowledgment unavailable; do not resubmit automatically. Reconnect to reconcile this job.';
         }
       }
-      if (!done(s.job.status)) this.changed(s, true);
-      await this.save(s);
+      // The initial reservation already survived disk before the POST. If a
+      // later status write fails, still return the same identity and observed
+      // outcome; a restart reconciles the reservation through queue/history.
+      // save() exposes the storage warning through connection diagnostics.
+      const persisted = done(s.job.status) ? this.save(s) : (this.changed(s, true) ?? this.save(s));
+      await persisted.catch(() => {});
       return clone(s.job);
     } finally {
       this.pendingHttp.delete(id);
@@ -1420,6 +1441,7 @@ export class JobEngine extends EventEmitter {
       workflowId: s.job.workflowId,
       label: s.job.label,
       params: s.job.params,
+      effectiveParams: s.effectiveParams,
       idempotencyKey,
       notificationTag,
     });
@@ -1450,9 +1472,11 @@ export class JobEngine extends EventEmitter {
         }),
     };
   }
-  async readOutput(scope: string, id: string, ref: string): Promise<BytesMedia> {
+  async readOutput(scope: string, id: string, ref: string, options?: { maxBytes?: number; signal?: AbortSignal }): Promise<BytesMedia> {
     const { file, base, path } = this.output(scope, id, ref);
-    const { buffer } = await fetchBytes(base, path, {}, 64 * 1024 * 1024, Math.max(20000, this.httpMs));
+    const { buffer } = await fetchBytes(
+      base, path, { signal: options?.signal }, options?.maxBytes ?? 64 * 1024 * 1024, Math.max(20000, this.httpMs),
+    );
     return { bytes: buffer, mime: file.mime, filename: file.filename };
   }
   async readOutputRange(
@@ -1460,6 +1484,7 @@ export class JobEngine extends EventEmitter {
     id: string,
     ref: string,
     range: { start: number; end: number },
+    signal?: AbortSignal,
   ): Promise<BytesMedia & { total: number; start: number; end: number }> {
     const { file, base, path } = this.output(scope, id, ref),
       { start, end } = range;
@@ -1471,15 +1496,21 @@ export class JobEngine extends EventEmitter {
       end - start + 1 > 4 * 1024 * 1024
     )
       throw Error('Invalid range; request at most 4 MiB.');
+    const timeout = AbortSignal.timeout(this.httpMs);
     const res = await fetch(base + path, {
       headers: { range: 'bytes=' + start + '-' + end },
       credentials: 'omit',
       redirect: 'error',
-      signal: AbortSignal.timeout(this.httpMs),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
+    if (res.status !== 206) {
+      await res.body?.cancel().catch(() => {});
+      if (res.status === 200) throw new OutputRangeUnsupported('ComfyUI does not support media byte ranges.');
+      if (res.status === 416) throw Error('Requested byte offset is outside the output file.');
+      throw new HttpError(res.status, '/view');
+    }
     const m = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(res.headers.get('content-range') ?? '');
     if (
-      res.status !== 206 ||
       !m ||
       Number(m[1]) !== start ||
       Number(m[2]) < start ||

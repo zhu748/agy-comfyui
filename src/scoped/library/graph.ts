@@ -1,4 +1,5 @@
 import { promptRoles, textNodes } from "../../workflows/conditioning.js";
+import { identifyWorkflowSource } from "../../workflows/graph.js";
 import { isSeedInput, parseWorkflowJson, seedInteger, validateSeed } from "../../workflows/seed.js";
 /** Plain JSON API prompts, never executable files or Comfy frontend widget guesses. */
 export type Primitive = string | number | boolean;
@@ -125,26 +126,24 @@ function sourceValue(raw: unknown): unknown {
     return raw;
 }
 export function workflowFormat(raw: unknown): 'api' | 'ui' | 'unknown' {
-    const src = sourceValue(raw);
-    if (!record(src))
-        return 'unknown';
-    const x = record(src.prompt) && !own(src.prompt, 'class_type') ? src.prompt : src;
-    if (Array.isArray(x.nodes) || (Array.isArray(x.links) && !record(x.links)))
-        return 'ui';
-    const nodes = Object.values(x);
-    return nodes.length > 0 && nodes.every(n => record(n) && typeof n.class_type === 'string' && record(n.inputs)) ? 'api' : 'unknown';
+    return identifySource(sourceValue(raw))?.format ?? 'unknown';
+}
+function identifySource(src: unknown) {
+    if (!record(src)) return undefined;
+    try { return identifyWorkflowSource(src); }
+    catch { return undefined; }
 }
 export function normalizeWorkflow(raw: unknown): WorkflowGraph {
     const src = sourceValue(raw);
     guardJSON(src);
     if (Buffer.byteLength(JSON.stringify(src)) > MAX_GRAPH_BYTES)
         throw Error('工作流 JSON 超过 1 MiB。');
-    const fmt = workflowFormat(src);
-    if (fmt === 'ui')
+    const source = identifySource(src);
+    if (source?.format === 'ui')
         throw Error('这是 ComfyUI 画布/UI 格式，不能直接运行。请在 ComfyUI 使用「Export (API) / Save (API Format)」后重新导入；如未显示该选项，请开启开发者模式。');
-    if (fmt !== 'api' || !record(src))
+    if (!source)
         throw Error('期望 API 工作流 JSON：{ "节点 ID": { "class_type": "…", "inputs": {} } }。');
-    const x = record(src.prompt) && !own(src.prompt, 'class_type') ? src.prompt : src;
+    const x = source.graph;
     if (Object.keys(x).length > 1024)
         throw Error('单工作流最多 1,024 个节点。');
     const out: WorkflowGraph = Object.create(null);

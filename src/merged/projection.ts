@@ -10,13 +10,18 @@ export function projectAssets(j:Any):Any[]{return (Array.isArray(j.outputs)?j.ou
   workflowName:j.label,createdAt:date(j.finishedAt??j.createdAt),paramsSummary:j.params,guarded:true,
 }));}
 export function projectJob(j:Any):Any{
-  const status=mappedStatus[j.status]||'unresolved',finished=status==='completed',n=Number.isInteger(j.step)&&Number.isInteger(j.totalSteps)&&j.totalSteps>0;
-  const known=n && j.step>=0 && j.step<=j.totalSteps, percent=finished?100:known?Math.round(j.step*100/j.totalSteps):null;
+  const status=mappedStatus[j.status]||'unresolved',finished=status==='completed';
+  // Legacy progress.value/max describes one node, not the entire graph. Reaching
+  // max may be followed by additional sampling, decoding, saving, or an error.
+  const steps=status==='running' && Number.isFinite(j.step) && Number.isFinite(j.totalSteps)
+    && j.totalSteps>0 && j.step>=0 && j.step<=j.totalSteps;
+  const label=finished?'已完成':status==='unresolved'?'结果待确认':status==='queued'?'排队中':
+    status==='failed'?'失败':status==='canceled'?'已取消':steps?(j.nodeType||'当前节点')+' · '+j.step+'/'+j.totalSteps:(j.nodeType||'运行中');
   return {id:j.id,promptId:j.promptId,workflowId:j.workflowId,workflowName:j.label||'ComfyUI',mode:'async',status,guarded:true,
     createdAt:date(j.createdAt),startedAt:date(j.startedAt),completedAt:date(j.finishedAt),
     durationMs:typeof j.finishedAt==='number'?Math.max(0,j.finishedAt-(j.startedAt??j.createdAt)):undefined,
-    progress:{percent,isDeterminate:percent!==null,step:j.step,maxSteps:j.totalSteps,currentNodeId:j.nodeId,currentNodeType:j.nodeType,
-      label:finished?'已完成':status==='unresolved'?'结果待确认':known?(j.nodeType||'当前节点')+' · '+j.step+'/'+j.totalSteps:status==='queued'?'排队中':status==='failed'?'失败':status==='canceled'?'已取消':(j.nodeType||'运行中')},
+    progress:{percent:finished?100:null,isDeterminate:finished,...(steps?{step:j.step,maxSteps:j.totalSteps}:{}),
+      ...(status==='running'?{currentNodeId:j.nodeId,currentNodeType:j.nodeType}:{}),label},
     hasPreview:!!j.hasPreview,previewRevision:j.previewRevision,paramsUsed:j.params||{},outputs:projectAssets(j),error:j.error?{message:String(j.error)}:undefined};
 }
 const kinds:Record<string,string>={positive:'positive_prompt',negative:'negative_prompt',prompt:'string',batch:'batch_size',option:'string'};

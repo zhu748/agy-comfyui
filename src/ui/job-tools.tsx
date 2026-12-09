@@ -2,8 +2,8 @@
 // A transport error is not evidence that a GPU submission failed.
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { ComfyJob, AssetRecord, UiLanguage } from "../shared/types.js";
-import { callServerJson, type createStudioApp } from "./rpc.js";
-import { classifySubmission, type SubmissionLookup } from "./submission-recovery.js";
+import { callServerJson, ServerToolError, type createStudioApp } from "./rpc.js";
+import { classifySubmission, jobSubmissionState, recordedRejection, type SubmissionLookup } from "./submission-recovery.js";
 import { t, formatDuration } from "./i18n.js";
 import { IconRefresh, IconAssets } from "./icons.js";
 
@@ -15,14 +15,14 @@ export function RetryJob({
   app,
   id,
   lang = "zh-CN",
-  onSuccess,
+  onRecorded,
   ledger,
 }: {
   app: App | null;
   id: string;
   ledger: RetryLedger;
   lang?: UiLanguage;
-  onSuccess: (job: { id: string }) => void;
+  onRecorded: (job: { id: string; outcome: ReturnType<typeof jobSubmissionState>; error?: string }) => void;
 }) {
   const [stage, setStage] = useState<RetryStage>(() => (ledger.has(id) ? "unknown" : "ready"));
   const [error, setError] = useState("");
@@ -50,14 +50,20 @@ export function RetryJob({
         lookup
           ? { idempotencyKey: key }
           : { action: "retry", jobId: id, idempotencyKey: key },
-      );
+      ).catch((error: unknown) => {
+        // The MCP retry tool can report a proven ComfyUI rejection as a tool
+        // error. Recover the actual newly recorded job, not a second submission.
+        const recorded = !lookup && error instanceof ServerToolError && recordedRejection(error.data);
+        if (recorded) return recorded;
+        throw error;
+      });
       const result = classifySubmission(r);
       if (result.state === "recorded" && "jobId" in result) {
         if (ledger.get(id)?.key === key) ledger.delete(id);
         if (alive.current) {
           intent.current = "";
           setStage("ready");
-          onSuccess({ id: result.jobId });
+          onRecorded({ id: result.jobId, outcome: jobSubmissionState(r), error: r.job?.error?.message });
         }
         return;
       }

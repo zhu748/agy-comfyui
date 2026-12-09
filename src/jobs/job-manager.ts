@@ -151,6 +151,8 @@ export interface SubmitJobOptions {
   studioScope?: string;
   /** Allocated by the local idempotency registry, never accepted straight from a caller. */
   reservedJobId?: string;
+  /** Attached only by managed batch admission, not supplied by the MCP caller. */
+  managedBatchId?: string;
   prompt: Record<string, any>;
   workflowId?: string;
   workflowName: string;
@@ -189,6 +191,8 @@ export class JobManager extends EventEmitter {
   private waiters = new Map<string, Set<JobWaiter>>();
   private waitChecks = new Map<string, JobWaitCheck>();
   private activeReconcilePromise: Promise<void> | null = null;
+  private activeReconcileIncludesUnresolved = false;
+  private queuedUnresolvedReconcile: Promise<void> | null = null;
   private boundHandlers = false;
   private completing = new Map<string, Promise<void>>();
   private archiving = new Map<string, AbortController>();
@@ -344,8 +348,20 @@ export class JobManager extends EventEmitter {
       type === "execution_interrupted"
     ) {
       slot.events.push([type, ev]);
-      if (slot.events.length > 12) slot.events.shift();
+    } else if (type === "execution_error") {
+      // A legacy server can mint its own ID and fail before acknowledging
+      // the POST. Keep compact diagnostics until that ID is proven ours.
+      const clip = (s: unknown, limit: number) =>
+        typeof s === "string" ? s.slice(0, limit) : undefined;
+      slot.events.push([type, {
+        promptId: pid,
+        nodeId: clip(ev.nodeId, 128),
+        nodeType: clip(ev.nodeType, 160),
+        exceptionType: clip(ev.exceptionType, 160),
+        exceptionMessage: clip(ev.exceptionMessage, 1600),
+      }]);
     }
+    if (slot.events.length > 12) slot.events.shift();
     this.early.set(pid, slot);
     while (this.early.size > 12)
       this.early.delete(this.early.keys().next().value!);
@@ -538,8 +554,9 @@ export class JobManager extends EventEmitter {
 
   async clearPendingQueue(): Promise<{ clearedQueuedJobs: number }> {
     const endpoint = this.client.getBaseUrl();
+    const connection = this.client.getEndpointSignal?.();
     const epoch = this.identityEpoch;
-    const sameTarget = () => endpoint === this.client.getBaseUrl() && epoch === this.identityEpoch;
+    const sameTarget = () => !connection?.aborted && endpoint === this.client.getBaseUrl() && epoch === this.identityEpoch;
     const queue = await this.client.getQueue();
     if (!sameTarget())
       throw Error("ComfyUI endpoint changed before queue clear; no clear request was sent.");
@@ -576,9 +593,10 @@ export class JobManager extends EventEmitter {
     interruptedExternalPromptId?: string;
   }> {
     const endpoint = this.client.getBaseUrl();
+    const connection = this.client.getEndpointSignal?.();
     const epoch = this.identityEpoch;
     const queue = await this.client.getQueue();
-    if (endpoint !== this.client.getBaseUrl() || epoch !== this.identityEpoch)
+    if (connection?.aborted || endpoint !== this.client.getBaseUrl() || epoch !== this.identityEpoch)
       throw Error("ComfyUI endpoint changed before interrupt; no interrupt request was sent.");
     const id = queue.queue_running?.[0]?.[1];
     if (!id) return {};
@@ -739,6 +757,7 @@ export class JobManager extends EventEmitter {
       // Clear previous node's step counters so we never display stale percentages for non-sampling nodes
       job.progress = {
         ...job.progress,
+        queuePosition: 0,
         currentNodeId: targetId,
         currentNodeTitle: nodeTitle,
         currentNodeType: nodeType,
@@ -757,13 +776,14 @@ export class JobManager extends EventEmitter {
       const job = this.find(promptId);
       if (!job) {
         const now = new Date().toISOString();
+        const previous = this.externalExecution?.promptId === promptId ? this.externalExecution : null;
         const pct =
           max > 0
             ? Math.min(100, Math.max(0, Math.round((value / max) * 100)))
             : null;
         this.externalExecution = {
           promptId,
-          currentNodeId: nodeId || this.externalExecution?.currentNodeId,
+          currentNodeId: nodeId || previous?.currentNodeId,
           step: value,
           maxSteps: max,
           percent: pct,
@@ -771,10 +791,7 @@ export class JobManager extends EventEmitter {
             max > 0
               ? `ComfyUI 外部任务 · ${value}/${max} Steps (${pct}%)`
               : "ComfyUI 外部任务执行中...",
-          startedAt:
-            (this.externalExecution?.promptId === promptId &&
-              this.externalExecution?.startedAt) ||
-            now,
+          startedAt: previous?.startedAt || now,
           updatedAt: now,
         };
         return;
@@ -783,10 +800,11 @@ export class JobManager extends EventEmitter {
 
       const targetId = nodeId || job.progress.currentNodeId;
       const nodeMeta = targetId ? job.promptGraph?.[targetId] : undefined;
+      const sameNode = targetId === job.progress.currentNodeId;
       const nodeTitle =
         (typeof nodeMeta?._meta?.title === "string" && nodeMeta._meta.title) ||
         (nodeMeta?.class_type ? String(nodeMeta.class_type) : undefined) ||
-        job.progress.currentNodeTitle ||
+        (sameNode && job.progress.currentNodeTitle) ||
         (targetId ? `Node #${targetId}` : "采样中");
 
       const determinate = max > 0;
@@ -798,11 +816,12 @@ export class JobManager extends EventEmitter {
       job.startedAt = job.startedAt || new Date().toISOString();
       job.progress = {
         ...job.progress,
+        queuePosition: 0,
         currentNodeId: targetId,
         currentNodeTitle: nodeTitle,
         currentNodeType: nodeMeta?.class_type
           ? String(nodeMeta.class_type)
-          : job.progress.currentNodeType,
+          : sameNode ? job.progress.currentNodeType : undefined,
         step: value,
         maxSteps: max,
         percent,
@@ -982,6 +1001,7 @@ export class JobManager extends EventEmitter {
       );
     const job: ComfyJob = {
       id: jobId,
+      ...(opts.managedBatchId ? { managedBatchId: opts.managedBatchId } : {}),
       ...(noticePlan ? { noticePlan } : {}),
       comfyUrl,
       promptId,
@@ -1226,8 +1246,9 @@ export class JobManager extends EventEmitter {
   async attachExternalJob(promptId: string, studioScope: string, name?: string): Promise<ComfyJob> {
     if (!studioScope || !/^[A-Za-z0-9_-]{8,128}$/.test(promptId)) throw Error("需要当前会话以及有效的 ComfyUI prompt_id。");
     const endpoint = this.client.getBaseUrl();
+    const connection = this.client.getEndpointSignal?.();
     const assertEndpoint = () => {
-      if (this.client.getBaseUrl() !== endpoint) throw Error("ComfyUI 连接已切换，任务未登记。");
+      if (connection?.aborted || this.client.getBaseUrl() !== endpoint) throw Error("ComfyUI 连接已切换，任务未登记。");
     };
     this.store.syncIfModifiedExternally();
     const known = this.store.getJobByPromptId(promptId, endpoint);
@@ -1238,6 +1259,7 @@ export class JobManager extends EventEmitter {
     }
 
     const queue = await this.client.getQueue();
+    assertEndpoint();
     const running = queue.queue_running?.find(row => row[1] === promptId);
     const pending = pendingInExecutionOrder(queue);
     const rank = pending.findIndex(row => row[1] === promptId);
@@ -1277,9 +1299,10 @@ export class JobManager extends EventEmitter {
         "Switch back to this job's original ComfyUI endpoint before canceling.",
       );
     const epoch = this.identityEpoch;
+    const connection = this.client.getEndpointSignal?.();
     const res = await this.client.cancelPrompt(job.promptId);
     const readLive = () => this.store.getJob(job.id) || job;
-    const sameOperation = () => this.current(job) && epoch === this.identityEpoch &&
+    const sameOperation = () => !connection?.aborted && this.current(job) && epoch === this.identityEpoch &&
       readLive().promptId === job.promptId;
     if (!sameOperation()) return readLive();
     if (res.action === "deleted_pending") {
@@ -1375,15 +1398,31 @@ export class JobManager extends EventEmitter {
     options: { includeUnresolved?: boolean } = {},
   ): Promise<void> {
     if (this.activeReconcilePromise) {
-      return this.activeReconcilePromise;
+      if (!options.includeUnresolved || this.activeReconcileIncludesUnresolved)
+        return this.activeReconcilePromise;
+      if (!this.queuedUnresolvedReconcile) {
+        // A routine queue refresh can be in flight when reconnect asks for
+        // exact-history checks on unresolved jobs. Coalesce that stronger
+        // request into one follow-up instead of silently dropping it.
+        const followUp = () => {
+          this.queuedUnresolvedReconcile = null;
+          return this.reconcileActiveJobs({ includeUnresolved: true });
+        };
+        this.queuedUnresolvedReconcile = this.activeReconcilePromise.then(followUp, followUp);
+      }
+      return this.queuedUnresolvedReconcile;
     }
+    this.activeReconcileIncludesUnresolved = options.includeUnresolved === true;
     this.activeReconcilePromise = (async () => {
       this.store.syncIfModifiedExternally();
       const endpoint = this.client.getBaseUrl();
+      const connection = this.client.getEndpointSignal?.();
+      const sameTarget = () => !connection?.aborted && this.client.getBaseUrl() === endpoint;
       // Resume per-job watchers after process restart. An already expired/unresolved
       // job receives at most one check on explicit recovery, never a new timer loop.
       const jobs = this.store.listJobs().filter((j) => this.current(j));
       for (const job of jobs) {
+        if (!sameTarget()) return;
         if (job.pendingPromptAck && !isTerminal(job.status))
           this.watchMissingAck(job);
         if (job.status === "unresolved" && options.includeUnresolved)
@@ -1391,6 +1430,7 @@ export class JobManager extends EventEmitter {
         else if (job.historySignalAt && !isTerminal(job.status))
           this.recoverEnd(job);
       }
+      if (!sameTarget()) return;
       const observed = this.store
         .listJobs()
         .filter(
@@ -1424,7 +1464,7 @@ export class JobManager extends EventEmitter {
       });
 
       for (const before of observed) {
-        if (this.client.getBaseUrl() !== endpoint) return;
+        if (!sameTarget()) return;
         this.store.syncIfModifiedExternally();
         const live = this.store.getJob(before.id);
         if (
@@ -1472,6 +1512,7 @@ export class JobManager extends EventEmitter {
       await this.activeReconcilePromise;
     } finally {
       this.activeReconcilePromise = null;
+      this.activeReconcileIncludesUnresolved = false;
     }
   }
 

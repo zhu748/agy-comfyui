@@ -86,19 +86,21 @@ export function identifyWorkflowSource(raw: unknown): {
   const recognize = (obj: unknown, depth: number): { format: WorkflowFormat; graph: Record<string, any> } | undefined => {
     if (!workflowObject(obj) || depth > 32 || seen.has(obj)) return undefined;
     seen.add(obj);
-    if (Array.isArray(obj.nodes)) return { format: "ui", graph: obj };
     const values = Object.values(obj);
     if (values.length && values.every(v => workflowObject(v) && typeof v.class_type === "string" && workflowObject(v.inputs))) {
       return { format: "api", graph: obj };
     }
     // graphToPrompt() provides both output (the exact execution graph) and workflow
     // (the canvas). Prefer the execution graph rather than reconstructing widgets.
+    let canvas: { format: "ui"; graph: Record<string, any> } | undefined =
+      Array.isArray(obj.nodes) ? { format: "ui", graph: obj } : undefined;
     for (const key of ["output", "prompt", "workflow"]) {
       if (!Object.hasOwn(obj, key)) continue;
       const result = recognize(obj[key], depth + 1);
-      if (result) return result;
+      if (result?.format === "api") return result;
+      if (result?.format === "ui" && !canvas) canvas = { format: "ui", graph: result.graph };
     }
-    return undefined;
+    return canvas;
   };
   const result = recognize(raw, 0);
   if (result) return result;
@@ -156,6 +158,16 @@ export function indexUiLinks(graph: UiWorkflowGraph): Map<number, UiGraphLink> {
       targetSlot,
       type: linkType,
     });
+  }
+  return map;
+}
+
+export function indexUiNodes(nodes: UiNode[]): Map<string, UiNode> {
+  const map = new Map<string, UiNode>();
+  for (const node of nodes) {
+    const id = String(node.id);
+    if (map.has(id)) throw Error(`Duplicate canvas node ${id}. Export Workflow (API) from ComfyUI to resolve the graph.`);
+    map.set(id, node);
   }
   return map;
 }

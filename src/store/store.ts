@@ -4,6 +4,7 @@ import locks from "proper-lockfile";
 import { performance } from "node:perf_hooks";
 import path from "node:path";
 import { logger } from "../shared/logger.js";
+import { persistBatchTerminal } from "../jobs/batch-terminal.js";
 import type {
   AssetRecord,
   ComfyJob,
@@ -176,8 +177,17 @@ export class PluginStore {
   private save(): void {
     if (!this.locked)
       throw new Error("Shared store write without a transaction");
-    ensureRuntimeDirs(this.paths);
-    atomicWriteJson(this.paths.storeFile, this.state);
+    try {
+      ensureRuntimeDirs(this.paths);
+      atomicWriteJson(this.paths.storeFile, this.state);
+    } catch (cause) {
+      // A failed index replacement leaves the previous snapshot on disk. Restore
+      // it under the same writer lock: the stamp has not changed, so an ordinary
+      // sync would otherwise keep serving uncommitted settings/jobs indefinitely.
+      this.stamp = "";
+      this.reload();
+      throw cause;
+    }
     try {
       this.stamp = this.fileStamp();
     } catch {
@@ -484,8 +494,20 @@ export class PluginStore {
           const a = this.state.assets[o.id];
           return a?.jobId === old.id && a.promptId === old.promptId;
         });
-        if (!kept.length) delete this.state.jobs[old.id];
-        else {
+        if (!kept.length) {
+          if (persistBatchTerminal(this.paths.dataDir, old)) delete this.state.jobs[old.id];
+          else {
+            // Evidence I/O failed. Keep a compact terminal record, not the
+            // prompt/output/error payload, and retry persistence on a later prune.
+            this.state.jobs[old.id] = {
+              archiveIndexOnly: true, managedBatchId: old.managedBatchId,
+              id: old.id, comfyUrl: old.comfyUrl, studioScope: old.studioScope,
+              promptId: old.promptId, clientId: old.clientId, workflowName: old.workflowName.slice(0, 160),
+              mode: old.mode, status: old.status, createdAt: old.createdAt, completedAt: old.completedAt,
+              outputs: [], progress: { label: old.status, percent: null, isDeterminate: false },
+            };
+          }
+        } else {
           this.state.jobs[old.id] = {
             ...old, archiveIndexOnly: true, outputs: kept,
             promptGraph: undefined, paramsUsed: undefined, preview: undefined, textOutputs: undefined,
@@ -496,7 +518,8 @@ export class PluginStore {
       }
       // Collected after the last forgotten output and after any pinned receipt expires.
       for (const j of terminal) {
-        if (j.archiveIndexOnly && !j.outputs.length && (j.receiptKeepUntil ?? 0) <= now) {
+        if (j.archiveIndexOnly && !j.outputs.length && (j.receiptKeepUntil ?? 0) <= now &&
+          persistBatchTerminal(this.paths.dataDir, j)) {
           delete this.state.jobs[j.id];
           changed = true;
         }

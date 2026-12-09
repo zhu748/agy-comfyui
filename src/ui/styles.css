@@ -767,6 +767,14 @@ input[type="checkbox"] {
   border-left: 3px solid var(--agy-accent);
 }
 
+.batch-guidance {
+  color: var(--agy-text-muted);
+  font-size: 11.5px;
+  margin-top: 5px;
+  overflow-wrap: anywhere;
+}
+.batch-guidance p { margin: 3px 0; }
+
 .batch-bar {
   display: flex;
   width: 100%;
@@ -784,6 +792,7 @@ input[type="checkbox"] {
 }
 .batch-seg.completed { background: var(--agy-success); }
 .batch-seg.active { background: var(--agy-accent); }
+.batch-seg.unconfirmed { background: var(--agy-warn); }
 .batch-seg.failed { background: var(--agy-danger); }
 .batch-seg.skipped { background: var(--agy-text-muted); opacity: 0.45; }
 

@@ -16,7 +16,8 @@ import type {
 } from "../shared/types.js";
 import { formatBytesGb, formatDuration, t } from "./i18n.js";
 import { callServerJson, connectStudioApp, createStudioApp, revealViewCode, resumeViewCode } from "./rpc.js";
-import { classifySubmission, type SubmissionLookup } from "./submission-recovery.js";
+import { classifySubmission, jobSubmissionState, workflowIntentIdentity, type SubmissionLookup } from "./submission-recovery.js";
+import { batchReadback, type BatchView } from "./batch-readback.js";
 import { LiveFrame, readBlob } from "./media.js";
 import { JobDetails,RetryJob,type RetryLedger } from "./job-tools.js";
 import {
@@ -63,14 +64,10 @@ interface UiWorkflowSummary {
   loadArea: WorkflowRecord["loadArea"];
   skillFiles: string[];
   verified?: boolean;
+  liveCatalogAvailable?: boolean;
   outputNodes?: { id: string; title: string }[];
   updatedAt: string;
 }
-
-type BatchView = {
-  id: string; name: string; paused: boolean; canceled: boolean; waitingForDevice: boolean;
-  entries: { index?: number; jobId: string; status: string; skipped?: boolean; problem?: string; params?: Record<string, unknown> }[];
-};
 
 interface PluginInfoView {
   version: string;
@@ -137,6 +134,9 @@ interface StudioStatePayload {
 }
 
 type TabKey = "queue" | "workflows" | "assets" | "settings";
+type ValidationReply = {
+  validation: { valid: boolean; liveValidated?: boolean; issues?: { severity?: string; message: string }[] };
+};
 
 type PageTrail = { offset: number; previous: number[] };
 const firstPage: PageTrail = { offset: 0, previous: [] };
@@ -255,7 +255,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [working,setWorking]=useState(false), runLock=useRef(false);
   const [uploadBlocks,setUploadBlocks]=useState<Record<string,string>>({});
   const uploading=useRef(new Map<string,symbol>());
-  type WorkflowAttempt = { key: string; stage: "sending" | "unknown" | "checking" | "unrecorded" };
+  type WorkflowIntent = { key: string; identity: string };
+  type WorkflowAttempt = WorkflowIntent & { stage: "sending" | "unknown" | "checking" | "unrecorded" };
   const uploadEpoch=useRef(0), editEpoch=useRef(0);
   const attempt=useRef(new Map<string,WorkflowAttempt>());
   const [, invalidateAttempts] = useState(0);
@@ -264,7 +265,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     else attempt.current.delete(workflowId);
     invalidateAttempts(rev => rev + 1);
   };
-  const retryKey=useRef(new Map<string,string>());
+  const retryIntent = useRef(new Map<string, WorkflowIntent>());
   const [skillContent, setSkillContent] = useState("");
   const [skillLoaded,setSkillLoaded]=useState(false);
   const [skillOpen, setSkillOpen] = useState(false);
@@ -379,7 +380,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     },signal);
     if(signal?.aborted || appRef.current!==app || n<accepted.current || queryKey!==listQueryKey.current || queryKey!==wantedQuery.current)return;
     if(telemetry.current?.linkedLegacy && !next.linkedLegacy){
-      scopeEpoch.current++;lightboxIdentity.current='';rerunLedger.current.clear(); setDetailJob(null);setAssetAttach(false);setCopyFallback('');applyAssetParams.current=null;retryKey.current.clear();setLightboxAsset(null);setLightboxDataUrl(null);setThumbUrls({});setFlowDetail(null);
+      scopeEpoch.current++;lightboxIdentity.current='';rerunLedger.current.clear(); setDetailJob(null);setAssetAttach(false);setCopyFallback('');applyAssetParams.current=null;retryIntent.current.clear();setLightboxAsset(null);setLightboxDataUrl(null);setThumbUrls({});setFlowDetail(null);
       setSkillContent('');setSkillOpen(false);setSelectedWfId(null);setParamDraft({});attempt.current.clear();
       setJobPage(firstPage);setAssetPage(firstPage);
     }
@@ -447,7 +448,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       if (closed||!raw||typeof raw!=='object') return;
       const d=raw as Record<string,unknown>;
       if (typeof d.initialTab==='string' && ['queue','workflows','assets','settings'].includes(d.initialTab))setTab(d.initialTab as TabKey);
-      if(typeof d.focusWorkflowId==='string'&&d.focusWorkflowId.length<=256)setSelectedWfId(d.focusWorkflowId);
+      if(typeof d.focusWorkflowId==='string'&&d.focusWorkflowId.length>0&&d.focusWorkflowId.length<=256)setSelectedWfId(d.focusWorkflowId);
       if(typeof d.focusJobId==='string'&&d.focusJobId.length>0&&d.focusJobId.length<=256){setDetailJob(d.focusJobId);setTab('queue');}
     };
     app.ontoolinput=({arguments:a})=>{if(a)navigate({...a,focusWorkflowId:a.workflowId,focusJobId:a.jobId});};
@@ -490,11 +491,18 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   },[desiredQueryKey]);
 
   const listedWf = useMemo(
-    () => state?.workflows.find((w) => w.id === selectedWfId) || state?.workflows[0] || null,
+    // Default to the first workflow only before a target was chosen. A stale
+    // selection or a host launch must never silently work on a different graph.
+    () => (selectedWfId===null ? state?.workflows[0] : state?.workflows.find(w => w.id===selectedWfId)) || null,
     [state?.workflows, selectedWfId],
   );
+  const missingWorkflow = !!state && selectedWfId!==null && !listedWf;
+  const missingWorkflowMessage = lang==="en"
+    ? "The selected workflow is not in the current catalog. Choose an available workflow before continuing."
+    : "当前列表中没有所选工作流，请明确选择一个可用工作流。";
 
-  const selectedWf = (listedWf?.guarded||listedWf?.lazyDetails) && flowDetail?.id===listedWf.id ? flowDetail : listedWf;
+  const detailMatches = !!listedWf && !!flowDetail && flowDetail.id===listedWf.id && flowDetail.updatedAt===listedWf.updatedAt;
+  const selectedWf = (listedWf?.guarded||listedWf?.lazyDetails) && detailMatches ? flowDetail : listedWf;
   useEffect(()=>{
     if(!appRef.current || !(listedWf?.guarded||listedWf?.lazyDetails) || tab!=='workflows')return;
     const ac=new AbortController();
@@ -502,18 +510,18 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       .then(w=>{if(!ac.signal.aborted && w.id===listedWf.id)setFlowDetail({...listedWf,...w});})
       .catch(e=>{if(!ac.signal.aborted)setStatusBanner(String(e));});
     return()=>ac.abort();
-  },[listedWf?.id,listedWf?.guarded,listedWf?.lazyDetails,tab]);
+  },[listedWf?.id,listedWf?.updatedAt,listedWf?.guarded,listedWf?.lazyDetails,tab]);
 
   useEffect(() => {
     setOutputNodes([]); setAvailableOutputs([]); setStartPaused(false); setSeedStrategy(""); setSeedKey(""); setBatchCount(1);
     setFrontPriority(false); setWfTopology(null); setLiveChoicesState(null); setAdvOverrides({}); setAdvKey(""); setAdvVal(""); setWfConfirmDelete(null); setWfConfirmPush(null);
-  }, [listedWf?.id]);
+  }, [listedWf?.id,listedWf?.updatedAt]);
 
   // The catalog can render a summary before the detail tool returns. A tab
   // transition must not expose inputs from the previous flow or accept a run
   // with an empty/default override set while archived values are hydrating.
-  const detailsPending=!!listedWf && !!(listedWf.guarded||listedWf.lazyDetails) && flowDetail?.id!==listedWf.id;
-  const formIdentity=selectedWf && !detailsPending ? JSON.stringify([selectedWf.id,assetParamEpoch]) : '';
+  const detailsPending=!!listedWf && !!(listedWf.guarded||listedWf.lazyDetails) && !detailMatches;
+  const formIdentity=selectedWf && !detailsPending ? JSON.stringify([selectedWf.id,selectedWf.updatedAt,assetParamEpoch]) : '';
   const formReady=!!formIdentity && draftIdentity===formIdentity;
   const selectedWorkflowRef = useRef<string | undefined>();
   selectedWorkflowRef.current = selectedWf?.id;
@@ -883,53 +891,99 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     }
   };
 
+  const readWorkflowDraft = (w: UiWorkflowSummary) => {
+    const params: Record<string, unknown> = {};
+    for (const p of w.params) {
+      let val = paramDraft[p.key] ?? p.currentValue ?? p.defaultValue;
+      if (p.kind==='seed' && !w.guarded) {
+        if (typeof val==='string' && !/^(?:[0-9]{1,20}|-1|random)$/.test(val)) throw Error(p.labelZh+' 需要精确的十进制种子');
+      } else if (p.valueType==='number'||p.valueType==='integer') {
+        if (typeof val!=='number' && (typeof val!=='string'||!val.trim())) throw Error(p.labelZh+' 需要有效数字');
+        val=Number(val);
+        const n=val as number;
+        if (!Number.isFinite(n)||p.valueType==='integer'&&!Number.isSafeInteger(n)||p.min!==undefined&&n<p.min||p.max!==undefined&&n>p.max)
+          throw Error(p.labelZh+' 数值无效');
+      }
+      if (!Object.is(val,p.currentValue??p.defaultValue)) params[p.key]=val;
+    }
+    if (!w.guarded) Object.assign(params,advOverrides);
+    const targets = !w.guarded && outputNodes.length ? {outputNodes} : {};
+    return {params,...targets};
+  };
+
+  const validationRead = useRef(0);
+  const [draftCheck, setDraftCheck] = useState<{ fresh: () => boolean; message: string } | null>(null);
+  const validateDraft = async () => {
+    const app=appRef.current,w=selectedWf;
+    if(!app || !w || !formReady || runLock.current || Object.keys(uploadBlocks).length) return;
+    const request=++validationRead.current, before=editEpoch.current, scope=scopeEpoch.current;
+    const endpoint=telemetry.current?.settings?.comfyUrl;
+    const fresh=()=>request===validationRead.current && before===editEpoch.current && scope===scopeEpoch.current &&
+      appRef.current===app && showWorkflowFeedback(w.id) && endpoint===telemetry.current?.settings?.comfyUrl &&
+      w.updatedAt===telemetry.current?.workflows.find(item=>item.id===w.id)?.updatedAt;
+    setDraftCheck(null);
+    try{
+      const {validation}=await callServerJson<ValidationReply>(app,'comfyui_ui_workflow_action',
+        {action:'validate',workflowId:w.id,...readWorkflowDraft(w)});
+      if(!fresh())return;
+      if(typeof validation?.valid!=='boolean')throw Error(lang==="en"?"No usable validation result.":"未取得可核实的验证结果。");
+      const notes=(validation.issues??[]).map(issue=>issue.message).filter(Boolean).join("; ");
+      const message = !validation.valid
+        ? (lang==="en"?"Workflow validation failed.":"工作流验证失败。")
+        : validation.liveValidated===true
+          ? (lang==="en"?"Draft passed validation against the connected ComfyUI.":"当前草稿已通过连接设备的验证。")
+          : (lang==="en"?"Draft passed available checks; live device verification not confirmed.":"当前草稿通过可用检查，但未确认连接设备验证。");
+      setDraftCheck({fresh,message:notes?`${message} ${notes}`:message});
+    }catch(error){
+      if(fresh())setDraftCheck({fresh,message:error instanceof Error?error.message:String(error)});
+    }
+  };
+
   const doRun = async () => {
     const app=appRef.current,w=selectedWf;
     if(!app||!w||!formReady||runLock.current||Object.keys(uploadBlocks).length||attempt.current.has(w.id))return;
-    const before=editEpoch.current,key=retryKey.current.get(w.id)||crypto.randomUUID();
+    const before = editEpoch.current, retry = retryIntent.current.get(w.id);
+    const key = retry?.key ?? crypto.randomUUID();
     const scope = scopeEpoch.current;
+    const endpoint = telemetry.current?.settings?.comfyUrl;
     let inFlight: WorkflowAttempt | undefined;
     try {
       runLock.current=true;setWorking(true);
-      const params:Record<string,unknown>={};
-      for(const p of w.params){
-        let val=paramDraft[p.key]??p.currentValue??p.defaultValue;
-        if(p.kind==='seed' && !w.guarded){
-          if(typeof val==='string' && !/^(?:[0-9]{1,20}|-1|random)$/.test(val))throw Error(p.labelZh+' 需要精确的十进制种子');
-        }else if(p.valueType==='number'||p.valueType==='integer'){
-          if(typeof val!=='number' && (typeof val!=='string'||!val.trim())) throw Error(p.labelZh+' 需要有效数字');
-          val=Number(val);const n=val as number;
-          if(!Number.isFinite(n)||p.valueType==='integer'&&!Number.isSafeInteger(n)||p.min!==undefined&&n<p.min||p.max!==undefined&&n>p.max)throw Error(p.labelZh+' 数值无效');
-        }
-        if(!Object.is(val,p.currentValue??p.defaultValue))params[p.key]=val;
-      }
-      if(!w.guarded && Object.keys(advOverrides).length>0){
-        Object.assign(params, advOverrides);
-      }
-      const targets = !w.guarded && outputNodes.length ? {outputNodes} : {};
+      ++validationRead.current;
+      const draft = readWorkflowDraft(w);
       const managed = !w.guarded && (batchCount > 1 || startPaused);
-      const checked=await callServerJson<{validation:{valid:boolean;issues?:{message:string}[]}}>(app,'comfyui_ui_workflow_action',{action:'validate',workflowId:w.id,params,...targets});
+      const runArgs = {action:'run',workflowId:w.id,...draft,batchCount,idempotencyKey:key,
+        ...(frontPriority && !w.guarded ? { front: true } : {}),
+        ...(managed ? {managedBatch:true,startPaused,...(seedStrategy?{seedStrategy}:{}),...(seedKey?{seedKey}:{})} : {})};
+      const identity = workflowIntentIdentity(runArgs, w.updatedAt, endpoint);
+      if (retry && retry.identity !== identity) {
+        throw Error('原提交的参数、工作流版本或设备已更改；未提交。请恢复原设置再使用原键重试。');
+      }
+      const checked=await callServerJson<ValidationReply>(app,'comfyui_ui_workflow_action',{action:'validate',workflowId:w.id,...draft});
       if(!checked.validation.valid)throw Error('工作流校验失败：'+(checked.validation.issues||[]).map(x=>x.message).join('；'));
-      if(before!==editEpoch.current || !showWorkflowFeedback(w.id) || scope!==scopeEpoch.current)throw Error('验证期间输入已修改；未提交，请确认当前参数。');
-      retryKey.current.delete(w.id);
-      inFlight={key,stage:"sending"};
+      if(before!==editEpoch.current || !showWorkflowFeedback(w.id) || scope!==scopeEpoch.current ||
+        endpoint!==telemetry.current?.settings?.comfyUrl ||
+        w.updatedAt!==telemetry.current?.workflows.find(item=>item.id===w.id)?.updatedAt) {
+        throw Error('验证期间输入已修改；未提交，请确认当前参数和设备。');
+      }
+      retryIntent.current.delete(w.id);
+      inFlight={key,identity,stage:"sending"};
       updateAttempt(w.id,inFlight);
-      const r=await callServerJson<SubmissionLookup>(
-        app,'comfyui_ui_workflow_action',{action:'run',workflowId:w.id,params,batchCount,idempotencyKey:key,...targets,
-          ...(frontPriority && !w.guarded ? { front: true } : {}),
-          ...(managed ? {managedBatch:true,startPaused,...(seedStrategy?{seedStrategy}:{}),...(seedKey?{seedKey}:{})} : {})});
+      const r=await callServerJson<SubmissionLookup>(app,'comfyui_ui_workflow_action',runArgs);
       if(attempt.current.get(w.id)!==inFlight)return;
       if(classifySubmission(r).state!=="recorded")throw Error('没有收到可确认的任务或批次 ID');
       updateAttempt(w.id);
       if (showWorkflowFeedback(w.id)) {
         setTab('queue');
-        setStatusBanner(r.batch ? '已创建本地批次。' : r.job?.submissionStatus==='rejected' ? 'ComfyUI 拒绝提交：'+(r.job.error?.message||r.job.id)
-          : r.pendingConfirmation || r.job?.submissionStatus==='unconfirmed' ? '提交待确认，按原任务 ID 核对。' : '已提交任务：'+r.job?.id);
+        const outcome = jobSubmissionState(r);
+        setStatusBanner(r.batch ? '已创建本地批次。'
+          : outcome==='rejected' ? 'ComfyUI 拒绝提交：'+(r.job?.error?.message||r.job?.id)
+          : outcome==='unconfirmed' ? '提交待确认，按原任务 ID 核对。' : '已提交任务：'+r.job?.id);
       }
       await loadSnapshot();
     }catch(e){
       if(inFlight && attempt.current.get(w.id)===inFlight) {
-        updateAttempt(w.id,{key,stage:"unknown"});
+        updateAttempt(w.id,{...inFlight,stage:"unknown"});
         if (showWorkflowFeedback(w.id)) setStatusBanner('提交结果待确认，请按原提交键找回，不要重复生成。');
       } else if (!inFlight && scope===scopeEpoch.current && showWorkflowFeedback(w.id)) {
         setStatusBanner(e instanceof Error?e.message:String(e));
@@ -939,7 +993,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const recoverWorkflowSubmission = async (id: string) => {
     const app=appRef.current, old=attempt.current.get(id);
     if (!app || !old || old.stage==="checking" || old.stage==="sending") return;
-    const checking: WorkflowAttempt = {key:old.key,stage:"checking"};
+    const checking: WorkflowAttempt = {...old,stage:"checking"};
     updateAttempt(id,checking);
     try {
       const r=await callServerJson<SubmissionLookup>(app,"comfyui_find_submission",{idempotencyKey:checking.key});
@@ -950,11 +1004,14 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         if (showWorkflowFeedback(id)) {
           if ("jobId" in result) setDetailJob(result.jobId);
           setTab("queue");
-          setStatusBanner("已找回原提交记录；没有重新生成。");
+          const outcome = jobSubmissionState(r);
+          setStatusBanner(outcome === "rejected" ? "已找回原记录；ComfyUI 拒绝提交："+(r.job?.error?.message||r.job?.id)
+            : outcome === "unconfirmed" ? "已找回原记录；提交仍待确认，按原 ID 核对。"
+            : "已找回原提交记录；没有重新生成。");
         }
         await loadSnapshot();
       } else {
-        updateAttempt(id,{key:checking.key,stage: result.state==="unrecorded"?"unrecorded":"unknown"});
+        updateAttempt(id,{...checking,stage: result.state==="unrecorded"?"unrecorded":"unknown"});
         if (showWorkflowFeedback(id)) setStatusBanner(
           result.state==="unrecorded" ? "没有找到登记记录；这不代表 ComfyUI 未接收，先核对原队列。"
           : result.state==="ambiguous" ? "两份已授权记录使用同一个提交键；请按具体的任务 ID 核对。"
@@ -963,7 +1020,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       }
     } catch (e) {
       if (attempt.current.get(id)!==checking) return;
-      updateAttempt(id,{key:checking.key,stage:"unknown"});
+      updateAttempt(id,{...checking,stage:"unknown"});
       if (showWorkflowFeedback(id)) setStatusBanner(String(e));
     }
   };
@@ -1444,49 +1501,31 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
             )}
 
             {state?.batches?.map((batch) => {
+              const readback = batchReadback(batch, lang);
               const total = Math.max(1, batch.entries.length);
               const done = batch.entries.filter((e) => e.status === "completed").length;
               const remaining = batch.entries.filter((e) => e.status === "staged").length;
               const failures = batch.entries.filter((e) => e.status === "failed").length;
               const skipped = batch.entries.filter((e) => e.status === "skipped").length;
-              const runningCount = batch.entries.filter((e) =>
-                ["queued", "running", "unresolved", "unconfirmed"].includes(e.status),
-              ).length;
-              const active = runningCount > 0;
+              const runningCount = batch.entries.filter(e=>e.status==="queued" || e.status==="running").length;
+              const uncertainCount = batch.entries.filter(e=>e.status==="unresolved" || e.status==="unconfirmed").length;
+              const active = runningCount > 0 || uncertainCount > 0;
               return (
                 <div class="card batch-card" key={batch.id}>
                   <div class="row">
                     <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
                       <strong>{batch.name}</strong>
-                      <span
-                        class={`pill ${
-                          batch.canceled
-                            ? "canceled"
-                            : batch.paused
-                              ? "queued"
-                              : remaining || active
-                                ? "running"
-                                : failures
-                                  ? "failed"
-                                  : "completed"
-                        }`}
-                      >
-                        {batch.canceled
-                          ? "已停止"
-                          : batch.paused
-                            ? "已暂停"
-                            : batch.waitingForDevice
-                              ? "等待原设备"
-                              : remaining || active
-                                ? "进行中"
-                                : "已结束"}
+                      <span class={`pill ${readback.pill==="completed" && failures?"failed":readback.pill}`}>
+                        {readback.label}
                       </span>
                       <span class="muted mono" style={{ fontSize: "11px" }}>
-                        {remaining} 待提交 · {done} 完成 · {failures} 失败
+                        {lang==="en" ? `${remaining} staged · ${done} completed · ${failures} failed`
+                          : `${remaining} 待提交 · ${done} 完成 · ${failures} 失败`}
+                        {uncertainCount>0 && (lang==="en" ? ` · ${uncertainCount} unverified` : ` · ${uncertainCount} 待核实`)}
                       </span>
                     </div>
                     <div class="toolbar-group">
-                      {!batch.canceled && remaining > 0 && (
+                      {!batch.canceled && remaining > 0 && (!batch.paused || !readback.hasUnconfirmed) && (
                         <button
                           class="btn sm"
                           onClick={() => void manageBatch(batch.paused ? "resume" : "pause", batch.id)}
@@ -1494,7 +1533,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                           {batch.paused ? "恢复提交" : "暂停提交"}
                         </button>
                       )}
-                      {(remaining > 0 || active) && (
+                      {!batch.canceled && (remaining > 0 || active) && (
                         <button
                           class="btn danger sm"
                           onClick={() => void manageBatch("cancel", batch.id)}
@@ -1502,7 +1541,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                           {batchConfirm === "cancel:" + batch.id ? "确认取消批次" : "取消批次"}
                         </button>
                       )}
-                      {failures > 0 && (
+                      {failures > 0 && !readback.hasUnconfirmed && (
                         <button
                           class="btn sm"
                           onClick={() => void manageBatch("retry_failed", batch.id)}
@@ -1512,12 +1551,46 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                       )}
                     </div>
                   </div>
+                  {(readback.guidance || readback.blockingJobId) && (
+                    <div class="batch-guidance">
+                      {readback.guidance && <p>{readback.guidance}</p>}
+                      {readback.secondaryWarning && <p>{readback.secondaryWarning}</p>}
+                      {readback.nextJobId && (
+                        <p>{lang==="en" ? "Next staged entry: " : "下一待提交条目："}<code>{readback.nextJobId}</code></p>
+                      )}
+                      {readback.blockingJobId && (
+                        <div class="row">
+                          <span>
+                            {readback.blockingReadable
+                              ? (lang==="en"?"Original job: ":"原任务：")
+                              : (lang==="en"?"Reserved entry ID: ":"批次保留 ID：")}
+                            <code>{readback.blockingJobId}</code>
+                          </span>
+                          {readback.blockingReadable && (
+                            <div class="toolbar-group">
+                              <button class="btn sm" onClick={()=>setDetailJob(readback.blockingReadable!)}>
+                                {lang==="en" ? "Open original job" : "查看原任务"}
+                              </button>
+                              {readback.canRecheck && (
+                                <button class="btn sm" onClick={()=>void recheckResult(readback.blockingReadable!)}>
+                                  {lang==="en" ? "Recheck original job" : "核对原任务"}
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
                   <div class="batch-bar" aria-hidden="true">
                     {done > 0 && (
                       <span class="batch-seg completed" style={{ width: `${(done / total) * 100}%` }} />
                     )}
                     {runningCount > 0 && (
                       <span class="batch-seg active" style={{ width: `${(runningCount / total) * 100}%` }} />
+                    )}
+                    {uncertainCount > 0 && (
+                      <span class="batch-seg unconfirmed" style={{ width: `${(uncertainCount / total) * 100}%` }} />
                     )}
                     {failures > 0 && (
                       <span class="batch-seg failed" style={{ width: `${(failures / total) * 100}%` }} />
@@ -1536,6 +1609,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                               ? "running"
                               : entry.status === "failed"
                                 ? "failed"
+                                : entry.status==="unconfirmed" || entry.status==="unresolved"
+                                  ? "unresolved"
                                 : entry.status === "staged" || entry.status === "queued"
                                   ? "queued"
                                   : "canceled";
@@ -1795,7 +1870,18 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                             ledger={rerunLedger.current}
                             app={appRef.current}
                             lang={lang}
-                            onSuccess={() => void loadSnapshot()}
+                            onRecorded={(result) => {
+                              if (result.outcome==="rejected") {
+                                setStatusBanner(lang==="en"
+                                  ? "ComfyUI rejected the rerun: "+(result.error||result.id)
+                                  : "ComfyUI 拒绝重新运行："+(result.error||result.id));
+                              } else if (result.outcome==="unconfirmed") {
+                                setStatusBanner(lang==="en"
+                                  ? "Rerun pending confirmation; check job "+result.id
+                                  : "重新运行待确认，请核对任务 "+result.id);
+                              }
+                              void loadSnapshot();
+                            }}
                           />
                         )}
                       {job.status === "completed" && job.outputs?.[0]?.localPath && (
@@ -1898,7 +1984,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                 <span class="empty-state-icon">
                   <IconWorkflow size={20} />
                 </span>
-                <p>{t(lang, "noWorkflows")}</p>
+                <p>{missingWorkflow ? missingWorkflowMessage : t(lang, "noWorkflows")}</p>
               </div>
             ) : (
               <div class="wf-layout">
@@ -1921,7 +2007,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                         <span class="mono">{wf.params.length} 参数</span>
                         {wf.verified && (
                           <span style={{ color: "var(--agy-success)", display: "inline-flex", alignItems: "center", gap: "2px" }}>
-                            · <IconCheck size={11} /> 已验证
+                            · <IconCheck size={11} /> {lang==="en"?"Previously validated":"曾通过验证"}
                           </span>
                         )}
                       </div>
@@ -1938,6 +2024,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                   ))}
                 </aside>
 
+                {missingWorkflow && <p class="card empty-state" role="status">{missingWorkflowMessage}</p>}
                 {selectedWf && (
                   <section class="card wf-editor">
                     <div class="wf-editor-head">
@@ -1955,18 +2042,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                       <div class="toolbar-group" style={{ flexWrap: "wrap" }}>
                         <button
                           class="btn sm"
-                          onClick={() =>
-                            void callServerJson<any>(appRef.current!, "comfyui_ui_workflow_action", {
-                              action: "validate",
-                              workflowId: selectedWf.id,
-                            }).then((res) =>
-                              setStatusBanner(
-                                res.validation.valid
-                                  ? `工作流验证通过 (${res.validation.nodeCount} 节点)`
-                                  : `发现问题: ${res.validation.issues.map((i: any) => i.message).join("; ")}`,
-                              ),
-                            )
-                          }
+                          disabled={!formReady || working || Object.keys(uploadBlocks).length>0}
+                          onClick={() => void validateDraft()}
                         >
                           <IconCheck size={12} />
                           {t(lang, "validate")}
@@ -1984,6 +2061,14 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                                 },
                               )
                                 .then((res) => {
+                                  if(res.id!==selectedWf.id || !showWorkflowFeedback(selectedWf.id) ||
+                                    res.updatedAt!==undefined && res.updatedAt!==telemetry.current?.workflows.find(item=>item.id===res.id)?.updatedAt) return;
+                                  if(res.liveCatalogAvailable!==true){
+                                    setStatusBanner(lang==="en"
+                                      ? "Live ComfyUI choices could not be verified. Keeping the current choices."
+                                      : "未能核实当前 ComfyUI 的实时选项，保留现有选项。");
+                                    return;
+                                  }
                                   setLiveChoicesState({ wfId: selectedWf.id, params: res.params || [] });
                                   setStatusBanner(
                                     lang === "en"
@@ -2097,6 +2182,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                           ))}
                       </div>
                     </div>
+
+                    {draftCheck?.fresh() && <p class="muted" role="status">{draftCheck.message}</p>}
 
                     {wfTopology && wfTopology.wfId === selectedWf.id && (
                       <div class="topology-box">
@@ -2511,10 +2598,10 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                                 class="btn sm"
                                 onClick={() => {
                                   if (attempt.current.get(selectedWf.id) !== unresolved) return;
-                                  retryKey.current.set(selectedWf.id, unresolved.key);
+                                  retryIntent.current.set(selectedWf.id, unresolved);
                                   updateAttempt(selectedWf.id);
                                   setStatusBanner(
-                                    "未自动提交。再次点击运行将复用原键；如参数变更被拒绝，请核对原记录。",
+                                    "未自动提交。再次运行时，仅在原参数、工作流版本和设备不变时复用原键。",
                                   );
                                 }}
                               >
@@ -2657,7 +2744,11 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                           value={String(batchCount)}
                           onChange={(e) => {
                             editEpoch.current++;
-                            setBatchCount(Number(e.currentTarget.value) || 1);
+                            const count = Number(e.currentTarget.value) || 1;
+                            setBatchCount(count);
+                            if (count===1) {
+                              setStartPaused(false);setSeedStrategy("");setSeedKey("");
+                            }
                           }}
                         >
                           {[1, 2, 3, 4, 6, 8].map((n) => (

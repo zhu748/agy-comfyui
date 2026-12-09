@@ -205,6 +205,8 @@ npm run verify       # 依次执行 typecheck + test + package
 
 ## 相关文档与协议
 
+- [历次优化索引](docs/AUDIT.md) · [后续技术审查与已知边界](REVIEW.zh-CN.md) · [逐轮验收记录](TEST_REPORT.md)
+
 - [Windows 安装、授权与验收说明](docs/host/WINDOWS.md) · [Studio 面板与交互说明](docs/MERGED-UI.md) · [示例工作流指南](examples/README.zh-CN.md)
 - [MCP 工具与入口清单](docs/MCP-INVENTORY.json) · [变更记录](CHANGELOG.md)
 - [MIT 许可证](LICENSE) · [仓库归属说明](NOTICE) · [第三方依赖许可证](THIRD_PARTY_NOTICES.md)

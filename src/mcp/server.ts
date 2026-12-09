@@ -60,6 +60,7 @@ export function createComfyMcpRuntime(options: { dataDir?: string } = {}): Comfy
   registerComfyTools(catalog.view,context);
   catalog.finalize();
 
+  let stopping = false;
   const start = async () => {
     const transport = new StdioServerTransport(process.stdin, process.stdout, { maxBufferSize: 16 * 1024 * 1024 });
     await server.connect(transport);
@@ -73,26 +74,38 @@ export function createComfyMcpRuntime(options: { dataDir?: string } = {}): Comfy
     const epoch = endpointEpoch.value;
     void (async () => {
       if (settings.autoDetect) {
-        const discovered = await selectBestComfyEndpoint({
-          preferredUrl: settings.comfyUrl,
-          allowRemote: settings.allowRemote,
-        });
-        if (epoch !== endpointEpoch.value) return;
-        if (discovered.selected) {
-          client.setEndpoint(discovered.selected.url, settings.allowRemote);
-          ws.setEndpoint(discovered.selected.url, settings.allowRemote);
-          if (discovered.selected.url !== settings.comfyUrl) {
-            store.updateSettings({ comfyUrl: discovered.selected.url });
+        try {
+          const discovered = await selectBestComfyEndpoint({
+            preferredUrl: settings.comfyUrl,
+            allowRemote: settings.allowRemote,
+          });
+          // A newer explicit selection supersedes only discovery, not the
+          // rest of initialization. In particular batches still need a watcher.
+          if (!stopping && epoch === endpointEpoch.value && discovered.selected) {
+            const url = discovered.selected.url;
+            if (url !== settings.comfyUrl) store.updateSettings({ comfyUrl: url });
+            client.setEndpoint(url, settings.allowRemote);
+            ws.setEndpoint(url, settings.allowRemote);
           }
+        } catch (err) {
+          logger.warn("mcp-server", "Startup endpoint discovery failed; using the current endpoint", {
+            error: String(err),
+          });
         }
       }
+      if (stopping) return;
       ws.start();
-      batches.start();
+      try {
+        batches.start();
+      } catch (err) {
+        logger.warn("mcp-server", "Could not start the batch directory watcher", { error: String(err) });
+      }
       await jobManager.reconcileActiveJobs().catch(() => {});
-    })();
+    })().catch(err => logger.warn("mcp-server", "Background initialization failed", { error: String(err) }));
   };
 
   const shutdown = async () => {
+    stopping = true;
     batches.stop();
     ws.stop();
     await broker.close().catch(() => {});

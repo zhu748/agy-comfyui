@@ -22,6 +22,7 @@ import { waitForStudioChange } from '../merged/ui-events.js';
 import { guardedUiAction } from '../merged/guarded-ui.js';
 import * as native from '../merged/receipts.js';
 import { summarizeJobForModel,compactDetailParams,submissionState,openLocalFolder, type ToolRuntimeContext } from './tools.js';
+import { isTerminal } from '../jobs/job-manager.js';
 import type { ComfyJob } from '../shared/types.js';
 
 type Shape=z.ZodObject;
@@ -61,6 +62,7 @@ function boundedStudio(snapshot:Obj){
 const unpack=(r:CallToolResult):Obj=>r.structuredContent??JSON.parse((r.content.find(b=>b.type==='text') as {text:string}).text);
 const keep=(o:Obj)=>Object.fromEntries(Object.entries(o).filter(([,v])=>v!==undefined));
 const requiredKey=(k?:string)=>{if(!k)throw Error('请先在同一 Studio 的设置中恢复此旧工作区；不会查找或猜测其他工作区。');return k;};
+const unsupportedLegacyPlan=()=>Error('旧工作区不提供执行计划；未提交。可导入当前工作流库后用 includePlan:true 核对。');
 const catalogJob=(j:Obj)=>{
   const {textOutputs,paramsUsed,preview,...rest}=j;
   const {nodeStates,...progressFields}=rest.progress??{};
@@ -78,6 +80,17 @@ const catalogJob=(j:Obj)=>{
 const catalogFlow=(value:Obj)=>({...value,name:String(value.name??'').slice(0,180),
   category:String(value.category??'').slice(0,100),description:String(value.description??'').slice(0,384),
   tags:(value.tags??[]).slice(0,16).map((s:unknown)=>String(s).slice(0,64))});
+function reservationEntry(jobId:string,index:number,job:ComfyJob|undefined) {
+  const identity={jobId,index};
+  // A missing durable job is not proof that nothing was sent. The local row
+  // may have been pruned or never committed, so do not guess the queue state.
+  if(!job)return {...identity,submissionStatus:'reservation_only' as const};
+  if(job.pendingPromptAck && job.submissionStatus!=='rejected')return {...identity,submissionStatus:'unconfirmed' as const};
+  return {...identity,submissionStatus:job.submissionStatus==='rejected'?'rejected' as const:'accepted' as const,
+    lastRecordedStatus:job.status,terminal:isTerminal(job.status),
+    ...(job.archiveIndexOnly ? {archiveIndexOnly:true} : {}),
+    ...(job.submissionIssues?.length ? {submissionIssueCount:job.submissionIssues.length} : {})};
+}
 function graft(a:Shape,b?:Shape):Shape {
   if(!b)return a;
   const props:Record<string,z.ZodType>={};
@@ -126,6 +139,11 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     if(explicit && has(k)){
       // Previous programmatic clients retain exact input/output semantics.
       if(!KEY.test(raw.sessionKey||''))throw Error('旧工作区密钥无效。');
+      if(k==='validate_workflow' && raw.includePlan!==undefined){
+        if(raw.includePlan)throw unsupportedLegacyPlan();
+        const {includePlan:_includePlan,...compatible}=raw;
+        return callScoped(broker,k,compatible,e);
+      }
       return callScoped(broker,k,raw,e);
     }
     if(k==='get_outputs'&&raw.includeImage!==undefined&&raw.includeImageBlocks!==undefined&&raw.includeImage!==raw.includeImageBlocks)
@@ -232,8 +250,20 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
         const r=await findSubmission(ctx.store.paths.dataDir,scope.contextId,raw.idempotencyKey);
         const old=key?await broker.call('find_submission',{sessionKey:key,idempotencyKey:raw.idempotencyKey},e.signal):undefined;
         if(r&&old?.found)return text({found:true,ambiguous:true,jobIds:[...r.jobIds,old.job.id],message:'两份已授权的历史记录曾使用同一键。请按具体任务 ID 查看，不会自动选择或再次生成。'});
-        if(r && ctx.batches){try {return text({found:true, batch:ctx.batches.details(scope.contextId,"batch_"+r.jobIds[0].slice(4)),jobIds:r.jobIds});}catch{/* not a managed batch */}}
-        if(r){const jobs=r.jobIds.map(id=>ctx.store.getJob(id)).filter((j):j is ComfyJob=>!!j&&visibleJob(j));return text({found:true,jobIds:r.jobIds,job:jobs[0]?summarizeJobForModel(jobs[0]):undefined,...submissionState(jobs,r.jobIds.length)});}
+        if(r && ctx.batches){try {
+          const batch=ctx.batches.details(scope.contextId,"batch_"+r.jobIds[0].slice(4));
+          if(batch.entries.length===r.jobIds.length && batch.entries.every((entry,index)=>entry.jobId===r.jobIds[index]))
+            return text({found:true,batch,jobIds:r.jobIds});
+        }catch{/* not a managed batch */}}
+        if(r){
+          ctx.store.syncIfModifiedExternally(); // reservation read and legacy lookups can yield to other processes
+          const evidence=r.jobIds.map(id=>{const j=ctx.store.getJob(id);return j?.id===id&&visibleJob(j)?j:undefined;});
+          const jobs=evidence.filter((j):j is ComfyJob=>!!j);
+          return text({found:true,jobIds:r.jobIds,job:jobs[0]?summarizeJobForModel(jobs[0]):undefined,...submissionState(jobs,r.jobIds.length),
+            ...(r.jobIds.length>1?{entries:r.jobIds.map((id,index)=>reservationEntry(id,index,evidence[index])),
+              entryEvidence:'local_records_only',
+              nextStep:'仅为本地保留记录，不是实时队列。reservation_only 或 unconfirmed 不能证明未提交；请保留原键和任务 ID，不要自动重跑。'}:{})});
+        }
         return old?.found?text({found:true,jobIds:[old.job.id],job:projectJob(old.job)}):text({found:false,jobIds:[]});
       }
       if(retryNative){
@@ -281,6 +311,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
           args={workflowId:raw.workflowId,mode:raw.mode,overrides:raw.params??raw.overrides,idempotencyKey:raw.idempotencyKey,label:raw.workflowName??raw.label,timeoutMs:raw.timeoutMs??(raw.waitTimeoutSec?Math.min(raw.waitTimeoutSec*1000,110000):undefined)};
         }
         if(k==='validate_workflow'){
+          if(raw.includePlan)throw unsupportedLegacyPlan();
           if(raw.checkRemoteServer===false)throw Error('此旧工作区验证仅支持联网核对。可用 get_workflow(includePromptGraph:true) 获取 API 图，再作为 workflowJson 做静态检查。');
           if(raw.workflowJson!==undefined)throw Error('只可指定一个工作流验证源。');
           args={workflowId:raw.workflowId,overrides:raw.params??raw.overrides};
@@ -527,7 +558,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       let pub = snapshot??(shape.shape.sessionKey?shape.omit({sessionKey:true}):shape);
       if(k==='update_settings')pub=z.strictObject({baseUrl:z.string().max(180).optional(),waitTimeoutMs:z.number().int().min(1000).max(110000).optional(),notificationMode:z.literal('off').optional()});
       const purpose = k==='update_settings'?'更新可修改的地址/等待时长，或关闭通知。目录和通知路由由本机操作人单独授权。':
-        k==='find_submission'?'按当前 Studio 的原幂等键查找原始提交。找不到也不要自动重新生成。':
+        k==='find_submission'?'按当前 Studio 的原幂等键查找原始提交。原生多项提交按预留顺序返回逐项本地记录，不核对实时队列。找不到也不要自动重新生成。':
         k==='debug_log'?'读取当前上下文最近的任务时间、状态和 ID；没有提示词、路径或其他上下文。':desc.replace(/本工作室/g,'当前上下文');
       publish(k,{description:purpose,inputSchema:opt,annotations:{readOnlyHint,openWorldHint:false}},(a,e)=>route(k,a,e),k==='open_session',pub);
     }

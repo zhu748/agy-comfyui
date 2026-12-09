@@ -77,6 +77,9 @@ interface StoredUploadReceipt {
 
 const UPLOAD_RECEIPT_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_MEDIA_BYTES = 256 * 1024 * 1024;
+const MAX_USERDATA_LIST_BYTES = 8 * 1024 * 1024;
+const MAX_USERDATA_WORKFLOW_BYTES = 32 * 1024 * 1024;
+const MAX_USERDATA_WORKFLOWS = 200;
 
 export class ComfyClient {
   private baseUrl: string;
@@ -797,82 +800,72 @@ export class ComfyClient {
   }
 
   async listUserDataWorkflows(): Promise<string[]> {
-    const collected = new Set<string>();
-    const visitV2 = async (dirPath: string, depth: number): Promise<boolean> => {
-      if (depth > 3 || collected.size >= 200) return true;
-      const v2 = await this.requestRaw(
-        `/api/v2/userdata?path=${encodeURIComponent(dirPath)}`,
-        { method: "GET" },
-        8000,
-        false,
-      );
-      if (!v2.ok) return false;
-      const data = (await v2.json()) as
-        | Array<{ path?: string; name?: string; type?: string }>
-        | string[];
-      if (!Array.isArray(data)) return false;
-      for (const item of data) {
-        if (collected.size >= 200) break;
-        if (typeof item === "string") {
-          if (item.endsWith(".json")) collected.add(item.replace(/^workflows\//i, ""));
-          continue;
-        }
-        const rawPath = String(item.path || item.name || "").replace(/\\/g, "/");
-        if (!rawPath) continue;
-        const isDir = item.type === "dir" || item.type === "folder" || (!rawPath.includes(".") && item.type !== "file");
-        if (isDir) {
-          const subDir = rawPath.startsWith("workflows/")
-            ? rawPath
-            : dirPath === "workflows"
-              ? `workflows/${rawPath}`
-              : `${dirPath}/${rawPath}`;
-          await visitV2(subDir, depth + 1);
-        } else if (rawPath.endsWith(".json")) {
-          const clean = rawPath.replace(/^workflows\//i, "");
-          collected.add(clean);
-        }
+    const signal = this.getEndpointSignal();
+    const readListing = async (route: string, allowLegacyFallback = false) => {
+      const res = await this.requestRaw(route, { signal }, 8000, false);
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        if ([400, 404, 405, 501].includes(res.status)) return undefined;
+        throw new ComfyClientError(`ComfyUI workflow listing failed (HTTP ${res.status}).`, res.status);
       }
-      return true;
+      const body = await readBounded(res, MAX_USERDATA_LIST_BYTES);
+      signal.throwIfAborted();
+      let data: unknown;
+      try {
+        data = JSON.parse(body.toString("utf8"));
+      } catch {
+        if (!allowLegacyFallback) throw new ComfyClientError("ComfyUI did not return valid workflow listing JSON.");
+        return undefined; // older app proxies can serve a fallback HTML page
+      }
+      if (allowLegacyFallback && !Array.isArray(data)) return undefined;
+      if (!Array.isArray(data)) throw new ComfyClientError("ComfyUI did not return a workflow listing.");
+      return data as unknown[];
+    };
+    const files = (data: unknown[]) => {
+      const collected = new Set<string>();
+      for (const item of data) {
+        let name: unknown = item;
+        if (item && typeof item === "object" && !Array.isArray(item)) {
+          const entry = item as { path?: unknown; name?: unknown; type?: unknown };
+          if (entry.type !== undefined && entry.type !== "file") continue;
+          name = entry.path ?? entry.name;
+        }
+        if (typeof name !== "string") continue;
+        const rel = name.replace(/\\/g, "/").replace(/^workflows\//i, "");
+        if (rel.endsWith(".json") && safeSub(rel)) collected.add(rel);
+        if (collected.size >= MAX_USERDATA_WORKFLOWS) break;
+      }
+      return [...collected];
     };
 
-    try {
-      if (await visitV2("workflows", 0)) {
-        return [...collected];
-      }
-    } catch {
-      // fall through to v1
-    }
-
-    const v1 = await this.requestRaw(
-      "/api/userdata?dir=workflows",
-      { method: "GET" },
-      8000,
-      false,
-    );
-    if (v1.ok) {
-      const data = (await v1.json()) as string[];
-      if (Array.isArray(data)) {
-        return data.filter((n) => typeof n === "string" && n.endsWith(".json"));
-      }
-    }
-    return [];
+    // Upstream v2 already walks the full directory tree. Older installs need
+    // the explicit recurse flag on v1; do not re-query each listed directory.
+    const v2 = await readListing("/api/v2/userdata?path=workflows", true);
+    if (v2) return files(v2);
+    signal.throwIfAborted();
+    const v1 = await readListing("/api/userdata?dir=workflows&recurse=true");
+    return v1 ? files(v1) : [];
   }
 
   async getUserDataFile(relPath: string): Promise<string> {
+    const signal = this.getEndpointSignal();
     const encoded = encodeURIComponent(relPath);
     const res = await this.requestRaw(
       `/api/userdata/${encoded}`,
-      { method: "GET" },
+      { signal },
       10000,
       false,
     );
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       throw new ComfyClientError(
         `Failed to read userdata ${relPath}: HTTP ${res.status}`,
         res.status,
       );
     }
-    return res.text();
+    const content = await readBounded(res, MAX_USERDATA_WORKFLOW_BYTES);
+    signal.throwIfAborted();
+    return content.toString("utf8");
   }
 
   async saveUserDataFile(relPath: string, content: string): Promise<string> {

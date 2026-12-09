@@ -5,7 +5,7 @@ description: 使用 agy-comfyui 插件操作本地 Windows ComfyUI Desktop 生�
 
 ## 在同一工作台使用和恢复任务
 
-原生生成优先使用稳定的 `idempotencyKey`；等候一次即可。提交答复不明用 `comfyui_find_submission`，不要重跑。旧交付包的用户在设置中关联自己的旧键后，用同一套 `comfyui_list_workflows`、`comfyui_run_workflow`、`comfyui_wait_job` 操作原 ID。无需另建工作室或复制图。单个完成回执用 `comfyui_read_completion`，不分享旧工作室键。安全说明和排查按需读取。
+原生生成优先使用稳定的 `idempotencyKey`；优先等待原任务。提交答复不明用 `comfyui_find_submission`，不要重跑。旧交付包的用户在设置中关联自己的旧键后，用同一套 `comfyui_list_workflows`、`comfyui_run_workflow`、`comfyui_wait_job` 操作原 ID。无需另建工作室或复制图。单个完成回执用 `comfyui_read_completion`，不分享旧工作室键。安全说明和排查按需读取。
 
 
 
@@ -25,20 +25,20 @@ description: 使用 agy-comfyui 插件操作本地 Windows ComfyUI Desktop 生�
 
 2. **选择、导入、修改与验证工作流**
    - 先调用 `comfyui_list_workflows` 查找已注册工作流（含同步自 ComfyUI `userdata` 子目录的图）；支持 `comfyui_import_workflow`（含 `definitions.subgraphs` 展开）、`comfyui_update_workflow`、`comfyui_delete_workflow({ workflowId, confirm: true })` 与 `save_userdata_workflow` 推回 ComfyUI。
-   - 选定工作流后，调用 `comfyui_get_workflow({ workflowId, liveChoices: true, includeTopology: true })` 查看基础参数、`nodeId.inputName` 节点直覆路径、实时模型列表与节点连线拓扑。
+   - 选定工作流后，调用 `comfyui_get_workflow({ workflowId, liveChoices: true, includeTopology: true })` 查看基础参数、`nodeId.inputName` 节点直覆路径与拓扑。原生工作流的 `liveCatalogAvailable: false` 表示只拿到已保存的参数，不能据此断言模型已安装；先恢复 HTTP 连接，再做实时校验。节点搜索返回 `nextOffset` 时，把它作为下一次 `comfyui_list_nodes` 的 `offset`，无需读取整个节点目录。
    - 读取专属技能经验请调用 `comfyui_workflow_skill(action="read", workflowId=...)`；验证节点、模型及 `CLIPVision` 槽位请调用 `comfyui_validate_workflow`。若返回 `untrustedNodes`，不得在 MCP 侧自授权限，应指引用户使用本机 CLI `node dist/scoped/configure.mjs --list-device-nodes` / `--trust-device-node ...` 核准。
 
 3. **选择运行模式（同步 vs 异步 vs 批量/插队/扫参）**
-   - **快速单张图片**：调用 `comfyui_run_workflow({ workflowId, params, mode: "sync", front })`。WebSocket 在完成瞬间即时返回图像/视频/音频输出与节点文本输出（`textOutputs`）。紧急任务可设 `front: true` 排入队列前端。
+   - **快速单张图片**：调用 `comfyui_run_workflow({ workflowId, params, idempotencyKey, mode: "sync" })`。收到任务终态后读取输出；如果工具先超时，按同一任务 ID 核对，不另发生成。紧急任务可设 `front: true` 排入队列前端。
    - **批量与参数扫描**：传 `batchCount: 2..8` 或 `paramOverrides: [...]` 逐项覆盖多组参数；多采样器工作流可传 `seedKey: "__ALL__"` 统一协调所有采样种子。
    - **耗时任务（Wan/Hunyuan 视频、高分辨率精绘）**：
-     1. 调用 `comfyui_run_workflow({ workflowId, params, mode: "async" })`，立即获得 `jobId`。
+     1. 调用 `comfyui_run_workflow({ workflowId, params, idempotencyKey, mode: "async" })`，立即获得 `jobId`。
      2. 接着调用 `comfyui_wait_job({ jobId })` —— 该工具配置了 `background: "always"`，Antigravity 会将其转为后台任务托管；等待期间可通过 `nodeStates` 查看各节点实时状态，无需模型轮询。
    - 引导用户点击 Antigravity 左侧栏 **Plugins > ComfyUI Studio**（或调用 `comfyui_open_panel()`）随时打开全屏/侧边栏实时面板。
 
 4. **输入媒体上传与结果排查**
    - 直接在 `comfyui_run_workflow` 的 `loadArea` 传入受信任路径，或先调用 `comfyui_upload_media`（上传回执已持久化，跨重启仍可在受限模式复核）。
-   - 完成后调用 `comfyui_get_outputs(jobId)` 展示图片、视频、音频及节点文本结果，并说明工作流、耗时与参数。
+   - 完成后调用 `comfyui_get_outputs({jobId})` 列出该任务的媒体；按返回的输出 ID 读取需要的文件。节点文本（若有）、耗时与执行参数看 `comfyui_get_job({jobId})` 的任务记录。
    - 遇到参数选型、缺失节点/模型、显存不足等问题，请参阅：
      - [工作流选型与参数规范](references/workflow-patterns.md)
      - [常见错误排查手册](references/error-troubleshooting.md)
@@ -55,3 +55,13 @@ description: 使用 agy-comfyui 插件操作本地 Windows ComfyUI Desktop 生�
 - 用户已通过 `comfyui_get_queue` 或外部 HTTP 提交时，使用可信的 `prompt_id` 和 `comfyui_attach_job`，然后复用 Studio 任务 ID。取消外部任务须明确确认原设备与目标 ID。
 - 大 Seed 用十进制字符串传递，多采样器联动使用 `seedKey: "__ALL__"`。有多个输出时，先查询 `includeOutputNodes:true`，再选择 `outputNodes`。
 - 可暂停批次使用 `managedBatch:true` 和稳定的 `idempotencyKey`。暂停、恢复、跳过单条待执行项（`action: "skip_entry", jobId`）、确认取消或重跑单个/全部失败项（`action: "retry_failed", jobId?, confirm: true`）使用 `comfyui_batch_control`。保留正在核对的任务 ID。
+
+### 核对原生工作流的输出分支
+
+对耗时或只想运行个别输出的请求，先将实际 `params`、`outputNodes` 和 `includePlan:true` 传给 `comfyui_validate_workflow`。读 `valid`、`liveValidated` 以及 `executionPlan.outputSelection.status`，不要只看 MCP 调用是否成功。若只验证了整图结构或返回 `unverified`，不能说所选分支已经核过。计划不会排队；获得运行授权后，原样传入所核对的参数和分支，另带这次意图的稳定 `idempotencyKey`。旧档不支持这个计划时，不要静默换图提交。
+
+### 批次停住或只收到部分回执
+
+- 按原键调用 `comfyui_find_submission`。原生多项预留的 `entries` 是按顺序排列的本地证据：`reservation_only` 不表示排队；`unconfirmed` 不表示被拒绝。只对明确存在、属于本次意图的任务 ID 调 `comfyui_get_job` 或 `comfyui_wait_job`。
+- 托管批次用 `comfyui_batch_control({action:"get",batchId})` 看 `batch.diagnostics`。`wrong_endpoint` 先核对原设备；`missing_ws` 是进度通道未就绪；`unconfirmed` 按原条目核对，不新建任务。`active_job` 等 `blockingJobId`；`dispatchable` 只是可派发。诊断的 `nextAction` 是建议，不替用户授权切设备、重跑或恢复批次。
+- 已恢复旧档的 `step/maxSteps` 是当前节点的本地进度，不是整图百分比。达到 `maxSteps` 后仍可能保存失败，必须按任务终态报告结果。

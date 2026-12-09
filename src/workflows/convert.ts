@@ -1,6 +1,7 @@
 import {
   identifyWorkflowSource,
   indexUiLinks,
+  indexUiNodes,
   isNonExecutableUiNodeType,
   resolveUiOrigin,
   normalizeUiLink,
@@ -44,12 +45,15 @@ const BUILTIN_WIDGET_FALLBACKS: Record<string, string[]> = {
   VAELoader: ["vae_name"],
   LoraLoader: ["lora_name", "strength_model", "strength_clip"],
   LoraLoaderModelOnly: ["lora_name", "strength_model"],
+  EmptyImage: ["width", "height", "batch_size", "color"],
   EmptyLatentImage: ["width", "height", "batch_size"],
   EmptySD3LatentImage: ["width", "height", "batch_size"],
   EmptyHunyuanLatentVideo: ["width", "height", "length", "batch_size"],
   EmptyWanLatentVideo: ["width", "height", "length", "batch_size"],
   LoadImage: ["image", "upload"],
   LoadImageMask: ["image", "channel", "upload"],
+  LoadVideo: ["file", "upload"],
+  LoadAudio: ["audio", "upload"],
   VHS_LoadVideo: ["video", "force_rate", "force_size", "custom_width", "custom_height", "frame_load_cap", "skip_first_frames", "select_every_nth"],
   VHS_VideoCombine: ["frame_rate", "loop_count", "filename_prefix", "format", "pingpong", "save_output"],
   SaveImage: ["filename_prefix"],
@@ -229,6 +233,11 @@ function flattenUiSubgraphs(
   counters.links += rootGraph.links?.length ?? 0;
   if (counters.nodes > 5000 || counters.links > 50000)
     throw new Error("Workflow subgraph expansion exceeds the canvas limits. Export Workflow (API) from ComfyUI instead.");
+
+  // Check IDs before expanding/reassigning them: collisions here otherwise vanish
+  // in the flattened output while their links may be wired to the wrong node.
+  indexUiNodes(rootGraph.nodes || []);
+  indexUiLinks(rootGraph);
 
   const nodes: UiNode[] = (rootGraph.nodes || []).map((n) => ({
     ...n,
@@ -423,11 +432,10 @@ export function convertWorkflowToApi(
   }
 
   const graph = flattenUiSubgraphs(unwrapped as UiWorkflowGraph);
-  const nodeMap = new Map<string, UiNode>();
+  const nodeMap = indexUiNodes(graph.nodes || []);
   const setNodeMap = new Map<string, UiNode[]>();
 
   for (const node of graph.nodes || []) {
-    nodeMap.set(String(node.id), node);
     if ((node.type === "SetNode" || node.type === "easy setNode") && node.mode !== 2 && node.mode !== 4) {
       const varName = Array.isArray(node.widgets_values)
         ? String(node.widgets_values[0] || "")

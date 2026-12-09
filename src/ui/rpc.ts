@@ -141,6 +141,13 @@ export async function connectStudioApp(
   }
 }
 
+export class ServerToolError extends Error {
+  constructor(message: string, readonly data: unknown) {
+    super(message);
+    this.name = "ServerToolError";
+  }
+}
+
 export async function callServerJson<T = any>(
   app: App,
   name: string,
@@ -161,7 +168,7 @@ export async function callServerJson<T = any>(
     }
     if (res.isError) {
       const error = parsed && typeof parsed === 'object' && 'error' in parsed ? parsed.error : undefined;
-      throw new Error(typeof error === 'string' ? error : firstText || `Tool ${name} failed`);
+      throw new ServerToolError(typeof error === 'string' ? error : firstText || `Tool ${name} failed`, parsed);
     }
     return (parsed ?? {}) as T;
   }, active);

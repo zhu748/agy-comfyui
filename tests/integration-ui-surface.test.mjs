@@ -37,6 +37,7 @@ async function fixture(t,file,handler,initialScene=()=>({content:[{type:'text',t
   await page.exposeFunction('proxyTool',async(_id,p)=>{
     calls.push(p);try{
       const result=await handler(p.name,p.arguments);
+      if(result?.isError===true && Array.isArray(result.content))return result;
       return {content:[{type:'text',text:JSON.stringify(result)}]};
     }catch(e){return {isError:true,content:[{type:'text',text:String(e)}]};}
   });
@@ -275,18 +276,41 @@ test('structured-only launch focuses exact job; live detail updates, verifies re
  assert.equal(calls.filter(c=>c.name==='comfyui_output_path').length,1);assert.deepEqual(errors,[]);
 });
 test('rerun requires confirmation; missed ACK recovers original key and never resubmits',opts,async t=>{
- const job=sharedJob('failed-job','failed');let key;
+ const job=sharedJob('failed-job','failed');let key,lookups=0;
  const {frame:f,calls}=await fixture(t,'studio.html',async(n,a)=>{
    if(n==='comfyui_ui_state')return oneFlow({jobs:[job]});
    if(n==='comfyui_ui_job_action'){assert.equal(a.action,'retry');key=a.idempotencyKey;throw Error('lost ack');}
-   if(n==='comfyui_find_submission'){assert.equal(a.idempotencyKey,key);return {found:true,jobIds:['found-job']};}
+   if(n==='comfyui_find_submission'){
+     assert.equal(a.idempotencyKey,key);
+     return {found:true,jobIds:['found-job'],...(++lookups===2?{job:{id:'found-job'}}:{})};
+   }
    throw Error(n);
  });
  await f.getByRole('button',{name:'重新运行'}).click();assert.equal(calls.filter(c=>c.name==='comfyui_ui_job_action').length,0);
  await f.getByRole('button',{name:'确认重新运行'}).click();await f.getByRole('button',{name:'找回原重新运行任务'}).waitFor();
  await f.getByRole('button',{name:/工作流管理/}).click();await f.getByRole('button',{name:/任务队列/}).click();
- await f.getByRole('button',{name:'找回原重新运行任务'}).click();await f.getByRole('button',{name:'重新运行'}).waitFor();
+ await f.getByRole('button',{name:'找回原重新运行任务'}).click();
+ await f.getByText(/尚无实际任务记录/).waitFor();
+ assert.equal(await f.getByRole('button',{name:'重新运行',exact:true}).count(),0);
+ await f.getByRole('button',{name:'找回原重新运行任务'}).click();await f.getByRole('button',{name:'重新运行',exact:true}).waitFor();
  assert.equal(calls.filter(c=>c.name==='comfyui_ui_job_action').length,1);
+});
+test('rerun shows the known MCP rejection instead of prompting recovery of a known result',opts,async t=>{
+ const {frame:f,calls,errors}=await fixture(t,'studio.html',async(n,a)=>{
+   if(n==='comfyui_ui_state')return oneFlow({jobs:[sharedJob('failed-job','failed')]});
+   if(n==='comfyui_ui_job_action'){
+     assert.equal(a.action,'retry');
+     return {isError:true,content:[{type:'text',text:'ComfyUI did not accept the rerun'}],
+       structuredContent:{job:{id:'rejected-job',submissionStatus:'rejected',error:{message:'invalid model selection'}}}};
+   }
+   throw Error(n);
+ });
+ await f.getByRole('button',{name:'重新运行',exact:true}).click();
+ await f.getByRole('button',{name:'确认重新运行'}).click();
+ await f.getByText('ComfyUI 拒绝重新运行：invalid model selection').waitFor();
+ assert.equal(await f.getByRole('button',{name:'找回原重新运行任务'}).count(),0);
+ assert.equal(calls.filter(c=>c.name==='comfyui_ui_job_action').length,1);
+ assert.deepEqual(errors,[]);
 });
 test('uncertain first submission can be unlocked only after exact negative lookup + human verification; still the original key',opts,async t=>{
  const attempts=[];
@@ -298,8 +322,45 @@ test('uncertain first submission can be unlocked only after exact negative looku
  });
  await f.getByRole('button',{name:/工作流管理/}).click();
  const run=f.getByRole('button',{name:'一键运行'});await run.click();await f.getByRole('button',{name:'按原提交键找回'}).click();
- await f.getByRole('button',{name:'我已核实未提交，允许使用原键重试'}).click();assert.equal(attempts.length,1);await run.click();
+ await f.getByRole('button',{name:'我已核实未提交，允许使用原键重试'}).click();assert.equal(attempts.length,1);
+ const steps=f.getByLabel('采样步数'),original=await steps.inputValue();
+ await steps.fill(original==='6'?'7':'6');await run.click();
+ await f.getByText(/原提交的参数、工作流版本或设备已更改；未提交/).waitFor();
+ assert.equal(attempts.length,1,'changed intent must be blocked before a second submission');
+ await steps.fill(original);await run.click();
  await f.getByText(/已提交任务：j/).waitFor();assert.equal(attempts.length,2);assert.equal(attempts[0],attempts[1]);
+});
+
+test('a changed catalog revision replaces lazy workflow parameters before another run',opts,async t=>{
+ let rev='2026-05-30T00:00:00.000Z',steps=16;
+ let releaseNewDetail;
+ const detailGate=new Promise(r=>{releaseNewDetail=r;});
+ t.after(releaseNewDetail);
+ const {frame:f,page,calls,errors}=await fixture(t,'studio.html',async(n)=>{
+   if(n==='comfyui_ui_state')return oneFlow({workflows:[{...wfFixture,updatedAt:rev,lazyDetails:true,params:[]}]});
+   if(n==='comfyui_get_workflow'){
+     if(steps===22)await detailGate;
+     return {...wfFixture,updatedAt:rev,params:wfFixture.params.map(p=>p.key==='sampler.steps'?{...p,currentValue:steps}:p)};
+   }
+   throw Error(n);
+ });
+ await f.getByRole('button',{name:/工作流管理/}).click();
+ const input=f.getByLabel('采样步数');
+ await input.waitFor();
+ assert.equal(await input.inputValue(),'16');
+ await input.fill('19');
+ steps=22;rev='2026-06-01T00:00:00.000Z';
+ await page.evaluate(()=>document.querySelector('iframe').contentWindow.postMessage({
+   jsonrpc:'2.0',method:'ui/notifications/tool-result',params:{content:[{type:'text',text:'{}'}]},
+ },'*'));
+ await f.getByText('正在加载工作流参数…',{exact:true}).waitFor();
+ assert.equal(await f.getByRole('button',{name:'一键运行',exact:true}).isDisabled(),true);
+ releaseNewDetail();
+ await input.waitFor();
+ assert.equal(await input.inputValue(),'22');
+ assert.ok(calls.filter(c=>c.name==='comfyui_get_workflow').length>=2);
+ assert.equal(await f.getByRole('button',{name:'一键运行',exact:true}).isEnabled(),true);
+ assert.deepEqual(errors,[]);
 });
 
 test('history pages and asset search use full authorized server collections; reusing another template’s archived values beats lazy defaults',opts,async t=>{
