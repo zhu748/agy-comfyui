@@ -1,0 +1,150 @@
+import { setNativeNodeTrust } from "../merged/node-policy.js";
+import { promises as fs } from "node:fs";
+import path from "node:path";
+import { withOperator, digest, newTicket, validHostId } from "./service/operator.js";
+import { configureShared, createNativeBindTicket } from "./service/classic-route.js";
+import { fresh } from "./service/common.js";
+const usage =
+  "node dist/scoped/configure.mjs --session <会话键> [--bind-current | --new-project <宿主配置的项目ID> | --disable-notifications] [--output-dir <本地目录>] [--models-dir <本地目录>] [--workflows-dir <本地目录>] [--trust-node <审核过的本机自定义节点类> | --untrust-node <类名>] [--revoke-output-dir] [--revoke-models-dir] [--revoke-workflows-dir]；本机自定义节点：--trust-device-node <类名> | --untrust-device-node <类名> [--device-url <本机端点>]；创建本机视图恢复码：--new-view-code；默认 Studio：不加 --session，使用 --bind-current | --new-project <项目ID> | --disable-notifications";
+async function main() {
+  const argv = process.argv.slice(2);
+  if (argv.length === 1 && argv[0] === "--new-view-code") {
+    console.log(
+      JSON.stringify({ viewCode: fresh(), hint: "可选的本机视图恢复码。妥善保管；不要公开或记录到日志。" }),
+    );
+    return;
+  }
+  if (
+    !argv.includes("--session") &&
+    ["--trust-device-node", "--untrust-device-node", "--trust-node", "--untrust-node"].includes(argv[0])
+  ) {
+    if (
+      !argv[1] ||
+      argv[1].startsWith("--") ||
+      !(argv.length === 2 || (argv.length === 4 && argv[2] === "--device-url"))
+    )
+      throw Error(usage);
+    const trusted = argv[0] === "--trust-device-node" || argv[0] === "--trust-node";
+    await setNativeNodeTrust(argv[1], trusted, argv[3]);
+    console.log(JSON.stringify({ ok: true, trusted }));
+    return;
+  }
+  if (!argv.length || argv.includes("--help")) {
+    console.log(usage);
+    return;
+  }
+  if (
+    !argv.includes("--session") &&
+    ["--bind-current", "--new-project", "--disable-notifications"].includes(argv[0])
+  ) {
+    if (argv.length === 1 && argv[0] === "--bind-current")
+      console.log(JSON.stringify(await createNativeBindTicket()));
+    else {
+      if (argv.length === 1 && argv[0] === "--disable-notifications") await configureShared("off");
+      else if (argv.length === 2 && argv[0] === "--new-project") await configureShared("project", argv[1]);
+      else throw Error(usage);
+      console.log(JSON.stringify({ ok: true }));
+    }
+    return;
+  }
+  const args: Record<string, string | boolean> = {};
+  for (let i = 0; i < argv.length; i++) {
+    const name = argv[i];
+    if (name in args) throw Error("重复参数");
+    if (
+      [
+        "--bind-current",
+        "--disable-notifications",
+        "--revoke-output-dir",
+        "--revoke-models-dir",
+        "--revoke-workflows-dir",
+      ].includes(name)
+    ) {
+      args[name] = true;
+      continue;
+    }
+    if (
+      ![
+        "--session",
+        "--new-project",
+        "--output-dir",
+        "--workflows-dir",
+        "--models-dir",
+        "--trust-node",
+        "--untrust-node",
+      ].includes(name) ||
+      !argv[i + 1] ||
+      argv[i + 1].startsWith("--")
+    )
+      throw Error(usage);
+    args[name] = argv[++i];
+  }
+  if (
+    !args["--session"] ||
+    Object.keys(args).length < 2 ||
+    ["--bind-current", "--new-project", "--disable-notifications"].filter((k) => args[k]).length > 1
+  )
+    throw Error(usage);
+  const result = await withOperator(String(args["--session"]), async (o) => {
+    for (const [flag, field] of [
+      ["--output-dir", "outputDirectory"],
+      ["--models-dir", "modelsDirectory"],
+      ["--workflows-dir", "workflowsDirectory"],
+    ] as const) {
+      const revoke = "--revoke-" + flag.slice(2);
+      if (args[flag] && args[revoke]) throw Error("同一目录不能同时授权和撤销。");
+      if (args[revoke]) delete o[field];
+      if (args[flag]) {
+        const d = String(args[flag]);
+        if (!path.isAbsolute(d) || /^(?:\\\\|\/\/)/.test(d))
+          throw Error("必须是本机绝对目录，不能是网络共享");
+        const rp = await fs.realpath(d);
+        if (!(await fs.stat(rp)).isDirectory()) throw Error("不是目录");
+        o[field] = rp;
+      }
+    }
+    if (args["--untrust-node"] && args["--trust-node"]) throw Error("同一次调用只选择信任或撤销信任。");
+    if (args["--untrust-node"])
+      o.trustedClasses = (o.trustedClasses || []).filter((v) => v !== args["--untrust-node"]);
+    if (args["--trust-node"]) {
+      const n = String(args["--trust-node"]);
+      if (!/^[A-Za-z0-9_.: -]{1,160}$/.test(n)) throw Error("节点类名无效");
+      o.trustedClasses = [...new Set([...(o.trustedClasses || []), n])];
+    }
+    if (args["--disable-notifications"] || args["--new-project"] || args["--bind-current"]) {
+      delete o.conversation;
+      delete o.projectId;
+      delete o.ticketHash;
+      delete o.ticketExpiry;
+      delete o.binding;
+      delete o.workspaceDigest;
+      o.bindingId = fresh();
+    }
+    if (args["--bind-current"]) {
+      const ticket = newTicket();
+      o.ticketHash = digest(ticket);
+      o.ticketExpiry = Date.now() + 5 * 60 * 1000;
+      return {
+        ticket,
+        expiresInSeconds: 300,
+        hint: "仅在要绑定的当前 Antigravity 对话使用 comfyui_bind_chat。绑定后另在 Studio 设置中启用原会话通知。",
+      };
+    }
+    if (args["--new-project"]) {
+      const id = args["--new-project"];
+      if (!validHostId(id)) throw Error("无效的指定项目 ID");
+      o.binding = "new-session";
+      o.projectId = id;
+      return {
+        ok: true,
+        hint: "请确认宿主 sidecars[agy-comfyui/comfyui-watcher].projectId 匹配，并在 Studio 中启用新会话通知。",
+      };
+    }
+    return { ok: true };
+  });
+  console.log(JSON.stringify(result));
+}
+main().catch((e) => {
+  console.error(e.message);
+  process.exitCode = 1;
+});

@@ -40,12 +40,17 @@ export function importWorkflowJson(
   });
 
   // Never overwrite existing workflows unless explicitly requested
-  const saved = store.upsertWorkflow(draft, { overwrite: Boolean(options.overwrite) });
+  const saved = store.upsertWorkflow(draft, {
+    overwrite: Boolean(options.overwrite),
+  });
   ensureWorkflowSkillPack(store.paths.skillsDir, saved);
   return saved;
 }
 
-export function exportWorkflowPresetZip(store: PluginStore, workflowId: string): {
+export function exportWorkflowPresetZip(
+  store: PluginStore,
+  workflowId: string,
+): {
   filename: string;
   buffer: Buffer;
 } {
@@ -94,13 +99,31 @@ export function importWorkflowPresetZip(
   options: { nameOverride?: string; overwrite?: boolean } = {},
   ctx: AnalyzeContext = {},
 ): WorkflowRecord {
-  const unpacked = unzipSync(new Uint8Array(zipBuffer));
+  if (zipBuffer.length > MAX_ZIP_UNCOMPRESSED_BYTES)
+    throw new Error("Preset ZIP too large");
+  let advertised = 0,
+    count = 0;
+  const unpacked = unzipSync(new Uint8Array(zipBuffer), {
+    filter(file) {
+      advertised += file.originalSize;
+      if (advertised > MAX_ZIP_UNCOMPRESSED_BYTES || ++count > 512)
+        throw new Error("Preset zip exceeds size or entry limit.");
+      return true;
+    },
+  });
   let totalBytes = 0;
 
   for (const [entryPath, bytes] of Object.entries(unpacked)) {
     const norm = entryPath.replace(/\\/g, "/");
-    if (path.isAbsolute(norm) || norm.startsWith("../") || norm.includes("/../") || norm.includes("\0")) {
-      throw new Error(`SecurityError: Unsafe path entry "${entryPath}" in preset zip.`);
+    if (
+      path.isAbsolute(norm) ||
+      norm.startsWith("../") ||
+      norm.includes("/../") ||
+      norm.includes("\0")
+    ) {
+      throw new Error(
+        `SecurityError: Unsafe path entry "${entryPath}" in preset zip.`,
+      );
     }
     totalBytes += bytes.byteLength;
     if (totalBytes > MAX_ZIP_UNCOMPRESSED_BYTES) {
@@ -122,7 +145,9 @@ export function importWorkflowPresetZip(
 
   const rawBytes = unpacked["workflow.json"] || unpacked["api_prompt.json"];
   if (!rawBytes) {
-    throw new Error("Invalid preset zip: missing workflow.json or api_prompt.json.");
+    throw new Error(
+      "Invalid preset zip: missing workflow.json or api_prompt.json.",
+    );
   }
   const rawWorkflow = JSON.parse(strFromU8(rawBytes)) as Record<string, any>;
 

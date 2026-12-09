@@ -3,6 +3,12 @@ name: comfyui-studio
 description: 使用 agy-comfyui 插件操作本地 Windows ComfyUI Desktop 生成图片、视频与音频。涉及同步与管理工作流、控制显存与队列、覆盖参数与多图批量生成、异步后台等待 WebSocket 完成事件、加载媒体与排查错误时激活此技能。
 ---
 
+## 在同一工作台使用和恢复任务
+
+原生生成优先使用稳定的 `idempotencyKey`；等候一次即可。提交答复不明用 `comfyui_find_submission`，不要重跑。旧交付包的用户在设置中关联自己的旧键后，用同一套 `comfyui_list_workflows`、`comfyui_run_workflow`、`comfyui_wait_job` 操作原 ID。无需另建工作室或复制图。单个完成回执用 `comfyui_read_completion`，不分享旧工作室键。安全说明和排查按需读取。
+
+
+
 # ComfyUI Studio 使用技能包
 
 本技能指导 Agent 高效、安全地协同 `agy-comfyui` 插件完成本地 AI 媒体生成，消除传统 HTTP 90 秒轮询延迟。
@@ -24,7 +30,7 @@ description: 使用 agy-comfyui 插件操作本地 Windows ComfyUI Desktop 生�
    - **批量多图变体**：传 `batchCount: 2..8`，自动为每张分配安全随机种子并排入 ComfyUI 队列。
    - **耗时任务（Wan/Hunyuan 视频、高分辨率精绘）**：
      1. 调用 `comfyui_run_workflow({ workflowId, params, mode: "async" })`，立即获得 `jobId`。
-     2. 接着调用 `comfyui_wait_job({ jobId })` —— 该工具配置了 `background: "always"`，Antigravity 会将其转为后台任务托管；后台持久 WebSocket 监听到 `execution_success` 后自动唤醒当前对话并返回全部结果，零轮询、零多余 Token 消耗。
+     2. 接着调用 `comfyui_wait_job({ jobId })` —— 该工具配置了 `background: "always"`，Antigravity 会将其转为后台任务托管；根据宿主配置后台等待；工具完成时返回结果，不用模型轮询。宿主是否恢复对话要以实际客户端为准。
    - 引导用户点击 Antigravity 左侧栏 **Plugins > ComfyUI Studio**（或调用 `comfyui_open_panel()`）即可随时打开全屏/侧边栏实时面板。
 
 4. **输入媒体上传与结果排查**

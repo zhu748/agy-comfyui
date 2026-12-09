@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { dataHome } from "../scoped/service/common.js";
 import os from "node:os";
 import path from "node:path";
 
@@ -41,7 +42,9 @@ export function resolveDataDir(preferredDir?: string): string {
 
   try {
     if (fs.existsSync(POINTER_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(POINTER_FILE, "utf8")) as { dataDir?: string };
+      const parsed = JSON.parse(fs.readFileSync(POINTER_FILE, "utf8")) as {
+        dataDir?: string;
+      };
       if (parsed.dataDir && typeof parsed.dataDir === "string") {
         return path.resolve(parsed.dataDir);
       }
@@ -58,7 +61,11 @@ export function resolveDataDir(preferredDir?: string): string {
  * (skipped if caller passed explicit isolated test dataDir via AGY_COMFYUI_NO_POINTER=1 or test dir).
  */
 export function recordRuntimePointer(dataDir: string): void {
-  if (process.env.AGY_COMFYUI_NO_POINTER === "1") return;
+  if (
+    process.env.AGY_COMFYUI_NO_POINTER === "1" ||
+    process.env.AGY_COMFYUI_PREFLIGHT === "1"
+  )
+    return;
   try {
     fs.mkdirSync(POINTER_DIR, { recursive: true });
     atomicWriteJson(POINTER_FILE, {
@@ -72,7 +79,12 @@ export function recordRuntimePointer(dataDir: string): void {
 }
 
 export function getRuntimePaths(dataDir = resolveDataDir()): RuntimePaths {
-  const root = path.resolve(dataDir);
+  const root = canonicalCandidate(dataDir);
+  const privateRoot = canonicalCandidate(dataHome());
+  if (isWithinDir(root, privateRoot) || isWithinDir(privateRoot, root))
+    throw new Error(
+      "SecurityError: The shared data directory and private Studio directory overlap. Configure separate AGY_COMFYUI_DATA_DIR and AGY_COMFY_HOME paths; neither directory was modified.",
+    );
   return {
     dataDir: root,
     storeFile: path.join(root, "store.json"),
@@ -98,12 +110,23 @@ export function ensureRuntimeDirs(paths: RuntimePaths): void {
   }
 }
 
-export function atomicWriteFile(targetPath: string, data: string | Buffer): void {
+export function atomicWriteFile(
+  targetPath: string,
+  data: string | Buffer,
+): void {
   const dir = path.dirname(targetPath);
   fs.mkdirSync(dir, { recursive: true });
   const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
-  fs.writeFileSync(tmpPath, data);
-  fs.renameSync(tmpPath, targetPath);
+  try {
+    fs.writeFileSync(tmpPath, data, { flag: "wx", mode: 0o600 });
+    fs.renameSync(tmpPath, targetPath);
+  } finally {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      /* already renamed */
+    }
+  }
 }
 
 export function atomicWriteJson(targetPath: string, value: unknown): void {
@@ -121,38 +144,54 @@ export function isWithinDir(baseDir: string, candidatePath: string): boolean {
  * Validates that a user/agent-supplied file path resides inside one of the authorized directories
  * (e.g., workspace root, plugin dataDir, upload temp dir, or user-approved extra directories).
  */
-export function assertPathAuthorized(candidatePath: string, allowedDirs: string[]): string {
-  const resolved = path.resolve(candidatePath);
-  let canonical = resolved;
-  try {
-    if (fs.existsSync(resolved)) {
-      canonical = fs.realpathSync(resolved);
-    } else {
-      const parent = path.dirname(resolved);
-      if (fs.existsSync(parent)) {
-        canonical = path.join(fs.realpathSync(parent), path.basename(resolved));
-      }
-    }
-  } catch {
-    canonical = resolved;
-  }
-
-  for (const dir of allowedDirs) {
-    if (!dir) continue;
-    const resolvedDir = path.resolve(dir);
-    let canonicalDir = resolvedDir;
+function canonicalCandidate(candidate: string): string {
+  // Resolve the nearest *existing* ancestor (including reparse points). Do not
+  // trust the original spelling on a permission error or a dangling symlink.
+  const full = path.resolve(candidate);
+  const pending: string[] = [];
+  let probe = full;
+  while (true) {
     try {
-      if (fs.existsSync(resolvedDir)) {
-        canonicalDir = fs.realpathSync(resolvedDir);
+      fs.lstatSync(probe);
+      return path.resolve(fs.realpathSync(probe), ...pending.reverse());
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+      try {
+        if (fs.lstatSync(probe).isSymbolicLink())
+          throw new Error("SecurityError: Dangling symlink.");
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
       }
-    } catch {
-      canonicalDir = resolvedDir;
-    }
-    if (isWithinDir(canonicalDir, canonical)) {
-      return canonical;
+      const next = path.dirname(probe);
+      if (next === probe)
+        throw new Error("SecurityError: Cannot canonicalize path.");
+      pending.push(path.basename(probe));
+      probe = next;
     }
   }
+}
 
+export function assertPathAuthorized(
+  candidatePath: string,
+  allowedDirs: string[],
+): string {
+  const canonical = canonicalCandidate(candidatePath);
+  const forbidden = [
+    dataHome(),
+    POINTER_FILE,
+    process.env.AGY_COMFY_HOST_CONFIG ||
+      path.join(os.homedir(), ".gemini", "config", "config.json"),
+  ];
+  if (forbidden.some((f) => isWithinDir(canonicalCandidate(f), canonical)))
+    throw new Error(
+      "SecurityError: Not a shared media path (private Studio data or host configuration).",
+    );
+  if (
+    allowedDirs.some(
+      (dir) => dir && isWithinDir(canonicalCandidate(dir), canonical),
+    )
+  )
+    return canonical;
   throw new Error(
     `SecurityError: Access denied for path "${candidatePath}". It is outside authorized directories.`,
   );
@@ -206,7 +245,9 @@ export function guessMimeType(filename: string): string {
   return map[ext] || "application/octet-stream";
 }
 
-export function guessMediaKind(filename: string): "image" | "video" | "audio" | "unknown" {
+export function guessMediaKind(
+  filename: string,
+): "image" | "video" | "audio" | "unknown" {
   const mime = guessMimeType(filename);
   if (mime.startsWith("image/")) return "image";
   if (mime.startsWith("video/")) return "video";

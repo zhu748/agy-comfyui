@@ -1,3 +1,4 @@
+import { safePart, safeSub } from "../scoped/engine/transport.js";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import type { ComfyMediaRef, ComfySystemStats } from "../shared/types.js";
@@ -15,6 +16,37 @@ export interface ComfyPromptResponse {
   node_errors?: Record<string, unknown>;
 }
 
+async function readBounded(res: Response, limit: number): Promise<Buffer> {
+  const err = () =>
+    new Error(
+      "Local ComfyUI response exceeds " +
+        Math.round(limit / 1024 / 1024) +
+        " MiB limit.",
+    );
+  if (Number(res.headers.get("content-length")) > limit) {
+    await res.body?.cancel();
+    throw err();
+  }
+  if (!res.body) return Buffer.alloc(0);
+  const reader = res.body.getReader(),
+    chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const r = await reader.read();
+      if (r.done) break;
+      total += r.value.byteLength;
+      if (total > limit) {
+        await reader.cancel();
+        throw err();
+      }
+      chunks.push(r.value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total);
+}
 export class ComfyClientError extends Error {
   constructor(
     message: string,
@@ -30,6 +62,28 @@ export class ComfyClient {
   private baseUrl: string;
   private allowRemote: boolean;
   private apiPrefix = "";
+  private routeKnown = false;
+  private deviceUploads = new Map<
+    string,
+    {
+      relativePath: string;
+      mime: string;
+      at: number;
+      endpoint: string;
+      scope: string;
+    }
+  >();
+  /** Only actual input upload responses from this Comfy device+Studio count as receipts. */
+  recentInputMedia(scope?: string) {
+    if (!scope) return [];
+    const age = Date.now() - 30 * 60 * 1000;
+    return [...this.deviceUploads.values()]
+      .filter(
+        (r) => r.scope === scope && r.endpoint === this.baseUrl && r.at >= age,
+      )
+      .map(({ relativePath, mime }) => ({ relativePath, mime }));
+  }
+  private catalog?: { endpoint: string; at: number; info: Record<string, any> };
 
   constructor(baseUrl = "http://127.0.0.1:8188", allowRemote = false) {
     this.allowRemote = allowRemote;
@@ -43,12 +97,14 @@ export class ComfyClient {
   setEndpoint(baseUrl: string, allowRemote = this.allowRemote): void {
     this.allowRemote = allowRemote;
     this.baseUrl = assertAllowedComfyUrl(baseUrl, allowRemote);
+    this.catalog = undefined;
     this.apiPrefix = "";
+    this.routeKnown = false;
   }
 
   private buildUrl(route: string): string {
     const cleanRoute = route.startsWith("/") ? route : `/${route}`;
-    return `${this.baseUrl}${this.apiPrefix}${cleanRoute}`;
+    return `${this.baseUrl}${cleanRoute.startsWith("/api/") ? "" : this.apiPrefix}${cleanRoute}`;
   }
 
   async requestRaw(
@@ -57,31 +113,65 @@ export class ComfyClient {
     timeoutMs = 15000,
     allowApiPrefixFallback = true,
   ): Promise<Response> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const timeout = AbortSignal.timeout(timeoutMs);
     const signal = init.signal
-      ? AbortSignal.any([init.signal, controller.signal])
-      : controller.signal;
-
-    try {
+      ? AbortSignal.any([init.signal, timeout])
+      : timeout;
+    const selectedBase = this.baseUrl;
+    const isRead = ["GET", "HEAD"].includes(
+      (init.method || "GET").toUpperCase(),
+    );
+    if (!isRead && !this.routeKnown) {
+      // Prefix negotiation is read-only: never re-POST a generation or an upload on 404.
+      try {
+        await this.getSystemStats();
+      } catch (error) {
+        if (this.baseUrl !== selectedBase) throw error;
+        // Older proxies may only expose /queue. Verify its schema before any write.
+        const queue = await this.getQueue();
+        if (
+          !Array.isArray(queue?.queue_running) ||
+          !Array.isArray(queue?.queue_pending)
+        )
+          throw error;
+        this.routeKnown = true;
+      }
+      if (this.baseUrl !== selectedBase)
+        throw Error(
+          "ComfyUI target changed before write; no operation was sent.",
+        );
+    }
+    {
       const url = this.buildUrl(route);
-      const res = await fetch(url, { ...init, signal });
+      const res = await fetch(url, {
+        ...init,
+        signal,
+        redirect: "error",
+        credentials: "omit",
+      });
       if (
+        isRead &&
         res.status === 404 &&
         allowApiPrefixFallback &&
         !this.apiPrefix &&
         !route.startsWith("/api/")
       ) {
-        const altUrl = `${this.baseUrl}/api${route.startsWith("/") ? route : `/${route}`}`;
-        const altRes = await fetch(altUrl, { ...init, signal });
+        const altUrl = `${selectedBase}/api${route.startsWith("/") ? route : `/${route}`}`;
+        const altRes = await fetch(altUrl, {
+          ...init,
+          signal,
+          redirect: "error",
+          credentials: "omit",
+        });
         if (altRes.ok) {
-          this.apiPrefix = "/api";
+          await res.body?.cancel();
+          if (this.baseUrl === selectedBase) this.apiPrefix = "/api";
           return altRes;
+        } else {
+          await altRes.body?.cancel();
         }
       }
       return res;
-    } finally {
-      clearTimeout(timer);
     }
   }
 
@@ -91,7 +181,9 @@ export class ComfyClient {
     timeoutMs = 15000,
   ): Promise<T> {
     const res = await this.requestRaw(route, init, timeoutMs);
-    const text = await res.text();
+    const text = (
+      await readBounded(res, res.ok ? 32 * 1024 * 1024 : 128 * 1024)
+    ).toString("utf8");
     let parsed: unknown = text;
     try {
       parsed = text ? JSON.parse(text) : {};
@@ -110,12 +202,24 @@ export class ComfyClient {
   }
 
   async getSystemStats(): Promise<ComfySystemStats> {
-    return this.requestJson<ComfySystemStats>("/system_stats");
+    const stats = await this.requestJson<ComfySystemStats>("/system_stats");
+    if (
+      !stats?.system ||
+      typeof stats.system !== "object" ||
+      !Array.isArray(stats.devices)
+    )
+      throw new Error("Endpoint did not return ComfyUI system_stats");
+    this.routeKnown = true;
+    return stats;
   }
 
   async getFeatures(): Promise<Record<string, unknown>> {
     try {
-      return await this.requestJson<Record<string, unknown>>("/features", {}, 5000);
+      return await this.requestJson<Record<string, unknown>>(
+        "/features",
+        {},
+        5000,
+      );
     } catch {
       return {};
     }
@@ -125,7 +229,23 @@ export class ComfyClient {
     const route = nodeType
       ? `/object_info/${encodeURIComponent(nodeType)}`
       : "/object_info";
-    return this.requestJson<Record<string, any>>(route, {}, 30000);
+    const base = this.baseUrl,
+      info = await this.requestJson<Record<string, any>>(route, {}, 30000);
+    if (!nodeType && base === this.baseUrl)
+      this.catalog = { endpoint: base, at: Date.now(), info };
+    return info;
+  }
+
+  /** Accept only this client's own fresh /object_info result (never caller-provided MCP metadata). */
+  async catalogForSubmit(candidate?: Record<string, unknown>) {
+    if (
+      candidate &&
+      this.catalog?.info === candidate &&
+      this.catalog.endpoint === this.baseUrl &&
+      Date.now() - this.catalog.at <= 3000
+    )
+      return candidate;
+    return this.getObjectInfo();
   }
 
   async getModelTypes(): Promise<string[]> {
@@ -141,13 +261,20 @@ export class ComfyClient {
   }
 
   async getHistory(promptId?: string): Promise<Record<string, any>> {
-    const route = promptId ? `/history/${encodeURIComponent(promptId)}` : "/history";
+    const route = promptId
+      ? `/history/${encodeURIComponent(promptId)}`
+      : "/history";
     return this.requestJson<Record<string, any>>(route);
   }
 
   async getJobs(limit = 50): Promise<unknown> {
     const q = new URLSearchParams({ limit: String(limit) });
-    const res = await this.requestRaw(`/api/jobs?${q.toString()}`, {}, 8000, false);
+    const res = await this.requestRaw(
+      `/api/jobs?${q.toString()}`,
+      {},
+      8000,
+      false,
+    );
     if (!res.ok) {
       throw new ComfyClientError(`HTTP ${res.status}`, res.status);
     }
@@ -178,11 +305,9 @@ export class ComfyClient {
       body: JSON.stringify(payload),
     });
 
-    if (res.node_errors && Object.keys(res.node_errors).length > 0) {
+    if (!res || typeof res.prompt_id !== "string" || !res.prompt_id.trim()) {
       throw new ComfyClientError(
-        `ComfyUI prompt validation failed: ${JSON.stringify(res.node_errors)}`,
-        400,
-        res,
+        "ComfyUI did not acknowledge the prompt id; check job history before retrying.",
       );
     }
     return {
@@ -196,9 +321,13 @@ export class ComfyClient {
    * - If present in pending queue, removes that specific item from queue_pending.
    * - If actively executing, interrupts with { prompt_id }.
    */
-  async cancelPrompt(promptId: string): Promise<{ action: "deleted_pending" | "interrupted_running" | "not_found" }> {
+  async cancelPrompt(promptId: string): Promise<{
+    action: "deleted_pending" | "interrupted_running" | "not_found";
+  }> {
     const queue = await this.getQueue();
-    const pendingMatch = queue.queue_pending?.find((item) => item?.[1] === promptId);
+    const pendingMatch = queue.queue_pending?.find(
+      (item) => item?.[1] === promptId,
+    );
     if (pendingMatch) {
       await this.requestJson("/queue", {
         method: "POST",
@@ -208,7 +337,9 @@ export class ComfyClient {
       return { action: "deleted_pending" };
     }
 
-    const runningMatch = queue.queue_running?.find((item) => item?.[1] === promptId);
+    const runningMatch = queue.queue_running?.find(
+      (item) => item?.[1] === promptId,
+    );
     if (runningMatch) {
       await this.requestJson("/interrupt", {
         method: "POST",
@@ -241,16 +372,29 @@ export class ComfyClient {
     await this.requestJson("/free", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ unload_models: unloadModels, free_memory: freeMemory }),
+      body: JSON.stringify({
+        unload_models: unloadModels,
+        free_memory: freeMemory,
+      }),
     });
   }
 
   async uploadMedia(
     buffer: Buffer,
     filename: string,
-    options: { subfolder?: string; type?: "input" | "temp" | "output"; overwrite?: boolean } = {},
+    options: {
+      subfolder?: string;
+      type?: "input" | "temp" | "output";
+      overwrite?: boolean;
+      studioScope?: string;
+    } = {},
   ): Promise<{ name: string; subfolder: string; type: string }> {
+    const endpoint = this.baseUrl;
     const cleanName = path.basename(filename);
+    if (/^agy-comfyui(?:[/\\]|$)/i.test(options.subfolder ?? ""))
+      throw Error("该输入目录由旧版隔离工作室管理。");
+    if (!safePart(cleanName) || !safeSub(options.subfolder ?? ""))
+      throw new Error("Invalid upload filename or subfolder.");
     const mime = guessMimeType(cleanName);
     const form = new FormData();
     const blob = new Blob([new Uint8Array(buffer)], { type: mime });
@@ -265,42 +409,116 @@ export class ComfyClient {
       method: "POST",
       body: form,
     });
-    const text = await res.text();
+    const text = (
+      await readBounded(res, res.ok ? 32 * 1024 * 1024 : 128 * 1024)
+    ).toString("utf8");
     if (!res.ok) {
-      throw new ComfyClientError(`Upload failed HTTP ${res.status}: ${text}`, res.status, text);
+      throw new ComfyClientError(
+        `Upload failed HTTP ${res.status}: ${text}`,
+        res.status,
+        text,
+      );
     }
-    return JSON.parse(text) as { name: string; subfolder: string; type: string };
+    const result = JSON.parse(text);
+    const sub = result.subfolder ?? "";
+    if (
+      !safePart(result.name) ||
+      !safeSub(sub) ||
+      sub !== (options.subfolder ?? "") ||
+      result.type !== (options.type ?? "input")
+    )
+      throw Error("Invalid or unexpected ComfyUI upload receipt.");
+    if (endpoint !== this.baseUrl)
+      throw Error(
+        "ComfyUI endpoint changed; upload receipt was not used for generation.",
+      );
+    if (
+      result.type === "input" &&
+      options.studioScope &&
+      guessMimeType(result.name) === mime
+    ) {
+      const relativePath = sub ? sub + "/" + result.name : result.name,
+        scope = options.studioScope;
+      this.deviceUploads.set(JSON.stringify([endpoint, scope, relativePath]), {
+        endpoint,
+        scope,
+        relativePath,
+        mime,
+        at: Date.now(),
+      });
+      while (this.deviceUploads.size > 256)
+        this.deviceUploads.delete(this.deviceUploads.keys().next().value!);
+    }
+    return {
+      name: result.name as string,
+      subfolder: sub as string,
+      type: result.type as string,
+    };
   }
 
-  async viewMedia(ref: ComfyMediaRef): Promise<{ buffer: Buffer; mimeType: string }> {
+  async viewMedia(
+    ref: ComfyMediaRef,
+  ): Promise<{ buffer: Buffer; mimeType: string }> {
+    if (
+      !safePart(ref.filename) ||
+      !safeSub(ref.subfolder || "") ||
+      !["output", "temp", "input"].includes(ref.type || "output")
+    )
+      throw new Error("Invalid media reference.");
     const params = new URLSearchParams({
       filename: ref.filename,
       subfolder: ref.subfolder || "",
       type: ref.type || "output",
     });
-    const res = await this.requestRaw(`/view?${params.toString()}`, { method: "GET" }, 30000);
+    const res = await this.requestRaw(
+      `/view?${params.toString()}`,
+      { method: "GET" },
+      30000,
+    );
     if (!res.ok) {
-      throw new ComfyClientError(`View failed HTTP ${res.status} for ${ref.filename}`, res.status);
+      throw new ComfyClientError(
+        `View failed HTTP ${res.status} for ${ref.filename}`,
+        res.status,
+      );
     }
-    const arrayBuf = await res.arrayBuffer();
+    const media = await readBounded(res, 256 * 1024 * 1024);
     const headerMime = res.headers.get("content-type")?.split(";")[0]?.trim();
     return {
-      buffer: Buffer.from(arrayBuf),
-      mimeType: headerMime || guessMimeType(ref.filename),
+      buffer: media,
+      mimeType:
+        headerMime &&
+        /^(?:image|audio|video)\/[a-zA-Z0-9.+-]+$/.test(headerMime) &&
+        headerMime !== "image/svg+xml"
+          ? headerMime
+          : guessMimeType(ref.filename),
     };
   }
 
   async listUserDataWorkflows(): Promise<string[]> {
-    const v2 = await this.requestRaw("/api/v2/userdata?path=workflows", { method: "GET" }, 8000, false);
+    const v2 = await this.requestRaw(
+      "/api/v2/userdata?path=workflows",
+      { method: "GET" },
+      8000,
+      false,
+    );
     if (v2.ok) {
-      const data = (await v2.json()) as Array<{ path?: string; name?: string; type?: string }> | string[];
+      const data = (await v2.json()) as
+        | Array<{ path?: string; name?: string; type?: string }>
+        | string[];
       if (Array.isArray(data)) {
         return data
-          .map((item) => (typeof item === "string" ? item : item.path || item.name || ""))
+          .map((item) =>
+            typeof item === "string" ? item : item.path || item.name || "",
+          )
           .filter((n) => n.endsWith(".json"));
       }
     }
-    const v1 = await this.requestRaw("/api/userdata?dir=workflows", { method: "GET" }, 8000, false);
+    const v1 = await this.requestRaw(
+      "/api/userdata?dir=workflows",
+      { method: "GET" },
+      8000,
+      false,
+    );
     if (v1.ok) {
       const data = (await v1.json()) as string[];
       if (Array.isArray(data)) {
@@ -312,9 +530,17 @@ export class ComfyClient {
 
   async getUserDataFile(relPath: string): Promise<string> {
     const encoded = encodeURIComponent(relPath);
-    const res = await this.requestRaw(`/api/userdata/${encoded}`, { method: "GET" }, 10000, false);
+    const res = await this.requestRaw(
+      `/api/userdata/${encoded}`,
+      { method: "GET" },
+      10000,
+      false,
+    );
     if (!res.ok) {
-      throw new ComfyClientError(`Failed to read userdata ${relPath}: HTTP ${res.status}`, res.status);
+      throw new ComfyClientError(
+        `Failed to read userdata ${relPath}: HTTP ${res.status}`,
+        res.status,
+      );
     }
     return res.text();
   }

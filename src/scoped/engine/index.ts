@@ -1,0 +1,1431 @@
+import { EventEmitter } from 'node:events';
+import { createHash, randomUUID } from 'node:crypto';
+import WebSocket, { type RawData } from 'ws';
+import { Store } from './store.js';
+import { readPortLocks } from '../../comfyui/discovery.js';
+import {
+  fetchBytes,
+  json,
+  postJson,
+  HttpError,
+  plausibleMedia,
+  isObj,
+  loopbackBase,
+  mediaMime,
+  outputs,
+  parsePreview,
+  safeError,
+  safePart,
+} from './transport.js';
+import type {
+  EngineOptions,
+  Job,
+  OutputRef,
+  RunInput,
+  StoredJob,
+  WaitOptions,
+  Workflow,
+  BytesMedia,
+} from './types.js';
+import { validNotificationTag } from './types.js';
+export * from './types.js';
+export { loopbackBase };
+const clone = <T>(x: T): T => structuredClone(x);
+const done = (s: Job['status']) => ['succeeded', 'failed', 'cancelled'].includes(s);
+const active = (s: StoredJob) => !done(s.job.status);
+const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const idOk = (x: unknown): x is string =>
+  typeof x === 'string' && /^[a-zA-Z0-9._-]{1,160}$/.test(x) && x !== '.' && x !== '..';
+// Node IDs are not paths. Exported ComfyUI subgraphs may use colon-delimited identifiers.
+const nodeOk = (x: unknown): x is string =>
+  typeof x === 'string' &&
+  /^[a-zA-Z0-9._:-]{1,240}$/.test(x) &&
+  !['.', '..', '__proto__', 'prototype', 'constructor'].includes(x);
+const classOk = (x: unknown): x is string =>
+  typeof x === 'string' &&
+  x.trim().length > 0 &&
+  x.length <= 200 &&
+  !/[\/\\\x00-\x1f\x7f]/.test(x) &&
+  !['.', '..', '__proto__', 'prototype', 'constructor'].includes(x);
+const requireScope = (v: unknown) => {
+  if (typeof v !== 'string' || v.length === 0 || v.length > 256 || /[\x00-\x1f\x7f]/.test(v))
+    throw Error('Invalid studio scope.');
+};
+function fingerprint(s: unknown): string {
+  const sorted = (v: any, depth = 0): any => {
+    if (depth > 60) throw Error('Workflow data is too deeply nested.');
+    if (Array.isArray(v)) return v.map((x) => sorted(x, depth + 1));
+    if (isObj(v))
+      return Object.fromEntries(
+        Object.keys(v)
+          .sort()
+          .map((k) => [k, sorted(v[k], depth + 1)]),
+      );
+    return v;
+  };
+  return createHash('sha256')
+    .update(JSON.stringify(sorted(s)))
+    .digest('hex');
+}
+function checkGraph(graph: Workflow) {
+  if (
+    !isObj(graph) ||
+    Array.isArray(graph.nodes) ||
+    !Object.keys(graph).length ||
+    Object.keys(graph).length > 2500
+  )
+    throw Error('Expected a ComfyUI API-format workflow (not a canvas graph).');
+  const serialized = JSON.stringify(graph);
+  if (Buffer.byteLength(serialized) > 4 * 1024 * 1024) throw Error('Workflow exceeds 4 MiB.');
+  for (const [id, n] of Object.entries(graph)) {
+    if (
+      !nodeOk(id) ||
+      !isObj(n) ||
+      typeof n.class_type !== 'string' ||
+      !n.class_type ||
+      n.class_type.length > 200 ||
+      !isObj(n.inputs)
+    )
+      throw Error('Invalid API node: ' + safeError(id));
+    for (const [k, v] of Object.entries(n.inputs)) {
+      if (typeof v !== 'string') continue;
+      if (/(?:^|_)(?:url|uri|endpoint|api_key|access_token)(?:$|_)/i.test(k) && v.trim())
+        throw Error('Network/credential inputs are disabled for local workflows: ' + id + '.' + k);
+      if (
+        /(?:path|directory|filename|file_name|filename_prefix|^image$|^audio$|^video$|ckpt_name|model_name|lora_name)/i.test(
+          k,
+        ) &&
+        (/^(?:[a-z][a-z0-9+.-]*:|[\/\\])/i.test(v) ||
+          v.split(/[\\/]/).some((p) => p === '..') ||
+          v.includes('\0'))
+      )
+        throw Error('Media and model inputs must be local relative names.');
+    }
+  }
+}
+export interface Connection {
+  baseUrl: string;
+  ws: 'disconnected' | 'connecting' | 'connected';
+  connected: boolean;
+  clientId: string;
+  queueRemaining?: number;
+  lastEventAt?: number;
+  lastError?: string;
+}
+export class JobEngine extends EventEmitter {
+  private jobs = new Map<string, StoredJob>();
+  private keys = new Map<string, string>();
+  private prompts = new Map<string, string>();
+  private reserving = 0;
+  private revisions = new WeakMap<StoredJob, number>();
+  private pendingHttp = new Set<string>();
+  private submitFlights = new Map<string, { signature: string; promise: Promise<Job> }>();
+  private previews = new Map<string, BytesMedia>();
+  private previewWriters = new Map<string, Promise<void>>();
+  private dirty = new Map<string, NodeJS.Timeout>();
+  private saves = new Map<string, Promise<void>>();
+  private terminalChecks = new Map<string, { hint: boolean; promise: Promise<void> }>();
+  private checks = new Map<string, Promise<void>>();
+  private early = new Map<string, { at: number; messages: any[] }>();
+  private graphBytes = 0;
+  private readonly submissions = new Set<Promise<Job>>();
+  private lastOfflineCheck = 0;
+  private base: string;
+  private socket?: WebSocket;
+  private opening?: Promise<void>;
+  private reconnect?: NodeJS.Timeout;
+  private pulse?: NodeJS.Timeout;
+  private tries = 0;
+  private alive = true;
+  private closed = false;
+  private auto = false;
+  private lastError?: string;
+  private queueRemaining?: number;
+  private lastEventAt?: number;
+  private nodeCache?: { base: string; at: number; value: Record<string, any> };
+  private nodeFlight?: Promise<Record<string, any>>;
+  private readonly maxPreview: number;
+  private readonly httpMs: number;
+  private readonly wsMs: number;
+  private constructor(
+    private store: Store,
+    opts: EngineOptions,
+  ) {
+    super();
+    this.setMaxListeners(0);
+    this.base = loopbackBase(opts.baseUrl ?? 'http://127.0.0.1:8188');
+    this.httpMs = Math.max(500, Math.min(60000, opts.requestTimeoutMs ?? 10000));
+    this.wsMs = Math.max(300, Math.min(30000, opts.connectTimeoutMs ?? 3500));
+    this.maxPreview = Math.max(1024, Math.min(8 * 1024 * 1024, opts.previewLimit ?? 4 * 1024 * 1024));
+  }
+  static async open(opts: EngineOptions): Promise<JobEngine> {
+    const store = await Store.open(opts.dataDir, opts.projectId ?? 'default');
+    const e = new JobEngine(store, opts);
+    for (const s of await store.load()) {
+      e.index(s);
+      e.graphBytes += Buffer.byteLength(JSON.stringify(s.graph));
+      if (s.job.hasPreview) {
+        s.job.hasPreview = await store.hasPreview(s.job.id, e.maxPreview);
+      }
+    }
+    if ([...e.jobs.values()].some((s) => s.server === e.base && active(s))) {
+      e.auto = true;
+      e.schedule(0);
+    }
+    return e;
+  }
+  private index(s: StoredJob) {
+    this.jobs.set(s.job.id, s);
+    if (s.job.promptId) this.prompts.set(s.server + '|' + s.job.promptId, s.job.id);
+    if (s.key) this.keys.set(this.k(s.job.scope, s.key), s.job.id);
+  }
+  private k(scope: string, key: string) {
+    return JSON.stringify([scope, key]);
+  }
+  private byPrompt(pid: any) {
+    return typeof pid === 'string'
+      ? this.jobs.get(this.prompts.get(this.base + '|' + pid) ?? '')
+      : undefined;
+  }
+  private identify(s: StoredJob, pid: string): boolean {
+    const target = s.server + '|' + pid,
+      other = this.prompts.get(target);
+    if (other && other !== s.job.id) return false;
+    if (s.job.promptId !== pid) {
+      this.prompts.delete(s.server + '|' + s.job.promptId);
+      s.job.promptId = pid;
+      this.prompts.set(target, s.job.id);
+    }
+    return true;
+  }
+  private matchingMeta(s: StoredJob, meta: any) {
+    return (
+      (!meta?.client_id || meta.client_id === this.store.clientId) &&
+      (!meta?.agy_comfyui_job_id || meta.agy_comfyui_job_id === s.job.id)
+    );
+  }
+  notificationPlans(scope: string): { jobId: string; tag: string }[] {
+    requireScope(scope);
+    return [...this.jobs.values()]
+      .filter((s) => s.job.scope === scope && validNotificationTag(s.notificationTag))
+      .map((s) => ({ jobId: s.job.id, tag: s.notificationTag! }));
+  }
+  /** Only committed local reservations; a miss is not permission to submit again. */
+  findByKey(scope: string, key: string): Job | undefined {
+    requireScope(scope);
+    if (typeof key !== 'string' || !key.length || key.length > 160) throw Error('Invalid idempotency key.');
+    const id = this.keys.get(this.k(scope, key));
+    return id ? clone(this.owned(scope, id).job) : undefined;
+  }
+  private owned(scope: string, id: string) {
+    requireScope(scope);
+    const s = this.jobs.get(id);
+    if (!s || s.job.scope !== scope) throw Error('Job not found in this studio.');
+    return s;
+  }
+  private enforceOpen() {
+    if (this.closed) throw Error('Job engine has closed.');
+  }
+  get(scope: string, id: string) {
+    return clone(this.owned(scope, id).job);
+  }
+  list(scope: string) {
+    requireScope(scope);
+    return [...this.jobs.values()]
+      .filter((s) => s.job.scope === scope)
+      .map((s) => clone(s.job))
+      .sort((a, b) => b.createdAt - a.createdAt);
+  }
+  connection(): Connection {
+    return {
+      baseUrl: this.base,
+      ws:
+        this.socket?.readyState === WebSocket.OPEN
+          ? 'connected'
+          : this.opening
+            ? 'connecting'
+            : 'disconnected',
+      connected: this.socket?.readyState === WebSocket.OPEN,
+      clientId: this.store.clientId,
+      queueRemaining: this.queueRemaining,
+      lastEventAt: this.lastEventAt,
+      lastError: this.lastError,
+    };
+  }
+  private sendJob(s: StoredJob) {
+    this.revisions.set(s, (this.revisions.get(s) ?? 0) + 1);
+    s.job.updatedAt = Date.now();
+    this.emit('job', clone(s.job));
+  }
+  private save(s: StoredJob) {
+    const prev = this.saves.get(s.job.id) ?? Promise.resolve();
+    const p = prev.catch(() => {}).then(() => this.store.save(s));
+    this.saves.set(s.job.id, p);
+    p.catch(() => {
+      this.lastError = 'Local job state could not be saved; check the studio data directory.';
+      this.emit('connection', this.connection());
+    }).finally(() => {
+      if (this.saves.get(s.job.id) === p) this.saves.delete(s.job.id);
+    });
+    return p;
+  }
+  private changed(s: StoredJob, immediate = false) {
+    this.sendJob(s);
+    if (this.closed) return;
+    if (immediate) {
+      clearTimeout(this.dirty.get(s.job.id));
+      this.dirty.delete(s.job.id);
+      void this.save(s).catch(() => {});
+      return;
+    }
+    if (!this.dirty.has(s.job.id)) {
+      const t = setTimeout(() => {
+        this.dirty.delete(s.job.id);
+        void this.save(s).catch(() => {});
+      }, 350);
+      t.unref();
+      this.dirty.set(s.job.id, t);
+    }
+  }
+  private updatePreview(s: StoredJob, p: BytesMedia) {
+    if (this.previews.size >= 16 && !this.previews.has(s.job.id))
+      this.previews.delete(this.previews.keys().next().value!);
+    this.previews.set(s.job.id, p);
+    s.job.hasPreview = true;
+    s.job.previewRevision = (s.job.previewRevision ?? 0) + 1;
+    this.changed(s);
+    if (this.previewWriters.has(s.job.id)) return;
+    const id = s.job.id;
+    const persist = async () => {
+      let previous: BytesMedia | undefined;
+      do {
+        previous = this.previews.get(id);
+        if (!previous) break;
+        await this.store.savePreview(id, previous.bytes);
+        // No further WS frames are accepted after close; flush a newer cached preview
+        // immediately so the restored bytes agree with the persisted preview revision.
+        if (!this.closed && previous !== this.previews.get(id)) await delay(150);
+      } while (previous !== this.previews.get(id));
+    };
+    const task = persist()
+      .catch(() => {
+        this.lastError = 'Preview persistence unavailable.';
+      })
+      .finally(() => this.previewWriters.delete(id));
+    this.previewWriters.set(id, task);
+  }
+  private setTerminal(s: StoredJob, status: 'succeeded' | 'failed' | 'cancelled', message?: string) {
+    if (done(s.job.status)) return;
+    s.job.status = status;
+    s.job.finishedAt = Date.now();
+    s.job.error = message;
+    delete s.job.cancelRequested;
+    this.changed(s, true);
+  }
+  private mergeOutputs(s: StoredJob, refs: OutputRef[]) {
+    const set = new Set(s.job.outputs.map((o) => o.id));
+    for (const o of refs) {
+      if (!set.has(o.id) && s.job.outputs.length < 256) {
+        s.job.outputs.push(o);
+        set.add(o.id);
+      }
+    }
+  }
+  private schedule(ms?: number) {
+    if (!this.auto || this.closed || this.reconnect || this.socket?.readyState === WebSocket.OPEN) return;
+    this.reconnect = setTimeout(
+      () => {
+        this.reconnect = undefined;
+        if (!this.closed) {
+          void this.ensureWs().catch(() => {});
+        }
+      },
+      ms ?? Math.min(12000, 250 * 2 ** Math.min(6, this.tries++)) + Math.floor(Math.random() * 100),
+    );
+    this.reconnect.unref();
+  }
+  private ensureWs(): Promise<void> {
+    this.enforceOpen();
+    this.auto = true;
+    if (this.socket?.readyState === WebSocket.OPEN) return Promise.resolve();
+    if (this.opening) return this.opening;
+    if (this.reconnect) {
+      clearTimeout(this.reconnect);
+      this.reconnect = undefined;
+    }
+    const u = new URL('/ws', this.base);
+    u.protocol = 'ws:';
+    u.searchParams.set('clientId', this.store.clientId);
+    const sock = new WebSocket(u, {
+      followRedirects: false,
+      perMessageDeflate: false,
+      maxPayload: Math.max(2 * 1024 * 1024, this.maxPreview + 65544),
+      handshakeTimeout: this.wsMs,
+    });
+    this.socket = sock;
+    const p = new Promise<void>((resolve, reject) => {
+      sock.once('open', () => {
+        if (this.socket !== sock || this.closed) {
+          sock.terminate();
+          reject(Error('Connection superseded.'));
+          return;
+        }
+        this.lastError = undefined;
+        this.tries = 0;
+        this.alive = true;
+        sock.send(JSON.stringify({ type: 'feature_flags', data: { supports_preview_metadata: true } }));
+        this.pulse = setInterval(() => {
+          if (!this.alive) return sock.terminate();
+          this.alive = false;
+          if (sock.readyState === WebSocket.OPEN) sock.ping();
+        }, 25000);
+        this.pulse.unref();
+        this.emit('connection', this.connection());
+        void this.recover().catch(() => {});
+        resolve();
+      });
+      sock.on('pong', () => {
+        if (this.socket === sock) this.alive = true;
+      });
+      sock.on('message', (data, isBinary) => {
+        if (this.socket === sock && !this.closed) this.message(data, isBinary);
+      });
+      sock.on('error', (err) => {
+        const reason = 'WebSocket unavailable: ' + safeError(err.message);
+        if (this.socket === sock) this.lastError = reason;
+        reject(Error(reason));
+      });
+      sock.once('close', () => {
+        reject(Error('Comfy WebSocket closed.'));
+        if (this.socket !== sock) return;
+        this.socket = undefined;
+        clearInterval(this.pulse);
+        this.pulse = undefined;
+        if (!this.closed) {
+          this.emit('connection', this.connection());
+          this.schedule();
+          // Recovery traffic only while WS is down, never a healthy-connection poll.
+          if (this.tries >= 2 && Date.now() - this.lastOfflineCheck >= 3000) {
+            this.lastOfflineCheck = Date.now();
+            void this.recover().catch(() => {});
+          }
+        }
+      });
+    });
+    this.opening = p;
+    p.finally(() => {
+      if (this.opening === p) this.opening = undefined;
+    }).catch(() => {});
+    return p;
+  }
+  async connect(baseUrl?: string): Promise<Connection> {
+    this.enforceOpen();
+    if (baseUrl) {
+      const b = loopbackBase(baseUrl);
+      if (b !== this.base) {
+        if (
+          [...this.jobs.values()].some(
+            (s) => s.server === this.base && active(s) && s.job.status !== 'unknown',
+          )
+        )
+          throw Error('An unfinished job is bound to the current ComfyUI server.');
+        const old = this.socket;
+        this.socket = undefined;
+        this.opening = undefined;
+        old?.terminate();
+        clearInterval(this.pulse);
+        if (this.reconnect) clearTimeout(this.reconnect);
+        this.reconnect = undefined;
+        this.base = b;
+        this.nodeCache = undefined;
+        this.nodeFlight = undefined;
+        this.queueRemaining = undefined;
+      }
+    }
+    const target = this.base,
+      alreadyConnected = this.socket?.readyState === WebSocket.OPEN;
+    await this.systemInfo();
+    if (target !== this.base) throw Error('ComfyUI connection changed during verification.');
+    await this.ensureWs();
+    if (alreadyConnected) await this.recover();
+    return this.connection();
+  }
+  async detect(ports?: number[]): Promise<Connection> {
+    // Shared Desktop discovery, but never inherit a shared remote endpoint or use the lock as proof of service.
+    // Keep four slots for common ports. Explicit port selection remains an exclusive allow-list.
+    ports ??= [...new Set([...readPortLocks().map(x => x.port).filter(p => ![8188,8000,8189,8190].includes(p))])].slice(0,4).concat([8188,8000,8189,8190]);
+    this.enforceOpen();
+    if (
+      !Array.isArray(ports) ||
+      !ports.length ||
+      ports.length > 8 ||
+      ports.some((p) => !Number.isInteger(p) || p < 1 || p > 65535)
+    )
+      throw Error('Specify up to 8 local TCP ports.');
+    for (const p of new Set(ports)) {
+      const b = 'http://127.0.0.1:' + p;
+      try {
+        const x = await json(b, '/system_stats', {}, Math.min(1200, this.httpMs), 1024 * 1024);
+        if (isObj(x) && isObj(x.system)) return await this.connect(b);
+      } catch {}
+    }
+    throw Error('No local ComfyUI HTTP + WebSocket service found on the selected ports.');
+  }
+  async systemInfo() {
+    const x = await json(this.base, '/system_stats', {}, this.httpMs, 1024 * 1024);
+    if (!isObj(x) || !isObj(x.system)) throw Error('Endpoint did not return ComfyUI system stats.');
+    const pick = (src: any, keys: string[]) =>
+      Object.fromEntries(
+        keys
+          .filter((k) => ['string', 'number', 'boolean'].includes(typeof src[k]))
+          .map((k) => [k, typeof src[k] === 'string' ? String(src[k]).slice(0, 300) : src[k]]),
+      );
+    return {
+      system: pick(x.system, [
+        'os',
+        'comfyui_version',
+        'python_version',
+        'pytorch_version',
+        'ram_total',
+        'ram_free',
+        'embedded_python',
+        'required_frontend_version',
+      ]),
+      devices: Array.isArray(x.devices)
+        ? x.devices
+            .slice(0, 32)
+            .filter(isObj)
+            .map((d) =>
+              pick(d, [
+                'name',
+                'type',
+                'index',
+                'vram_total',
+                'vram_free',
+                'torch_vram_total',
+                'torch_vram_free',
+              ]),
+            )
+        : [],
+    };
+  }
+  async listNodes(className?: string): Promise<Record<string, any>> {
+    this.enforceOpen();
+    if (className !== undefined && !classOk(className)) throw Error('Invalid node class name.');
+    if (className)
+      return await json(
+        this.base,
+        '/object_info/' + encodeURIComponent(className),
+        {},
+        this.httpMs,
+        4 * 1024 * 1024,
+      );
+    if (this.nodeCache?.base === this.base && Date.now() - this.nodeCache.at < 120000)
+      return clone(this.nodeCache.value);
+    if (!this.nodeFlight) {
+      const b = this.base;
+      const p = json(b, '/object_info', {}, Math.max(this.httpMs, 20000), 40 * 1024 * 1024).then((x) => {
+        if (!isObj(x)) throw Error('Invalid node catalog.');
+        if (this.base === b) this.nodeCache = { base: b, at: Date.now(), value: x };
+        return x;
+      });
+      this.nodeFlight = p;
+      p.finally(() => {
+        if (this.nodeFlight === p) this.nodeFlight = undefined;
+      }).catch(() => {});
+    }
+    return clone(await this.nodeFlight);
+  }
+  async listModels(folder?: string): Promise<string[]> {
+    if (folder !== undefined && !safePart(folder)) throw Error('Invalid model folder.');
+    const v = await json(
+      this.base,
+      folder === undefined ? '/models' : '/models/' + encodeURIComponent(folder),
+      {},
+      this.httpMs,
+      4 * 1024 * 1024,
+    );
+    if (!Array.isArray(v) || v.some((x) => typeof x !== 'string')) throw Error('Invalid model list.');
+    return v.slice(0, 20000);
+  }
+  async uploadMedia(input: { filename: string; bytes: Uint8Array; mime?: string; kind?: string }) {
+    if (
+      !safePart(input.filename) ||
+      !(input.bytes instanceof Uint8Array) ||
+      input.bytes.length < 1 ||
+      input.bytes.length > 64 * 1024 * 1024
+    )
+      throw Error('Invalid upload filename or size (limit 64 MiB).');
+    const mime = mediaMime(input.filename);
+    if (mime === 'application/octet-stream' || (input.mime && input.mime !== mime))
+      throw Error('Unsupported or mismatched upload format.');
+    const b = Buffer.from(input.bytes);
+    if (!plausibleMedia(b, mime))
+      throw Error('Media header does not match its supported container/extension.');
+    const subfolder = 'agy-comfyui/' + this.store.clientId;
+    const form = new FormData();
+    form.append('image', new Blob([new Uint8Array(b)], { type: mime }), input.filename);
+    form.append('subfolder', subfolder);
+    form.append('type', 'input');
+    form.append('overwrite', 'false');
+    const result = await json(
+      this.base,
+      '/upload/image',
+      { method: 'POST', body: form },
+      Math.max(this.httpMs, 30000),
+      1024 * 1024,
+    );
+    if (
+      !isObj(result) ||
+      !safePart(result.name) ||
+      result.subfolder !== subfolder ||
+      result.type !== 'input'
+    )
+      throw Error('Invalid upload response from ComfyUI.');
+    return {
+      name: result.name,
+      subfolder,
+      type: 'input' as const,
+      relativePath: subfolder + '/' + result.name,
+    };
+  }
+  async run(input: RunInput): Promise<Job> {
+    this.enforceOpen();
+    requireScope(input.scope);
+    if (
+      input.idempotencyKey !== undefined &&
+      (typeof input.idempotencyKey !== 'string' ||
+        !input.idempotencyKey.length ||
+        input.idempotencyKey.length > 160)
+    )
+      throw Error('Invalid idempotency key.');
+    if (input.notificationTag !== undefined && !validNotificationTag(input.notificationTag))
+      throw Error('Invalid host notification tag.');
+    if (
+      (input.label !== undefined && (typeof input.label !== 'string' || input.label.length > 200)) ||
+      (input.workflowId !== undefined &&
+        (typeof input.workflowId !== 'string' || input.workflowId.length > 300))
+    )
+      throw Error('Invalid workflow ID/label.');
+    if (
+      input.params !== undefined &&
+      (!isObj(input.params) || Buffer.byteLength(JSON.stringify(input.params)) > 65536)
+    )
+      throw Error('Invalid or oversized workflow parameters.');
+    checkGraph(input.workflow);
+    const sig = fingerprint([input.workflow, input.workflowId ?? null, input.params ?? {}]);
+    const key = input.idempotencyKey && this.k(input.scope, input.idempotencyKey);
+    if (key) {
+      const flight = this.submitFlights.get(key);
+      if (flight) {
+        if (flight.signature !== sig) throw Error('Idempotency key conflict.');
+        return clone(await flight.promise);
+      }
+      const mapped = this.keys.get(key);
+      if (mapped) {
+        const old = this.owned(input.scope, mapped);
+        if (old.signature !== sig) throw Error('Idempotency key was already used with different inputs.');
+        return clone(old.job);
+      }
+    }
+    const p = this.submit(clone(input), sig);
+    this.submissions.add(p);
+    if (key) this.submitFlights.set(key, { signature: sig, promise: p });
+    try {
+      return await p;
+    } finally {
+      this.submissions.delete(p);
+      if (key) this.submitFlights.delete(key);
+    }
+  }
+  private async submit(input: RunInput, sig: string): Promise<Job> {
+    const target = this.base;
+    // Installed node catalogs may be tens of MiB. Check only the distinct classes in this
+    // specific submission, including retries, with bounded fan-out and no whole-catalog clone.
+    const classes = [...new Set(Object.values(input.workflow).map((n) => n.class_type))];
+    for (let i = 0; i < classes.length; i += 4) {
+      await Promise.all(
+        classes.slice(i, i + 4).map(async (name) => {
+          const part = await this.listNodes(name);
+          const def = isObj(part) && Object.hasOwn(part, name) ? part[name] : undefined;
+          if (!isObj(def)) throw Error('Missing local ComfyUI node: ' + safeError(name));
+          if (
+            def.api_node === true ||
+            def.is_api_node === true ||
+            /^comfy_api_nodes(?:\.|$)/.test(String(def.python_module ?? ''))
+          )
+            throw Error('Cloud/API nodes are not enabled in this local-only studio: ' + safeError(name));
+        }),
+      );
+    }
+    if (this.base !== target) throw Error('ComfyUI endpoint changed; nothing was submitted.');
+    await this.ensureWs();
+    this.enforceOpen();
+    if (this.base !== target) throw Error('ComfyUI endpoint changed; nothing was submitted.');
+    if (
+      this.jobs.size + this.reserving >= 1000 ||
+      [...this.jobs.values()].filter((s) => active(s) && s.job.status !== 'unknown').length +
+        this.reserving >=
+        64
+    )
+      throw Error('Studio job quota reached (1,000 stored or 64 active).');
+    const graphSize = Buffer.byteLength(JSON.stringify(input.workflow));
+    if (this.graphBytes + graphSize > 192 * 1024 * 1024)
+      throw Error('Studio workflow storage quota reached.');
+    this.graphBytes += graphSize;
+    const id = randomUUID();
+    const s: StoredJob = {
+      job: {
+        id,
+        scope: input.scope,
+        promptId: id,
+        label: input.label ?? input.workflowId ?? 'ComfyUI workflow',
+        workflowId: input.workflowId,
+        params: input.params,
+        status: 'submitting',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        hasPreview: false,
+        cachedNodes: [],
+        outputs: [],
+      },
+      graph: input.workflow,
+      key: input.idempotencyKey,
+      signature: sig,
+      server: this.base,
+      requestSent: true,
+      notificationTag: input.notificationTag,
+    };
+    // A creating record is not an accepted job: never expose an ID/grant until reservation succeeds.
+    this.reserving++;
+    try {
+      await this.store.initial(s);
+    } catch {
+      this.graphBytes -= graphSize;
+      throw Error('Failed to durably reserve the job; nothing was submitted.');
+    } finally {
+      this.reserving--;
+    }
+    this.index(s);
+    this.pendingHttp.add(id);
+    try {
+      // Write the request identity BEFORE dispatch. A crash or timeout never replays POST /prompt.
+      if (this.closed || this.base !== target) {
+        this.setTerminal(s, 'failed', 'Request stopped before dispatch; no workflow was submitted.');
+        await this.save(s);
+        return clone(s.job);
+      }
+      this.sendJob(s);
+      try {
+        const result = await json(
+          s.server,
+          '/prompt',
+          postJson({
+            client_id: this.store.clientId,
+            prompt_id: id,
+            prompt: s.graph,
+            extra_data: { agy_comfyui_job_id: id },
+          }),
+          this.httpMs,
+          1024 * 1024,
+        );
+        if (!isObj(result) || !idOk(result.prompt_id))
+          throw Error('Missing valid prompt ID in acknowledgment.');
+        if (!this.identify(s, result.prompt_id)) throw Error('ComfyUI returned a duplicate prompt ID.');
+        s.acknowledged = true;
+        if (s.job.status === 'submitting') s.job.status = 'queued';
+        this.replay(result.prompt_id);
+      } catch (e) {
+        if (
+          isObj(e) &&
+          e instanceof HttpError &&
+          [400, 401, 403, 404, 405, 413, 415, 422].includes(e.httpStatus)
+        )
+          this.setTerminal(s, 'failed', safeError(e.message));
+        else if (s.job.status === 'submitting') {
+          s.job.status = 'unknown';
+          s.job.error =
+            'Submission acknowledgment unavailable; do not resubmit automatically. Reconnect to reconcile this job.';
+        }
+      }
+      if (!done(s.job.status)) this.changed(s, true);
+      await this.save(s);
+      return clone(s.job);
+    } finally {
+      this.pendingHttp.delete(id);
+      if (s.job.status === 'unknown' && !this.closed) void this.recover(true).catch(() => {});
+    }
+  }
+  private replay(pid: string) {
+    const saved = this.early.get(pid);
+    if (saved) {
+      this.early.delete(pid);
+      for (const m of saved.messages) this.event(m.type, m.data);
+    }
+  }
+  private rememberEarly(m: { type: string; data: Record<string, any> }) {
+    const now = Date.now(),
+      pid = m.data.prompt_id;
+    // Bound both the number of candidate prompts and their messages. Drop intermediate
+    // sampler updates first; never let routine progress displace the only terminal frame.
+    const rank = (e: { type: string; data: Record<string, any> }) =>
+      ['execution_success', 'execution_error', 'execution_interrupted'].includes(e.type) ||
+      (e.type === 'executing' && e.data.node === null)
+        ? 3
+        : e.type === 'executed'
+          ? 2
+          : ['progress', 'executing', 'execution_start', 'execution_cached'].includes(e.type)
+            ? 1
+            : 0;
+    const priority = rank(m);
+    if (!priority) return;
+    for (const [k, v] of this.early) if (now - v.at > 20000) this.early.delete(k);
+    let slot = this.early.get(pid);
+    if (!slot) {
+      if (this.early.size >= 24) this.early.delete(this.early.keys().next().value!);
+      slot = { at: now, messages: [] };
+    }
+    if (m.type === 'progress') {
+      const old = slot.messages.findIndex((x) => x.type === 'progress' && x.data.node === m.data.node);
+      if (old >= 0) slot.messages.splice(old, 1);
+    }
+    if (slot.messages.length >= 16) {
+      const lowest = Math.min(...slot.messages.map(rank));
+      if (lowest > priority) return;
+      const old = slot.messages.findIndex((x) => rank(x) === lowest);
+      slot.messages.splice(old, 1);
+    }
+    slot.at = now;
+    slot.messages.push(m);
+    this.early.set(pid, slot);
+  }
+  private message(data: RawData, binary: boolean) {
+    this.lastEventAt = Date.now();
+    const b = Buffer.isBuffer(data) ? data : Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data);
+    if (binary) {
+      const p = parsePreview(b, this.maxPreview);
+      // Old type-1 previews have NO prompt ID and can be broadcast by other clients.
+      // Never disclose them across studios, even when only one of our own jobs is active.
+      if (!p?.promptId) return;
+      const s = this.byPrompt(p.promptId);
+      if (s && active(s)) this.updatePreview(s, p.media);
+      return;
+    }
+    if (b.length > 2 * 1024 * 1024) return;
+    let m: any;
+    try {
+      m = JSON.parse(b.toString('utf8'));
+    } catch {
+      return;
+    }
+    if (!isObj(m) || typeof m.type !== 'string' || !isObj(m.data)) return;
+    if (m.type === 'status') {
+      if (m.data.sid && m.data.sid !== this.store.clientId) {
+        this.lastError = 'ComfyUI returned a different WebSocket client identifier.';
+        this.socket?.terminate();
+        return;
+      }
+      const q = m.data.status?.exec_info?.queue_remaining ?? m.data.exec_info?.queue_remaining;
+      if (Number.isSafeInteger(q) && q >= 0) this.queueRemaining = q;
+      this.emit('connection', this.connection());
+      return;
+    }
+    if (!idOk(m.data.prompt_id)) return;
+    if (!this.byPrompt(m.data.prompt_id) && this.pendingHttp.size) {
+      // Older servers may assign a different prompt ID and execute before HTTP acknowledgment.
+      // Buffer bounded structured events only; never expose an event until its owner is known.
+      if (b.length <= 32 * 1024) this.rememberEarly({ type: m.type, data: m.data });
+      return;
+    }
+    this.event(m.type, m.data);
+  }
+  private event(type: string, d: Record<string, any>) {
+    const s = this.byPrompt(d.prompt_id);
+    if (!s || done(s.job.status)) return;
+    const j = s.job;
+    const running = () => {
+      j.status = 'running';
+      j.startedAt ??= Date.now();
+      delete j.error;
+    };
+    const setNode = (n: any) => {
+      if (typeof n !== 'string' && typeof n !== 'number') return;
+      const id = String(n);
+      if (!nodeOk(id)) return;
+      if (j.nodeId !== id) {
+        j.nodeId = id;
+        j.nodeType = s.graph[id]?.class_type;
+        delete j.step;
+        delete j.totalSteps;
+        delete j.nodePercent;
+      }
+    };
+    switch (type) {
+      case 'execution_start':
+        running();
+        break;
+      case 'execution_cached':
+        running();
+        if (Array.isArray(d.nodes))
+          j.cachedNodes = [...new Set([...j.cachedNodes, ...d.nodes.filter(nodeOk)])].slice(0, 2500);
+        break;
+      case 'executing':
+        if (d.node === null) {
+          this.checkTerminal(s, false);
+          return;
+        }
+        running();
+        setNode(d.node);
+        break;
+      case 'progress':
+        if (
+          !Number.isFinite(d.value) ||
+          !Number.isFinite(d.max) ||
+          d.value < 0 ||
+          d.max <= 0 ||
+          d.value > d.max
+        )
+          return;
+        running();
+        setNode(d.node);
+        j.step = d.value;
+        j.totalSteps = d.max;
+        j.nodePercent = Math.round((d.value / d.max) * 100);
+        break;
+      case 'executed':
+        running();
+        setNode(d.node);
+        if (nodeOk(String(d.node))) this.mergeOutputs(s, outputs(String(d.node), d.output));
+        break;
+      case 'execution_success':
+        this.checkTerminal(s, true);
+        return;
+      case 'execution_interrupted':
+        this.setTerminal(s, 'cancelled', 'Execution interrupted.');
+        return;
+      case 'execution_error':
+        this.setTerminal(
+          s,
+          'failed',
+          safeError(d.exception_type ?? 'Execution error') +
+            ': ' +
+            safeError(d.exception_message ?? 'Check ComfyUI for details.'),
+        );
+        return;
+      default:
+        return;
+    }
+    this.changed(s);
+  }
+  private async history(s: StoredJob, enrich = false, timeoutMs = this.httpMs): Promise<boolean> {
+    if (!s.job.promptId || (done(s.job.status) && !enrich) || s.server !== this.base)
+      return done(s.job.status);
+    const pid = s.job.promptId;
+    const result = await json(
+      s.server,
+      '/history/' + encodeURIComponent(pid),
+      {},
+      timeoutMs,
+      12 * 1024 * 1024,
+    );
+    return this.applyHistory(
+      s,
+      pid,
+      isObj(result) && Object.hasOwn(result, pid) ? result[pid] : null,
+      enrich,
+    );
+  }
+  private applyHistory(s: StoredJob, pid: string, h: unknown, enrich = false): boolean {
+    if (
+      this.closed ||
+      this.base !== s.server ||
+      s.job.promptId !== pid ||
+      !isObj(h) ||
+      (done(s.job.status) && !enrich)
+    )
+      return done(s.job.status);
+    // Reject history explicitly assigned to another client, even if a stale prompt ID happens to match.
+    if (
+      Array.isArray(h.prompt) &&
+      ((h.prompt[1] && h.prompt[1] !== pid) || !this.matchingMeta(s, h.prompt[3]))
+    )
+      return false;
+    const count = s.job.outputs.length;
+    if (isObj(h.outputs))
+      for (const [n, v] of Object.entries(h.outputs)) this.mergeOutputs(s, outputs(n, v));
+    const st = h.status;
+    const msgs = Array.isArray(st?.messages) ? st.messages : [];
+    const interrupt = msgs.find((m: any) => Array.isArray(m) && m[0] === 'execution_interrupted');
+    const issue = msgs.find((m: any) => Array.isArray(m) && m[0] === 'execution_error');
+    const success =
+      st?.completed === true ||
+      st?.status_str === 'success' ||
+      msgs.some((m: any) => Array.isArray(m) && m[0] === 'execution_success');
+    if (done(s.job.status)) {
+      if (enrich) {
+        const changed = s.job.outputs.length > count;
+        if (success && !s.historyComplete) {
+          s.historyComplete = true;
+          if (!changed) void this.save(s).catch(() => {});
+        }
+        if (changed) {
+          if (s.job.outputs.length) delete s.job.error;
+          this.changed(s, true);
+        }
+      }
+      return true;
+    }
+    if (interrupt) this.setTerminal(s, 'cancelled', 'Execution interrupted.');
+    else if (st?.status_str === 'error' || issue)
+      this.setTerminal(
+        s,
+        'failed',
+        safeError(issue?.[1]?.exception_message ?? 'ComfyUI reported an execution error.'),
+      );
+    else if (success) {
+      s.historyComplete = true;
+      this.setTerminal(s, 'succeeded');
+    } else return false;
+    return true;
+  }
+  private checkTerminal(s: StoredJob, hint: boolean) {
+    if (done(s.job.status) || this.closed) return;
+    const prior = this.terminalChecks.get(s.job.id);
+    if (prior) {
+      if (hint) prior.hint = true;
+      return;
+    }
+    const rec = { hint, promise: Promise.resolve() };
+    this.terminalChecks.set(s.job.id, rec);
+    rec.promise = (async () => {
+      // execution_success is often sent just BEFORE /history is committed.
+      const deadline = Date.now() + 1500;
+      for (const ms of [0, 70, 180, 420, 650]) {
+        if (ms) await delay(Math.min(ms, Math.max(0, deadline - Date.now())));
+        if (this.closed || done(s.job.status)) return;
+        const remain = deadline - Date.now();
+        if (remain <= 0) break;
+        try {
+          if (await this.history(s, false, Math.max(1, Math.min(this.httpMs, 550, remain)))) return;
+        } catch {
+          /* one bounded window, even if HTTP itself stalls */
+        }
+      }
+      if (this.closed || done(s.job.status)) return;
+      if (rec.hint)
+        this.setTerminal(
+          s,
+          'succeeded',
+          s.job.outputs.length
+            ? undefined
+            : 'ComfyUI reported success; no media was available in history or executed events.',
+        );
+      else {
+        s.job.status = 'unknown';
+        s.job.error = 'Execution ended without confirmed outcome. Reconnect to verify history.';
+        this.changed(s, true);
+      }
+    })().finally(() => this.terminalChecks.delete(s.job.id));
+  }
+  private async recover(requireFresh = false): Promise<void> {
+    if (this.closed) return;
+    const base = this.base,
+      key = base;
+    const existing = this.checks.get(key);
+    if (existing) {
+      await existing;
+      if (this.checks.get(key) === existing) this.checks.delete(key);
+      if (requireFresh && this.base === base && !this.closed) return this.recover(false);
+      return;
+    }
+    const group = [...this.jobs.values()].filter(
+      (s) => s.server === base && active(s) && !this.pendingHttp.has(s.job.id),
+    );
+    if (!group.length) return;
+    const observed = new Map(group.map((s) => [s, this.revisions.get(s) ?? 0]));
+    const p = (async () => {
+      let queue: any;
+      try {
+        queue = await json(base, '/queue', {}, this.httpMs, 24 * 1024 * 1024);
+      } catch {
+        /* history can still reconcile terminal jobs */
+      }
+      if (this.closed || this.base !== base) return;
+      const valid = Array.isArray(queue?.queue_running) && Array.isArray(queue?.queue_pending);
+      const entries: Array<{ e: any; state: 'running' | 'queued' }> = valid
+        ? [
+            ...queue.queue_running.map((e: any) => ({ e, state: 'running' })),
+            ...queue.queue_pending.map((e: any) => ({ e, state: 'queued' })),
+          ]
+        : [];
+      // Old servers may mint a different ID, finish, and lose the POST acknowledgement.
+      // Check only a few exact IDs observed on this client's WS and require BOTH original
+      // request marker and client, never time proximity, queue position, or a global history scan.
+      const uncertain = new Map(group.filter((s) => !s.acknowledged).map((s) => [s.job.id, s]));
+      if (uncertain.size && this.early.size) {
+        const ids = [...this.early]
+          .filter(
+            ([pid, slot]) =>
+              Date.now() - slot.at <= 20000 && !entries.some(({ e }) => Array.isArray(e) && e[1] === pid),
+          )
+          .reverse()
+          .slice(0, 8)
+          .map(([pid]) => pid);
+        for (let i = 0; i < ids.length && uncertain.size; i += 2) {
+          await Promise.all(
+            ids.slice(i, i + 2).map(async (pid) => {
+              if (this.closed || this.base !== base) return;
+              try {
+                const response = await json(
+                  base,
+                  '/history/' + encodeURIComponent(pid),
+                  {},
+                  Math.min(this.httpMs, 1000),
+                  6 * 1024 * 1024,
+                );
+                const h = isObj(response) && Object.hasOwn(response, pid) ? response[pid] : undefined,
+                  tuple = h?.prompt,
+                  meta = Array.isArray(tuple) ? tuple[3] : undefined;
+                if (
+                  !isObj(h) ||
+                  !Array.isArray(tuple) ||
+                  tuple[1] !== pid ||
+                  meta?.client_id !== this.store.clientId ||
+                  typeof meta?.agy_comfyui_job_id !== 'string'
+                )
+                  return;
+                const s = uncertain.get(meta.agy_comfyui_job_id);
+                if (
+                  !s ||
+                  s.acknowledged ||
+                  done(s.job.status) ||
+                  this.closed ||
+                  this.base !== base ||
+                  observed.get(s) !== (this.revisions.get(s) ?? 0) ||
+                  !this.identify(s, pid)
+                )
+                  return;
+                s.acknowledged = true;
+                uncertain.delete(s.job.id);
+                if (this.applyHistory(s, pid, h)) {
+                  this.early.delete(pid);
+                } else {
+                  this.replay(pid);
+                  this.changed(s, true);
+                }
+              } catch {
+                /* Unverifiable identity stays unknown; never replay the POST. */
+              }
+            }),
+          );
+        }
+      }
+      // For restored legacy servers, an uncertain POST may have received a server-generated prompt ID.
+      for (const s of group) {
+        if (this.closed || base !== this.base) return;
+        if (
+          done(s.job.status) ||
+          this.pendingHttp.has(s.job.id) ||
+          observed.get(s) !== (this.revisions.get(s) ?? 0) ||
+          this.terminalChecks.has(s.job.id)
+        )
+          continue;
+        const ent = entries.find(
+          ({ e }) =>
+            Array.isArray(e) &&
+            idOk(e[1]) &&
+            this.matchingMeta(s, e[3]) &&
+            (e[1] === s.job.promptId ||
+              (e[3]?.agy_comfyui_job_id === s.job.id && e[3]?.client_id === this.store.clientId)),
+        );
+        if (ent && this.identify(s, ent.e[1])) {
+          s.acknowledged = true;
+          s.job.status = ent.state;
+          if (ent.state === 'running') s.job.startedAt ??= Date.now();
+          delete s.job.error;
+          this.changed(s, true);
+          this.replay(ent.e[1]);
+          continue;
+        }
+        try {
+          if (await this.history(s)) continue;
+        } catch {
+          continue;
+        }
+        if (
+          valid &&
+          !this.closed &&
+          !done(s.job.status) &&
+          observed.get(s) === (this.revisions.get(s) ?? 0) &&
+          !this.terminalChecks.has(s.job.id)
+        ) {
+          if (s.job.cancelRequested && s.queuedCancel && s.job.status !== 'running') {
+            this.setTerminal(s, 'cancelled', 'Job removed from queue.');
+          } else {
+            s.job.status = 'unknown';
+            s.job.error =
+              'Not in the current ComfyUI queue or history; it may have been cleared. No generation was repeated.';
+            this.changed(s, true);
+          }
+        }
+      }
+    })();
+    this.checks.set(key, p);
+    try {
+      await p;
+    } finally {
+      if (this.checks.get(key) === p) this.checks.delete(key);
+    }
+  }
+  /** An explicit asset request can recover media if /history was published only after WS completion. */
+  async refreshOutputs(scope: string, id: string): Promise<Job> {
+    const s = this.owned(scope, id);
+    if (s.job.status === 'succeeded' && !s.historyComplete && s.server === this.base)
+      await this.history(s, true);
+    return clone(s.job);
+  }
+  /** User-triggered reconciliation; not a polling API used by the agent. */
+  async reconcile(scope?: string) {
+    if (scope !== undefined) requireScope(scope);
+    await this.recover();
+  }
+  async wait(scope: string, id: string, opts: WaitOptions = {}): Promise<Job> {
+    const initial = this.get(scope, id);
+    if (done(initial.status) || initial.status === 'unknown') return initial;
+    this.enforceOpen();
+    if (opts.signal?.aborted) throw Error('Wait aborted; generation was not cancelled.');
+    const ms = opts.timeoutMs ?? 180000;
+    if (!Number.isFinite(ms) || ms < 1 || ms > 24 * 60 * 60 * 1000)
+      throw Error('Wait timeout must be 1 ms to 24 hours.');
+    return new Promise<Job>((resolve, reject) => {
+      const finish = (j?: Job, e?: Error) => {
+        clearTimeout(t);
+        this.off('job', f);
+        this.off('closed', closed);
+        opts.signal?.removeEventListener('abort', abort);
+        if (e) reject(e);
+        else resolve(j!);
+      };
+      const f = (j: Job) => {
+        if (j.id !== id || j.scope !== scope) return;
+        try {
+          opts.onProgress?.(clone(j));
+        } catch {}
+        if (done(j.status) || j.status === 'unknown') finish(j);
+      };
+      const abort = () => finish(undefined, Error('Wait aborted; generation was not cancelled.'));
+      const closed = () => finish(undefined, Error('Engine closed; wait ended.'));
+      // A time-limited wait returns the current nonterminal job, never a fabricated failure or success.
+      const t = setTimeout(() => finish(this.get(scope, id)), ms);
+      this.on('job', f);
+      this.once('closed', closed);
+      opts.signal?.addEventListener('abort', abort, { once: true });
+      f(this.get(scope, id));
+    });
+  }
+  async cancel(scope: string, id: string): Promise<Job> {
+    const s = this.owned(scope, id);
+    if (done(s.job.status)) return clone(s.job);
+    if (!s.job.promptId || s.server !== this.base || this.pendingHttp.has(id))
+      throw Error('Cannot cancel a job with unconfirmed server or identity.');
+    const pid = s.job.promptId;
+    let queuedOnly = false;
+    // Local ownership of an old record does not establish ownership of this live server
+    // slot. Check current Comfy metadata before a targeted mutation, even on newer servers.
+    const queue = await json(s.server, '/queue', {}, this.httpMs, 24 * 1024 * 1024);
+    if (!Array.isArray(queue?.queue_running) || !Array.isArray(queue?.queue_pending))
+      throw Error('Cannot verify live queue ownership. No cancellation was sent.');
+    const mentions = (x: any) => Array.isArray(x) && x[1] === pid;
+    const mine = (x: any) =>
+      mentions(x) &&
+      this.matchingMeta(s, x[3]) &&
+      (x[3]?.client_id === this.store.clientId || x[3]?.agy_comfyui_job_id === s.job.id);
+    const live = [...queue.queue_running, ...queue.queue_pending].filter(mentions);
+    if (!live.length) {
+      if (await this.history(s)) return clone(s.job);
+      throw Error('No live queue entry confirms this job identity. No cancellation was sent.');
+    }
+    if (live.length !== 1 || !mine(live[0]))
+      throw Error('Cannot verify live queue ownership. No cancellation was sent.');
+    const wasPending = queue.queue_pending.some(mine);
+    if (this.closed || s.server !== this.base || s.job.promptId !== pid)
+      throw Error('Job identity changed before cancellation.');
+    try {
+      const res = await json(
+        s.server,
+        '/api/jobs/' + encodeURIComponent(pid) + '/cancel',
+        postJson({}),
+        this.httpMs,
+      );
+      if (!isObj(res) || typeof res.cancelled !== 'boolean')
+        throw Error('ComfyUI did not confirm targeted cancellation.');
+      if (res.cancelled && !done(s.job.status)) {
+        s.queuedCancel = wasPending && s.job.status !== 'running';
+        s.job.cancelRequested = true;
+        this.changed(s, true);
+      }
+    } catch (e) {
+      if (!(e instanceof HttpError) || ![404, 405].includes(e.httpStatus)) throw e;
+      const q = await json(s.server, '/queue', {}, this.httpMs, 24 * 1024 * 1024);
+      if (q?.queue_pending?.some(mine)) {
+        await json(s.server, '/queue', postJson({ delete: [pid] }), this.httpMs);
+        queuedOnly = true;
+        s.queuedCancel = true;
+        s.job.cancelRequested = true;
+        this.changed(s, true);
+      } else if (q?.queue_running?.some(mine)) {
+        throw Error(
+          'This ComfyUI version has no confirmed per-job interrupt API; global interrupt is disabled. Cancel the job in ComfyUI.',
+        );
+      }
+    }
+    await this.recover(true);
+    if (queuedOnly && s.job.status === 'running') {
+      delete s.job.cancelRequested;
+      delete s.queuedCancel;
+      this.changed(s, true);
+      throw Error(
+        'The queued job started before removal; GPU execution was not interrupted. Cancel it in ComfyUI.',
+      );
+    }
+    return clone(s.job);
+  }
+  async retry(scope: string, id: string, idempotencyKey?: string, notificationTag?: string): Promise<Job> {
+    const s = this.owned(scope, id);
+    if (!['failed', 'cancelled'].includes(s.job.status))
+      throw Error(
+        'Retry only a confirmed failed/cancelled job. Unknown jobs are never replayed; for a successful job use an explicit new run.',
+      );
+    return this.run({
+      scope,
+      workflow: s.graph,
+      workflowId: s.job.workflowId,
+      label: s.job.label,
+      params: s.job.params,
+      idempotencyKey,
+      notificationTag,
+    });
+  }
+  async readPreview(scope: string, id: string): Promise<BytesMedia> {
+    const s = this.owned(scope, id);
+    if (!s.job.hasPreview) throw Error('No attributable preview is available for this job.');
+    const cached = this.previews.get(id);
+    return cached
+      ? { ...cached, bytes: Buffer.from(cached.bytes) }
+      : this.store.preview(id, this.maxPreview);
+  }
+  private output(scope: string, id: string, ref: string) {
+    const s = this.owned(scope, id);
+    const file = s.job.outputs.find((o) => o.id === ref);
+    if (!file) throw Error('Unknown output reference for this job.');
+    if (s.server !== this.base)
+      throw Error('Reconnect to the original ComfyUI server to retrieve this output.');
+    return {
+      file,
+      base: s.server,
+      path:
+        '/view?' +
+        new URLSearchParams({
+          filename: file.filename,
+          subfolder: file.subfolder,
+          type: file.type,
+        }),
+    };
+  }
+  async readOutput(scope: string, id: string, ref: string): Promise<BytesMedia> {
+    const { file, base, path } = this.output(scope, id, ref);
+    const { buffer } = await fetchBytes(base, path, {}, 64 * 1024 * 1024, Math.max(20000, this.httpMs));
+    return { bytes: buffer, mime: file.mime, filename: file.filename };
+  }
+  async readOutputRange(
+    scope: string,
+    id: string,
+    ref: string,
+    range: { start: number; end: number },
+  ): Promise<BytesMedia & { total: number; start: number; end: number }> {
+    const { file, base, path } = this.output(scope, id, ref),
+      { start, end } = range;
+    if (
+      !Number.isSafeInteger(start) ||
+      !Number.isSafeInteger(end) ||
+      start < 0 ||
+      end < start ||
+      end - start + 1 > 4 * 1024 * 1024
+    )
+      throw Error('Invalid range; request at most 4 MiB.');
+    const res = await fetch(base + path, {
+      headers: { range: 'bytes=' + start + '-' + end },
+      credentials: 'omit',
+      redirect: 'error',
+      signal: AbortSignal.timeout(this.httpMs),
+    });
+    const m = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(res.headers.get('content-range') ?? '');
+    if (
+      res.status !== 206 ||
+      !m ||
+      Number(m[1]) !== start ||
+      Number(m[2]) < start ||
+      Number(m[2]) > end ||
+      !Number.isSafeInteger(+m[3]) ||
+      +m[3] <= +m[2]
+    ) {
+      await res.body?.cancel().catch(() => {});
+      throw Error('ComfyUI did not return the requested safe byte range.');
+    }
+    const max = Number(m[2]) - start + 1;
+    if (Number(res.headers.get('content-length')) > max) {
+      await res.body?.cancel();
+      throw Error('Range body too large.');
+    }
+    const reader = res.body?.getReader();
+    if (!reader) throw Error('Missing range body.');
+    const parts: Buffer[] = [];
+    let len = 0;
+    try {
+      for (;;) {
+        const r = await reader.read();
+        if (r.done) break;
+        len += r.value.length;
+        if (len > max) {
+          await reader.cancel();
+          throw Error('Range body exceeds declared size.');
+        }
+        parts.push(Buffer.from(r.value));
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    if (len !== max) throw Error('Incomplete range response.');
+    return {
+      bytes: Buffer.concat(parts, len),
+      filename: file.filename,
+      mime: file.mime,
+      total: Number(m[3]),
+      start,
+      end: Number(m[2]),
+    };
+  }
+  async close() {
+    if (this.closed) return;
+    this.closed = true;
+    this.auto = false;
+    this.emit('closed');
+    clearTimeout(this.reconnect);
+    clearInterval(this.pulse);
+    const ws = this.socket;
+    this.socket = undefined;
+    if (ws) ws.terminate();
+    await Promise.allSettled(this.submissions);
+    const flush: Promise<unknown>[] = [];
+    for (const [id, t] of this.dirty) {
+      clearTimeout(t);
+      const s = this.jobs.get(id);
+      if (s) flush.push(this.save(s));
+    }
+    this.dirty.clear();
+    flush.push(...this.saves.values(), ...this.previewWriters.values());
+    await Promise.allSettled(flush);
+    this.previews.clear();
+    this.early.clear();
+  }
+}

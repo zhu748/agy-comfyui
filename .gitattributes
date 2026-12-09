@@ -1,0 +1,2 @@
+# Preserve vendored licence texts byte-for-byte (some contain CRLF/trailing spaces).
+/THIRD_PARTY_NOTICES.md -text whitespace=-blank-at-eol,-blank-at-eof,cr-at-eol

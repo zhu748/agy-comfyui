@@ -186,7 +186,7 @@ body {
 }
 
 .pill.running { background: var(--agy-accent-soft); color: var(--agy-accent); }
-.pill.queued { background: var(--agy-warn-soft); color: var(--agy-warn); }
+.pill.unresolved, .pill.queued { background: var(--agy-warn-soft); color: var(--agy-warn); }
 .pill.completed { background: var(--agy-success-soft); color: var(--agy-success); }
 .pill.failed { background: var(--agy-danger-soft); color: var(--agy-danger); }
 .pill.canceled { background: var(--agy-surface-alt); color: var(--agy-text-muted); }
@@ -321,3 +321,12 @@ body {
   overflow: auto;
   padding: 16px;
 }
+
+
+.device-dialog { max-width:min(32rem,90vw); padding:18px; border:1px solid var(--agy-border); border-radius:12px; color:var(--agy-text); background:var(--agy-surface); }
+.device-dialog h2 { font-size:16px; margin-top:0; }
+.device-dialog::backdrop { background:#10162288; }
+
+.studio-preview { min-height:20px; padding-top:6px; font-size:12px; color:var(--agy-text-muted); }
+.studio-preview img { min-width:64px; min-height:48px; object-fit:contain; background:var(--agy-surface-alt); max-width:100%; max-height:180px; border-radius:6px; display:block; }
+.migration { padding:8px 0; margin-bottom:8px; }.migration summary { cursor:pointer; }.migration .btn { margin-top:5px; }

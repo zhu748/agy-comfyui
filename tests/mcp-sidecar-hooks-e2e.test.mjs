@@ -26,8 +26,9 @@ const BASIC_API_WF = {
     class_type: "KSampler",
     inputs: { seed: 7, steps: 3, cfg: 7, sampler_name: "euler", scheduler: "normal", model: ["1", 0], positive: ["2", 0], negative: ["2", 0], latent_image: ["4", 0], denoise: 1 },
   },
+  "6": { class_type:"VAEDecode",inputs:{samples:["3",0],vae:["1",2]} },
   "4": { class_type: "EmptyLatentImage", inputs: { width: 512, height: 512, batch_size: 1 } },
-  "5": { class_type: "SaveImage", inputs: { images: ["3", 0], filename_prefix: "e2e" } },
+  "5": { class_type: "SaveImage", inputs: { images: ["6", 0], filename_prefix: "e2e" } },
 };
 
 describe("MCP Stdio Server, MCP Apps Resources, Sidecar AgentAPI & Hooks E2E", () => {
@@ -243,6 +244,24 @@ describe("MCP Stdio Server, MCP Apps Resources, Sidecar AgentAPI & Hooks E2E", (
       // Explicitly opt in -> invokes send-message ONCE (deduplicated)
       sidecar.store.updateSettings({ notifyMode: "sidecar_send_message" });
       const fakeJob2 = { ...fakeJob, id: "job-sc-2", promptId: "p-sc-2" };
+      // Shared mode is intentionally not enough: an agent-editable preference cannot grant authority.
+      sidecar.store.saveJob(fakeJob2);
+      const previous = process.env.AGY_COMFY_HOME;
+      process.env.AGY_COMFY_HOME=path.join(tmpRoot, "shared-operator");
+      try {
+      assert.equal((await sidecar.handleTerminalJob(fakeJob2)).reason, "local_route_required");
+      const local = await execFileAsync(process.execPath, [path.join(repoRoot,"dist/scoped/configure.mjs"), "--bind-current"]);
+      const ticket = JSON.parse(local.stdout).ticket;
+      await new Promise((resolve,reject)=>{
+        const p=execFile(process.execPath,[path.join(repoRoot,"dist/scoped/hook.mjs")],(error,out)=>{
+          if(error) return reject(error);
+          try { assert.deepEqual(JSON.parse(out),{}); resolve(); } catch(e) { reject(e); }
+        });
+        p.stdin.end(JSON.stringify({hookEventName:"PostToolUse",conversationId:"conv-xyz",workspacePaths:[],
+          toolCall:{name:"mcp_agy-comfyui_comfyui_comfyui_bind_chat",args:{ticket}}}));
+      });
+      fakeJob2.createdAt=new Date(Date.now()+1).toISOString();
+      sidecar.store.saveJob(fakeJob2);
       const rOptIn = await sidecar.handleTerminalJob(fakeJob2);
       assert.equal(rOptIn.dispatched, true);
       assert.equal(rOptIn.method, "send-message");
@@ -254,8 +273,11 @@ describe("MCP Stdio Server, MCP Apps Resources, Sidecar AgentAPI & Hooks E2E", (
       const logLines = fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
       assert.equal(logLines.length, 1);
       assert.equal(logLines[0][0], "send-message");
+      assert.ok(!logLines[0].join(" ").includes("FLUX Test"));
       assert.equal(logLines[0][1], "conv-xyz");
       assert.ok(logLines[0][2].includes("job-sc-2"));
+      assert.match(logLines[0][2],/只读回执：[0-9a-f]{48}/, "approved terminal receiver gets a single-job receipt");
+      } finally { if(previous===undefined) delete process.env.AGY_COMFY_HOME; else process.env.AGY_COMFY_HOME=previous; }
     } finally {
       sidecar.stop();
     }
@@ -289,16 +311,18 @@ describe("MCP Stdio Server, MCP Apps Resources, Sidecar AgentAPI & Hooks E2E", (
 
     const preTool = await runHook({
       hookEventName: "PreToolUse",
-      toolName: "run_command",
-      toolInput: { CommandLine: "curl http://127.0.0.1:8188/history/abc" },
+      toolCall: { name: "run_command", args: { CommandLine: "curl http://127.0.0.1:8188/history/abc" } },
     });
-    assert.equal(preTool.hookSpecificOutput.hookEventName, "PreToolUse");
-    assert.ok(preTool.hookSpecificOutput.additionalContext.includes("comfyui_wait_job"));
+    assert.equal(preTool.decision, "allow");
+    assert.ok(preTool.reason.includes("comfyui_wait_job"));
 
     const sessionStart = await runHook({ hookEventName: "SessionStart", conversationId: "conv-h" });
-    assert.equal(sessionStart.hookSpecificOutput.hookEventName, "SessionStart");
-    assert.ok(sessionStart.hookSpecificOutput.additionalContext.includes("job-done-9"));
+    assert.equal(sessionStart.injectSteps.length, 1);
+    assert.ok(sessionStart.injectSteps[0].systemMessage.systemMessage.includes("job-done-9"));
 
+    assert.deepEqual(await runHook({hookEventName:"PreInvocation",conversationId:"conv-h"}),{}); // no duplicate hook injection
+    assert.deepEqual(await runHook({hookEventName:"SessionStart",conversationId:"different-conversation"}),{});
+    assert.deepEqual(await runHook({hookEventName:"SessionStart"}),{});
     // Fail-open check on malformed stdin
     const malformed = await execFileAsync("bash", ["-c", `printf "not-json" | node "${hookBin}"`]);
     assert.equal(malformed.stdout.trim(), "{}");

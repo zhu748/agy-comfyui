@@ -1,0 +1,249 @@
+// End-to-end view-controller tests on the self-contained release HTML; the
+// sandbox host speaks public MCP Apps messages, not any internal iframe API.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile, access } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { chromium } from 'playwright-core';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const root=process.env.AGY_TEST_PLUGIN_ROOT || process.env.AGY_BUNDLE_DIR || fileURLToPath(new URL('../',import.meta.url));
+const chrome=await (async()=>{for(const p of [process.env.AGY_CHROMIUM,chromium.executablePath(),'/usr/bin/chromium','/usr/bin/google-chrome'].filter(Boolean)) {
+  try {await access(p);if (process.platform==='win32'||spawnSync(p,['--version'],{timeout:4000}).status===0) return p;} catch {}
+}})();
+const opts={skip:chrome?false:'No Chromium (set AGY_CHROMIUM)',timeout:30000};
+const sharedJob=(id,status)=>({
+  id, workflowName:'TARGET '+id, workflowId:'w', status, outputs: [],
+  paramsUsed:{}, createdAt:new Date().toISOString(), progress:{
+    percent:status==='completed'?100:40,isDeterminate:true,label:'KSampler · 4/10',step:4,maxSteps:10,
+  },
+});
+async function fixture(t,file,handler) {
+  const html=await readFile(join(root,'dist/ui',file),'utf8');
+  const bridge=await readFile(new URL('./ui/pipeline-host.mjs',import.meta.url),'utf8');
+  const top='<!doctype html><meta charset="utf-8"><style>html,body,iframe{height:100%;width:100%;border:0;margin:0}</style><iframe sandbox="allow-scripts"></iframe><script type="module" src="/bridge"></script>';
+  const server=createServer((req,res)=>{
+    const p=req.url.split('?')[0];res.setHeader('content-type',p==='/bridge'?'text/javascript':'text/html; charset=utf-8');
+    res.end(p==='/'?top:p==='/studio'?html:p==='/bridge'?bridge:'');});
+  await new Promise((resolve,reject)=>server.once('error',reject).listen(0,'127.0.0.1',resolve));
+  t.after(()=>new Promise(done=>{server.close(done);server.closeAllConnections();}));
+  const browser=await chromium.launch({headless:true,executablePath:chrome});t.after(()=>browser.close());
+  const page=await browser.newPage({viewport:{width:900,height:800}});page.setDefaultTimeout(5000);
+  const errors=[],calls=[];page.on('pageerror',err=>errors.push(err.message));
+  await page.exposeFunction('initialScene',()=>({content:[{type:'text',text:'{}'}]}));
+  await page.exposeFunction('abortRelay',()=>{});
+  await page.exposeFunction('proxyTool',async(_id,p)=>{
+    calls.push(p);try{
+      const result=await handler(p.name,p.arguments);
+      return {content:[{type:'text',text:JSON.stringify(result)}]};
+    }catch(e){return {isError:true,content:[{type:'text',text:String(e)}]};}
+  });
+  await page.goto('http://127.0.0.1:'+server.address().port+'/');
+  return {frame:page.frameLocator('iframe'),page,calls,errors};
+}
+test('one Studio displays native and recovered catalog rows without mode switches or copy actions',opts,async t=>{
+  const {frame:f,calls,errors}=await fixture(t,'studio.html',async name=>{
+    assert.equal(name,'comfyui_ui_state');
+    const wf=(name,id)=>({name,id,params:[],tags:[],loadArea:[],skillFiles:[],sourceFormat:'api',nodeCount:1,category:'image'});
+    return {ws:{connected:true,queueRemaining:0},settings:{language:'zh-CN',comfyUrl:'http://127.0.0.1:8188'},
+      jobs:[sharedJob('native','completed'),{...sharedJob('existing','running'),guarded:true}],assets:[],logs:[],
+      workflows:[wf('Desktop sample','native-flow'),{...wf('Recovered sample','old-flow'),guarded:true}]};
+  });
+  await f.getByText('TARGET native').waitFor();await f.getByText('TARGET existing').waitFor();
+  await f.getByRole('button',{name:/工作流管理/}).click();
+  await f.getByText('Desktop sample').first().waitFor();await f.getByText('Recovered sample').waitFor();
+  assert.equal(await f.getByText(/工作区切换|从共享工作台复制|隔离工作室/).count(),0);
+  await f.getByRole('button',{name:'EN',exact:true}).click();await f.getByRole('button',{name:/Workflows/}).waitFor();
+  assert.ok(calls.every(c=>c.name==='comfyui_ui_state'&&!('sessionKey' in c.arguments)));
+  assert.deepEqual(errors,[]);
+});
+
+test('release inline card: never guesses a latest job; a new host result retires stale waits and all actions stay ID-bound',opts, async t=>{
+  let releaseOld,startOld;
+  const inOld=new Promise(resolve=>{startOld=resolve;});
+  const {page,frame:f,calls,errors}=await fixture(t,'inline-card.html',async(name,args)=>{
+    if(name==='comfyui_watch_job'){
+      if(args.jobId==='A' && args.waitMs>0){
+        startOld(); await new Promise(resolve=>{releaseOld=resolve;});
+        return {job:sharedJob('A','completed')};
+      }
+      return {ws:{connected:true},job:sharedJob(args.jobId,args.jobId==='B'?'completed':'running')};
+    }
+    if(name==='comfyui_ui_job_action')return {job:sharedJob('C','completed')};
+    throw Error('Unexpected operation '+name);
+  });
+  await f.getByText('ComfyUI 生成任务',{exact:true}).waitFor(); await page.waitForTimeout(250);
+  assert.equal(calls.length,0,'no job id = no catalog snapshot or tool call');
+  const launch=(id)=>page.evaluate(id=>{
+    document.querySelector('iframe').contentWindow.postMessage({jsonrpc:'2.0',method:'ui/notifications/tool-input',params:{arguments:{jobId:id}}},'*');
+  },id);
+  await launch('A');await f.getByText('TARGET A',{exact:true}).waitFor();await inOld;
+  await launch('B');await f.getByText('TARGET B',{exact:true}).waitFor();releaseOld();await page.waitForTimeout(120);
+  assert.equal(await f.getByText('TARGET A',{exact:true}).count(),0);
+  await f.getByRole('button',{name:'重新运行'}).click();await f.getByText('TARGET C',{exact:true}).waitFor();
+  assert.deepEqual(calls.filter(c=>c.name==='comfyui_ui_job_action').map(c=>c.arguments),[{action:'retry',jobId:'B'}]);
+  assert.ok(calls.every(c=>['comfyui_watch_job','comfyui_ui_job_action'].includes(c.name)));
+  assert.deepEqual(errors,[]);
+});
+
+test('release device controls: cancel sends nothing, affirmative confirmation names the full scope and sends exactly once',opts,async t=>{
+  const {frame:f,calls,errors}=await fixture(t,'studio.html',async name=>name==='comfyui_ui_state'
+    ? {ws:{connected:true},settings:{language:'zh-CN'},jobs:[],assets:[],logs:[],workflows:[]}
+    : {ok:true});
+  const actions=()=>calls.filter(c=>c.name==='comfyui_ui_job_action');
+  for(const [open,confirm,action] of [['清空排队','确认清空全部排队任务','clear_pending_queue'],['中断当前','确认中断当前生成','interrupt_current']]) {
+    const before=actions().length;
+    await f.getByRole('button',{name:open,exact:true}).click();
+    await f.getByRole('dialog').getByText(/其他会话或本地客户端/).waitFor();
+    assert.equal(actions().length,before);
+    await f.getByRole('button',{name:'返回，不执行'}).click();
+    assert.equal(actions().length,before);
+    await f.getByRole('button',{name:open,exact:true}).click();
+    await f.getByRole('button',{name:confirm,exact:true}).click();
+    await f.getByRole('dialog').waitFor({state:'hidden'});
+    assert.deepEqual(actions().slice(before).map(c=>c.arguments),[{action,confirm:true}]);
+  }
+  assert.deepEqual(errors,[]);
+});
+
+test('release unverified result: no success, 100%, retry or auto-reconciliation; either surface can recheck the original ID',opts,async t=>{
+  // A persisted sampling snapshot may describe 100% for the previous node.
+  // This is deliberately not evidence of workflow completion.
+  const unresolved={...sharedJob('unconfirmed','unresolved'),
+    progress:{percent:100,isDeterminate:true,label:'执行结束事件已到达；等待历史记录核对。'}};
+  for(const file of ['studio.html','inline-card.html']) {
+    const {frame:f,page,calls,errors}=await fixture(t,file,async(name,args)=>{
+      if(name==='comfyui_ui_state') return {ws:{connected:true},settings:{language:'zh-CN'},jobs:[unresolved],assets:[],logs:[],workflows:[]};
+      if(name==='comfyui_watch_job') return {ws:{connected:true},job:unresolved};
+      if(name==='comfyui_get_job')return {job:unresolved};
+      throw Error('Unexpected '+name);
+    });
+    if(file==='inline-card.html') {
+      await f.getByText('ComfyUI 生成任务',{exact:true}).waitFor();
+      await page.evaluate(()=>document.querySelector('iframe').contentWindow.postMessage({
+        jsonrpc:'2.0',method:'ui/notifications/tool-input',params:{arguments:{jobId:'unconfirmed'}}
+      },'*'));
+    }
+    await f.locator('.pill.unresolved').filter({hasText:'结果待确认'}).waitFor();
+    await f.getByText('执行结束事件已到达；等待历史记录核对。',{exact:true}).waitFor();
+    assert.equal(await f.getByText('100%',{exact:true}).count(),0);
+    assert.equal(await f.locator('.progress-track').count(),0);
+    assert.equal(await f.getByRole('button',{name:'重新运行',exact:true}).count(),0);
+    await page.waitForTimeout(280);
+    assert.ok(!calls.some(c=>c.name==='comfyui_get_job'));
+    await f.getByRole('button',{name:'核对原任务结果',exact:true}).click();
+    await f.getByText('仍未取得可核实的历史记录；未重新提交任务。',{exact:true}).waitFor();
+    assert.deepEqual(calls.filter(c=>c.name==='comfyui_get_job').map(c=>c.arguments),[{jobId:'unconfirmed',reconcile:true}]);
+    assert.ok(calls.every(c=>['comfyui_ui_state','comfyui_watch_job','comfyui_get_job'].includes(c.name)));
+    if(file==='inline-card.html') assert.equal(calls.filter(c=>c.name==='comfyui_watch_job').length,1);
+    assert.deepEqual(errors,[]);
+  }
+});
+
+const wfFixture={id:'wf-native',name:'摄影',category:'photo',tags:[],description:'',sourceFormat:'api',nodeCount:2,
+  loadArea:[],skillFiles:['SKILL.md'],params:[
+    {key:'sampler.steps',valueType:'integer',label:'Steps',labelZh:'采样步数',kind:'steps',min:1,max:100,currentValue:28},
+    {key:'input.image',valueType:'string',label:'Image',labelZh:'输入图片',kind:'image',currentValue:'orig.png',choices:['orig.png']} ]};
+const oneFlow=(ext={})=>({ws:{connected:true},jobs:[],assets:[],settings:{language:'zh-CN'},logs:[],workflows:[wfFixture],...ext});
+test('one Studio: uploads block run, newest upload wins and creates selectable COMBO override; edited validation cannot submit',opts,async t=>{
+  const hanging=new Map();let check,release;
+  const {frame:f,calls,errors}=await fixture(t,'studio.html',async (n,a)=>{
+    if(n==='comfyui_ui_state')return oneFlow();
+    if(a.action==='upload_media'){await new Promise(r=>hanging.set(a.filename,r));return {comfyRef:'managed/'+a.filename};}
+    if(a.action==='validate'){check=a;await new Promise(r=>{release=r;});return {validation:{valid:true}};}
+    if(a.action==='run')return {job:{id:'native-job'}};
+    throw Error('unexpected '+n);
+  });
+  await f.getByRole('button',{name:/工作流管理/}).click();
+  const files=f.locator('input[type=file][accept="image/*"]'),run=f.getByRole('button',{name:'一键运行'});
+  const choose=name=>files.setInputFiles({name,mimeType:'image/png',buffer:Buffer.from('fixture')});
+  await choose('one.png');await choose('two.png');
+  assert.equal(await run.isDisabled(),true);
+  for(let i=0;hanging.size<2&&i<100;i++)await new Promise(r=>setTimeout(r,20));
+  hanging.get('two.png')();await f.getByText('managed/two.png',{exact:true}).first().waitFor({state:'attached'});
+  hanging.get('one.png')();await f.getByLabel('采样步数').fill('0');
+  await run.click();await f.getByText(/采样步数 数值无效/).waitFor();
+  assert.equal(calls.filter(c=>c.arguments.action==='validate').length,0);
+  await f.getByLabel('采样步数').fill('20');await run.click();
+  for(let i=0;!release&&i<100;i++)await new Promise(r=>setTimeout(r,20));
+  assert.equal(check.params['input.image'],'managed/two.png');await f.getByLabel('采样步数').fill('19');release();await f.getByText(/验证期间输入已修改/).waitFor();
+  assert.equal(calls.filter(c=>c.arguments.action==='run').length,0);
+  assert.deepEqual(errors,[]);
+});
+test('one Studio: unknown submission only looks up its exact idempotency key, no second POST/run',opts,async t=>{
+  let submitted;
+  const {frame:f,calls,errors}=await fixture(t,'studio.html',async(n,a)=>{
+    if(n==='comfyui_ui_state')return oneFlow();
+    if(a.action==='validate')return {validation:{valid:true}};
+    if(a.action==='run'){submitted=a.idempotencyKey;throw Error('ack lost');}
+    if(n==='comfyui_find_submission'){assert.equal(a.idempotencyKey,submitted);return {found:true,job:{id:'recorded'}};}
+    throw Error('unexpected');
+  });
+  await f.getByRole('button',{name:/工作流管理/}).click();const run=f.getByRole('button',{name:'一键运行'});
+  await run.click();await f.getByRole('button',{name:'按原提交键找回'}).waitFor();
+  assert.equal(await run.isDisabled(),true);
+  await f.getByRole('button',{name:'按原提交键找回'}).click();
+  await f.getByText(/暂无 ComfyUI 生成任务/).waitFor();
+  assert.equal(calls.filter(c=>c.arguments.action==='run').length,1);
+  assert.match(submitted,/^[a-f0-9-]{36}$/);assert.deepEqual(errors,[]);
+});
+
+test('one Studio · real audio/video players and exact multichunk PCM asset ID; no direct network URL',opts,async t=>{
+ const {video,wave}=await import('./ui/media-fixtures.mjs');
+ const files={sound:{buf:Buffer.from(wave()),mime:'audio/wav'},movie:{buf:Buffer.from(video,'base64'),mime:'video/webm'}};
+ const {frame:f,calls,errors}=await fixture(t,'studio.html',async(n,a)=>{
+  if(n==='comfyui_ui_state')return oneFlow({assets:Object.entries(files).map(([name,{mime}])=>({id:name,filename:name+'.'+mime.split('/')[1],jobId:'media-job',kind:mime.split('/')[0],mimeType:mime,workflowName:'fixture'}))});
+  if(n==='comfyui_get_media'){
+    assert.equal(a.jobId,'media-job');const {buf,mime}=files[a.outputId],end=Math.min(buf.length,a.offset+a.limit);
+    return {mime,offset:a.offset,total:buf.length,nextOffset:end<buf.length?end:undefined,data:buf.subarray(a.offset,end).toString('base64')};}
+  throw Error(n);
+ });
+ await f.getByRole('button',{name:/生成资产/}).click();
+ for(const [kind,name] of [['audio','sound.wav'],['video','movie.webm']]){
+   await f.locator('.assets-grid .card').filter({hasText:name}).locator('.thumb-box').click();
+   const media=f.locator('.modal-card '+kind);await media.waitFor();
+   const duration=await media.evaluate(el=>new Promise((resolve,reject)=>{
+     if(Number.isFinite(el.duration))resolve(el.duration);
+     else{el.addEventListener('loadedmetadata',()=>resolve(el.duration),{once:true});el.addEventListener('error',()=>reject(Error('decode')),{once:true});}
+   }));assert.ok(duration>0);
+   assert.match(await media.getAttribute('src'),/^blob:/);
+   await f.locator('.modal-card').getByRole('button',{name:'✕',exact:true}).click();
+ }
+ const audioReads=calls.filter(c=>c.name==='comfyui_get_media'&&c.arguments.outputId==='sound').map(c=>c.arguments.offset);
+ assert.deepEqual(audioReads,[0,192*1024]);assert.deepEqual(errors,[]);
+});
+test('one Studio · immutable large preview uses one frame ID across chunks and does not refetch for unchanged frame revisions',opts,async t=>{
+ const {largePNG}=await import('./ui/media-fixtures.mjs'),buf=Buffer.from(largePNG()),fid='d'.repeat(64);
+ const {frame:f,page,calls,errors}=await fixture(t,'studio.html',async(n,a)=>{
+   if(n==='comfyui_ui_state')return oneFlow({jobs:[{...sharedJob('live','running'),hasPreview:true,previewRevision:7}]});
+   if(n==='comfyui_get_preview'){
+     assert.equal(a.jobId,'live');if(a.offset)assert.equal(a.frameId,fid);
+     const end=Math.min(buf.length,a.offset+a.limit);
+     return {mime:'image/png',frameId:fid,total:buf.length,offset:a.offset,nextOffset:end<buf.length?end:undefined,data:buf.subarray(a.offset,end).toString('base64')};
+   }throw Error(n);
+ });
+ const im=f.locator('.studio-preview img');await im.waitFor();await im.evaluate(el=>el.decode());assert.equal(await im.evaluate(el=>el.naturalWidth),1);
+ await page.waitForTimeout(1700);
+ assert.deepEqual(calls.filter(c=>c.name==='comfyui_get_preview').map(c=>c.arguments.offset),[0,192*1024,384*1024]);assert.deepEqual(errors,[]);
+});
+
+test('one Studio: completed images are attached only after a separate affirmative choice; chat receives one receipt, no local paths',opts,async t=>{
+ const buf=Buffer.from((await import('./ui/media-fixtures.mjs')).image,'base64');
+ const job={...sharedJob('safe-job','completed'),outputs:[{id:'the-image',kind:'image',localPath:'/not-for-chat',filename:'excluded-name.png'}]};
+ const {frame:f,page,calls}=await fixture(t,'studio.html',async(n,a)=>{
+   if(n==='comfyui_ui_state')return oneFlow({jobs:[job]});
+   if(n==='comfyui_get_media'){assert.deepEqual([a.jobId,a.outputId],['safe-job','the-image']);return {data:buf.toString('base64'),mime:'image/png',offset:0,total:buf.length};}
+   if(n==='comfyui_create_receipt')return {receipt:'b'.repeat(48)};
+   throw Error(n);
+ });
+ await f.getByRole('button',{name:'将图片附到当前对话…'}).click();
+ assert.equal(await page.evaluate(()=>window.records.messages.length),0);
+ assert.equal(calls.filter(c=>c.name==='comfyui_get_media').length,0);
+ await f.getByRole('button',{name:'确认附图发送'}).click();
+ await page.waitForFunction(()=>window.records.messages.length===1);
+ const m=await page.evaluate(()=>window.records.messages[0]);
+ assert.deepEqual(m.content.map(c=>c.type),['text','image']);assert.ok(m.content[0].text.includes('comfyui_read_completion'));
+ assert.ok(!m.content[0].text.includes('excluded-name')&&!m.content[0].text.includes('not-for-chat'));assert.equal(m.content[1].data,buf.toString('base64'));
+});

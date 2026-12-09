@@ -1,0 +1,73 @@
+{
+  "server": {
+    "name": "agy-comfyui",
+    "version": "0.2.0"
+  },
+  "normalToolCount": 38,
+  "tools": [
+    "comfyui_bind_chat",
+    "comfyui_cancel_job",
+    "comfyui_connect",
+    "comfyui_control",
+    "comfyui_create_receipt",
+    "comfyui_debug_log",
+    "comfyui_find_submission",
+    "comfyui_forget_asset",
+    "comfyui_get_job",
+    "comfyui_get_media",
+    "comfyui_get_outputs",
+    "comfyui_get_preview",
+    "comfyui_get_settings",
+    "comfyui_get_workflow",
+    "comfyui_import_workflow",
+    "comfyui_list_jobs",
+    "comfyui_list_models",
+    "comfyui_list_nodes",
+    "comfyui_list_workflows",
+    "comfyui_open_panel",
+    "comfyui_output_path",
+    "comfyui_read_completion",
+    "comfyui_restore_legacy",
+    "comfyui_retry_job",
+    "comfyui_run_workflow",
+    "comfyui_snapshot",
+    "comfyui_system_info",
+    "comfyui_ui_job_action",
+    "comfyui_ui_job_media",
+    "comfyui_ui_settings_action",
+    "comfyui_ui_state",
+    "comfyui_ui_workflow_action",
+    "comfyui_update_settings",
+    "comfyui_upload_media",
+    "comfyui_validate_workflow",
+    "comfyui_wait_job",
+    "comfyui_watch_job",
+    "comfyui_workflow_skill"
+  ],
+  "resources": [
+    {
+      "uri": "ui://agy-comfyui/studio.html",
+      "mime": "text/html;profile=mcp-app",
+      "bytes": 644136,
+      "sha256": "b94fe09e6944116b147ad8ddd606ebf212483d82b2b33402635599718841bc36"
+    },
+    {
+      "uri": "ui://agy-comfyui/inline-card.html",
+      "mime": "text/html;profile=mcp-app",
+      "bytes": 600256,
+      "sha256": "445e9e70faa6ab0a5e95552bd05a4299f562d5848e9a4b69e54cd442ff1798c7"
+    }
+  ],
+  "entrypoints": [
+    {
+      "tool": "comfyui_open_panel",
+      "type": "global",
+      "resource": "ui://agy-comfyui/studio.html"
+    },
+    {
+      "tool": "comfyui_open_panel",
+      "type": "aux_pane",
+      "resource": "ui://agy-comfyui/studio.html"
+    }
+  ]
+}

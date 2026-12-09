@@ -1,7 +1,9 @@
 {
   "display_name": "ComfyUI WebSocket Watcher",
-  "description": "Monitors local ComfyUI WebSocket events in the background, archives outputs on completion, reconciles interrupted jobs, and handles optional opt-in agent notifications.",
+  "description": "Optional shared-queue monitor and isolated Studio completion dispatcher. Requires explicit host enablement; notification routes require local operator consent.",
   "command": "node",
-  "args": ["../../dist/sidecar.mjs"],
-  "restart_policy": "always"
+  "args": [
+    "../../dist/sidecar.mjs"
+  ],
+  "restart_policy": "on-failure"
 }

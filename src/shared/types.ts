@@ -2,7 +2,7 @@ export type UiLanguage = "zh-CN" | "en";
 
 export type RunMode = "sync" | "async";
 
-export type JobStatus = "queued" | "running" | "completed" | "failed" | "canceled";
+export type JobStatus = "queued" | "running" | "completed" | "failed" | "canceled" | "unresolved";
 
 export type NotifyMode = "none" | "sidecar_send_message" | "sidecar_new_conversation";
 
@@ -93,7 +93,12 @@ export interface JobProgress {
 }
 
 export interface ComfyJob {
+  studioScope?: string; // trusted native Studio context; not an MCP credential
+  receiptKeepUntil?: number; // keep metadata while a native read-only receipt is valid
+  historySignalAt?: string; // durable, non-authoritative end hint for targeted history recovery
+  revision?: number; // monotonic v1-compatible revision for event/recovery arbitration
   id: string; // stable internal agy-comfyui job ID
+  comfyUrl?: string; // Comfy instance pinned when this job was submitted
   promptId: string; // UUID pre-assigned for ComfyUI /prompt & WS correlation
   clientId: string; // WebSocket clientId active at submission
   conversationId?: string; // _meta["antigravity.google/root_conversation_id"]
@@ -217,6 +222,7 @@ export interface WorkflowValidationResult {
 }
 
 export interface AssetRecord extends JobOutputMedia {
+  studioScope?: string; // preserve origin when old job metadata is pruned
   jobId: string;
   promptId: string;
   workflowId?: string;

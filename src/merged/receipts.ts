@@ -1,0 +1,410 @@
+// Project-owned MCP capabilities for an existing native job. Receipts contain no
+// Studio session key, MCP credentials, file path, prompt, or mutation capability.
+import { createHash, randomBytes } from "node:crypto";
+import { constants, promises as fs } from "node:fs";
+import path from "node:path";
+import type { PluginStore } from "../store/store.js";
+import type { ComfyJob, JobOutputMedia } from "../shared/types.js";
+import { assertPathAuthorized } from "../config/paths.js";
+import { dataHome } from "../scoped/service/common.js";
+import { safePart, mediaMime } from "../scoped/engine/transport.js";
+import { validHostId } from "../scoped/service/operator.js";
+
+export type NativeScope =
+  | string
+  | { contextId?: string; conversationId?: string };
+const MAX_CHUNK = 384 * 1024,
+  INLINE = 320 * 1024,
+  LIFETIME = 48 * 3600 * 1000;
+const hex = (v: string | Buffer) =>
+  createHash("sha256").update(v).digest("hex");
+const idOK = (id: unknown): id is string =>
+  typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(id);
+const terminal = (j: ComfyJob) =>
+  ["completed", "failed", "canceled"].includes(j.status);
+const denied = (): never => {
+  throw new Error("没有此工作室任务的读取权限，或该记录不存在。");
+};
+const noReceipt = (): never => {
+  throw new Error("回执无效或已过期。");
+};
+function owner(j: ComfyJob) {
+  return j.studioScope
+    ? "studio:" + j.studioScope
+    : validHostId(j.conversationId)
+      ? "chat:" + j.conversationId
+      : undefined;
+}
+function ownJob(store: PluginStore, id: string, scope: NativeScope) {
+  if (!idOK(id)) return denied();
+  store.syncIfModifiedExternally();
+  const j = store.getJob(id);
+  if (!j || j.id !== id) return denied();
+  const c = typeof scope === "string" ? { contextId: scope } : scope;
+  if (
+    !c ||
+    (j.studioScope
+      ? c.contextId !== j.studioScope
+      : !validHostId(j.conversationId) || j.conversationId !== c.conversationId)
+  )
+    return denied();
+  return j;
+}
+function identity(j: ComfyJob) {
+  return hex(JSON.stringify([j.id, j.promptId, j.createdAt, owner(j)]));
+}
+function location(store: PluginStore) {
+  return path.join(
+    dataHome(),
+    "operator",
+    "native-receipts-v1",
+    hex(path.resolve(store.paths.dataDir)),
+  );
+}
+function receiptSummary(j: ComfyJob, outputs: JobOutputMedia[]) {
+  return {
+    id: j.id,
+    status:
+      j.status === "completed"
+        ? "succeeded"
+        : j.status === "canceled"
+          ? "cancelled"
+          : j.status,
+    nativeStatus: j.status,
+    finishedAt: j.completedAt ? Date.parse(j.completedAt) : undefined,
+    elapsedMs: j.durationMs,
+    outputs: outputs.map((o) => ({
+      kind: o.kind,
+      mime: mediaMime(o.filename),
+    })),
+  };
+}
+function visible(store: PluginStore, j: ComfyJob) {
+  return j.outputs.filter((o) => {
+    const a = store.getAsset(o.id);
+    return (
+      a &&
+      a.jobId === j.id &&
+      a.promptId === j.promptId &&
+      a.filename === o.filename &&
+      safePart(o.filename) &&
+      ["audio", "image", "video"].includes(o.kind ?? "") &&
+      mediaMime(o.filename).split("/")[0] === o.kind
+    );
+  });
+}
+function rawOutput(store: PluginStore, j: ComfyJob, id: string) {
+  const o = visible(store, j).find((v) => v.id === id);
+  const a = o ? store.getAsset(o.id) : undefined;
+  if (!o || !a || !o.localPath || o.localPath !== a.localPath)
+    throw Error("未找到此任务的本机归档媒体。");
+  const jobDir = path.join(store.paths.outputsDir, j.id),
+    candidate = path.resolve(o.localPath);
+  // Old records supply metadata, never a grant to read arbitrary files. Check the
+  // manager-owned job directory rather than merely allowing the entire archive.
+  if (
+    path.dirname(candidate) !== jobDir ||
+    assertPathAuthorized(jobDir, [store.paths.outputsDir]) !== jobDir ||
+    assertPathAuthorized(candidate, [jobDir]) !== candidate
+  )
+    throw Error("归档路径已移动或不属于此任务。");
+  return { o, candidate };
+}
+function range(total: number, opts: { offset?: number; limit?: number }) {
+  const offset = opts.offset ?? 0,
+    limit = opts.limit ?? MAX_CHUNK;
+  if (
+    !Number.isSafeInteger(offset) ||
+    offset < 0 ||
+    offset >= total ||
+    !Number.isInteger(limit) ||
+    limit < 1 ||
+    limit > MAX_CHUNK
+  )
+    throw Error("无效媒体分片范围。");
+  const end = Math.min(total, offset + limit);
+  return { offset, end, nextOffset: end < total ? end : undefined };
+}
+function raster(b: Buffer, mime: string) {
+  return (
+    (mime === "image/png" &&
+      b.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))) ||
+    (mime === "image/jpeg" && b[0] === 255 && b[1] === 216 && b[2] === 255) ||
+    (mime === "image/gif" &&
+      /^GIF8[79]a$/.test(b.subarray(0, 6).toString("ascii"))) ||
+    (mime === "image/webp" &&
+      b.subarray(0, 4).toString() === "RIFF" &&
+      b.subarray(8, 12).toString() === "WEBP")
+  );
+}
+async function readArchive(
+  store: PluginStore,
+  j: ComfyJob,
+  id: string,
+  opts: { offset?: number; limit?: number },
+) {
+  const { o, candidate } = rawOutput(store, j, id);
+  const handle = await fs.open(
+    candidate,
+    constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
+  );
+  try {
+    const [st, named] = await Promise.all([handle.stat(), fs.lstat(candidate)]);
+    if (
+      !st.isFile() ||
+      !named.isFile() ||
+      named.ino !== st.ino ||
+      named.dev !== st.dev ||
+      assertPathAuthorized(candidate, [
+        path.join(store.paths.outputsDir, j.id),
+      ]) !== candidate
+    )
+      throw Error("归档文件发生变化。");
+    const { offset, end, nextOffset } = range(st.size, opts);
+    const b = Buffer.alloc(end - offset);
+    for (let pos = 0; pos < b.length; ) {
+      const r = await handle.read(b, pos, b.length - pos, offset + pos);
+      if (!r.bytesRead) throw Error("媒体文件读取不完整，请从首块重试。");
+      pos += r.bytesRead;
+    }
+    return {
+      data: b.toString("base64"),
+      mime: mediaMime(o.filename),
+      filename: o.filename,
+      total: st.size,
+      offset,
+      nextOffset,
+    };
+  } finally {
+    await handle.close();
+  }
+}
+async function inline(store: PluginStore, j: ComfyJob, outs: JobOutputMedia[]) {
+  for (const o of outs) {
+    if (o.kind !== "image") continue;
+    try {
+      const b = await readArchive(store, j, o.id, { limit: INLINE });
+      if (
+        b.total <= INLINE &&
+        b.data &&
+        raster(Buffer.from(b.data, "base64"), b.mime)
+      )
+        return { data: b.data, mimeType: b.mime };
+    } catch {
+      /* missing/oversized/not archivable: do not disclose a path or fallback to a remote URL */
+    }
+    break;
+  }
+  return undefined;
+}
+
+export async function getNativeOutputs(
+  store: PluginStore,
+  jobId: string,
+  scope: NativeScope,
+  opts: { includeImage?: boolean } = {},
+) {
+  const j = ownJob(store, jobId, scope),
+    outs = visible(store, j);
+  return {
+    jobId,
+    outputs: outs.map((o) => ({
+      id: o.id,
+      kind: o.kind,
+      filename: o.filename,
+      mime: mediaMime(o.filename),
+      sizeBytes: o.sizeBytes,
+    })),
+    ...(opts.includeImage ? { _image: await inline(store, j, outs) } : {}),
+  };
+}
+export async function getNativeMedia(
+  store: PluginStore,
+  jobId: string,
+  scope: NativeScope,
+  opts: { outputId: string; offset?: number; limit?: number },
+) {
+  return readArchive(store, ownJob(store, jobId, scope), opts.outputId, opts);
+}
+export async function nativeOutputPath(
+  store: PluginStore,
+  jobId: string,
+  scope: NativeScope,
+  opts: { outputId: string },
+) {
+  const j = ownJob(store, jobId, scope),
+    { candidate } = rawOutput(store, j, opts.outputId);
+  if (!(await fs.lstat(candidate)).isFile()) throw Error("归档文件不存在。");
+  return { path: candidate };
+}
+export function forgetNativeAsset(
+  store: PluginStore,
+  jobId: string,
+  scope: NativeScope,
+  opts: { outputId: string; confirm: boolean },
+) {
+  if (opts.confirm !== true) throw Error("需要用户明确确认才能移除资产索引。");
+  const j = ownJob(store, jobId, scope);
+  if (!store.forgetJobAsset(j, opts.outputId))
+    throw Error("没有可移除的本任务资产索引。");
+  return { forgotten: true, deletedFile: false };
+}
+
+const frameCache = new Map<
+  string,
+  { bytes: Buffer; at: number; mime: string }
+>();
+export function getNativePreview(
+  store: PluginStore,
+  jobId: string,
+  scope: NativeScope,
+  opts: { frameId?: string; offset?: number; limit?: number } = {},
+) {
+  const j = ownJob(store, jobId, scope),
+    key = hex(path.resolve(store.paths.dataDir) + ":" + identity(j)) + ":";
+  if ((opts.offset ?? 0) > 0 && !opts.frameId)
+    throw Error("预览分片必须提供首块返回的 frameId。");
+  let bytes: Buffer, mime: string, frameId: string;
+  if (opts.frameId) {
+    const hit = /^[0-9a-f]{64}$/.test(opts.frameId)
+      ? frameCache.get(key + opts.frameId)
+      : undefined;
+    if (!hit || hit.at < Date.now() - 30000)
+      throw Error("预览帧已过期，请从首块重读。");
+    ({ bytes, mime } = hit);
+    frameId = opts.frameId;
+  } else {
+    const p = j.preview;
+    if (
+      !p ||
+      p.promptId !== j.promptId ||
+      !p.dataUrl ||
+      p.dataUrl.length > 1_400_000
+    )
+      throw Error("本任务当前没有可用预览。");
+    const match =
+      /^data:(image\/(?:png|jpeg|gif|webp));base64,([a-zA-Z0-9+/]+=*)$/.exec(
+        p.dataUrl,
+      );
+    if (!match || p.mimeType !== match[1]) throw Error("预览格式不支持。");
+    bytes = Buffer.from(match[2], "base64");
+    mime = match[1];
+    frameId = hex(bytes);
+    if (bytes.length > 1024 * 1024 || !raster(bytes, mime))
+      throw Error("预览格式不支持。");
+  }
+  const { offset, end, nextOffset } = range(bytes.length, opts);
+  if (nextOffset !== undefined && !opts.frameId) {
+    frameCache.set(key + frameId, { bytes, mime, at: Date.now() });
+    while (frameCache.size > 4)
+      frameCache.delete(frameCache.keys().next().value!);
+  }
+  return {
+    frameId,
+    mime,
+    filename: "preview",
+    offset,
+    total: bytes.length,
+    nextOffset,
+    data: bytes.subarray(offset, end).toString("base64"),
+  };
+}
+
+type Receipt = { v: 1; id: string; fingerprint: string; expiresAt: number };
+async function checkPrivateDir(dir: string) {
+  if (path.resolve(await fs.realpath(dir)) !== path.resolve(dir))
+    throw Error("本机回执目录已移位。");
+}
+const nextSweep = new Map<string, number>();
+async function reap(dir: string, now: number) {
+  if ((nextSweep.get(dir) ?? 0) > now) return;
+  nextSweep.set(dir, now + 3600000);
+  if (nextSweep.size > 32) nextSweep.delete(nextSweep.keys().next().value!);
+  const handle = await fs.opendir(dir);
+  let inspected = 0;
+  for await (const ent of handle) {
+    if (++inspected > 1000) break;
+    if (!ent.isFile() || !/^r-[a-f0-9]{64}\.json$/.test(ent.name)) continue;
+    const file = path.join(dir, ent.name),
+      st = await fs.lstat(file);
+    if (!st.isFile() || st.size > 1024 || st.mtimeMs > now - LIFETIME) continue;
+    try {
+      const r = JSON.parse(await fs.readFile(file, "utf8"));
+      if (
+        r.v === 1 &&
+        idOK(r.id) &&
+        /^[a-f0-9]{64}$/.test(r.fingerprint) &&
+        Number.isSafeInteger(r.expiresAt) &&
+        r.expiresAt <= now
+      )
+        await fs.unlink(file);
+    } catch {
+      /* not a managed expired grant */
+    }
+  }
+}
+export async function issueNativeReceipt(
+  store: PluginStore,
+  jobId: string,
+  scope: NativeScope,
+) {
+  const j = ownJob(store, jobId, scope);
+  if (!terminal(j)) throw Error("仅可为已确认终态的任务签发回执。");
+  const now = Date.now(),
+    expiresAt = now + LIFETIME,
+    dir = location(store),
+    receipt = randomBytes(24).toString("hex");
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+  await checkPrivateDir(dir);
+  const record: Receipt = {
+    v: 1,
+    id: j.id,
+    fingerprint: identity(j),
+    expiresAt,
+  };
+  if (!store.retainForReceipt(j, expiresAt)) return denied();
+  await fs.writeFile(
+    path.join(dir, "r-" + hex(receipt) + ".json"),
+    JSON.stringify(record),
+    { flag: "wx", mode: 0o600 },
+  );
+  await reap(dir, now).catch(() => {});
+  return { receipt, expiresAt };
+}
+export async function readNativeCompletion(
+  store: PluginStore,
+  receipt: string,
+  includeImage = false,
+) {
+  if (typeof receipt !== "string" || !/^[a-f0-9]{48}$/.test(receipt))
+    return noReceipt();
+  const dir = location(store);
+  let r: Receipt;
+  try {
+    await checkPrivateDir(dir);
+    const file = path.join(dir, "r-" + hex(receipt) + ".json"),
+      st = await fs.lstat(file);
+    if (!st.isFile() || st.size > 1024) return noReceipt();
+    r = JSON.parse(await fs.readFile(file, "utf8")) as Receipt;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
+    return noReceipt();
+  }
+  if (
+    r.v !== 1 ||
+    !Number.isSafeInteger(r.expiresAt) ||
+    r.expiresAt <= Date.now() ||
+    !idOK(r.id)
+  )
+    return noReceipt();
+  store.syncIfModifiedExternally();
+  const j = store.getJob(r.id);
+  if (!j || !owner(j) || !terminal(j) || identity(j) !== r.fingerprint)
+    return noReceipt();
+  const outs = visible(store, j);
+  return {
+    expiresAt: r.expiresAt,
+    job: receiptSummary(j, outs),
+    ...(includeImage ? { _image: await inline(store, j, outs) } : {}),
+  };
+}

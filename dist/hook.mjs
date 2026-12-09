@@ -2,13 +2,30 @@ import { createRequire as __agyCreateRequire } from 'node:module'; const require
 
 // src/hooks/main.ts
 import fs2 from "node:fs";
+import path3 from "node:path";
+import { pathToFileURL } from "node:url";
+import { createHash } from "node:crypto";
 
 // src/config/paths.ts
 import fs from "node:fs";
-import os from "node:os";
+
+// src/scoped/service/common.ts
 import path from "node:path";
-var POINTER_DIR = path.join(os.homedir(), ".gemini", "agy-comfyui");
-var POINTER_FILE = path.join(POINTER_DIR, "runtime-dir.json");
+import { homedir } from "node:os";
+function dataHome() {
+  return path.resolve(
+    process.env.AGY_COMFY_HOME || path.join(
+      process.platform === "win32" ? process.env.LOCALAPPDATA || path.join(homedir(), "AppData", "Local") : process.env.XDG_DATA_HOME || path.join(homedir(), ".local", "share"),
+      "agy-comfyui"
+    )
+  );
+}
+
+// src/config/paths.ts
+import os from "node:os";
+import path2 from "node:path";
+var POINTER_DIR = path2.join(os.homedir(), ".gemini", "agy-comfyui");
+var POINTER_FILE = path2.join(POINTER_DIR, "runtime-dir.json");
 function resolveDataDir(preferredDir) {
   const candidates = [
     preferredDir,
@@ -19,98 +36,147 @@ function resolveDataDir(preferredDir) {
   for (const candidate of candidates) {
     const cleaned = candidate?.trim();
     if (cleaned && !cleaned.includes("${PLUGIN_DATA}")) {
-      return path.resolve(cleaned);
+      return path2.resolve(cleaned);
     }
   }
   try {
     if (fs.existsSync(POINTER_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(POINTER_FILE, "utf8"));
       if (parsed.dataDir && typeof parsed.dataDir === "string") {
-        return path.resolve(parsed.dataDir);
+        return path2.resolve(parsed.dataDir);
       }
     }
   } catch {
   }
-  return path.join(os.homedir(), ".gemini", "agy-comfyui", "data");
+  return path2.join(os.homedir(), ".gemini", "agy-comfyui", "data");
 }
 function getRuntimePaths(dataDir = resolveDataDir()) {
-  const root = path.resolve(dataDir);
+  const root = canonicalCandidate(dataDir);
+  const privateRoot = canonicalCandidate(dataHome());
+  if (isWithinDir(root, privateRoot) || isWithinDir(privateRoot, root))
+    throw new Error(
+      "SecurityError: The shared data directory and private Studio directory overlap. Configure separate AGY_COMFYUI_DATA_DIR and AGY_COMFY_HOME paths; neither directory was modified."
+    );
   return {
     dataDir: root,
-    storeFile: path.join(root, "store.json"),
-    workflowsDir: path.join(root, "workflows"),
-    skillsDir: path.join(root, "skills"),
-    outputsDir: path.join(root, "outputs"),
-    previewsDir: path.join(root, "previews"),
-    tmpDir: path.join(root, "tmp"),
-    sidecarStateFile: path.join(root, "sidecar-state.json")
+    storeFile: path2.join(root, "store.json"),
+    workflowsDir: path2.join(root, "workflows"),
+    skillsDir: path2.join(root, "skills"),
+    outputsDir: path2.join(root, "outputs"),
+    previewsDir: path2.join(root, "previews"),
+    tmpDir: path2.join(root, "tmp"),
+    sidecarStateFile: path2.join(root, "sidecar-state.json")
   };
+}
+function atomicWriteFile(targetPath, data) {
+  const dir = path2.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, data, { flag: "wx", mode: 384 });
+    fs.renameSync(tmpPath, targetPath);
+  } finally {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+    }
+  }
+}
+function atomicWriteJson(targetPath, value) {
+  atomicWriteFile(targetPath, JSON.stringify(value, null, 2));
+}
+function isWithinDir(baseDir, candidatePath) {
+  const resolvedBase = path2.resolve(baseDir);
+  const resolvedCandidate = path2.resolve(candidatePath);
+  const rel = path2.relative(resolvedBase, resolvedCandidate);
+  return rel === "" || !rel.startsWith("..") && !path2.isAbsolute(rel);
+}
+function canonicalCandidate(candidate) {
+  const full = path2.resolve(candidate);
+  const pending = [];
+  let probe = full;
+  while (true) {
+    try {
+      fs.lstatSync(probe);
+      return path2.resolve(fs.realpathSync(probe), ...pending.reverse());
+    } catch (e) {
+      if (e.code !== "ENOENT") throw e;
+      try {
+        if (fs.lstatSync(probe).isSymbolicLink())
+          throw new Error("SecurityError: Dangling symlink.");
+      } catch (err) {
+        if (err.code !== "ENOENT") throw err;
+      }
+      const next = path2.dirname(probe);
+      if (next === probe)
+        throw new Error("SecurityError: Cannot canonicalize path.");
+      pending.push(path2.basename(probe));
+      probe = next;
+    }
+  }
 }
 
 // src/hooks/main.ts
+var idOK = (v) => typeof v === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,179}$/.test(v);
+var sha = (s) => createHash("sha256").update(s).digest("hex");
 function evaluateHookPayload(input, dataDir = resolveDataDir()) {
-  const event = input.hookEventName || "SessionStart";
+  const event = input.hookEventName;
   if (event === "PreToolUse") {
-    const cmdText = JSON.stringify(input.toolInput || {});
-    if (/127\.0\.0\.1:8188|localhost:8188/i.test(cmdText) && /\/(history|queue|prompt)/i.test(cmdText) && /sleep|curl|Invoke-RestMethod|wget|requests\.get/i.test(cmdText)) {
+    const text = JSON.stringify(input.toolCall?.args || input.toolInput || {});
+    if (/127\.0\.0\.1|localhost|\[::1\]/i.test(text) && /\/(history|queue|prompt)/i.test(text) && /sleep|curl|Invoke-RestMethod|wget|requests\.get/i.test(text)) {
       return {
-        hookSpecificOutput: {
-          hookEventName: "PreToolUse",
-          additionalContext: "[agy-comfyui] \u68C0\u6D4B\u5230\u7EC8\u7AEF\u6B63\u5728\u8F6E\u8BE2\u672C\u5730 ComfyUI HTTP API\u3002\u8BF7\u6539\u7528 comfyui_run_workflow + comfyui_wait_job \u5DE5\u5177\uFF1A\u63D2\u4EF6\u901A\u8FC7 WebSocket \u5B9E\u65F6\u63A5\u6536\u8FDB\u5EA6\u5E76\u5373\u65F6\u8FD4\u56DE\u7ED3\u679C\uFF0C\u65E0\u9700 90 \u79D2\u8F6E\u8BE2\u6216\u7F16\u5199\u8F6E\u8BE2\u811A\u672C\u3002"
-        }
+        decision: "allow",
+        reason: "[ComfyUI Studio] \u6B64\u7EC8\u7AEF\u68C0\u67E5\u4E0D\u4F1A\u88AB\u963B\u6B62\uFF0C\u4F46\u8BF7\u6539\u7528 comfyui_wait_job\u63A5\u6536 WebSocket \u8FDB\u5EA6\uFF0C\u65E0\u9700\u5FAA\u73AF\u8F6E\u8BE2\u3002"
       };
     }
-    return {};
+    return { decision: "allow" };
   }
-  if (event === "SessionStart" || event === "PreInvocation") {
-    const paths = getRuntimePaths(dataDir);
-    if (!fs2.existsSync(paths.storeFile)) {
-      return {};
-    }
-    const raw = JSON.parse(fs2.readFileSync(paths.storeFile, "utf8"));
-    const wakeups = Array.isArray(raw.pendingWakeups) ? raw.pendingWakeups : [];
-    const relevant = input.conversationId ? wakeups.filter((w) => !w.conversationId || w.conversationId === input.conversationId) : wakeups;
-    const jobs = Object.values(raw.jobs || {});
-    const activeCount = jobs.filter((j) => j.status === "running" || j.status === "queued").length;
-    if (relevant.length === 0 && activeCount === 0) {
-      return {};
-    }
-    const lines = [];
-    if (relevant.length > 0) {
-      lines.push(
-        `[agy-comfyui] \u6709 ${relevant.length} \u4E2A\u540E\u53F0\u751F\u6210\u4EFB\u52A1\u5DF2\u66F4\u65B0\u5B8C\u6210\u72B6\u6001: ${relevant.slice(-5).map((w) => `${w.jobId}(${w.workflowName}:${w.status})`).join(", ")}\u3002\u53EF\u8C03\u7528 comfyui_get_outputs \u6216 comfyui_get_job \u67E5\u770B\u7ED3\u679C\u3002`
-      );
-    }
-    if (activeCount > 0) {
-      lines.push(`[agy-comfyui] \u5F53\u524D\u6709 ${activeCount} \u4E2A ComfyUI \u4EFB\u52A1\u6B63\u5728\u8FD0\u884C/\u6392\u961F\u4E2D\uFF0C\u53EF\u6253\u5F00 ComfyUI Studio \u6216\u8C03\u7528 comfyui_wait_job \u76D1\u542C\u3002`);
-    }
-    return {
-      hookSpecificOutput: {
-        hookEventName: event,
-        additionalContext: lines.join(" ")
-      }
-    };
+  if (event !== "SessionStart" && event !== "PreInvocation" || !idOK(input.conversationId)) return {};
+  const files = getRuntimePaths(dataDir);
+  if (!fs2.existsSync(files.storeFile)) return {};
+  const raw = JSON.parse(fs2.readFileSync(files.storeFile, "utf8"));
+  const matching = (Array.isArray(raw.pendingWakeups) ? raw.pendingWakeups : []).filter(
+    (w) => w.conversationId === input.conversationId && idOK(w.jobId) && ["completed", "failed", "canceled"].includes(w.status)
+  );
+  const active = Object.values(raw.jobs || {}).filter(
+    (j) => j.conversationId === input.conversationId && (j.status === "running" || j.status === "queued")
+  );
+  if (!matching.length && !active.length) return {};
+  const parts = [];
+  if (matching.length)
+    parts.push(
+      `\u672C\u4F1A\u8BDD\u6709 ${matching.length} \u6761\u5B8C\u6210\u8BB0\u5F55\uFF1A${matching.slice(-5).map((w) => w.jobId + "(" + w.status + ")").join(", ")}\u3002\u53EF\u8C03\u7528 comfyui_get_outputs \u6216 comfyui_get_job\u3002`
+    );
+  if (active.length)
+    parts.push(`\u672C\u4F1A\u8BDD\u6709 ${active.length} \u4E2A\u4EFB\u52A1\u6B63\u5728\u8FD0\u884C\u6216\u6392\u961F\uFF0C\u53EF\u7528 comfyui_wait_job \u7B49\u5F85\u3002`);
+  const message = "[ComfyUI Studio] " + parts.join(" ");
+  const receipt = path3.join(dataDir, "hook-receipts", sha(input.conversationId) + ".json"), hash = sha(message);
+  try {
+    if (JSON.parse(fs2.readFileSync(receipt, "utf8")).hash === hash) return {};
+  } catch {
   }
-  return {};
+  atomicWriteJson(receipt, { hash });
+  return { injectSteps: [{ systemMessage: { systemMessage: message } }] };
 }
 async function runCli() {
   try {
     const chunks = [];
+    let size = 0;
     for await (const chunk of process.stdin) {
+      size += chunk.length;
+      if (size > 128 * 1024) {
+        process.stdout.write("{}");
+        return;
+      }
       chunks.push(Buffer.from(chunk));
     }
-    const text = Buffer.concat(chunks).toString("utf8").trim();
-    const input = text ? JSON.parse(text) : {};
-    const out = evaluateHookPayload(input);
-    process.stdout.write(JSON.stringify(out));
+    const text = Buffer.concat(chunks).toString("utf8");
+    process.stdout.write(JSON.stringify(text ? evaluateHookPayload(JSON.parse(text)) : {}));
   } catch {
     process.stdout.write("{}");
   }
 }
-var isEntrypoint = process.argv[1] && import.meta.url === new URL(`file://${process.argv[1].replace(/\\/g, "/")}`).href;
-if (isEntrypoint) {
-  void runCli();
-}
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) void runCli();
 export {
   evaluateHookPayload
 };

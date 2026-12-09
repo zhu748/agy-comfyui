@@ -1,0 +1,65 @@
+// Integrated port of the 0.1.x bounded, frame-pinned media reader. The iframe
+// only calls its MCP server: no direct loopback HTTP, external URLs or plugins.
+import { useEffect,useRef,useState } from 'preact/hooks';
+import { callServerJson, type createStudioApp } from './rpc.js';
+type App=ReturnType<typeof createStudioApp>;
+type Part={total:number;offset:number;nextOffset?:number;frameId?:string;mime:string;data:string};
+const MEDIA=/^(?:image\/(?:png|jpeg|webp|avif|gif)|video\/(?:mp4|webm|ogg|quicktime)|audio\/(?:mpeg|mp4|aac|wav|x-wav|ogg|flac|webm))$/;
+const STEP=192*1024;
+export async function readBlob(app:App,jobId:string,outputId?:string,signal?:AbortSignal,cap=outputId?32*1024*1024:2*1024*1024){
+  const parts:Uint8Array<ArrayBuffer>[]=[];let pos=0,total=-1,mime='',frame='';
+  while(pos===0||pos<total){
+    signal?.throwIfAborted();
+    const limit=Math.min(STEP,cap);
+    const x=await callServerJson<Part>(app,outputId?'comfyui_get_media':'comfyui_get_preview',
+      {jobId,offset:pos,limit,...(outputId?{outputId}:frame?{frameId:frame}:{})},signal);
+    if(!Number.isSafeInteger(x.total)||x.total<1||x.total>cap)throw Error('媒体超过本面板预览上限（'+Math.round(cap/1048576)+' MiB），可从本地输出目录查看。');
+    if(x.offset!==pos||typeof x.data!=='string'||x.data.length>4*Math.ceil(limit/3)+4)throw Error('媒体片段位置或大小无效。');
+    if(!pos){total=x.total;mime=x.mime?.toLowerCase();frame=typeof x.frameId==='string'?x.frameId:'';}
+    if(!MEDIA.test(mime)||(!outputId&&!mime.startsWith('image/'))||x.total!==total||x.mime?.toLowerCase()!==mime||(!outputId&&pos&&x.frameId!==frame))throw Error('媒体或预览帧已变化，请重试。');
+    const bytes=Uint8Array.from(atob(x.data), c=>c.charCodeAt(0));
+    if(!bytes.length||bytes.length>limit||bytes.length+pos>total)throw Error('媒体片段长度不一致。');
+    parts.push(bytes);pos+=bytes.length;
+    if(pos<total&&(x.nextOffset!==pos||(!outputId&&!frame)))throw Error('不支持稳定续读媒体。');
+  }
+  return new Blob(parts,{type:mime});
+}
+let previewActive=0;
+const waiters:Array<()=>void>=[];
+async function previewSlot<T>(f:()=>Promise<T>):Promise<T>{
+  if(previewActive>=2) await new Promise<void>(r=>waiters.push(r));else previewActive++;
+  try{return await f();}finally{const n=waiters.shift();if(n)n();else previewActive--;}
+}
+export function LiveFrame({app,jobId,marker,embedded}:{app:App|null;jobId:string;marker?:number|string;embedded?:string}){
+  const ref=useRef<HTMLDivElement>(null), latest=useRef(marker), poke=useRef(()=>{});latest.current=marker;
+  const [url,setUrl]=useState(''),[note,setNote]=useState('');
+  useEffect(()=>{
+    const ac=new AbortController();
+    let seen:number|string|undefined, busy=false,near=false,timer:number|undefined,last=0,current='';
+    const refresh=()=>{
+      window.clearTimeout(timer);
+      const revision=latest.current;
+      if(!app||!near||document.hidden||ac.signal.aborted||busy||revision==null||revision===seen)return;
+      if(Date.now()-last<480){timer=window.setTimeout(refresh,480-(Date.now()-last));return;}
+      busy=true;
+      void previewSlot(async()=>{
+        if(ac.signal.aborted||document.hidden||!near)return;
+        const m=latest.current;last=Date.now();
+        try{
+          const blob=await readBlob(app,jobId,undefined,ac.signal);
+          if(ac.signal.aborted)return;
+          const next=URL.createObjectURL(blob);
+          setUrl(next);setNote('');if(current)URL.revokeObjectURL(current);current=next;
+        }catch(e){if(!ac.signal.aborted)setNote(e instanceof Error?e.message:String(e));}
+        finally{seen=m;}
+      }).finally(()=>{busy=false;if(!ac.signal.aborted)refresh();});
+    };
+    poke.current=refresh;
+    const observer=new IntersectionObserver(rows=>{near=!!rows[0]?.isIntersecting;refresh();},{rootMargin:'150px'});
+    if(ref.current)observer.observe(ref.current);
+    document.addEventListener('visibilitychange',refresh);
+    return()=>{ac.abort();observer.disconnect();window.clearTimeout(timer);document.removeEventListener('visibilitychange',refresh);if(current)URL.revokeObjectURL(current);};
+  },[app,jobId]);
+  useEffect(()=>{poke.current();},[marker]);
+  return <div ref={ref} class="studio-preview">{url||embedded?<img src={url||embedded} alt="最近的任务实时预览" />:<span>{note||'等待预览帧…'}</span>}</div>;
+}

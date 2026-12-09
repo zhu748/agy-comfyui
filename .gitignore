@@ -5,3 +5,6 @@ release/
 *.tsbuildinfo
 .DS_Store
 Thumbs.db
+
+.merge-inputs/
+.merge-evidence/

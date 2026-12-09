@@ -1,99 +1,89 @@
 import fs from "node:fs";
-import { getRuntimePaths, resolveDataDir } from "../config/paths.js";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { createHash } from "node:crypto";
+import { getRuntimePaths, resolveDataDir, atomicWriteJson } from "../config/paths.js";
 import type { StoreSnapshot } from "../shared/types.js";
 
 export interface HookInput {
   hookEventName?: string;
   conversationId?: string;
-  toolName?: string;
-  toolInput?: Record<string, unknown>;
+  toolCall?: { name?: string; args?: Record<string, unknown> };
+  toolInput?: Record<string, unknown>; // pre-integration fixture/client fallback
 }
-
+const idOK = (v: unknown): v is string =>
+  typeof v === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,179}$/.test(v);
+const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 export function evaluateHookPayload(input: HookInput, dataDir = resolveDataDir()): Record<string, unknown> {
-  const event = input.hookEventName || "SessionStart";
-
-  // 1. PreToolUse: warn if agent runs shell commands polling ComfyUI HTTP queue/history directly
+  const event = input.hookEventName;
   if (event === "PreToolUse") {
-    const cmdText = JSON.stringify(input.toolInput || {});
+    const text = JSON.stringify(input.toolCall?.args || input.toolInput || {});
     if (
-      /127\.0\.0\.1:8188|localhost:8188/i.test(cmdText) &&
-      /\/(history|queue|prompt)/i.test(cmdText) &&
-      /sleep|curl|Invoke-RestMethod|wget|requests\.get/i.test(cmdText)
+      /127\.0\.0\.1|localhost|\[::1\]/i.test(text) &&
+      /\/(history|queue|prompt)/i.test(text) &&
+      /sleep|curl|Invoke-RestMethod|wget|requests\.get/i.test(text)
     ) {
       return {
-        hookSpecificOutput: {
-          hookEventName: "PreToolUse",
-          additionalContext:
-            "[agy-comfyui] 检测到终端正在轮询本地 ComfyUI HTTP API。请改用 comfyui_run_workflow + comfyui_wait_job 工具：插件通过 WebSocket 实时接收进度并即时返回结果，无需 90 秒轮询或编写轮询脚本。",
-        },
+        decision: "allow",
+        reason:
+          "[ComfyUI Studio] 此终端检查不会被阻止，但请改用 comfyui_wait_job接收 WebSocket 进度，无需循环轮询。",
       };
     }
-    return {};
+    return { decision: "allow" };
   }
-
-  // 2. SessionStart / PreInvocation: surface completed un-acknowledged background tasks cleanly
-  if (event === "SessionStart" || event === "PreInvocation") {
-    const paths = getRuntimePaths(dataDir);
-    if (!fs.existsSync(paths.storeFile)) {
-      return {};
-    }
-    const raw = JSON.parse(fs.readFileSync(paths.storeFile, "utf8")) as Partial<StoreSnapshot>;
-    const wakeups = Array.isArray(raw.pendingWakeups) ? raw.pendingWakeups : [];
-    const relevant = input.conversationId
-      ? wakeups.filter((w) => !w.conversationId || w.conversationId === input.conversationId)
-      : wakeups;
-
-    const jobs = Object.values(raw.jobs || {});
-    const activeCount = jobs.filter((j) => j.status === "running" || j.status === "queued").length;
-
-    if (relevant.length === 0 && activeCount === 0) {
-      return {};
-    }
-
-    const lines: string[] = [];
-    if (relevant.length > 0) {
-      lines.push(
-        `[agy-comfyui] 有 ${relevant.length} 个后台生成任务已更新完成状态: ${relevant
-          .slice(-5)
-          .map((w) => `${w.jobId}(${w.workflowName}:${w.status})`)
-          .join(", ")}。可调用 comfyui_get_outputs 或 comfyui_get_job 查看结果。`,
-      );
-    }
-    if (activeCount > 0) {
-      lines.push(`[agy-comfyui] 当前有 ${activeCount} 个 ComfyUI 任务正在运行/排队中，可打开 ComfyUI Studio 或调用 comfyui_wait_job 监听。`);
-    }
-
-    return {
-      hookSpecificOutput: {
-        hookEventName: event,
-        additionalContext: lines.join(" "),
-      },
-    };
+  if ((event !== "SessionStart" && event !== "PreInvocation") || !idOK(input.conversationId)) return {};
+  const files = getRuntimePaths(dataDir);
+  if (!fs.existsSync(files.storeFile)) return {};
+  const raw = JSON.parse(fs.readFileSync(files.storeFile, "utf8")) as Partial<StoreSnapshot>;
+  // Never share unscoped jobs across projects, or place filenames/prompts in an instruction.
+  const matching = (Array.isArray(raw.pendingWakeups) ? raw.pendingWakeups : []).filter(
+    (w) =>
+      w.conversationId === input.conversationId &&
+      idOK(w.jobId) &&
+      ["completed", "failed", "canceled"].includes(w.status),
+  );
+  const active = Object.values(raw.jobs || {}).filter(
+    (j) => j.conversationId === input.conversationId && (j.status === "running" || j.status === "queued"),
+  );
+  if (!matching.length && !active.length) return {};
+  const parts = [];
+  if (matching.length)
+    parts.push(
+      `本会话有 ${matching.length} 条完成记录：${matching
+        .slice(-5)
+        .map((w) => w.jobId + "(" + w.status + ")")
+        .join(", ")}。可调用 comfyui_get_outputs 或 comfyui_get_job。`,
+    );
+  if (active.length)
+    parts.push(`本会话有 ${active.length} 个任务正在运行或排队，可用 comfyui_wait_job 等待。`);
+  const message = "[ComfyUI Studio] " + parts.join(" ");
+  const receipt = path.join(dataDir, "hook-receipts", sha(input.conversationId) + ".json"),
+    hash = sha(message);
+  try {
+    if (JSON.parse(fs.readFileSync(receipt, "utf8")).hash === hash) return {};
+  } catch {
+    /* first event */
   }
-
-  return {};
+  atomicWriteJson(receipt, { hash });
+  return { injectSteps: [{ systemMessage: { systemMessage: message } }] };
 }
 
 async function runCli(): Promise<void> {
   try {
     const chunks: Buffer[] = [];
+    let size = 0;
     for await (const chunk of process.stdin) {
+      size += chunk.length;
+      if (size > 128 * 1024) {
+        process.stdout.write("{}");
+        return;
+      }
       chunks.push(Buffer.from(chunk));
     }
-    const text = Buffer.concat(chunks).toString("utf8").trim();
-    const input = text ? (JSON.parse(text) as HookInput) : {};
-    const out = evaluateHookPayload(input);
-    process.stdout.write(JSON.stringify(out));
+    const text = Buffer.concat(chunks).toString("utf8");
+    process.stdout.write(JSON.stringify(text ? evaluateHookPayload(JSON.parse(text)) : {}));
   } catch {
-    // Hooks MUST fail open with exit 0
     process.stdout.write("{}");
   }
 }
-
-const isEntrypoint =
-  process.argv[1] &&
-  import.meta.url === new URL(`file://${process.argv[1].replace(/\\/g, "/")}`).href;
-
-if (isEntrypoint) {
-  void runCli();
-}
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) void runCli();

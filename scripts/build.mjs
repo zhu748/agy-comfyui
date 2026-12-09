@@ -46,10 +46,11 @@ async function buildNodeTargets() {
         outfile: path.join(rootDir, t.outfile),
         bundle: true,
         platform: "node",
-        target: "node20",
+        target: "node22",
         format: "esm",
         minify: false,
         sourcemap: false,
+        external: ["bufferutil", "utf-8-validate"],
         banner: nodeBanner,
         logLevel: "warning",
       }),
@@ -60,7 +61,7 @@ async function buildNodeTargets() {
       outdir: testDistDir,
       bundle: false,
       platform: "node",
-      target: "node20",
+      target: "node22",
       format: "esm",
       logLevel: "warning",
     }),
@@ -111,6 +112,13 @@ async function buildUiSingleHtml(entryRel, outName, title) {
 
 async function main() {
   await buildNodeTargets();
+  await esbuild.build({
+    entryPoints: ["configure","hook"].map(n => path.join(rootDir,"src/scoped",n+".ts")),
+    outdir: path.join(distDir,"scoped"), outExtension:{".js":".mjs"},
+    platform:"node",target:"node22",format:"esm",bundle:true,external:["bufferutil","utf-8-validate"],
+    minifySyntax:true,legalComments:"eof",banner:nodeBanner,logLevel:"warning"
+  });
+
   const studioHtml = await buildUiSingleHtml("src/ui/studio.tsx", "studio.html", "ComfyUI Studio");
   const cardHtml = await buildUiSingleHtml("src/ui/inline-card.tsx", "inline-card.html", "ComfyUI Task Card");
   fs.rmSync(path.join(distDir, ".ui-tmp"), { recursive: true, force: true });

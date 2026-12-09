@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -194,17 +194,17 @@ export function validatePluginDirectory(targetDir) {
   }
 
   // 7. MCP Apps single-file HTML size + CSP hygiene
-  for (const htmlName of ["studio.html", "inline-card.html"]) {
-    const htmlPath = path.join(absDir, "dist", "ui", htmlName);
+  for (const htmlName of ["ui/studio.html", "ui/inline-card.html"]) {
+    const htmlPath = path.join(absDir, "dist", htmlName);
     if (!fs.existsSync(htmlPath)) {
-      errors.push(`Missing built UI HTML bundle: dist/ui/${htmlName}`);
+      errors.push(`Missing built UI HTML bundle: dist/${htmlName}`);
     } else {
       const html = fs.readFileSync(htmlPath, "utf8");
       if (Buffer.byteLength(html, "utf8") > 10 * 1024 * 1024) {
-        errors.push(`UI HTML dist/ui/${htmlName} exceeds 10 MiB cap.`);
+        errors.push(`UI HTML dist/${htmlName} exceeds 10 MiB cap.`);
       }
       if (/localStorage\b|sessionStorage\b/.test(html)) {
-        warnings.push(`UI HTML dist/ui/${htmlName} references Web Storage (note: forbidden in sandboxed MCP Apps).`);
+        warnings.push(`UI HTML dist/${htmlName} references Web Storage (note: forbidden in sandboxed MCP Apps).`);
       }
     }
   }
@@ -231,15 +231,14 @@ if (isEntrypoint) {
     console.error(`ERROR: ${e}`);
   }
 
-  // If official `agy` CLI happens to be installed on the user's host, also invoke `agy plugin validate --strict`
-  try {
-    const whichCmd = process.platform === "win32" ? "where agy" : "which agy";
-    execFileSync(whichCmd.split(" ")[0], [whichCmd.split(" ")[1]], { stdio: "ignore" });
-    execFileSync("agy", ["plugin", "validate", "--strict", target], { stdio: "inherit" });
-  } catch {
-    console.log("Note: `agy` CLI not installed in this environment; ran schema + bundle strict validator.");
+  // Never report a strict-validator rejection as "CLI missing".
+  const agy = process.env.AGY_CLI || "agy";
+  const cli = spawnSync(agy, ["plugin", "validate", "--strict", target], {stdio:"inherit",windowsHide:true});
+  if(cli.error?.code === "ENOENT" && process.env.AGY_REQUIRE_CLI !== "1") {
+    console.warn("Official agy not found; only local structural checks were run. Set AGY_REQUIRE_CLI=1 in release CI.");
+  } else if(cli.error || cli.status !== 0) {
+    console.error("Official agy strict validation failed", cli.error?.message||cli.status);process.exit(1);
   }
-
   if (!result.valid) {
     process.exit(1);
   }

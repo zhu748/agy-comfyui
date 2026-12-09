@@ -7,6 +7,9 @@ import { ComfyWsMonitor } from "../comfyui/ws-monitor.js";
 import { JobManager } from "../jobs/job-manager.js";
 import { logger } from "../shared/logger.js";
 import { PluginStore } from "../store/store.js";
+import { Broker } from "../scoped/service/broker.js";
+import { VERSION } from "../scoped/service/common.js";
+import { combinedRegistry } from "./scoped-registry.js";
 import { registerComfyTools } from "./tools.js";
 
 export interface ComfyMcpRuntime {
@@ -34,9 +37,10 @@ export function createComfyMcpRuntime(options: { dataDir?: string } = {}): Comfy
   const server = new McpServer(
     {
       name: "agy-comfyui",
-      version: "0.1.0",
+      version: VERSION,
     },
     {
+      instructions: "只有一个 ComfyUI Studio。直接用 comfyui_connect、list_workflows、run_workflow 和 wait_job；每次意图保留同一个 idempotencyKey，答复丢失用 comfyui_find_submission。旧数据仅在用户明确提供既有密钥时恢复。",
       capabilities: {
         tools: {},
         resources: {},
@@ -45,23 +49,31 @@ export function createComfyMcpRuntime(options: { dataDir?: string } = {}): Comfy
     },
   );
 
-  registerComfyTools(server, { store, client, ws, jobManager });
+  const endpointEpoch = { value: 0 };
+  const broker = new Broker();
+  const context = {store,client,ws,jobManager,endpointEpoch};
+  const catalog = combinedRegistry(server,broker,context);
+  registerComfyTools(catalog.view,context);
+  catalog.finalize();
 
   const start = async () => {
-    const transport = new StdioServerTransport();
+    const transport = new StdioServerTransport(process.stdin, process.stdout, { maxBufferSize: 16 * 1024 * 1024 });
     await server.connect(transport);
     logger.info("mcp-server", "agy-comfyui MCP server initialized on stdio", {
       dataDir: store.paths.dataDir,
       configuredUrl: settings.comfyUrl,
     });
 
+    if (process.env.AGY_COMFYUI_PREFLIGHT === "1") return;
     // Non-blocking auto-discovery + WS connect on startup
+    const epoch = endpointEpoch.value;
     void (async () => {
       if (settings.autoDetect) {
         const discovered = await selectBestComfyEndpoint({
           preferredUrl: settings.comfyUrl,
           allowRemote: settings.allowRemote,
         });
+        if (epoch !== endpointEpoch.value) return;
         if (discovered.selected) {
           client.setEndpoint(discovered.selected.url, settings.allowRemote);
           ws.setEndpoint(discovered.selected.url, settings.allowRemote);
@@ -77,6 +89,7 @@ export function createComfyMcpRuntime(options: { dataDir?: string } = {}): Comfy
 
   const shutdown = async () => {
     ws.stop();
+    await broker.close().catch(() => {});
     await server.close().catch(() => {});
   };
 

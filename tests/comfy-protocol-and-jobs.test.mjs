@@ -22,8 +22,9 @@ const SAMPLE_PROMPT = {
     class_type: "KSampler",
     inputs: { seed: 42, steps: 4, cfg: 7, sampler_name: "euler", scheduler: "normal", model: ["1", 0], positive: ["2", 0], negative: ["2", 0], latent_image: ["4", 0], denoise: 1 },
   },
+  "6": { class_type:"VAEDecode",inputs:{samples:["3",0],vae:["1",2]} },
   "4": { class_type: "EmptyLatentImage", inputs: { width: 512, height: 512, batch_size: 1 } },
-  "9": { class_type: "SaveImage", inputs: { images: ["3", 0], filename_prefix: "test" } },
+  "9": { class_type: "SaveImage", inputs: { images: ["6", 0], filename_prefix: "test" } },
 };
 
 describe("ComfyUI Discovery, Real-time WebSocket, JobManager & Reconnect Recovery", () => {

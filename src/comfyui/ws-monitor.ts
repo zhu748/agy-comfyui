@@ -17,21 +17,63 @@ export interface ComfyWsEventMap {
   status: [{ queueRemaining: number; sid?: string }];
   execution_start: [{ promptId: string; timestamp?: number }];
   execution_cached: [{ promptId: string; nodes: string[]; timestamp?: number }];
-  executing: [{ promptId?: string; nodeId: string | null; displayNodeId?: string }];
-  progress: [{ promptId?: string; nodeId?: string; value: number; max: number }];
-  progress_state: [{ promptId: string; nodes: Record<string, { value: number; max: number; state: string; display_node_id?: string; real_node_id?: string }> }];
-  executed: [{ promptId: string; nodeId: string; displayNodeId?: string; output: Record<string, unknown> }];
+  executing: [
+    { promptId?: string; nodeId: string | null; displayNodeId?: string },
+  ];
+  progress: [
+    { promptId?: string; nodeId?: string; value: number; max: number },
+  ];
+  progress_state: [
+    {
+      promptId: string;
+      nodes: Record<
+        string,
+        {
+          value: number;
+          max: number;
+          state: string;
+          display_node_id?: string;
+          real_node_id?: string;
+        }
+      >;
+    },
+  ];
+  executed: [
+    {
+      promptId: string;
+      nodeId: string;
+      displayNodeId?: string;
+      output: Record<string, unknown>;
+    },
+  ];
   execution_success: [{ promptId: string; timestamp?: number }];
-  execution_error: [{
-    promptId: string;
-    nodeId?: string;
-    nodeType?: string;
-    exceptionMessage?: string;
-    exceptionType?: string;
-    traceback?: string[];
-  }];
-  execution_interrupted: [{ promptId: string; nodeId?: string; nodeType?: string; executed?: string[] }];
-  preview: [{ promptId?: string; nodeId?: string; mimeType: string; data: Buffer; metadata?: Record<string, unknown> }];
+  execution_error: [
+    {
+      promptId: string;
+      nodeId?: string;
+      nodeType?: string;
+      exceptionMessage?: string;
+      exceptionType?: string;
+      traceback?: string[];
+    },
+  ];
+  execution_interrupted: [
+    {
+      promptId: string;
+      nodeId?: string;
+      nodeType?: string;
+      executed?: string[];
+    },
+  ];
+  preview: [
+    {
+      promptId?: string;
+      nodeId?: string;
+      mimeType: string;
+      data: Buffer;
+      metadata?: Record<string, unknown>;
+    },
+  ];
   text_output: [{ nodeId: string; text: string }];
   feature_flags: [Record<string, unknown>];
 }
@@ -53,17 +95,48 @@ export class ComfyWsMonitor extends EventEmitter {
   private lastError?: string;
   private serverFeatures?: Record<string, unknown>;
   private activePromptId?: string;
+  private runningIds = new Set<string>();
+  private unambiguous(): string | undefined {
+    return this.runningIds.size === 1
+      ? this.runningIds.values().next().value
+      : undefined;
+  }
+  private finishPrompt(id: string) {
+    this.runningIds.delete(id);
+    if (this.activePromptId === id) this.activePromptId = undefined;
+  }
+  async ready(timeoutMs = 5000): Promise<void> {
+    if (this.connected) return;
+    await new Promise<void>((resolve, reject) => {
+      const done = () => {
+        clearTimeout(t);
+        this.off("open", done);
+        resolve();
+      };
+      const t = setTimeout(() => {
+        this.off("open", done);
+        reject(new Error("WebSocket not ready; no workflow was submitted."));
+      }, timeoutMs);
+      this.once("open", done);
+      this.start();
+    });
+  }
 
-  constructor(options: {
-    httpUrl?: string;
-    allowRemote?: boolean;
-    clientId?: string;
-    maxReconnectDelayMs?: number;
-  } = {}) {
+  constructor(
+    options: {
+      httpUrl?: string;
+      allowRemote?: boolean;
+      clientId?: string;
+      maxReconnectDelayMs?: number;
+    } = {},
+  ) {
     super();
     this.clientId = options.clientId || randomUUID();
     this.allowRemote = options.allowRemote ?? false;
-    this.httpUrl = assertAllowedComfyUrl(options.httpUrl || "http://127.0.0.1:8188", this.allowRemote);
+    this.httpUrl = assertAllowedComfyUrl(
+      options.httpUrl || "http://127.0.0.1:8188",
+      this.allowRemote,
+    );
     this.maxReconnectDelayMs = options.maxReconnectDelayMs ?? 15000;
   }
 
@@ -91,6 +164,7 @@ export class ComfyWsMonitor extends EventEmitter {
     if (nextUrl === this.httpUrl && (this.connected || this.ws)) {
       return;
     }
+    if (nextUrl !== this.httpUrl) this.emit("endpoint_changing");
     this.httpUrl = nextUrl;
     if (!this.closedExplicitly) {
       this.reconnectNow();
@@ -100,13 +174,14 @@ export class ComfyWsMonitor extends EventEmitter {
   private buildWsUrl(): string {
     const parsed = new URL(this.httpUrl);
     const proto = parsed.protocol === "https:" ? "wss:" : "ws:";
-    const basePath = parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "");
+    const basePath =
+      parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "");
     return `${proto}//${parsed.host}${basePath}/ws?clientId=${encodeURIComponent(this.clientId)}`;
   }
 
   start(): void {
     this.closedExplicitly = false;
-    this.clearReconnectTimer();
+    if (this.ws || this.reconnectTimer) return;
     this.openSocket();
   }
 
@@ -119,6 +194,7 @@ export class ComfyWsMonitor extends EventEmitter {
   }
 
   stop(): void {
+    this.emit("stopped");
     this.closedExplicitly = true;
     this.reconnecting = false;
     this.clearReconnectTimer();
@@ -134,6 +210,9 @@ export class ComfyWsMonitor extends EventEmitter {
   }
 
   private teardownSocket(): void {
+    this.connected = false;
+    this.activePromptId = undefined;
+    this.runningIds.clear();
     if (this.ws) {
       const sock = this.ws;
       this.ws = null;
@@ -193,9 +272,13 @@ export class ComfyWsMonitor extends EventEmitter {
         // older servers ignore or don't support client messages
       }
 
-      logger.info("ws-monitor", wasReconnect ? "WebSocket reconnected" : "WebSocket connected", {
-        url: wsUrl,
-      });
+      logger.info(
+        "ws-monitor",
+        wasReconnect ? "WebSocket reconnected" : "WebSocket connected",
+        {
+          url: wsUrl,
+        },
+      );
       this.emit("open");
       if (wasReconnect) {
         this.emit("reconnected");
@@ -211,7 +294,11 @@ export class ComfyWsMonitor extends EventEmitter {
         this.handleBinaryMessage(Buffer.from(event.data));
       } else if (ArrayBuffer.isView(event.data)) {
         this.handleBinaryMessage(
-          Buffer.from(event.data.buffer, event.data.byteOffset, event.data.byteLength),
+          Buffer.from(
+            event.data.buffer,
+            event.data.byteOffset,
+            event.data.byteLength,
+          ),
         );
       }
     };
@@ -226,11 +313,16 @@ export class ComfyWsMonitor extends EventEmitter {
       if (this.ws !== sock) return;
       const wasConnected = this.connected;
       this.connected = false;
+      this.activePromptId = undefined;
+      this.runningIds.clear();
       this.ws = null;
       this.emit("close", { code: ev.code, reason: ev.reason });
       if (!this.closedExplicitly) {
         if (wasConnected) {
-          logger.warn("ws-monitor", `WebSocket disconnected (code=${ev.code}), scheduling reconnect`);
+          logger.warn(
+            "ws-monitor",
+            `WebSocket disconnected (code=${ev.code}), scheduling reconnect`,
+          );
         }
         this.scheduleReconnect();
       }
@@ -240,9 +332,15 @@ export class ComfyWsMonitor extends EventEmitter {
   private scheduleReconnect(): void {
     if (this.closedExplicitly || this.reconnectTimer) return;
     this.reconnecting = true;
-    const delay = Math.min(500 * Math.pow(2, this.reconnectAttempt), this.maxReconnectDelayMs);
+    const delay = Math.min(
+      500 * Math.pow(2, this.reconnectAttempt),
+      this.maxReconnectDelayMs,
+    );
     this.reconnectAttempt += 1;
-    logger.debug("ws-monitor", `Scheduling reconnect attempt ${this.reconnectAttempt} in ${delay}ms`);
+    logger.debug(
+      "ws-monitor",
+      `Scheduling reconnect attempt ${this.reconnectAttempt} in ${delay}ms`,
+    );
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.openSocket();
@@ -279,9 +377,11 @@ export class ComfyWsMonitor extends EventEmitter {
         const promptId = String(data.prompt_id || "");
         if (promptId) {
           this.activePromptId = promptId;
+          this.runningIds.add(promptId);
           this.emit("execution_start", {
             promptId,
-            timestamp: typeof data.timestamp === "number" ? data.timestamp : undefined,
+            timestamp:
+              typeof data.timestamp === "number" ? data.timestamp : undefined,
           });
         }
         break;
@@ -293,30 +393,44 @@ export class ComfyWsMonitor extends EventEmitter {
           this.emit("execution_cached", {
             promptId,
             nodes: Array.isArray(data.nodes) ? data.nodes.map(String) : [],
-            timestamp: typeof data.timestamp === "number" ? data.timestamp : undefined,
+            timestamp:
+              typeof data.timestamp === "number" ? data.timestamp : undefined,
           });
         }
         break;
       }
 
       case "executing": {
-        const promptId = typeof data.prompt_id === "string" ? data.prompt_id : this.activePromptId;
-        const nodeId = data.node === null || data.node === undefined ? null : String(data.node);
-        if (promptId && nodeId === null && this.activePromptId === promptId) {
-          this.activePromptId = undefined;
+        const promptId =
+          typeof data.prompt_id === "string"
+            ? data.prompt_id
+            : this.unambiguous();
+        const nodeId =
+          data.node === null || data.node === undefined
+            ? null
+            : String(data.node);
+        if (promptId && nodeId === null) {
+          this.finishPrompt(promptId);
         } else if (promptId && nodeId !== null) {
           this.activePromptId = promptId;
+          this.runningIds.add(promptId);
         }
         this.emit("executing", {
           promptId,
           nodeId,
-          displayNodeId: typeof data.display_node === "string" ? data.display_node : undefined,
+          displayNodeId:
+            typeof data.display_node === "string"
+              ? data.display_node
+              : undefined,
         });
         break;
       }
 
       case "progress": {
-        const promptId = typeof data.prompt_id === "string" ? data.prompt_id : this.activePromptId;
+        const promptId =
+          typeof data.prompt_id === "string"
+            ? data.prompt_id
+            : this.unambiguous();
         this.emit("progress", {
           promptId,
           nodeId: data.node !== undefined ? String(data.node) : undefined,
@@ -327,7 +441,7 @@ export class ComfyWsMonitor extends EventEmitter {
       }
 
       case "progress_state": {
-        const promptId = String(data.prompt_id || this.activePromptId || "");
+        const promptId = String(data.prompt_id || this.unambiguous() || "");
         if (promptId && data.nodes && typeof data.nodes === "object") {
           this.emit("progress_state", { promptId, nodes: data.nodes });
         }
@@ -335,55 +449,75 @@ export class ComfyWsMonitor extends EventEmitter {
       }
 
       case "executed": {
-        const promptId = String(data.prompt_id || this.activePromptId || "");
+        const promptId = String(data.prompt_id || this.unambiguous() || "");
         if (promptId) {
           this.emit("executed", {
             promptId,
             nodeId: String(data.node ?? ""),
-            displayNodeId: typeof data.display_node === "string" ? data.display_node : undefined,
-            output: (data.output && typeof data.output === "object" ? data.output : {}) as Record<string, unknown>,
+            displayNodeId:
+              typeof data.display_node === "string"
+                ? data.display_node
+                : undefined,
+            output: (data.output && typeof data.output === "object"
+              ? data.output
+              : {}) as Record<string, unknown>,
           });
         }
         break;
       }
 
       case "execution_success": {
-        const promptId = String(data.prompt_id || this.activePromptId || "");
-        if (this.activePromptId === promptId) this.activePromptId = undefined;
+        const promptId = String(data.prompt_id || this.unambiguous() || "");
+        this.finishPrompt(promptId);
         if (promptId) {
           this.emit("execution_success", {
             promptId,
-            timestamp: typeof data.timestamp === "number" ? data.timestamp : undefined,
+            timestamp:
+              typeof data.timestamp === "number" ? data.timestamp : undefined,
           });
         }
         break;
       }
 
       case "execution_error": {
-        const promptId = String(data.prompt_id || this.activePromptId || "");
-        if (this.activePromptId === promptId) this.activePromptId = undefined;
+        const promptId = String(data.prompt_id || this.unambiguous() || "");
+        this.finishPrompt(promptId);
         if (promptId) {
           this.emit("execution_error", {
             promptId,
-            nodeId: data.node_id !== undefined ? String(data.node_id) : undefined,
-            nodeType: typeof data.node_type === "string" ? data.node_type : undefined,
-            exceptionMessage: typeof data.exception_message === "string" ? data.exception_message : undefined,
-            exceptionType: typeof data.exception_type === "string" ? data.exception_type : undefined,
-            traceback: Array.isArray(data.traceback) ? data.traceback.map(String) : undefined,
+            nodeId:
+              data.node_id !== undefined ? String(data.node_id) : undefined,
+            nodeType:
+              typeof data.node_type === "string" ? data.node_type : undefined,
+            exceptionMessage:
+              typeof data.exception_message === "string"
+                ? data.exception_message
+                : undefined,
+            exceptionType:
+              typeof data.exception_type === "string"
+                ? data.exception_type
+                : undefined,
+            traceback: Array.isArray(data.traceback)
+              ? data.traceback.map(String)
+              : undefined,
           });
         }
         break;
       }
 
       case "execution_interrupted": {
-        const promptId = String(data.prompt_id || this.activePromptId || "");
-        if (this.activePromptId === promptId) this.activePromptId = undefined;
+        const promptId = String(data.prompt_id || this.unambiguous() || "");
+        this.finishPrompt(promptId);
         if (promptId) {
           this.emit("execution_interrupted", {
             promptId,
-            nodeId: data.node_id !== undefined ? String(data.node_id) : undefined,
-            nodeType: typeof data.node_type === "string" ? data.node_type : undefined,
-            executed: Array.isArray(data.executed) ? data.executed.map(String) : undefined,
+            nodeId:
+              data.node_id !== undefined ? String(data.node_id) : undefined,
+            nodeType:
+              typeof data.node_type === "string" ? data.node_type : undefined,
+            executed: Array.isArray(data.executed)
+              ? data.executed.map(String)
+              : undefined,
           });
         }
         break;
@@ -404,7 +538,7 @@ export class ComfyWsMonitor extends EventEmitter {
       const data = buf.subarray(8);
       if (data.length > 0) {
         this.emit("preview", {
-          promptId: this.activePromptId,
+          promptId: this.unambiguous(),
           mimeType,
           data,
         });
@@ -426,20 +560,34 @@ export class ComfyWsMonitor extends EventEmitter {
       if (buf.length < 8 + metaLen) return;
       let metadata: Record<string, unknown> = {};
       try {
-        metadata = JSON.parse(buf.subarray(8, 8 + metaLen).toString("utf8")) as Record<string, unknown>;
+        metadata = JSON.parse(
+          buf.subarray(8, 8 + metaLen).toString("utf8"),
+        ) as Record<string, unknown>;
       } catch {
-        metadata = {};
+        return;
       }
+      if (!metadata || typeof metadata !== "object" || Array.isArray(metadata))
+        return;
       const data = buf.subarray(8 + metaLen);
-      const rawType = String(metadata.image_type || metadata.mime_type || "image/jpeg").toLowerCase();
+      const rawType = String(
+        metadata.image_type || metadata.mime_type || "image/jpeg",
+      ).toLowerCase();
       const mimeType =
         rawType === "png" || rawType === "2" || rawType === "image/png"
           ? "image/png"
           : rawType.startsWith("image/")
             ? rawType
             : "image/jpeg";
+      if (
+        !["image/png", "image/jpeg", "image/webp", "image/gif"].includes(
+          mimeType,
+        )
+      )
+        return;
       const promptId =
-        typeof metadata.prompt_id === "string" ? metadata.prompt_id : this.activePromptId;
+        typeof metadata.prompt_id === "string"
+          ? metadata.prompt_id
+          : this.unambiguous();
       const nodeId =
         typeof metadata.display_node_id === "string"
           ? metadata.display_node_id

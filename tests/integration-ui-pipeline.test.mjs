@@ -1,0 +1,157 @@
+// The sole GitHub Studio is mounted from production resources/read. The mock
+// supplies only HTTP/WS (no GPU); both durable data shapes are real.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm, access } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { createServer } from 'node:http';
+import { spawnSync } from 'node:child_process';
+import { chromium } from 'playwright-core';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { mock, preview, until } from './scoped/engine/mock.mjs';
+const root=process.env.AGY_TEST_PLUGIN_ROOT||process.env.AGY_BUNDLE_DIR||fileURLToPath(new URL('../',import.meta.url));
+let executable;
+for(const p of [process.env.AGY_CHROMIUM,chromium.executablePath(),'/usr/bin/chromium'].filter(Boolean)){
+ try{await access(p);if(process.platform==='win32'||spawnSync(p,['--version'],{timeout:4000}).status===0){executable=p;break;}}catch{}
+}
+test('release 单工作台真实链路：显式恢复旧档、与 GitHub 工作流同表，在原 UI 生成一次、WS 显示采样和预览、查看原输出', {timeout:60000,skip:!executable?'No Chromium':false},async t=>{
+    const values = (inputs, outputs, final = false) => ({
+      input: { required: inputs },
+      output: outputs,
+      output_node: final,
+    });
+    const objectInfo = {
+      CheckpointLoaderSimple: values({ ckpt_name: [['fixture.safetensors']] }, ['MODEL', 'CLIP', 'VAE']),
+      CLIPTextEncode: values({ clip: ['CLIP'], text: ['STRING'] }, ['CONDITIONING']),
+      EmptyLatentImage: values({ width: ['INT'], height: ['INT'], batch_size: ['INT'] }, ['LATENT']),
+      KSampler: values(
+        {
+          model: ['MODEL'],
+          seed: ['INT'],
+          steps: ['INT', { min: 1, max: 100 }],
+          cfg: ['FLOAT'],
+          sampler_name: [['euler']],
+          scheduler: [['normal']],
+          positive: ['CONDITIONING'],
+          negative: ['CONDITIONING'],
+          latent_image: ['LATENT'],
+          denoise: ['FLOAT'],
+        },
+        ['LATENT'],
+      ),
+      VAEDecode: values({ samples: ['LATENT'], vae: ['VAE'] }, ['IMAGE']),
+      SaveImage: values({ images: ['IMAGE'], filename_prefix: ['STRING'] }, [], true),
+    };
+
+  const cleanups=[];
+  t.after(async()=>{for(const cleanup of cleanups.reverse())await cleanup();});
+  const sim=await mock({objectInfo});cleanups.push(()=>sim.stop());
+  const temp=await mkdtemp(join(tmpdir(),'agy-one-pane-'));cleanups.unshift(()=>rm(temp,{recursive:true,force:true,maxRetries:8,retryDelay:100}));
+  const env={AGY_COMFY_HOME:join(temp,'old'),AGY_COMFYUI_DATA_DIR:join(temp,'project'),AGY_COMFYUI_NO_POINTER:'1'};
+  const makeClient=async()=>{
+    const trans=new StdioClientTransport({command:process.execPath,args:[join(root,'dist/mcp-server.mjs')],cwd:temp,env,stderr:'pipe'});
+    const c=new Client({name:'release-Studio-real-tests',version:'1.0'},{capabilities:{}});await c.connect(trans);return c;
+  };
+  const un=r=>{if(r.isError)throw Error(r.content?.[0]?.text||'MCP error');return r.structuredContent||JSON.parse(r.content?.[0]?.text||'{}');};
+  const seed=await makeClient();let key;
+  try {
+    key=un(await seed.callTool({name:'comfyui_open_session',arguments:{}})).sessionKey;
+    const graph=JSON.parse(await readFile(join(root,'examples/02-local-checkpoint.api.json'),'utf8'));
+    graph['1'].inputs.ckpt_name='fixture.safetensors';graph['5'].inputs.steps=28;
+    un(await seed.callTool({name:'comfyui_connect',arguments:{sessionKey:key,url:sim.base}}));
+    un(await seed.callTool({name:'comfyui_import_workflow',arguments:{sessionKey:key,name:'恢复的产品摄影',graph}}));
+    un(await seed.callTool({name:'comfyui_import_workflow',arguments:{name:'GitHub 本地工作流',workflowJson:graph}}));
+  } finally{await seed.close();}
+  // Real restart, fresh MCP peer, no private key shared with this pane yet.
+  const client=await makeClient();cleanups.push(()=>client.close());
+  un(await client.callTool({name:'comfyui_connect',arguments:{url:sim.base,autoDetect:false}}));
+  const rs=await client.listResources();
+  const native='ui://agy-comfyui/studio.html';
+  assert.deepEqual(rs.resources.filter(x=>x.uri.includes('studio')).map(x=>x.uri),[native]);
+  const html=(await client.readResource({uri:native})).contents[0].text;
+  assert.equal(html,await readFile(join(root,'dist/ui/studio.html'),'utf8'));
+  const js=await readFile(new URL('./ui/pipeline-host.mjs',import.meta.url));
+  const top='<!doctype html><meta charset="utf-8"><style>body,html,iframe{width:100%;height:100%;margin:0;border:0}</style><iframe sandbox="allow-scripts"></iframe><script type="module" src="/bridge"></script>';
+  const server=createServer((req,res)=>{res.setHeader('content-type',req.url==='/bridge'?'text/javascript':'text/html;charset=utf-8');res.end(req.url==='/bridge'?js:req.url==='/studio'?html:top);});
+  await new Promise((r,n)=>server.once('error',n).listen(0,'127.0.0.1',r));cleanups.push(()=>new Promise(r=>{server.close(r);server.closeAllConnections();}));
+  const browser=await chromium.launch({headless:true,executablePath:executable});cleanups.push(()=>browser.close());
+  const page=await browser.newPage({viewport:{width:1040,height:840}});page.setDefaultTimeout(7000);
+  const errors=[],caps=new Set(),calls=[],active=new Map(), observations=[];
+  page.on('pageerror',e=>errors.push(e.message));
+  await page.exposeFunction('initialScene',()=>({content:[{type:'text',text:'{}'}]}));
+  await page.exposeFunction('abortRelay',id=>active.get(id)?.abort());
+  await page.exposeFunction('proxyTool',async(id,p)=>{
+    const ac=new AbortController();active.set(id,ac);caps.add(p._meta?.['agy-comfyui/view-capability']);
+    calls.push([p.name,p.arguments.action||'']);
+    try{
+      const r=await client.callTool(p,undefined,{signal:ac.signal,timeout:40000});
+      if(!r.isError && p.name==='comfyui_ui_state')observations.push({cap:p._meta?.['agy-comfyui/view-capability'],jobs:(un(r).jobs||[]).map(j=>j.id)});
+      if(r.isError)errors.push(p.name+' '+(r.content?.[0]?.text||'').slice(0,350));return r;
+    }finally{active.delete(id);}
+  });
+  try{
+    await page.goto('http://127.0.0.1:'+server.address().port);
+    const f=page.frameLocator('iframe');
+    await f.getByRole('button',{name:/工作流管理/}).click();
+    await f.getByText('GitHub 本地工作流',{exact:true}).first().waitFor();
+    assert.equal(await f.getByText('恢复的产品摄影',{exact:true}).count(),0);
+    await f.getByRole('button',{name:'设置',exact:true}).click();
+    await f.getByText('恢复旧版数据（可选）',{exact:true}).click();
+    await f.getByLabel('旧版会话码').fill(key);
+    await f.getByRole('button',{name:'恢复此会话的记录'}).click();
+    await f.getByText('已关联旧记录。').waitFor();
+    await f.getByRole('button',{name:/工作流管理/}).click();
+    await f.getByText('恢复的产品摄影',{exact:true}).first().click();
+    await f.getByText('GitHub 本地工作流',{exact:true}).first().waitFor();
+    await f.getByRole('button',{name:'一键运行',exact:true}).click();
+    await until(()=>sim.posts.length===1,6500);
+    const post=sim.posts[0], card=f.locator('.card').filter({hasText:'恢复的产品摄影'});
+    await card.locator('.pill.queued').waitFor();
+    const t0=Date.now();
+    sim.event(post.id,'execution_start',{});sim.event(post.id,'executing',{node:'5'});
+    sim.event(post.id,'progress',{node:'5',value:18,max:28});sim.sockets.get(post.client_id).send(preview(post.id));
+    await card.getByText('64%',{exact:true}).waitFor();const progressMs=Date.now()-t0;
+    await card.locator('img').evaluate(im=>im.decode());
+    assert.equal(await card.locator('img').evaluate(im=>im.naturalWidth),1);
+    if(process.env.AGY_UI_CAPTURE_PATH)await page.screenshot({path:process.env.AGY_UI_CAPTURE_PATH});
+    const start=Date.now();sim.finish(post.id);await card.locator('.pill.completed').waitFor();const finishMs=Date.now()-start;
+    await f.getByRole('button',{name:/生成资产/}).click();
+    const output=f.locator('.asset-card, .card').filter({hasText:'output.png'}).first();
+    const open=f.locator('.asset-grid img, img.asset-thumb, .gallery img, .asset-card img, .card img').first();
+    await open.waitFor();await open.click();
+    await f.locator('.modal-card img').evaluate(im=>im.decode());
+    assert.equal(await f.locator('.modal-card img').evaluate(im=>im.naturalWidth),1);
+    assert.equal(sim.posts.length,1);assert.equal(caps.size,1);assert.match([...caps][0],/^[a-f0-9]{32}$/);
+    assert.ok(calls.some(c=>c[0]==='comfyui_get_preview')&&calls.some(c=>c[0]==='comfyui_get_media'));
+    // A fresh anonymous pane must NOT see the prior pane's native pending job.
+    // Exporting the bearer is an explicit Settings action; never print its value.
+    await f.locator('.modal-card').getByRole('button',{name:'✕',exact:true}).click();
+    await f.getByRole('button',{name:'设置',exact:true}).click();
+    await f.getByText('无宿主会话标识的视图恢复码',{exact:true}).click();
+    assert.equal(await f.getByLabel('我的视图恢复码',{exact:true}).count(),0);
+    await f.getByRole('button',{name:'显示我的视图恢复码'}).click();
+    const recovery=await f.getByLabel('我的视图恢复码',{exact:true}).inputValue();
+    assert.match(recovery,/^AGY-VIEW-1:[0-9a-f]{32}$/);
+    un(await client.callTool({name:'comfyui_connect',arguments:{url:sim.base,autoDetect:false}}));
+    const paneMeta={ 'agy-comfyui/view-capability':recovery.split(':')[1] };
+    const pending=un(await client.callTool({name:'comfyui_run_workflow',arguments:{workflowId:'GitHub 本地工作流',mode:'async',idempotencyKey:'ui-recovery-fixture'},_meta:paneMeta})).job;
+    assert.ok(pending.id);
+    await page.reload();
+    await until(()=>observations.some(o=>typeof o.cap==='string' && o.cap!==paneMeta['agy-comfyui/view-capability']),6500);
+    assert.ok(observations.filter(o=>o.cap!==paneMeta['agy-comfyui/view-capability']).every(o=>!o.jobs.includes(pending.id)),'unrelated fresh pane must not list the job');
+    await f.getByRole('button',{name:'设置',exact:true}).click();
+    await f.getByText('无宿主会话标识的视图恢复码',{exact:true}).click();
+    assert.equal(await f.getByText(pending.id,{exact:true}).count(),0);
+    await f.getByRole('button',{name:'使用已保存的视图恢复码'}).click();
+    await f.getByLabel('输入已保存的视图恢复码').fill(recovery);
+    await f.getByRole('button',{name:'确认恢复此视图'}).click();
+    await f.getByText(pending.id,{exact:true}).waitFor(); // in retained native queue
+    assert.equal(sim.posts.length,2,'restoring a pane cannot regenerate a job');
+    assert.equal(await f.getByText('恢复的产品摄影',{exact:true}).count(),0,'new frame needs its own old-data authorization');
+    assert.deepEqual(errors,[]);
+    t.diagnostic('真实 Chromium '+browser.version()+' + 发布 stdio + 旧档 + Mock ComfyUI WS：采样到 DOM '+progressMs+' ms，完成到 DOM '+finishMs+' ms；非 Antigravity/Windows GPU 实机。');
+  }catch(e){t.diagnostic('App errors: '+JSON.stringify(errors)+'; recent calls: '+JSON.stringify(calls.slice(-12)));throw e;}
+});

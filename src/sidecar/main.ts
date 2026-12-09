@@ -1,3 +1,6 @@
+import { issueNativeReceipt } from "../merged/receipts.js";
+import { runScopedWatcher } from "../scoped/service/watcher.js";
+import { permittedShared } from "../scoped/service/classic-route.js";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -28,8 +31,12 @@ export class ComfySidecarDaemon {
   private readonly agentApiBin: string;
   private readonly reconcileIntervalMs: number;
   private pollTimer: NodeJS.Timeout | null = null;
-  private notifiedJobIds = new Set<string>();
+  private lastRecovery = 0;
+  private noticeCursor = 0;
+  private observed = new Map<string, { hash: string; at: number }>();
+  private recovering = false;
   private stopped = false;
+  private readonly stopSignal = new AbortController();
 
   constructor(options: SidecarRuntimeOptions = {}) {
     this.store = new PluginStore(options.dataDir);
@@ -41,15 +48,18 @@ export class ComfySidecarDaemon {
       maxReconnectDelayMs: settings.wsReconnectMaxDelayMs,
     });
     this.jobManager = new JobManager(this.store, this.client, this.ws);
-    this.agentApiBin =
-      options.agentApiBin || process.env.AGY_COMFYUI_AGENTAPI_BIN || "agentapi";
+    this.agentApiBin = options.agentApiBin || process.env.AGY_COMFYUI_AGENTAPI_BIN || "agentapi";
     this.reconcileIntervalMs = options.reconcileIntervalMs ?? 5000;
 
     this.jobManager.on("job_completed", (job: ComfyJob) => {
-      void this.handleTerminalJob(job);
+      void this.handleTerminalJob(job).catch(() =>
+        logger.warn("sidecar", "Could not record notification; no untracked delivery attempted."),
+      );
     });
     this.jobManager.on("job_failed", (job: ComfyJob) => {
-      void this.handleTerminalJob(job);
+      void this.handleTerminalJob(job).catch(() =>
+        logger.warn("sidecar", "Could not record notification; no untracked delivery attempted."),
+      );
     });
   }
 
@@ -72,6 +82,7 @@ export class ComfySidecarDaemon {
     this.writeHeartbeat();
 
     // Lightweight periodic store sync + state heartbeat (NOT ComfyUI 90s polling!)
+    let firstPass = true;
     this.pollTimer = setInterval(() => {
       if (this.stopped) return;
       const changed = this.store.syncIfModifiedExternally();
@@ -83,8 +94,43 @@ export class ComfySidecarDaemon {
         } catch {
           // ignore invalid transitional settings
         }
-        void this.jobManager.reconcileActiveJobs().catch(() => {});
       }
+      // A submitting stdio client may have exited; its WS clientId then receives no events.
+      // Reconcile only stale, active foreign work, never poll ComfyUI while idle/healthy.
+      const now = Date.now();
+      let needsRecovery = false;
+      const activeIds = new Set<string>();
+      const jobs = changed || firstPass || this.observed.size ? this.store.listJobs() : [];
+      firstPass = false;
+      for (const j of jobs) {
+        if (j.status !== "running" && j.status !== "queued") continue;
+        activeIds.add(j.id);
+        if (j.clientId === this.ws.getClientId()) continue;
+        const hash = JSON.stringify([j.status, j.progress, j.preview?.updatedAt]),
+          old = this.observed.get(j.id);
+        if (!old || old.hash !== hash) this.observed.set(j.id, { hash, at: now });
+        else if (now - old.at > 15_000) needsRecovery = true;
+      }
+      for (const id of this.observed.keys()) if (!activeIds.has(id)) this.observed.delete(id);
+      if (!this.recovering && now - this.lastRecovery > 15_000 && needsRecovery) {
+        this.recovering = true;
+        this.lastRecovery = now;
+        void this.jobManager
+          .reconcileActiveJobs()
+          .catch(() => {})
+          .finally(() => {
+            this.recovering = false;
+          });
+      }
+      // The submitting MCP can persist a terminal event before the observer sees it.
+      const pending = this.store.getSettings().notifyMode === "none" ? [] : this.store.listPendingWakeups();
+      for (let i = 0; i < Math.min(pending.length, 32); i++) {
+        const w = pending[(this.noticeCursor + i) % pending.length];
+        const job = this.store.getJob(w.jobId);
+        if (job && (job.status === "completed" || job.status === "failed") && !job.notifiedAgent)
+          void this.handleTerminalJob(job).catch(() => {});
+      }
+      this.noticeCursor = pending.length ? (this.noticeCursor + 32) % pending.length : 0;
       this.writeHeartbeat();
     }, this.reconcileIntervalMs);
 
@@ -97,6 +143,7 @@ export class ComfySidecarDaemon {
 
   stop(): void {
     this.stopped = true;
+    this.stopSignal.abort();
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
@@ -106,27 +153,47 @@ export class ComfySidecarDaemon {
     logger.info("sidecar", "agy-comfyui Sidecar stopped gracefully");
   }
 
-  async handleTerminalJob(job: ComfyJob): Promise<{ dispatched: boolean; method?: string; reason?: string }> {
-    if (this.notifiedJobIds.has(job.id) || job.notifiedAgent) {
+  async handleTerminalJob(
+    job: ComfyJob,
+  ): Promise<{ dispatched: boolean; method?: string; reason?: string }> {
+    if (job.notifiedAgent || this.store.getJob(job.id)?.notifiedAgent) {
       return { dispatched: false, reason: "already_notified" };
     }
-    this.notifiedJobIds.add(job.id);
-
     const settings: PluginSettings = this.store.getSettings();
-    const outputsText = job.outputs
-      .map((o) => `- ${o.filename}${o.localPath ? ` (${o.localPath})` : ""}`)
-      .join("\n");
-
-    const promptText =
-      job.status === "completed"
-        ? `[agy-comfyui 完成通知] 任务 ${job.id} (${job.workflowName}) 已生成完成，耗时 ${((job.durationMs || 0) / 1000).toFixed(1)} 秒。\n输出文件:\n${outputsText || "(无输出文件)"}\n请向用户展示并继续后续处理。`
-        : `[agy-comfyui 异常通知] 任务 ${job.id} (${job.workflowName}) 执行失败: ${job.error?.message || "未知错误"}。请排查或提示用户。`;
+    // No prompt text, arbitrary workflow names, filenames, paths or errors in host messages.
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(job.id) || !["completed", "failed"].includes(job.status))
+      return { dispatched: false, reason: "invalid_job" };
 
     if (settings.notifyMode === "none") {
       // Strictly never start or inject AI conversations unless user explicitly opts in
       return { dispatched: false, reason: "notify_mode_none" };
     }
 
+    if (!(await permittedShared(settings.notifyMode, job.conversationId, job.createdAt))) {
+      return { dispatched: false, reason: "local_route_required" };
+    }
+    if (settings.notifyMode === "sidecar_new_conversation" && !job.studioScope)
+      return { dispatched: false, reason: "no_trusted_job_scope" };
+    // Durably consume BEFORE dispatch: a crash after agentapi accepts must not send twice.
+    if (!this.store.claimAgentNotice(job.id)) return { dispatched: false, reason: "already_notified" };
+    // Receipt grants read-only access to this one terminal record, never a session, path or prompt.
+    let promptText = `[ComfyUI Studio] 任务 ${job.id} 状态：${job.status}。请勿重复生成。`;
+    try {
+      const attestation = await issueNativeReceipt(this.store, job.id, {
+        contextId: job.studioScope,
+        conversationId: settings.notifyMode === "sidecar_send_message" ? job.conversationId : undefined,
+      });
+      promptText += ` 请用 comfyui_read_completion 读取此任务，只读回执：${attestation.receipt}。`;
+    } catch {
+      // A project hand-off without verified single-job scope must not disclose even a job ID.
+      if (settings.notifyMode === "sidecar_new_conversation")
+        return { dispatched: false, reason: "no_authorized_receipt" };
+    }
+    if (
+      !(await permittedShared(settings.notifyMode, job.conversationId, job.createdAt)) ||
+      this.stopSignal.signal.aborted
+    )
+      return { dispatched: false, reason: "revoked_or_stopped" };
     if (settings.notifyMode === "sidecar_send_message") {
       if (!job.conversationId) {
         return { dispatched: false, reason: "missing_conversation_id" };
@@ -134,14 +201,15 @@ export class ComfySidecarDaemon {
       try {
         await execFileAsync(this.agentApiBin, ["send-message", job.conversationId, promptText], {
           timeout: 15000,
+          signal: this.stopSignal.signal,
+          windowsHide: true,
         });
-        job.notifiedAgent = true;
-        this.store.saveJob(job);
+
         this.store.consumeWakeup(job.id);
         return { dispatched: true, method: "send-message" };
       } catch (err: any) {
-        logger.warn("sidecar", `agentapi send-message failed: ${err?.message || err}`);
-        return { dispatched: false, reason: err?.message || "agentapi_error" };
+        logger.warn("sidecar", "agentapi send-message did not confirm delivery");
+        return { dispatched: false, reason: "agentapi_failure_or_unknown" };
       }
     }
 
@@ -149,14 +217,15 @@ export class ComfySidecarDaemon {
       try {
         await execFileAsync(this.agentApiBin, ["new-conversation", promptText], {
           timeout: 15000,
+          signal: this.stopSignal.signal,
+          windowsHide: true,
         });
-        job.notifiedAgent = true;
-        this.store.saveJob(job);
+
         this.store.consumeWakeup(job.id);
         return { dispatched: true, method: "new-conversation" };
       } catch (err: any) {
-        logger.warn("sidecar", `agentapi new-conversation failed: ${err?.message || err}`);
-        return { dispatched: false, reason: err?.message || "agentapi_error" };
+        logger.warn("sidecar", "agentapi new-conversation did not confirm delivery");
+        return { dispatched: false, reason: "agentapi_failure_or_unknown" };
       }
     }
 
@@ -179,19 +248,25 @@ export class ComfySidecarDaemon {
   }
 }
 
-const isEntrypoint =
-  process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+const isEntrypoint = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
 
 if (isEntrypoint) {
   const daemon = new ComfySidecarDaemon();
+  const exit = new AbortController();
   const handleExit = () => {
+    exit.abort();
     daemon.stop();
-    process.exit(0);
   };
-  process.on("SIGINT", handleExit);
-  process.on("SIGTERM", handleExit);
-  void daemon.start().catch((err) => {
-    logger.error("sidecar", `Sidecar failed to start: ${err?.stack || err}`);
-    process.exit(1);
-  });
+  process.once("SIGINT", handleExit);
+  process.once("SIGTERM", handleExit);
+  // Both monitors run within this one host-owned process. No detached process or OS service.
+  void Promise.all([daemon.start(), runScopedWatcher(exit.signal)])
+    .then(() => {
+      if (exit.signal.aborted) process.exit(0);
+    })
+    .catch((err) => {
+      logger.error("sidecar", `Combined watcher failed: ${err?.name || "error"}`);
+      handleExit();
+      process.exit(1);
+    });
 }

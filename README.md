@@ -1,101 +1,47 @@
-# agy-comfyui — Google Antigravity 专用 ComfyUI Studio 插件
+# ComfyUI Studio · agy-comfyui 0.2.0
 
-专为 **Google Antigravity** 与 **Windows ComfyUI Desktop** 打造的实时 WebSocket 驱动插件，彻底告别“每隔 90 秒轮询一次任务状态”的延迟体验。
+用 Google Antigravity 驱动已安装的本机 ComfyUI Desktop。保留 GitHub 项目原来的**一个 ComfyUI Studio**、一套常用工具和一个任务队列。它主要监听 ComfyUI 的 WebSocket，不需要 Agent 写命令每 90 秒查一次。生成仍由你的模型和 GPU 完成。
 
-核心技术栈：**MCP（工具调用）+ MCP Apps（左侧栏全屏与对话侧边栏交互面板）+ WebSocket（实时进度、显存监控与二进制预览）+ 后台任务 / Sidecar（完成后即时响应）**。
+## Windows 安装（不改 ComfyUI）
 
----
+1. 安装或确认已有 Node.js **22.15 或以上**和可用的官方 `agy` CLI。下载本次 **安装 ZIP** 到本机，核对发布方提供的 SHA-256，解压到新的空目录；不要覆盖旧插件。
+2. 在解压目录打开 PowerShell：
+   ```powershell
+   .\Install.ps1 -CheckOnly
+   .\Install.ps1
+   ```
+   预编译 `dist/` 已包含在内，不用 npm，也不安装 Python、CUDA、模型或系统服务。默认不安装可持续驻留的 Sidecar。脚本使用官方插件管理命令，不替你修改全局配置。运行策略阻止本地脚本时，请遵守组织策略并检查脚本来源。
+3. 重新载入插件/MCP。先启动 ComfyUI Desktop，让 Agent “打开 ComfyUI Studio，连接本机 ComfyUI”。优先尝试动态端口发现，或明确提供 Desktop 显示的回环地址；不要把局域网或公网服务当作本机。
+4. 已有同名安装？先备份，不要覆盖、不要用两个同名版本并行访问旧工作室。见[升级、授权、回退和卸载](docs/host/WINDOWS.md)。
 
-## 一键安装（推荐直接让 Antigravity 自己安装）
+可直接在**此整合版本源码**目录运行 `agy plugin validate . --strict` 或按相同方式安装；仓库保留零构建发布形式。**本交付不代表 GitHub main 已更新**：合并前从公开仓库地址安装得到的是该远端版本，不是这个 ZIP。
 
-本仓库已直接附带零依赖自包含构建产物（`dist/`），**无需手动安装依赖或本地编译**，Antigravity 会使用内置 Node.js 运行时直接拉起插件。
+## 日常用法：只打开 ComfyUI Studio
 
-### 方式一：让 Antigravity 直接从 GitHub 安装（最简单）
+让 Agent 调用 `comfyui_open_panel`，或者从 Antigravity 左侧/侧栏打开 **同一个** Studio；对话里的小任务卡也是这个 Studio 的一个任务，不是另一套工作台。原有 GPU/显存、外部队列、Desktop 工作流同步、编辑器 JSON 转换、预设 ZIP、可写 Skill、Load Area 和批量生成继续使用原来的按钮与 `comfyui_*` 工具。
 
-在终端运行：
+1. **选择工作流。** 在「工作流」页选择现有图、同步 Desktop 工作流或导入文件。可从 [本地色卡](examples/01-local-smoke.api.json) 开始，不用下载模型。其他[本地示例](examples/README.zh-CN.md)覆盖已有 checkpoint、图片变体和视频/音频通路自检。
+2. **运行一次。** 短任务同步运行；长任务异步提交，按 ID 等待或查看面板。节点例：`KSampler 18/28 · 64%` 指**这个采样阶段**，不是整图进度。Agent 不应反复执行终端命令。给重要提交传稳定的 `idempotencyKey`；答复不明时用 `comfyui_find_submission` 查原单，不要重复生成。
+3. **拿结果。** 同一「任务」和「资产」页显示属于当前访问范围的结果。普通 MCP 客户端没有界面也能使用同一工具。设备级清队列/中断影响整台 ComfyUI（包括其他客户端），要和取消某一个任务区分。
+4. **只有已用过早期独立交付包才需恢复**：在 Studio 设置中明确关联自己的旧工作室键，或使用 `comfyui_restore_legacy`。随后旧工作流、任务和资产都出现在**原来的列表**，直接按原 ID 使用；不需要复制工作流、手动切换模式或再开一个页面。不会扫描其他旧工作室。若宿主连接重建，可能需要重新关联。请勿分享旧键或把它当普通任务 ID。
 
-```bash
-agy plugin install https://github.com/zhu748/agy-comfyui
-```
+正常监听和一次后台等待不等于自动向原对话写消息。Sidecar 和通知需要本机明确授权，默认不启动新对话；真实 Windows 宿主收件、模型续接和 GPU 出图仍须本机验收。
 
-或者直接在 Antigravity 对话中发送：
+### 通用 MCP 客户端与无宿主会话标识
 
-> 「帮我运行 `agy plugin install https://github.com/zhu748/agy-comfyui` 安装 ComfyUI Studio 插件，然后重启插件 MCP 服务。」
+普通 stdio 客户端使用 `node "<插件绝对路径>/dist/mcp-server.mjs"` 即可；不要给非 Antigravity 宿主手动设置 `AGY_COMFYUI_NATIVE_HOST=1`。通用客户端默认按自己的 MCP 连接隔离；需要跨重启找回私有任务时，请按[界面与作用域说明](docs/MERGED-UI.md)保存自己的恢复凭据。原生宿主若漏传会话/视图标识，插件不会在以后找不回任务的情况下静默提交。旧工作室恢复键和当前视图的恢复码不是同一种凭据。
 
-安装完成后，在 Antigravity App 中打开面板：
-- **左侧导航栏入口**：展开左侧栏 **Plugins（插件）** 折叠区，直接点击 **ComfyUI Studio** 即可打开全屏工作台（由 `_meta["com.google.antigravity/ui"].entrypoints` 的 `global` 入口自动注册）。
-- **对话右侧边栏入口**：在任意对话右上角 **Overview > Plugins**、侧边栏 **`+` 新标签页** 或直接让 Agent 调用 `comfyui_open_panel`，即可在对话旁并行操作 ComfyUI Studio（`aux_pane`）。
-- **对话内嵌进度卡片**：当 Agent 调用生成与等待工具时，对话中自动内嵌实时进度与预览卡片。
-
-### 方式二：使用 Windows PowerShell 安装脚本（支持可选启用 Sidecar）
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
-```
-
-如需同时授权在 `~/.gemini/config/config.json` 中启用后台常驻 **Sidecar（`agy-comfyui/comfyui-watcher`）**（脚本会先询问确认并自动备份原配置）：
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -EnableSidecar
-```
-
-### 方式三：手动复制安装（无 `agy` CLI 环境）
-
-将本仓库目录直接复制到 Antigravity 官方全局插件目录并重启 Antigravity：
-- Windows：`%USERPROFILE%\.gemini\config\plugins\agy-comfyui`
-- macOS / Linux：`~/.gemini/config/plugins/agy-comfyui`
-
----
-
-## 核心功能亮点
-
-- **实时 WebSocket 进度与外部任务感知（非 90 秒轮询）**
-  - 提交前预分配 UUID `prompt_id`，持久监听 `/ws?clientId=...` 与二进制预览帧（Type 1 / 4）。
-  - 采样阶段精确显示 `KSampler · 18/28 Steps (64%)`，非采样节点如实显示当前运行节点，绝不伪造百分比；即使是在 ComfyUI Desktop 原生界面手动触发的任务也会在面板中实时显示并支持一键中断。
-  - WebSocket 断线指数退避自动重连，重连即刻通过 `/queue` + `/history` 对账恢复。
-- **全面掌控本地 ComfyUI**
-  - **硬件与队列控制**：顶部实时 GPU 型号与 **VRAM 显存占用条**，支持模型工具 `comfyui_control` 与 UI 一键 **释放显存**、**卸载模型**、**中断当前任务**、**清空排队**、**重连 WS**。
-  - **一键同步 ComfyUI 工作流**：通过 `comfyui_control({ action: "sync_userdata_workflows" })` 或面板「从 ComfyUI 同步」按钮，直接读取 ComfyUI Desktop 里已保存的 `.json` 工作流，自动转 API 格式、提取可调参数与 Load Area 槽位。
-  - **多图连出与 Load Area 直接上传**：支持 `batchCount`（1~8 张自动随机种子连出），支持在工作流面板中直接选择本地图片/视频/音频上传至 ComfyUI `input/`。
-- **同步 + 后台异步双模式**
-  - `mode: "sync"`：快速出图，实时流式推送 `notifications/progress` 并在完成瞬间返回。
-  - `mode: "async"` + `comfyui_wait_job`（已配置 `background: "always"`）：适合 Wan / Hunyuan 视频或大分辨率批量生成，Agent 释放且不消耗轮询 Token，完成后即时唤醒原对话返回图片与路径。
-- **工作流 Skill 包与资产管理**
-  - 导入工作流不覆盖既有文件；支持 `fflate` `.zip` 预设导入导出与每工作流独立 `SKILL.md`。
-  - 生成资产支持图片/视频/音频预览、一键「复用参数」、在 Antigravity 侧栏直接打开输出文件、打开本地目录、二次确认安全删除。
-
----
-
-## 卸载指南
+## 开发、复验与文档
 
 ```bash
-agy plugin uninstall agy-comfyui
-```
-
-或在 Windows PowerShell 中运行（保留用户原有其他配置与工作流/资产缓存，彻底清理可追加 `-PurgeData`）：
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\uninstall.ps1
-```
-
----
-
-## 开发、测试与打包
-
-```bash
-npm install
+npm ci
 npm run typecheck
 npm test
 npm run package
 ```
 
-详细文档：
-- 调研与 Antigravity 能力分级：[RESEARCH.md](RESEARCH.md)
-- 系统架构与时序设计：[ARCHITECTURE.md](ARCHITECTURE.md)
-- 自动化测试与验证报告：[TEST_REPORT.md](TEST_REPORT.md)
+生成 `release/agy-comfyui-0.2.0.zip` 和 `release/agy-comfyui-0.2.0-source.zip`（包根含 `plugin.json` 与 SHA256SUMS.txt）。源码包包含对应可直接启动的产物和 CI。正式验证设置 `AGY_REQUIRE_CLI=1` 并提供 `agy`，否则本地脚本会说明只做了结构检查。安装脚本、安全升级与卸载：[Windows](docs/host/WINDOWS.md)。
 
----
-
-## 许可证与开源声明
-
-本项目基于 [MIT License](LICENSE) 开源。工作流图解析、参数提取、`DynamicCombo` 展平、Load Area 槽位及每工作流 Skill 包机制参考了 MIT 开源项目 [dsh-comfyui](https://github.com/fandc520/dsh-comfyui)（完整归属说明见 [NOTICE](NOTICE)）。未复制任何 AGPL 许可代码。
+- [三方功能对照与迁移决定](docs/INTEGRATION.md) · [统一工具名与权限边界](docs/INTEGRATED-TOOLS.md) · [面板与权限](docs/MERGED-UI.md) · [实际发布入口清单](docs/MCP-INVENTORY.json)
+- [架构](ARCHITECTURE.md) · [宿主能力与协议来源](RESEARCH.md) · [测试、指标与未测项](TEST_REPORT.md)
+- [MIT](LICENSE) · [仓库原有归属](NOTICE) · [实际依赖许可证全文](THIRD_PARTY_NOTICES.md)

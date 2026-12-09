@@ -16,7 +16,9 @@ export interface PortLockInfo {
 
 export function normalizeBaseUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
-  const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+  const withProto = /^https?:\/\//i.test(trimmed)
+    ? trimmed
+    : `http://${trimmed}`;
   const parsed = new URL(withProto);
   return `${parsed.protocol}//${parsed.host}${parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "")}`;
 }
@@ -30,11 +32,16 @@ export function isLoopbackUrl(rawUrl: string): boolean {
   }
 }
 
-export function assertAllowedComfyUrl(rawUrl: string, allowRemote = false): string {
+export function assertAllowedComfyUrl(
+  rawUrl: string,
+  allowRemote = false,
+): string {
   const normalized = normalizeBaseUrl(rawUrl);
   const parsed = new URL(normalized);
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error(`Unsupported protocol "${parsed.protocol}" for ComfyUI URL. Only http/https allowed.`);
+    throw new Error(
+      `Unsupported protocol "${parsed.protocol}" for ComfyUI URL. Only http/https allowed.`,
+    );
   }
   if (!allowRemote && !LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
     throw new Error(
@@ -50,14 +57,25 @@ export function getPortLockDirs(): string[] {
     dirs.push(path.resolve(process.env.COMFY_PORT_LOCK_DIR));
   }
   if (process.platform === "win32") {
-    const appData = process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming");
-    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+    const appData =
+      process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming");
+    const localAppData =
+      process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
     dirs.push(path.join(appData, "Comfy Desktop", "port-locks"));
     dirs.push(path.join(localAppData, "Comfy Desktop", "port-locks"));
   } else if (process.platform === "darwin") {
-    dirs.push(path.join(os.homedir(), "Library", "Application Support", "Comfy Desktop", "port-locks"));
+    dirs.push(
+      path.join(
+        os.homedir(),
+        "Library",
+        "Application Support",
+        "Comfy Desktop",
+        "port-locks",
+      ),
+    );
   } else {
-    const xdg = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
+    const xdg =
+      process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
     dirs.push(path.join(xdg, "Comfy Desktop", "port-locks"));
   }
   return Array.from(new Set(dirs));
@@ -109,8 +127,12 @@ export function readPortLocks(lockDirs = getPortLockDirs()): PortLockInfo[] {
         results.push({
           port,
           pid,
-          installationName: typeof raw.installationName === "string" ? raw.installationName : undefined,
-          timestamp: typeof raw.timestamp === "number" ? raw.timestamp : undefined,
+          installationName:
+            typeof raw.installationName === "string"
+              ? raw.installationName
+              : undefined,
+          timestamp:
+            typeof raw.timestamp === "number" ? raw.timestamp : undefined,
           filePath,
         });
       } catch {
@@ -133,22 +155,59 @@ export async function probeComfyEndpoint(
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const cleanUrl = normalizeBaseUrl(url);
-    const res = await fetch(`${cleanUrl}/system_stats`, {
-      method: "GET",
-      signal: controller.signal,
-    });
-    if (res.ok) {
-      return { reachable: true, latencyMs: Date.now() - start };
+    // A random HTTP 200 (including a desktop login page) is not a Comfy endpoint.
+    // GET probes are bounded; never follow a loopback redirect to another service.
+    for (const route of [
+      "/system_stats",
+      "/queue",
+      "/api/system_stats",
+      "/api/queue",
+    ]) {
+      const res = await fetch(cleanUrl + route, {
+        signal: controller.signal,
+        redirect: "error",
+        credentials: "omit",
+      });
+      if (!res.ok || !res.body) {
+        await res.body?.cancel();
+        continue;
+      }
+      const reader = res.body.getReader(),
+        chunks: Uint8Array[] = [];
+      let size = 0;
+      try {
+        for (;;) {
+          const r = await reader.read();
+          if (r.done) break;
+          size += r.value.byteLength;
+          if (size > 256 * 1024) {
+            await reader.cancel();
+            break;
+          }
+          chunks.push(r.value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      if (size > 256 * 1024) continue;
+      let data;
+      try {
+        data = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      } catch {
+        continue;
+      }
+      if (
+        (route.endsWith("/system_stats") &&
+          data?.system &&
+          typeof data.system === "object" &&
+          Array.isArray(data.devices)) ||
+        (route.endsWith("/queue") &&
+          Array.isArray(data?.queue_running) &&
+          Array.isArray(data?.queue_pending))
+      )
+        return { reachable: true, latencyMs: Date.now() - start };
     }
-    // Some reverse proxies or older builds expose /queue without /system_stats
-    const qRes = await fetch(`${cleanUrl}/queue`, {
-      method: "GET",
-      signal: controller.signal,
-    });
-    if (qRes.ok) {
-      return { reachable: true, latencyMs: Date.now() - start };
-    }
-    return { reachable: false, error: `HTTP ${res.status}` };
+    return { reachable: false, error: "Not a recognized ComfyUI API" };
   } catch (err: any) {
     return { reachable: false, error: err?.message || String(err) };
   } finally {
@@ -221,7 +280,9 @@ export async function discoverComfyEndpoints(
     candidates.map(async (c): Promise<ComfyEndpointDiscovery> => {
       const probe = await probeComfyEndpoint(c.url, timeoutMs);
       const parsed = new URL(c.url);
-      const port = Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80));
+      const port = Number(
+        parsed.port || (parsed.protocol === "https:" ? 443 : 80),
+      );
       return {
         url: c.url,
         source: c.source,
@@ -230,7 +291,9 @@ export async function discoverComfyEndpoints(
         ...(c.installationName ? { installationName: c.installationName } : {}),
         ...(c.timestamp !== undefined ? { timestamp: c.timestamp } : {}),
         reachable: probe.reachable,
-        ...(probe.latencyMs !== undefined ? { latencyMs: probe.latencyMs } : {}),
+        ...(probe.latencyMs !== undefined
+          ? { latencyMs: probe.latencyMs }
+          : {}),
         ...(probe.error ? { error: probe.error } : {}),
       };
     }),
@@ -241,7 +304,10 @@ export async function discoverComfyEndpoints(
 
 export async function selectBestComfyEndpoint(
   options: DiscoverOptions = {},
-): Promise<{ selected?: ComfyEndpointDiscovery; candidates: ComfyEndpointDiscovery[] }> {
+): Promise<{
+  selected?: ComfyEndpointDiscovery;
+  candidates: ComfyEndpointDiscovery[];
+}> {
   const candidates = await discoverComfyEndpoints(options);
   const reachable = candidates.filter((c) => c.reachable);
   // Prefer: active port_lock > env > manual > probe
@@ -252,7 +318,14 @@ export async function selectBestComfyEndpoint(
     probe: 3,
   };
   // However, if user explicitly specified preferredUrl and no port_lock conflicts, keep reachable order or manual if explicit
-  reachable.sort((a, b) => priority[a.source] - priority[b.source]);
+  const preferred = options.preferredUrl
+    ? normalizeBaseUrl(options.preferredUrl)
+    : undefined;
+  reachable.sort(
+    (a, b) =>
+      Number(b.url === preferred) - Number(a.url === preferred) ||
+      priority[a.source] - priority[b.source],
+  );
   return {
     selected: reachable[0],
     candidates,

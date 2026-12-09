@@ -1,28 +1,42 @@
 {
-  "SessionStart": [
-    {
-      "type": "command",
-      "command": "node ./dist/hook.mjs",
-      "timeout": 5
-    }
-  ],
-  "PreInvocation": [
-    {
-      "type": "command",
-      "command": "node ./dist/hook.mjs",
-      "timeout": 5
-    }
-  ],
-  "PreToolUse": [
-    {
-      "matcher": "run_command|shell|bash|powershell",
-      "hooks": [
-        {
-          "type": "command",
-          "command": "node ./dist/hook.mjs",
-          "timeout": 5
-        }
-      ]
-    }
-  ]
+  "comfyui-events": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./dist/hook.mjs",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./dist/hook.mjs",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command|shell|bash|powershell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./dist/hook.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^mcp_agy-comfyui_comfyui_comfyui_bind_chat$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./dist/scoped/hook.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
 }

@@ -5,91 +5,104 @@ import { formatDuration } from "./i18n.js";
 import { callServerJson, connectStudioApp, createStudioApp } from "./rpc.js";
 import "./styles.css";
 
-interface UiSnapshotPayload {
-  ws: WsStatusSnapshot;
-  jobs: Array<ComfyJob>;
-}
-
 function InlineJobCard() {
   const [job, setJob] = useState<ComfyJob | null>(null);
   const [ws, setWs] = useState<WsStatusSnapshot | null>(null);
   const [outputPreviewUrl, setOutputPreviewUrl] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const appRef = useRef<ReturnType<typeof createStudioApp> | null>(null);
-  const targetJobIdRef = useRef<string | null>(null);
+  const selectRef = useRef<(id: string, data?: ComfyJob) => void>(() => {});
+  const targetRef = useRef('');
+  const actionLock = useRef(false);
+  const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     const app = createStudioApp("agy-comfyui-inline-card");
     appRef.current = app;
-
-    app.ontoolresult = (params) => {
-      const text = params.content?.find((c) => c.type === "text")?.text;
-      if (!text) return;
-      try {
-        const parsed = JSON.parse(text);
-        if (parsed?.job?.id) {
-          targetJobIdRef.current = parsed.job.id;
-          setJob(parsed.job);
-        }
-      } catch {
-        // ignore non-json tool results
-      }
-    };
-
-    app.ontoolinput = () => {
-      // Trigger refresh when tool arguments finish arriving
-      void refresh();
-    };
-
-    const refresh = async () => {
-      try {
-        const state = await callServerJson<UiSnapshotPayload>(app, "comfyui_ui_state", {
-          jobLimit: 10,
-          assetLimit: 5,
-          includePreviews: true,
-        });
-        setWs(state.ws);
-        const targetId = targetJobIdRef.current;
-        const found = targetId
-          ? state.jobs.find((j) => j.id === targetId)
-          : state.jobs[0];
-        if (found) {
-          targetJobIdRef.current = found.id;
-          setJob(found);
-          if (found.status === "completed" && found.outputs?.[0] && !outputPreviewUrl) {
-            try {
-              const media = await callServerJson<{ dataUrl?: string }>(app, "comfyui_ui_job_media", {
-                assetId: found.outputs[0].id,
-                jobId: found.id,
-                mode: "asset",
-              });
-              if (media.dataUrl) setOutputPreviewUrl(media.dataUrl);
-            } catch {
-              // ignore preview load failure
-            }
-          }
-        }
-      } catch (err: any) {
-        setErrorMsg(err?.message || String(err));
-      }
-    };
-
+    let ready = false, closed = false, generation = 0;
+    let controller: AbortController | undefined;
     let timer: number | undefined;
-    void connectStudioApp(app).then(async () => {
-      await refresh();
-      timer = window.setInterval(() => {
-        const st = job?.status;
-        if (st && (st === "completed" || st === "failed" || st === "canceled")) {
-          return;
-        }
-        void refresh();
-      }, 950);
-    });
-
-    return () => {
-      if (timer !== undefined) window.clearInterval(timer);
+    let current: ComfyJob | undefined;
+    const stopWatch = () => {
+      generation++;
+      controller?.abort();
+      window.clearTimeout(timer);
     };
-  }, [job?.status, outputPreviewUrl]);
+    const start = () => {
+      stopWatch();
+      const id = targetRef.current;
+      if (!ready || closed || !id || document.hidden || (current?.id === id && current.status === 'unresolved')) return;
+      const epoch = generation;
+      controller = new AbortController();
+      const signal = controller.signal;
+      const alive = () => epoch === generation && !closed && !signal.aborted;
+      const watch = async (first: boolean) => {
+        try {
+          // The card follows only the job specified by this invocation. A missing,
+          // malformed or late host launch is never grounds to read "latest job".
+          const res = await callServerJson<{ ws?: WsStatusSnapshot; job?: ComfyJob }>(
+            app, "comfyui_watch_job", { jobId: id, includePreview: true, waitMs: first ? 0 : 12000 }, signal);
+          if (!alive()) return;
+          if (res.job?.id !== id) throw new Error("宿主返回了不同的任务编号；未展示该结果。");
+          current = res.job;
+          setJob(current);
+          setErrorMsg(null);
+          if (res.ws) setWs(res.ws);
+          if (["completed","failed","canceled","unresolved"].includes(current.status)) {
+            const image = current.outputs?.find(o => o.kind === 'image');
+            if (current.status === 'completed' && image) {
+              const media = await callServerJson<{dataUrl?: string}>(app, 'comfyui_ui_job_media',
+                { assetId:image.id, jobId:id, mode:'asset' }, signal).catch(() => ({} as {dataUrl?:string}));
+              if (alive() && media.dataUrl) setOutputPreviewUrl(media.dataUrl);
+            }
+            return;
+          }
+          // A broken/older host may ignore waitMs. Yield to the UI instead of spinning.
+          if (alive()) timer = window.setTimeout(() => void watch(false), 120);
+        } catch (e) {
+          if (!alive()) return;
+          setErrorMsg(e instanceof Error ? e.message : String(e));
+          timer = window.setTimeout(() => void watch(true), 1500);
+        }
+      };
+      void watch(true);
+    };
+    const select = (id:string, data?:ComfyJob) => {
+      if (closed || typeof id !== 'string' || !id || id.length > 256 || data && data.id !== id) return;
+      if (data) current = data;
+      else if (targetRef.current !== id) current = undefined;
+      if (targetRef.current !== id) {
+        targetRef.current = id;
+        setWs(null);
+        setOutputPreviewUrl(null);
+        setErrorMsg(null);
+        setJob(data || null);
+      } else if (data) setJob(data);
+      start();
+    };
+    selectRef.current = select;
+    app.ontoolinput = ({arguments: args}) => {
+      if (args && typeof args.jobId === 'string') select(args.jobId);
+    };
+    app.ontoolresult = (params) => {
+      try {
+        const text = params.content?.find((c) => c.type === "text")?.text;
+        const data = params.structuredContent || JSON.parse(text || '{}');
+        if (data.job?.id) select(data.job.id, data.job);
+      } catch { /* No verified job to display yet. */ }
+    };
+    const close = () => {
+      closed = true; ready = false; stopWatch();
+      document.removeEventListener('visibilitychange', start);
+      window.removeEventListener('pagehide',close);
+    };
+    app.onteardown = async () => { close(); return {}; };
+    document.addEventListener('visibilitychange', start);
+    window.addEventListener('pagehide',close);
+    void connectStudioApp(app).then(() => { if (!closed) { ready = true; start(); } })
+      .catch(e => { if (!closed) setErrorMsg(String(e)); });
+    return () => { close(); void app.close().catch(() => {}); };
+  }, []);
 
   const statusText = (s?: ComfyJob["status"]) => {
     switch (s) {
@@ -103,28 +116,30 @@ function InlineJobCard() {
         return "已失败";
       case "canceled":
         return "已取消";
+      case "unresolved":
+        return "结果待确认";
       default:
         return "准备中";
     }
   };
 
-  const handleAction = async (action: "cancel" | "retry") => {
-    if (!appRef.current || !job) return;
+  const handleAction = async (action: "cancel" | "retry" | "recheck") => {
+    if (!appRef.current || !job || actionLock.current) return;
+    actionLock.current = true; setBusy(true);
+    const target = job.id;
     try {
-      const res = await callServerJson<{ job: ComfyJob }>(appRef.current, "comfyui_ui_job_action", {
-        action,
-        jobId: job.id,
-      });
-      if (res.job) {
-        targetJobIdRef.current = res.job.id;
-        setJob(res.job);
-      }
+      const res = action === "recheck"
+        ? await callServerJson<{ job: ComfyJob }>(appRef.current, "comfyui_get_job", { jobId: target, reconcile: true })
+        : await callServerJson<{ job: ComfyJob }>(appRef.current, "comfyui_ui_job_action", { action, jobId: target });
+      if (action === "recheck" && res.job?.id !== target) throw Error("任务编号不匹配；未展示其他任务的结果。");
+      if (action === "recheck" && targetRef.current === target) setErrorMsg(res.job.status === 'unresolved' ? "仍未取得可核实的历史记录；未重新提交任务。" : null);
+      if (targetRef.current === target && res.job?.id) selectRef.current(res.job.id, res.job);
     } catch (err: any) {
-      setErrorMsg(err?.message || String(err));
-    }
+      if (targetRef.current === target) setErrorMsg(err?.message || String(err));
+    } finally { actionLock.current = false; setBusy(false); }
   };
 
-  const pct = job?.progress.percent;
+  const pct = job?.status === "unresolved" ? null : job?.progress.percent;
   const imgSrc = outputPreviewUrl || job?.preview?.dataUrl;
 
   return (
@@ -145,7 +160,7 @@ function InlineJobCard() {
           </div>
         </div>
 
-        <div class="progress-track">
+        {job?.status !== "unresolved" && <div class="progress-track">
           <div
             class={`progress-fill ${
               job?.status === "completed"
@@ -156,7 +171,7 @@ function InlineJobCard() {
             }`}
             style={{ width: `${job?.status === "completed" ? 100 : (pct ?? 0)}%` }}
           />
-        </div>
+        </div>}
 
         <div class="row" style={{ marginTop: "4px" }}>
           <span class="muted">
@@ -190,13 +205,15 @@ function InlineJobCard() {
 
         {job && (
           <div class="row" style={{ marginTop: "10px", justifyContent: "flex-end" }}>
+            {job.status === "unresolved" &&
+              <button disabled={busy} class="btn sm" onClick={() => void handleAction("recheck")}>核对原任务结果</button>}
             {(job.status === "running" || job.status === "queued") && (
-              <button class="btn danger sm" onClick={() => void handleAction("cancel")}>
+              <button disabled={busy} class="btn danger sm" onClick={() => void handleAction("cancel")}>
                 取消任务
               </button>
             )}
             {(job.status === "failed" || job.status === "canceled" || job.status === "completed") && (
-              <button class="btn sm" onClick={() => void handleAction("retry")}>
+              <button disabled={busy} class="btn sm" onClick={() => void handleAction("retry")}>
                 重新运行
               </button>
             )}

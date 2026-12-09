@@ -112,6 +112,9 @@ export async function startMockComfyServer(options = {}) {
     },
   };
 
+  // Comfy's actual /object_info includes typed output arrays, including [] for save nodes.
+  const ports={CheckpointLoaderSimple:["MODEL","CLIP","VAE"],CLIPTextEncode:["CONDITIONING"],EmptyLatentImage:["LATENT"],KSampler:["LATENT"],VAEDecode:["IMAGE"],SaveImage:[],LoadImage:["IMAGE","MASK"]};
+  for (const [name, info] of Object.entries(objectInfo)) { info.output=ports[name]; info.python_module="nodes"; }
   const models = {
     checkpoints: ["sdxl_base_v1.safetensors", "flux1-dev.safetensors"],
     loras: ["detail_slider_v1.safetensors"],
@@ -460,7 +463,8 @@ export async function startMockComfyServer(options = {}) {
             inputs: { seed: 99, steps: 20, cfg: 7, sampler_name: "euler", scheduler: "normal", model: ["1", 0], positive: ["2", 0], negative: ["2", 0], latent_image: ["4", 0], denoise: 1 },
           },
           "4": { class_type: "EmptyLatentImage", inputs: { width: 512, height: 512, batch_size: 1 } },
-          "5": { class_type: "SaveImage", inputs: { images: ["3", 0], filename_prefix: "userdata_demo" } },
+          "6": { class_type:"VAEDecode",inputs:{samples:["3",0],vae:["1",2]} },
+          "5": { class_type: "SaveImage", inputs: { images: ["6", 0], filename_prefix: "userdata_demo" } },
         }),
       );
       return;

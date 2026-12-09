@@ -1,0 +1,4 @@
+{
+  "1": {"class_type":"EmptyAudio","inputs":{"duration":1,"sample_rate":16000,"channels":1}},
+  "2": {"class_type":"SaveAudioAdvanced","inputs":{"audio":["1",0],"filename_prefix":"agy-studio/audio-check","format":"flac"}}
+}

@@ -1,0 +1,6 @@
+{
+  "1": {"class_type":"EmptyImage","inputs":{"width":128,"height":96,"batch_size":3,"color":2631980}},
+  "2": {"class_type":"EmptyImage","inputs":{"width":128,"height":96,"batch_size":3,"color":14509388}},
+  "3": {"class_type":"ImageBatch","inputs":{"image1":["1",0],"image2":["2",0]}},
+  "4": {"class_type":"SaveWEBM","inputs":{"images":["3",0],"filename_prefix":"agy-studio/video-check","codec":"vp9","fps":6,"crf":32}}
+}

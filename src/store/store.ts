@@ -1,4 +1,6 @@
 import fs from "node:fs";
+import locks from "proper-lockfile";
+import { performance } from "node:perf_hooks";
 import path from "node:path";
 import { logger } from "../shared/logger.js";
 import type {
@@ -9,6 +11,7 @@ import type {
   WorkflowRecord,
 } from "../shared/types.js";
 import {
+  assertPathAuthorized,
   atomicWriteJson,
   ensureRuntimeDirs,
   getRuntimePaths,
@@ -38,7 +41,44 @@ export function createDefaultSettings(paths: RuntimePaths): PluginSettings {
 export class PluginStore {
   readonly paths: RuntimePaths;
   private state: StoreSnapshot;
-  private lastLoadedMtimeMs = 0;
+  private stamp = "";
+  private locked = false;
+  // store.json stays a v1 document. A short exclusive lock around reload/mutate/rename
+  // keeps MCP, hooks and sidecar from replacing each other's snapshots.
+  private change<T>(fn: () => T): T {
+    if (this.locked) return fn();
+    const until = performance.now() + 12000;
+    let release: () => void;
+    for (;;) {
+      try {
+        release = locks.lockSync(this.paths.storeFile, {
+          realpath: false,
+          stale: 10000,
+        });
+        break;
+      } catch (e) {
+        if (
+          (e as NodeJS.ErrnoException).code !== "ELOCKED" ||
+          performance.now() >= until
+        )
+          throw e;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+      }
+    }
+    this.locked = true;
+    try {
+      this.reload();
+      return fn();
+    } finally {
+      this.locked = false;
+      release();
+    }
+  }
+
+  private fileStamp() {
+    const st = fs.statSync(this.paths.storeFile, { bigint: true });
+    return [st.ino, st.size, st.mtimeNs, st.ctimeNs].join(":");
+  }
 
   constructor(dataDir = resolveDataDir()) {
     this.paths = getRuntimePaths(dataDir);
@@ -52,42 +92,66 @@ export class PluginStore {
       assets: {},
       pendingWakeups: [],
     };
-    this.load();
+    this.change(() => {
+      if (!fs.existsSync(this.paths.storeFile)) this.save();
+    });
   }
 
   load(): void {
-    if (!fs.existsSync(this.paths.storeFile)) {
-      this.save();
-      return;
-    }
+    this.reload();
+  }
+  private reload(): void {
+    if (!fs.existsSync(this.paths.storeFile)) return;
     try {
-      const stat = fs.statSync(this.paths.storeFile);
-      const raw = JSON.parse(fs.readFileSync(this.paths.storeFile, "utf8")) as Partial<StoreSnapshot>;
+      const stamp = this.fileStamp();
+      const raw = JSON.parse(
+        fs.readFileSync(this.paths.storeFile, "utf8"),
+      ) as Partial<StoreSnapshot>;
+      if (
+        !raw ||
+        raw.version !== 1 ||
+        !raw.settings ||
+        !raw.jobs ||
+        !raw.workflows ||
+        !raw.assets
+      )
+        throw new Error(
+          "Unsupported or incomplete store.json (preserved without rewriting).",
+        );
       const defaults = createDefaultSettings(this.paths);
       this.state = {
+        ...raw,
         version: 1,
         settings: {
           ...defaults,
           ...(raw.settings || {}),
-          outputArchiveDir: raw.settings?.outputArchiveDir || defaults.outputArchiveDir,
+          outputArchiveDir:
+            raw.settings?.outputArchiveDir || defaults.outputArchiveDir,
         },
         workflows: raw.workflows || {},
         jobs: raw.jobs || {},
         assets: raw.assets || {},
-        pendingWakeups: Array.isArray(raw.pendingWakeups) ? raw.pendingWakeups : [],
+        pendingWakeups: Array.isArray(raw.pendingWakeups)
+          ? raw.pendingWakeups
+          : [],
       };
-      this.lastLoadedMtimeMs = stat.mtimeMs;
+      for (const j of Object.values(this.state.jobs)) {
+        // Historical entries predate endpoint affinity; associate with the saved endpoint once.
+        j.comfyUrl ??= this.state.settings.comfyUrl.replace(/\/+$/, "");
+      }
+      this.stamp = stamp;
       logger.setDebug(this.state.settings.debugLogging);
     } catch (err: any) {
-      logger.warn("store", `Failed to load store.json, keeping safe state: ${err?.message || err}`);
+      throw new Error(
+        `Cannot read shared store; original was not modified: ${err?.message || err}`,
+      );
     }
   }
 
   syncIfModifiedExternally(): boolean {
     try {
       if (!fs.existsSync(this.paths.storeFile)) return false;
-      const stat = fs.statSync(this.paths.storeFile);
-      if (stat.mtimeMs > this.lastLoadedMtimeMs + 1) {
+      if (this.fileStamp() !== this.stamp) {
         this.load();
         return true;
       }
@@ -97,11 +161,13 @@ export class PluginStore {
     return false;
   }
 
-  save(): void {
+  private save(): void {
+    if (!this.locked)
+      throw new Error("Shared store write without a transaction");
     ensureRuntimeDirs(this.paths);
     atomicWriteJson(this.paths.storeFile, this.state);
     try {
-      this.lastLoadedMtimeMs = fs.statSync(this.paths.storeFile).mtimeMs;
+      this.stamp = this.fileStamp();
     } catch {
       // ignore
     }
@@ -112,17 +178,19 @@ export class PluginStore {
   }
 
   updateSettings(patch: Partial<PluginSettings>): PluginSettings {
-    const next: PluginSettings = {
-      ...this.state.settings,
-      ...patch,
-      extraAllowedDirs: Array.isArray(patch.extraAllowedDirs)
-        ? patch.extraAllowedDirs
-        : this.state.settings.extraAllowedDirs,
-    };
-    this.state.settings = next;
-    logger.setDebug(next.debugLogging);
-    this.save();
-    return { ...next };
+    return this.change(() => {
+      const next: PluginSettings = {
+        ...this.state.settings,
+        ...patch,
+        extraAllowedDirs: Array.isArray(patch.extraAllowedDirs)
+          ? patch.extraAllowedDirs
+          : this.state.settings.extraAllowedDirs,
+      };
+      this.state.settings = next;
+      logger.setDebug(next.debugLogging);
+      this.save();
+      return { ...next };
+    });
   }
 
   getAuthorizedDirs(): string[] {
@@ -135,10 +203,15 @@ export class PluginStore {
       process.cwd(),
       ...this.state.settings.extraAllowedDirs,
     ];
-    if (this.state.settings.comfyOutputDir) dirs.push(this.state.settings.comfyOutputDir);
-    if (this.state.settings.comfyWorkflowsDir) dirs.push(this.state.settings.comfyWorkflowsDir);
-    if (this.state.settings.comfyModelsDir) dirs.push(this.state.settings.comfyModelsDir);
-    return Array.from(new Set(dirs.filter(Boolean).map((d) => path.resolve(d))));
+    if (this.state.settings.comfyOutputDir)
+      dirs.push(this.state.settings.comfyOutputDir);
+    if (this.state.settings.comfyWorkflowsDir)
+      dirs.push(this.state.settings.comfyWorkflowsDir);
+    if (this.state.settings.comfyModelsDir)
+      dirs.push(this.state.settings.comfyModelsDir);
+    return Array.from(
+      new Set(dirs.filter(Boolean).map((d) => path.resolve(d))),
+    );
   }
 
   // --- Workflows ---
@@ -150,7 +223,7 @@ export class PluginStore {
   }
 
   getWorkflow(idOrName: string): WorkflowRecord | undefined {
-    if (this.state.workflows[idOrName]) {
+    if (Object.hasOwn(this.state.workflows, idOrName)) {
       return this.state.workflows[idOrName];
     }
     const lower = idOrName.trim().toLowerCase();
@@ -161,7 +234,10 @@ export class PluginStore {
 
   resolveUniqueWorkflowId(desiredName: string): string {
     const base = sanitizeSlug(desiredName, "workflow");
-    if (!this.state.workflows[base] && !fs.existsSync(path.join(this.paths.workflowsDir, `${base}.json`))) {
+    if (
+      !this.state.workflows[base] &&
+      !fs.existsSync(path.join(this.paths.workflowsDir, `${base}.json`))
+    ) {
       return base;
     }
     let idx = 2;
@@ -174,25 +250,47 @@ export class PluginStore {
     return `${base}-${idx}`;
   }
 
-  upsertWorkflow(record: WorkflowRecord, options: { overwrite?: boolean } = {}): WorkflowRecord {
-    const existing = this.state.workflows[record.id];
-    const id = existing && !options.overwrite ? this.resolveUniqueWorkflowId(record.id) : record.id;
-    const saved: WorkflowRecord = { ...record, id };
-    this.state.workflows[id] = saved;
-    atomicWriteJson(path.join(this.paths.workflowsDir, `${id}.json`), saved.rawWorkflow);
-    this.save();
-    return saved;
+  upsertWorkflow(
+    record: WorkflowRecord,
+    options: { overwrite?: boolean } = {},
+  ): WorkflowRecord {
+    return this.change(() => {
+      if (
+        !/^[\p{L}\p{N}_-]{1,80}$/u.test(record.id) ||
+        ["__proto__", "constructor", "prototype"].includes(record.id)
+      )
+        throw new Error("Invalid workflow identifier");
+      const existing = Object.hasOwn(this.state.workflows, record.id);
+      const id =
+        existing && !options.overwrite
+          ? this.resolveUniqueWorkflowId(record.id)
+          : record.id;
+      const saved: WorkflowRecord = { ...record, id };
+      this.state.workflows[id] = saved;
+      atomicWriteJson(
+        path.join(this.paths.workflowsDir, `${id}.json`),
+        saved.rawWorkflow,
+      );
+      this.save();
+      return saved;
+    });
   }
 
   deleteWorkflow(id: string): boolean {
-    if (!this.state.workflows[id]) return false;
-    delete this.state.workflows[id];
-    const wfFile = path.join(this.paths.workflowsDir, `${id}.json`);
-    if (fs.existsSync(wfFile)) {
-      fs.rmSync(wfFile, { force: true });
-    }
-    this.save();
-    return true;
+    return this.change(() => {
+      if (
+        !Object.hasOwn(this.state.workflows, id) ||
+        !/^[\p{L}\p{N}_-]{1,80}$/u.test(id)
+      )
+        return false;
+      delete this.state.workflows[id];
+      const wfFile = path.join(this.paths.workflowsDir, `${id}.json`);
+      if (fs.existsSync(wfFile)) {
+        fs.rmSync(wfFile, { force: true });
+      }
+      this.save();
+      return true;
+    });
   }
 
   // --- Jobs ---
@@ -217,31 +315,111 @@ export class PluginStore {
   }
 
   getJob(jobId: string): ComfyJob | undefined {
-    return this.state.jobs[jobId];
+    return Object.hasOwn(this.state.jobs, jobId)
+      ? this.state.jobs[jobId]
+      : undefined;
   }
 
   getJobByPromptId(promptId: string): ComfyJob | undefined {
     return Object.values(this.state.jobs).find((j) => j.promptId === promptId);
   }
 
-  saveJob(job: ComfyJob): void {
-    this.state.jobs[job.id] = job;
-    this.save();
+  saveJob(
+    job: ComfyJob,
+    observed?: { revision: number; promptId: string; comfyUrl?: string },
+  ): boolean {
+    return this.change(() => {
+      const current = this.state.jobs[job.id];
+      if (
+        observed &&
+        (!current ||
+          (current.revision ?? 0) !== observed.revision ||
+          current.promptId !== observed.promptId ||
+          current.comfyUrl !== observed.comfyUrl)
+      ) {
+        return false; // a more recent local or cross-process event supersedes this queue snapshot
+      }
+      if (
+        current &&
+        ["canceled", "failed", "completed"].includes(current.status)
+      ) {
+        // An older POST reply/progress snapshot must not resurrect completed work.
+        if (job.notifiedAgent && !current.notifiedAgent) {
+          current.notifiedAgent = true;
+          this.save();
+        }
+        return false;
+      }
+      job.revision = (current?.revision ?? 0) + 1;
+      if (current?.notifiedAgent) job.notifiedAgent = true;
+      this.state.jobs[job.id] = job;
+      this.save();
+      return true;
+    });
   }
 
   /**
    * Prune old terminal jobs to keep store bounded while retaining recent history & all active jobs.
    */
   pruneOldJobs(keepTerminal = 120): void {
-    const jobs = Object.values(this.state.jobs);
-    const terminal = jobs
-      .filter((j) => j.status === "completed" || j.status === "failed" || j.status === "canceled")
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    if (terminal.length <= keepTerminal) return;
-    for (const old of terminal.slice(keepTerminal)) {
-      delete this.state.jobs[old.id];
-    }
-    this.save();
+    return this.change(() => {
+      const jobs = Object.values(this.state.jobs);
+      const terminal = jobs
+        .filter(
+          (j) =>
+            j.status === "completed" ||
+            j.status === "failed" ||
+            j.status === "canceled",
+        )
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      if (terminal.length <= keepTerminal) return;
+      for (const old of terminal.slice(keepTerminal)) {
+        if ((old.receiptKeepUntil ?? 0) <= Date.now())
+          delete this.state.jobs[old.id];
+      }
+      this.save();
+    });
+  }
+
+  /** Pin only the originating job during the receipt lifetime; concurrent pruning cannot
+   * replace it with another run sharing a stale job identifier. */
+  retainForReceipt(job: ComfyJob, until: number): boolean {
+    return this.change(() => {
+      const cur = this.state.jobs[job.id];
+      if (
+        !cur ||
+        cur.createdAt !== job.createdAt ||
+        cur.promptId !== job.promptId ||
+        cur.studioScope !== job.studioScope ||
+        cur.conversationId !== job.conversationId
+      )
+        return false;
+      cur.receiptKeepUntil = Math.max(cur.receiptKeepUntil ?? 0, until);
+      this.save();
+      return true;
+    });
+  }
+
+  /** Forget the archive index and job projection only; neither managed nor Comfy output bytes are deleted. */
+  forgetJobAsset(job: ComfyJob, id: string): boolean {
+    return this.change(() => {
+      const cur = this.state.jobs[job.id],
+        asset = this.state.assets[id];
+      if (
+        !cur ||
+        cur.studioScope !== job.studioScope ||
+        cur.conversationId !== job.conversationId ||
+        cur.promptId !== job.promptId ||
+        asset?.jobId !== cur.id ||
+        asset?.promptId !== cur.promptId ||
+        !cur.outputs.some((o) => o.id === id)
+      )
+        return false;
+      cur.outputs = cur.outputs.filter((o) => o.id !== id);
+      delete this.state.assets[id];
+      this.save();
+      return true;
+    });
   }
 
   // --- Assets ---
@@ -266,7 +444,9 @@ export class PluginStore {
           a.filename.toLowerCase().includes(q) ||
           a.workflowName.toLowerCase().includes(q) ||
           (a.modelSummary || "").toLowerCase().includes(q) ||
-          JSON.stringify(a.paramsSummary || {}).toLowerCase().includes(q),
+          JSON.stringify(a.paramsSummary || {})
+            .toLowerCase()
+            .includes(q),
       );
     }
     list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
@@ -277,28 +457,87 @@ export class PluginStore {
   }
 
   getAsset(assetId: string): AssetRecord | undefined {
-    return this.state.assets[assetId];
+    return Object.hasOwn(this.state.assets, assetId)
+      ? this.state.assets[assetId]
+      : undefined;
   }
 
   saveAsset(asset: AssetRecord): void {
-    this.state.assets[asset.id] = asset;
-    this.save();
+    return this.change(() => {
+      this.state.assets[asset.id] = asset;
+      this.save();
+    });
   }
 
-  deleteAsset(assetId: string, options: { confirm: boolean; deleteLocalFile?: boolean }): boolean {
-    if (!options.confirm) {
-      throw new Error("Deletion refused: explicit confirm=true is required.");
-    }
-    const existing = this.state.assets[assetId];
-    if (!existing) return false;
-    if (options.deleteLocalFile && existing.localPath) {
-      if (isWithinDir(this.paths.outputsDir, existing.localPath) && fs.existsSync(existing.localPath)) {
-        fs.rmSync(existing.localPath, { force: true });
+  deleteAsset(
+    assetId: string,
+    options: { confirm: boolean; deleteLocalFile?: boolean },
+  ): boolean {
+    return this.change(() => {
+      if (!options.confirm) {
+        throw new Error("Deletion refused: explicit confirm=true is required.");
       }
-    }
-    delete this.state.assets[assetId];
-    this.save();
-    return true;
+      const existing = this.state.assets[assetId];
+      if (!existing) return false;
+      if (options.deleteLocalFile && existing.localPath) {
+        if (
+          isWithinDir(this.paths.outputsDir, existing.localPath) &&
+          fs.existsSync(existing.localPath)
+        ) {
+          const allowed = assertPathAuthorized(existing.localPath, [
+            this.paths.outputsDir,
+          ]);
+          fs.rmSync(allowed, { force: true });
+        }
+      }
+      delete this.state.assets[assetId];
+      this.save();
+      return true;
+    });
+  }
+
+  /** One atomic durable terminal transition including output index + wakeup, shared by all readers. */
+  finishJob(job: ComfyJob, assets: AssetRecord[] = []): ComfyJob {
+    return this.change(() => {
+      const prev = this.state.jobs[job.id];
+      if (!prev || ["completed", "failed", "canceled"].includes(prev.status))
+        return prev || job;
+      job.revision = (prev.revision ?? 0) + 1;
+      job.notifiedAgent ||= prev.notifiedAgent;
+      this.state.jobs[job.id] = job;
+      for (const asset of assets) this.state.assets[asset.id] = asset;
+      if (
+        job.status !== "canceled" &&
+        !job.notifiedAgent &&
+        !this.state.pendingWakeups.some((w) => w.jobId === job.id)
+      )
+        this.state.pendingWakeups.push({
+          jobId: job.id,
+          promptId: job.promptId,
+          conversationId: job.conversationId,
+          workflowName: job.workflowName,
+          status: job.status as "completed" | "failed",
+          createdAt: job.completedAt || new Date().toISOString(),
+        });
+      this.save();
+      return job;
+    });
+  }
+
+  /** At-most-once attempt, not proof of delivery. Persist before external notification. */
+  claimAgentNotice(jobId: string): boolean {
+    return this.change(() => {
+      const job = this.state.jobs[jobId];
+      if (
+        !job ||
+        job.notifiedAgent ||
+        !["completed", "failed", "canceled"].includes(job.status)
+      )
+        return false;
+      job.notifiedAgent = true;
+      this.save();
+      return true;
+    });
   }
 
   // --- Pending agent wakeups ---
@@ -308,17 +547,24 @@ export class PluginStore {
   }
 
   enqueueWakeup(entry: StoreSnapshot["pendingWakeups"][number]): void {
-    const exists = this.state.pendingWakeups.some((w) => w.jobId === entry.jobId);
-    if (exists) return;
-    this.state.pendingWakeups.push(entry);
-    this.save();
+    return this.change(() => {
+      if (this.state.jobs[entry.jobId]?.notifiedAgent) return;
+      const exists = this.state.pendingWakeups.some(
+        (w) => w.jobId === entry.jobId,
+      );
+      if (exists) return;
+      this.state.pendingWakeups.push(entry);
+      this.save();
+    });
   }
 
   consumeWakeup(jobId: string): void {
-    const next = this.state.pendingWakeups.filter((w) => w.jobId !== jobId);
-    if (next.length !== this.state.pendingWakeups.length) {
-      this.state.pendingWakeups = next;
-      this.save();
-    }
+    return this.change(() => {
+      const next = this.state.pendingWakeups.filter((w) => w.jobId !== jobId);
+      if (next.length !== this.state.pendingWakeups.length) {
+        this.state.pendingWakeups = next;
+        this.save();
+      }
+    });
   }
 }

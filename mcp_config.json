@@ -2,9 +2,12 @@
   "mcpServers": {
     "comfyui": {
       "command": "node",
-      "args": ["${PLUGIN_ROOT}/dist/mcp-server.mjs"],
+      "args": [
+        "${PLUGIN_ROOT}/dist/mcp-server.mjs"
+      ],
       "env": {
-        "AGY_COMFYUI_PLUGIN_DATA": "${PLUGIN_DATA}"
+        "AGY_COMFYUI_PLUGIN_DATA": "${PLUGIN_DATA}",
+        "AGY_COMFYUI_NATIVE_HOST": "1"
       },
       "timeoutSeconds": 1800,
       "tools": {
@@ -31,6 +34,9 @@
           "eager": true
         },
         "comfyui_open_panel": {
+          "eager": true
+        },
+        "comfyui_bind_chat": {
           "eager": true
         }
       }
