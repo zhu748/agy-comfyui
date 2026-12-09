@@ -136,9 +136,13 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     }
     if(k==='open_session')return callScoped(broker,'open_session',raw,e);
     if(explicit && (!has(k)||k==='read_completion'))throw Error('该操作不接受旧工作区密钥。');
+    const unsupportedLegacyRead = () => raw.expectedWorkflowUpdatedAt !== undefined || raw.parameterView !== undefined;
+    const legacyReadError = () => text({ code:'WORKFLOW_OPTION_UNSUPPORTED', submitted:false,
+      error:'旧工作室不支持原生模板版本条件或参数分页；未执行。请导入原生工作流库后再使用。' },true);
     if(explicit && has(k)){
       // Previous programmatic clients retain exact input/output semantics.
       if(!KEY.test(raw.sessionKey||''))throw Error('旧工作区密钥无效。');
+      if(unsupportedLegacyRead())return legacyReadError();
       if(k==='validate_workflow' && raw.includePlan!==undefined){
         if(raw.includePlan)throw unsupportedLegacyPlan();
         const {includePlan:_includePlan,...compatible}=raw;
@@ -200,12 +204,17 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       if(!h && typeof fid==='string' && overlap.has(fid))throw Error('该工作流 ID 在两个已授权的来源中都存在。请从当前工作流列表选择带 native: 或 legacy: 的精确 ID；未执行。');
       if(h){
         if(h.origin==='legacy')requiredKey(key);
-        if(h.origin==='native' && ctx.store.getWorkflow(fid)?.id!==fid)throw Error('当前原生工作流不存在。');
+        const pinned = raw.expectedWorkflowUpdatedAt !== undefined && (k==='run_workflow'||k==='validate_workflow'||
+          k==='ui_workflow_action' && (raw.action==='run'||raw.action==='validate'));
+        // A previously dispatched pinned request can be replayed even after the
+        // template was removed. The exact native route owns replay vs stale errors.
+        if(h.origin==='native' && !pinned && ctx.store.getWorkflow(fid)?.id!==fid)throw Error('当前原生工作流不存在。');
         raw={...raw,...(raw.workflowId!==undefined?{workflowId:fid}:{}),...(raw.id!==undefined?{id:fid}:{})};
       }
       const isPrivateFlow=h?h.origin==='legacy':legacyFlow(fid) && ctx.store.getWorkflow(fid)?.id!==fid;
       const targetPrivate=isPrivateFlow||legacyJob(raw.jobId)||!!parseAsset(raw.assetId);
       const dispatch=async():Promise<CallToolResult>=>{
+      if(targetPrivate && unsupportedLegacyRead())return legacyReadError();
       const submissionOp=k==='run_workflow'||k==='retry_job'||k==='ui_workflow_action'&&raw.action==='run'||k==='ui_job_action'&&raw.action==='retry'||k==='batch_control'&&raw.action==='retry_failed';
       if(submissionOp&&key&&raw.idempotencyKey){
         // Older engines used independent per-workspace key namespaces. Once a studio
@@ -214,7 +223,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
           (await broker.call('find_submission',{sessionKey:key,idempotencyKey:raw.idempotencyKey},e.signal)).found;
         if(foreign)throw Error('此幂等键在另一份已授权记录中已使用。请用 find_submission 查看原任务；未再提交。');
       }
-      if(targetPrivate && (raw.outputNodes || raw.managedBatch || raw.startPaused || raw.seedStrategy || raw.seedKey || raw.front || raw.paramOverrides))throw Error('已恢复的旧流程请导入当前工作流库后再使用增强运行选项。');
+      if(targetPrivate && ((k==='validate_workflow'||k==='ui_workflow_action'&&raw.action==='validate') && (raw.batchCount??1)>1 || raw.outputNodes || raw.managedBatch || raw.startPaused || raw.seedStrategy || raw.seedKey || raw.front || raw.paramOverrides))throw Error('已恢复的旧流程请导入当前工作流库后再使用增强运行选项。');
       if(targetPrivate && ['update_workflow','delete_workflow'].includes(k))throw Error('已恢复的旧流程为只读资料，请先导入当前工作流库后再修改或删除。');
       if(targetPrivate && appAction){
         const value=await guardedUiAction(k,raw,requiredKey(key),broker,e);
@@ -297,7 +306,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       if(['list_jobs','list_workflows','get_outputs','ui_state','snapshot'].includes(k))
         return merged(k,raw,e,key,scope.contextId);
       if(k==='ui_workflow_action'&&raw.action==='run'){
-        const r=await callback('run_workflow',keep({workflowId:raw.workflowId,params:raw.params,paramOverrides:raw.paramOverrides,batchCount:raw.batchCount,front:raw.front,outputNodes:raw.outputNodes,managedBatch:raw.managedBatch,startPaused:raw.startPaused,seedStrategy:raw.seedStrategy,seedKey:raw.seedKey,idempotencyKey:raw.idempotencyKey,mode:'async'}),e);
+        const r=await callback('run_workflow',keep({workflowId:raw.workflowId,expectedWorkflowUpdatedAt:raw.expectedWorkflowUpdatedAt,params:raw.params,paramOverrides:raw.paramOverrides,batchCount:raw.batchCount,front:raw.front,outputNodes:raw.outputNodes,managedBatch:raw.managedBatch,startPaused:raw.startPaused,seedStrategy:raw.seedStrategy,seedKey:raw.seedKey,idempotencyKey:raw.idempotencyKey,mode:'async'}),e);
         const d=unpack(r);
         if(r.isError && d.job?.submissionStatus!=='rejected')return r;
         return text({...d,ok:!r.isError,jobs:d.jobs??(d.job?[d.job]:[])});
@@ -361,7 +370,11 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       }
       if(k==='bind_chat')return text(await checkNativeTicket(raw.ticket));
       if(k==='import_workflow'&&raw.graph){const{graph,...rest}=raw;return callback(k,{...rest,workflowJson:graph},e);}
-      if(k==='get_workflow'&&raw.id)return callback(k,{workflowId:raw.id,includePromptGraph:raw.includeGraph},e);
+      if(k==='get_workflow'&&raw.id){
+        const {id,includeGraph,...nativeArgs}=raw;
+        if(includeGraph!==undefined && raw.includePromptGraph!==undefined && includeGraph!==raw.includePromptGraph)throw Error('工作流图读取选项不一致。');
+        return callback(k,keep({...nativeArgs,workflowId:id,includePromptGraph:includeGraph??raw.includePromptGraph}),e);
+      }
       if(handlers.has(k))return callback(k,raw,e);
       if(has(k))return privateCall(k,raw);
       throw Error('未知工作室操作。');

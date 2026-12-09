@@ -557,14 +557,33 @@ export class Runtime {
           }
           if (this.closing || signal?.aborted) return null;
           const claimId = fresh();
-          (s.state.claims ??= {})[id] = { id: claimId, tag: armedMode, at: Date.now() };
+          const reservation = { id: claimId, tag: armedMode, at: Date.now() };
+          const claims = (s.state.claims ??= {});
+          claims[id] = reservation;
           s.state.delivered[id] = 'claimed';
           try {
             await this.persist(s);
           } catch {
             delete s.state.delivered[id];
-            delete s.state.claims![id];
+            delete claims[id];
             break; // No claim for this studio can be saved; let other studios deliver.
+          }
+          if (this.closing || signal?.aborted) {
+            // The caller left during persistence. No claim has been returned
+            // to a watcher yet, so releasing it cannot duplicate a delivery.
+            // Keep this serialized with other takers and fail closed if the
+            // release cannot be written. Never release a handed-off claim.
+            delete s.state.delivered[id];
+            delete claims[id];
+            try {
+              await this.persist(s);
+            } catch {
+              claims[id] = reservation;
+              s.state.delivered[id] = 'claimed';
+              return null;
+            }
+            this.bump(s, true);
+            return null;
           }
           return {
             notice: {

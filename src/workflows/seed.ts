@@ -30,6 +30,67 @@ export function validateSeed(value: unknown, min?: unknown, max?: unknown) {
   return seed >= (seedInteger(min) ?? 0n) && seed <= (seedInteger(max) ?? MAX_SEED);
 }
 
+export interface SeedTarget {
+  nodeId: string;
+  nodeType: string;
+  inputName: string;
+}
+
+export interface SeedRange {
+  min: bigint;
+  max: bigint;
+}
+
+function schemaSeedBound(value: unknown, isMin: boolean): bigint {
+  if (value === undefined) return isMin ? 0n : MAX_SEED;
+  if (typeof value === "string" && /^-?\d{1,128}$/.test(value)) return BigInt(value);
+  if (typeof value === "number") {
+    const bound = isMin ? Math.ceil(value) : Math.floor(value);
+    if (Number.isSafeInteger(bound)) return BigInt(bound);
+  }
+  throw Error("当前设备的 Seed 范围无法精确读取。");
+}
+
+/** Only the selected device's integer input may determine an automatic seed. */
+export function deviceSeedRange(catalog: Record<string, unknown>, nodeType: string, inputName: string): SeedRange {
+  const def = Object.hasOwn(catalog, nodeType) ? catalog[nodeType] as {
+    input?: { required?: Record<string, unknown>; optional?: Record<string, unknown> };
+  } | undefined : undefined;
+  const spec = [def?.input?.required, def?.input?.optional]
+    .find(group => group && Object.hasOwn(group, inputName))?.[inputName];
+  if (!Array.isArray(spec) || spec[0] !== "INT") throw Error("当前设备没有将该 Seed 声明为整数输入。");
+  const lower = schemaSeedBound(spec[1]?.min, true);
+  const upper = schemaSeedBound(spec[1]?.max, false);
+  const min = lower < 0n ? 0n : lower;
+  const max = upper > MAX_SEED ? MAX_SEED : upper;
+  if (min > max) throw Error("当前设备的 Seed 范围不包含有效的无符号 64 位整数。");
+  return { min, max };
+}
+
+export function randomSeedInRange({ min, max }: SeedRange): number | string {
+  return seedValue(distinctSeeds(min, max, 1)[0]);
+}
+
+/** Keep unsafe JSON numeric seed bounds exact without changing the metadata
+ * types of unrelated widgets. ComfyUI commonly declares 2^64−1 as its max. */
+export function parseObjectInfoJson(text: string): unknown {
+  if (!/"(?:min|max)"\s*:\s*-?\d{16}/u.test(text)) return JSON.parse(text);
+  const exactBounds = new WeakMap<object, Record<string, string>>();
+  return extendedJSON.parse(text, function (this: object, key: string, value: unknown, context?: { source?: string }) {
+    if ((key === "min" || key === "max") && typeof value === "number" && !Number.isSafeInteger(value) &&
+        context?.source && /^-?\d{1,128}$/.test(context.source)) {
+      const found = exactBounds.get(this) ?? {};
+      found[key] = context.source;
+      exactBounds.set(this, found);
+    } else if (isSeedInput(key) && Array.isArray(value) && value[0] === "INT" &&
+        value[1] && typeof value[1] === "object") {
+      const exact = exactBounds.get(value[1]);
+      if (exact) Object.assign(value[1], exact);
+    }
+    return value;
+  });
+}
+
 export function parseWorkflowJson(text: string): Record<string, any> {
   const value = extendedJSON.parse(text.replace(/^\uFEFF/, ""), function (
     this: unknown, key: string, value: unknown, context?: { source?: string },

@@ -24,6 +24,15 @@ import {
   type RuntimePaths,
 } from "../config/paths.js";
 
+// Remains a v1 document. The optional floor survives deletion without
+// retaining old graphs or an ever-growing map of workflow tombstones.
+type LocalStoreSnapshot = StoreSnapshot & { workflowUpdatedAtFloor?: number };
+const MAX_WORKFLOW_TIME = Date.parse("9999-12-31T23:59:59.999Z");
+const workflowTime = (v: unknown) => {
+  const n = typeof v === "string" ? Date.parse(v) : NaN;
+  return Number.isSafeInteger(n) && n >= 0 && n <= MAX_WORKFLOW_TIME ? n : 0;
+};
+
 export function createDefaultSettings(paths: RuntimePaths): PluginSettings {
   return {
     comfyUrl: process.env.COMFYUI_URL || "http://127.0.0.1:8188",
@@ -42,7 +51,7 @@ export function createDefaultSettings(paths: RuntimePaths): PluginSettings {
 
 export class PluginStore {
   readonly paths: RuntimePaths;
-  private state: StoreSnapshot;
+  private state: LocalStoreSnapshot;
   private stamp = "";
   private locked = false;
   // store.json stays a v1 document. A short exclusive lock around reload/mutate/rename
@@ -102,13 +111,16 @@ export class PluginStore {
   load(): void {
     this.reload();
   }
-  private reload(): void {
-    if (!fs.existsSync(this.paths.storeFile)) return;
+  private reload(required = false): void {
+    if (!fs.existsSync(this.paths.storeFile)) {
+      if (required) throw Error("Shared store is unavailable; the current workflow version cannot be verified.");
+      return;
+    }
     try {
       const stamp = this.fileStamp();
       const raw = JSON.parse(
         fs.readFileSync(this.paths.storeFile, "utf8"),
-      ) as Partial<StoreSnapshot>;
+      ) as Partial<LocalStoreSnapshot>;
       const isMap = (v: unknown) => v != null && typeof v === "object" && !Array.isArray(v);
       if (
         !raw ||
@@ -258,6 +270,20 @@ export class PluginStore {
     return editable && matches[0] ? structuredClone(matches[0]) : matches[0];
   }
 
+  /** Refresh from disk if changed and look up one exact ID, without cloning its graph.
+   * Unlike opportunistic background sync, version fences fail closed on a read error. */
+  getCurrentWorkflowUpdatedAt(exactId: string): string | undefined {
+    if (this.fileStamp() !== this.stamp) this.reload(true);
+    return Object.hasOwn(this.state.workflows, exactId) ? this.state.workflows[exactId].updatedAt : undefined;
+  }
+
+  private workflowUpdatedAtFloor(): number {
+    const floor = this.state.workflowUpdatedAtFloor;
+    if (typeof floor === "number" && Number.isSafeInteger(floor) && floor >= 0 && floor <= MAX_WORKFLOW_TIME) return floor;
+    // One-time legacy bootstrap, inside the existing workflow writer lock.
+    return Object.values(this.state.workflows).reduce((newest, row) => Math.max(newest, workflowTime(row.updatedAt)), 0);
+  }
+
   resolveUniqueWorkflowId(desiredName: string): string {
     const base = sanitizeSlug(desiredName, "workflow");
     if (
@@ -294,21 +320,23 @@ export class PluginStore {
         existing && !options.overwrite
           ? this.resolveUniqueWorkflowId(record.id)
           : record.id;
-      const saved: WorkflowRecord = { ...record, id, skillId: `wf-${id}` };
-      if (existing && options.overwrite) {
-        const before = Date.parse(this.state.workflows[id].updatedAt);
-        if (Number.isFinite(before) && !(Date.parse(saved.updatedAt) > before))
-          saved.updatedAt = new Date(before + 1).toISOString();
-      }
+      const prior = this.state.workflows[id];
+      const last = Math.max(this.workflowUpdatedAtFloor(), workflowTime(prior?.updatedAt));
+      const writeTime = Math.max(Date.now(), workflowTime(record.updatedAt), last + 1);
+      if (writeTime > MAX_WORKFLOW_TIME)
+        throw Error("Cannot assign a newer workflow version; check the shared store's workflow timestamps.");
+      const updatedAt = new Date(writeTime).toISOString();
+      const saved: WorkflowRecord = { ...record, id, updatedAt, skillId: `wf-${id}` };
       // Validate the actual final ID while the same lock prevents allocation
       // races. The preparation callback must not publish any files.
       options.prepare?.(saved);
+      saved.updatedAt = updatedAt;
       atomicWriteJson(
         path.join(this.paths.workflowsDir, `${id}.json`),
         saved.rawWorkflow,
       );
-      const prior = this.state.workflows[id];
       this.state.workflows[id] = saved;
+      this.state.workflowUpdatedAtFloor = writeTime;
       try {
         this.save();
       } catch (cause) {
@@ -329,11 +357,13 @@ export class PluginStore {
         !/^[\p{L}\p{N}_-]{1,80}$/u.test(id)
       )
         return false;
-      delete this.state.workflows[id];
+      const floor = Math.max(this.workflowUpdatedAtFloor(), workflowTime(this.state.workflows[id].updatedAt));
       const wfFile = path.join(this.paths.workflowsDir, `${id}.json`);
       if (fs.existsSync(wfFile)) {
         fs.rmSync(wfFile, { force: true });
       }
+      delete this.state.workflows[id];
+      this.state.workflowUpdatedAtFloor = floor;
       this.save();
       return true;
     });
@@ -650,11 +680,17 @@ export class PluginStore {
   }
 
   /** One atomic durable terminal transition including output index + wakeup, shared by all readers. */
-  finishJob(job: ComfyJob, assets: AssetRecord[] = []): ComfyJob {
+  finishJob(
+    job: ComfyJob, assets: AssetRecord[] = [],
+    observed?: { revision: number; promptId: string; comfyUrl?: string },
+  ): ComfyJob {
     return this.change(() => {
       const prev = this.state.jobs[job.id];
       if (!prev || ["completed", "failed", "canceled"].includes(prev.status))
         return prev || job;
+      if (observed && ((prev.revision ?? 0) !== observed.revision ||
+        prev.promptId !== observed.promptId || prev.comfyUrl !== observed.comfyUrl))
+        return prev;
       job.revision = (prev.revision ?? 0) + 1;
       job.notifiedAgent ||= prev.notifiedAgent;
       this.state.jobs[job.id] = job;

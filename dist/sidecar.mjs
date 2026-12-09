@@ -6126,6 +6126,7 @@ var ManagedBatches = class extends EventEmitter {
         entries: info.plans.map((plan) => ({ jobId: plan.reservedJobId, plan }))
       };
       if (Buffer.byteLength(JSON.stringify(batch), "utf8") > 8 * 1024 * 1024) throw Error("\u6279\u6B21\u8BA1\u5212\u8D85\u8FC7 8 MiB\u3002");
+      info.beforeCommit?.();
       atomicWriteJson(file2, batch);
       this.emit("changed");
       this.wake();
@@ -6304,6 +6305,21 @@ function validateSeed(value, min, max) {
   const seed = seedInteger(value);
   if (seed === void 0) return false;
   return seed >= (seedInteger(min) ?? 0n) && seed <= (seedInteger(max) ?? MAX_SEED);
+}
+function parseObjectInfoJson(text) {
+  if (!/"(?:min|max)"\s*:\s*-?\d{16}/u.test(text)) return JSON.parse(text);
+  const exactBounds = /* @__PURE__ */ new WeakMap();
+  return extendedJSON.parse(text, function(key, value, context) {
+    if ((key === "min" || key === "max") && typeof value === "number" && !Number.isSafeInteger(value) && context?.source && /^-?\d{1,128}$/.test(context.source)) {
+      const found = exactBounds.get(this) ?? {};
+      found[key] = context.source;
+      exactBounds.set(this, found);
+    } else if (isSeedInput(key) && Array.isArray(value) && value[0] === "INT" && value[1] && typeof value[1] === "object") {
+      const exact = exactBounds.get(value[1]);
+      if (exact) Object.assign(value[1], exact);
+    }
+    return value;
+  });
 }
 function parseWorkflowJson(text) {
   const value = extendedJSON.parse(text.replace(/^\uFEFF/, ""), function(key, value2, context) {
@@ -6632,6 +6648,14 @@ var ComfyClientError = class extends Error {
     this.name = "ComfyClientError";
   }
 };
+var ComfyQueueMutationError = class extends ComfyClientError {
+  constructor(requestStatus, message, status, cause) {
+    super(message, status);
+    this.requestStatus = requestStatus;
+    this.cause = cause;
+    this.name = "ComfyQueueMutationError";
+  }
+};
 var UPLOAD_RECEIPT_TTL_MS = 24 * 60 * 60 * 1e3;
 var MAX_MEDIA_BYTES = 256 * 1024 * 1024;
 var MAX_USERDATA_LIST_BYTES = 8 * 1024 * 1024;
@@ -6711,7 +6735,7 @@ var ComfyClient = class {
     const cleanRoute = route.startsWith("/") ? route : `/${route}`;
     return `${this.baseUrl}${cleanRoute.startsWith("/api/") ? "" : this.apiPrefix}${cleanRoute}`;
   }
-  async requestRaw(route, init = {}, timeoutMs = 15e3, allowApiPrefixFallback = true) {
+  async requestRaw(route, init = {}, timeoutMs = 15e3, allowApiPrefixFallback = true, onDispatch) {
     const timeout = AbortSignal.timeout(timeoutMs);
     const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
     const selectedBase = this.baseUrl;
@@ -6738,6 +6762,8 @@ var ComfyClient = class {
     }
     {
       const url = this.buildUrl(route);
+      signal.throwIfAborted();
+      onDispatch?.();
       const res = await fetch(url, {
         ...init,
         signal,
@@ -6763,12 +6789,12 @@ var ComfyClient = class {
       return res;
     }
   }
-  async requestJson(route, init = {}, timeoutMs = 15e3) {
+  async requestJson(route, init = {}, timeoutMs = 15e3, parse = JSON.parse) {
     const res = await this.requestRaw(route, init, timeoutMs);
     const text = (await readBounded(res, res.ok ? 32 * 1024 * 1024 : 128 * 1024)).toString("utf8");
     let parsed = text;
     try {
-      parsed = text ? JSON.parse(text) : {};
+      parsed = text ? (res.ok ? parse : JSON.parse)(text) : {};
     } catch {
     }
     if (!res.ok) {
@@ -6801,7 +6827,7 @@ var ComfyClient = class {
   }
   async getObjectInfo(nodeType) {
     const route = nodeType ? `/object_info/${encodeURIComponent(nodeType)}` : "/object_info";
-    const revision = this.endpointRevision, info = await this.requestJson(route, {}, 3e4);
+    const revision = this.endpointRevision, info = await this.requestJson(route, {}, 3e4, parseObjectInfoJson);
     if (!nodeType && revision === this.endpointRevision)
       this.catalog = { endpoint: this.baseUrl, at: Date.now(), info };
     return info;
@@ -6820,7 +6846,8 @@ var ComfyClient = class {
   }
   async getQueue() {
     const queue = await this.requestJson("/queue");
-    if (!Array.isArray(queue?.queue_running) || !Array.isArray(queue?.queue_pending))
+    const usable = (rows) => Array.isArray(rows) && rows.every((row) => Array.isArray(row) && typeof row[1] === "string" && !!row[1]);
+    if (!usable(queue?.queue_running) || !usable(queue?.queue_pending))
       throw new ComfyClientError("Endpoint did not return a valid ComfyUI queue.");
     return queue;
   }
@@ -6882,56 +6909,80 @@ var ComfyClient = class {
    */
   async cancelPrompt(promptId) {
     const revision = this.endpointRevision;
-    const queue = await this.getQueue();
+    let queue;
+    try {
+      queue = await this.getQueue();
+    } catch (cause) {
+      throw new ComfyQueueMutationError("not_sent", "ComfyUI queue lookup failed; no cancel was sent.", void 0, cause);
+    }
     if (this.endpointRevision !== revision)
-      throw new ComfyClientError("ComfyUI endpoint changed before cancel; no cancel was sent.");
+      throw new ComfyQueueMutationError("not_sent", "ComfyUI endpoint changed before cancel; no cancel was sent.");
     const pendingMatch = queue.queue_pending?.find(
       (item) => item?.[1] === promptId
     );
     if (pendingMatch) {
-      await this.requestJson("/queue", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ delete: [promptId] })
-      });
-      return { action: "deleted_pending" };
+      await this.queueMutation("/queue", { delete: [promptId] });
+      return { action: "deleted_pending", requestStatus: "acknowledged" };
     }
     const runningMatch = queue.queue_running?.find(
       (item) => item?.[1] === promptId
     );
     if (runningMatch) {
-      const r = await this.requestRaw(
-        "/api/jobs/" + encodeURIComponent(promptId) + "/cancel",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: "{}"
-        },
-        1e4,
-        false
-      );
-      let result;
-      const bytes = await readBounded(r, 64 * 1024);
-      try {
-        result = JSON.parse(bytes.toString("utf8"));
-      } catch {
-      }
-      if (!r.ok)
-        throw new ComfyClientError(
-          `\u8BBE\u5907\u672A\u786E\u8BA4\u5355\u4EFB\u52A1\u53D6\u6D88\uFF08HTTP ${r.status}\uFF09\uFF1B\u672A\u8C03\u7528\u5168\u5C40\u4E2D\u65AD\u3002`,
-          r.status
-        );
-      if (result && typeof result === "object" && "cancelled" in result && result.cancelled === false) return { action: "not_found" };
-      return { action: "interrupted_running" };
+      const canceled = await this.queueMutation("/api/jobs/" + encodeURIComponent(promptId) + "/cancel", {}, true);
+      return { action: canceled ? "interrupted_running" : "not_found", requestStatus: "acknowledged" };
     }
-    return { action: "not_found" };
+    return { action: "not_found", requestStatus: "not_needed" };
   }
   async clearPendingQueue() {
-    await this.requestJson("/queue", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ clear: true })
-    });
+    await this.queueMutation("/queue", { clear: true });
+  }
+  async queueMutation(route, body, targeted = false) {
+    let dispatched = false;
+    const noGlobal = targeted ? "\uFF1B\u672A\u8C03\u7528\u5168\u5C40\u4E2D\u65AD\u3002" : "";
+    try {
+      const response = await this.requestRaw(route, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      }, targeted ? 1e4 : 15e3, !targeted, () => {
+        dispatched = true;
+      });
+      const status = response.status;
+      if (!response.ok) {
+        let original;
+        try {
+          original = (await readBounded(response, 64 * 1024)).toString("utf8");
+        } catch (cause2) {
+          original = cause2;
+        }
+        const operation = targeted ? "\u8BBE\u5907\u672A\u786E\u8BA4\u5355\u4EFB\u52A1\u53D6\u6D88" : "ComfyUI did not acknowledge the queue operation";
+        const message = `${operation} (HTTP ${status})${noGlobal}`;
+        const cause = new ComfyClientError(message, status, original);
+        const rejected = [400, 401, 403, 404, 405, 409, 413, 415, 422, 501].includes(status);
+        throw new ComfyQueueMutationError(rejected ? "rejected" : "unconfirmed", message, status, cause);
+      }
+      if (!targeted) {
+        await response.body?.cancel().catch(() => {
+        });
+        if (response.headers.get("content-type")?.toLowerCase().includes("text/html"))
+          throw new ComfyQueueMutationError("unconfirmed", "Unexpected HTML response to ComfyUI queue operation.", status);
+        return true;
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse((await readBounded(response, 64 * 1024)).toString("utf8"));
+      } catch (cause) {
+        throw new ComfyQueueMutationError("unconfirmed", "\u8BBE\u5907\u672A\u8FD4\u56DE\u6709\u6548\u7684\u5355\u4EFB\u52A1\u53D6\u6D88\u56DE\u6267\uFF1B\u672A\u8C03\u7528\u5168\u5C40\u4E2D\u65AD\u3002", status, cause);
+      }
+      if (parsed && typeof parsed === "object" && "cancelled" in parsed && typeof parsed.cancelled === "boolean")
+        return parsed.cancelled;
+      throw new ComfyQueueMutationError("unconfirmed", "\u8BBE\u5907\u672A\u8FD4\u56DE\u6709\u6548\u7684\u5355\u4EFB\u52A1\u53D6\u6D88\u56DE\u6267\uFF1B\u672A\u8C03\u7528\u5168\u5C40\u4E2D\u65AD\u3002", status);
+    } catch (cause) {
+      if (cause instanceof ComfyQueueMutationError) throw cause;
+      const state = dispatched ? "unconfirmed" : "not_sent";
+      const message = dispatched ? "ComfyUI queue operation outcome could not be verified." : "ComfyUI queue preparation failed; no mutation was sent.";
+      throw new ComfyQueueMutationError(state, message + noGlobal, void 0, cause);
+    }
   }
   async interruptActive(promptId) {
     await this.requestJson("/interrupt", {
@@ -8195,6 +8246,33 @@ var ArchiveStage = class {
 function pendingInExecutionOrder(queue) {
   return [...queue.queue_pending ?? []].sort((a, b) => Number(a[0]) - Number(b[0]));
 }
+var observation = (job) => ({
+  revision: job.revision ?? 0,
+  promptId: job.promptId,
+  comfyUrl: job.comfyUrl
+});
+var matchesObservation = (job, before) => (job.revision ?? 0) === before.revision && job.promptId === before.promptId && job.comfyUrl === before.comfyUrl;
+function mutationDiagnostic(phase, error) {
+  const httpStatus = error instanceof ComfyClientError ? error.status ?? (error.cause instanceof ComfyClientError ? error.cause.status : void 0) : void 0;
+  const message = phase === "preflight" ? "ComfyUI preflight did not complete." : phase === "write" ? "ComfyUI did not confirm the queue request." : "The result could not be verified against ComfyUI.";
+  return { phase, message, ...httpStatus !== void 0 ? { httpStatus } : {} };
+}
+function mutationWriteFailure(target, error) {
+  const requestStatus = error instanceof ComfyQueueMutationError ? error.requestStatus : "unconfirmed";
+  return {
+    ...target,
+    requestStatus,
+    verificationStatus: "not_checked",
+    reason: requestStatus === "not_sent" ? "preflight_failed" : requestStatus === "rejected" ? "write_rejected" : "write_unconfirmed",
+    diagnostic: mutationDiagnostic(requestStatus === "not_sent" ? "preflight" : "write", error)
+  };
+}
+function verificationFailure(target, requestStatus, error, reason = "verification_failed") {
+  return { ...target, requestStatus, verificationStatus: "failed", reason, diagnostic: mutationDiagnostic("verify", error) };
+}
+function queueIds(rows) {
+  return rows.flatMap((row) => typeof row?.[1] === "string" && row[1] ? [row[1]] : []);
+}
 var JobManager = class _JobManager extends EventEmitter2 {
   constructor(store, client, ws, archiveLimits = {}) {
     super();
@@ -8466,35 +8544,100 @@ var JobManager = class _JobManager extends EventEmitter2 {
     return this.externalExecution ? { ...this.externalExecution } : null;
   }
   async clearPendingQueue() {
+    const result = await this.clearPendingQueueResult();
+    if (result.error && result.receipt.requestStatus !== "acknowledged") throw result.error;
+    return { clearedQueuedJobs: result.clearedQueuedJobs };
+  }
+  async clearPendingQueueWithReceipt() {
+    const { clearedQueuedJobs, receipt } = await this.clearPendingQueueResult();
+    return { clearedQueuedJobs, receipt };
+  }
+  async clearPendingQueueResult() {
     const endpoint = this.client.getBaseUrl();
+    const target = { endpoint };
     const connection = this.client.getEndpointSignal?.();
     const epoch = this.identityEpoch;
     const sameTarget = () => !connection?.aborted && endpoint === this.client.getBaseUrl() && epoch === this.identityEpoch;
-    const queue = await this.client.getQueue();
-    if (!sameTarget())
-      throw Error("ComfyUI endpoint changed before queue clear; no clear request was sent.");
-    const pendingIds = new Set(
-      (queue.queue_pending ?? []).map((row) => row[1])
-    );
-    await this.client.clearPendingQueue();
-    let count = 0;
-    for (const job of this.store.listJobs({ status: "queued" })) {
-      if (!sameTarget()) break;
-      if (!this.current(job) || !pendingIds.has(job.promptId)) continue;
-      const live = await this.client.getQueue();
-      if (!sameTarget()) break;
-      if (live.queue_running?.some((row) => row[1] === job.promptId) || live.queue_pending?.some((row) => row[1] === job.promptId))
-        continue;
-      const history = await this.client.getHistory(job.promptId);
-      if (!sameTarget()) break;
-      if (Object.hasOwn(history, job.promptId)) {
-        await this.reconcileHistoryEntry(job, history[job.promptId]);
-        continue;
-      }
-      this.finalizeCanceled(job, "\u5DF2\u6E05\u7A7A\u7B49\u5F85\u961F\u5217");
-      count += 1;
+    const endpointChanged = () => Error("ComfyUI endpoint changed before queue clear; no clear request was sent.");
+    let pendingIds;
+    try {
+      const queue = await this.client.getQueue();
+      if (!sameTarget()) throw endpointChanged();
+      pendingIds = new Set(queueIds(queue.queue_pending));
+    } catch (error) {
+      return {
+        clearedQueuedJobs: 0,
+        error,
+        receipt: {
+          ...target,
+          requestStatus: "not_sent",
+          verificationStatus: "not_checked",
+          reason: sameTarget() ? "preflight_failed" : "endpoint_changed",
+          diagnostic: mutationDiagnostic("preflight", error)
+        }
+      };
     }
-    return { clearedQueuedJobs: count };
+    if (!pendingIds.size) return {
+      clearedQueuedJobs: 0,
+      receipt: { ...target, requestStatus: "not_needed", verificationStatus: "confirmed", reason: "queue_already_empty" }
+    };
+    try {
+      await this.client.clearPendingQueue();
+    } catch (error) {
+      return { clearedQueuedJobs: 0, error, receipt: mutationWriteFailure(target, error) };
+    }
+    let clearedQueuedJobs = 0;
+    const requestStatus = "acknowledged";
+    const assertSame = () => {
+      if (!sameTarget()) throw Error("ComfyUI endpoint changed before clear readback.");
+    };
+    try {
+      assertSame();
+      const queue = await this.client.getQueue();
+      assertSame();
+      const active2 = /* @__PURE__ */ new Set([...queueIds(queue.queue_running), ...queueIds(queue.queue_pending)]);
+      let incomplete = false;
+      this.store.syncIfModifiedExternally();
+      const jobs = this.store.listJobs().filter((j) => !isTerminal(j.status));
+      for (const job of jobs) {
+        if (!this.current(job) || !pendingIds.has(job.promptId) || active2.has(job.promptId)) continue;
+        if (job.pendingPromptAck) {
+          incomplete = true;
+          continue;
+        }
+        const before = observation(job);
+        const history = await this.client.getHistory(job.promptId);
+        assertSame();
+        this.store.syncIfModifiedExternally();
+        const live = this.store.getJob(job.id);
+        if (!live || !matchesObservation(live, before)) {
+          if (!live || !isTerminal(live.status)) incomplete = true;
+          continue;
+        }
+        if (Object.hasOwn(history, job.promptId)) {
+          await this.reconcileHistoryEntry(live, history[job.promptId]);
+          if (!isTerminal(this.store.getJob(job.id)?.status ?? "unresolved")) incomplete = true;
+          continue;
+        }
+        if (live.status !== "queued") {
+          incomplete = true;
+          continue;
+        }
+        if (this.finalizeCanceled({ ...live }, "\u5DF2\u6E05\u7A7A\u7B49\u5F85\u961F\u5217", before)) clearedQueuedJobs++;
+        else if (!isTerminal(this.store.getJob(job.id)?.status ?? "unresolved")) incomplete = true;
+      }
+      assertSame();
+      const originalStillActive = [...pendingIds].some((id) => active2.has(id));
+      const verificationStatus = originalStillActive ? "still_active" : incomplete ? "inconclusive" : "confirmed";
+      const reason = originalStillActive ? "original_prompts_still_present" : incomplete ? "target_not_verified" : "queue_readback_confirmed";
+      return { clearedQueuedJobs, receipt: { ...target, requestStatus, verificationStatus, reason } };
+    } catch (error) {
+      return {
+        clearedQueuedJobs,
+        error,
+        receipt: verificationFailure(target, requestStatus, error, sameTarget() ? "verification_failed" : "endpoint_changed")
+      };
+    }
   }
   async interruptActive() {
     const endpoint = this.client.getBaseUrl();
@@ -9094,60 +9237,121 @@ var JobManager = class _JobManager extends EventEmitter2 {
     return this.store.getJob(newJob.id) || newJob;
   }
   async cancelJob(jobId, confirmExternal = false) {
+    const result = await this.cancelJobResult(jobId, confirmExternal);
+    if (result.error && result.receipt.verificationStatus !== "confirmed" && (result.receipt.requestStatus === "not_sent" || result.receipt.requestStatus === "unconfirmed" || result.receipt.requestStatus === "rejected"))
+      throw result.error;
+    return result.job;
+  }
+  async cancelJobWithReceipt(jobId, confirmExternal = false) {
+    const { job, receipt } = await this.cancelJobResult(jobId, confirmExternal);
+    return { job, receipt };
+  }
+  async cancelJobResult(jobId, confirmExternal) {
     this.store.syncIfModifiedExternally();
     const job = this.store.getJob(jobId);
     if (!job) {
       throw new Error(`Job "${jobId}" not found.`);
     }
     if (job.origin === "external" && !confirmExternal) throw Error("\u53D6\u6D88\u5916\u90E8\u4EFB\u52A1\u9700\u8981\u660E\u786E\u786E\u8BA4\u3002");
+    const target = { endpoint: job.comfyUrl || this.client.getBaseUrl(), jobId, promptId: job.promptId };
     if (isTerminal(job.status)) {
-      return job;
+      return { job, receipt: { ...target, requestStatus: "not_needed", verificationStatus: "confirmed", reason: "target_already_terminal" } };
     }
-    if (!this.current(job))
-      throw new Error(
-        "Switch back to this job's original ComfyUI endpoint before canceling."
-      );
+    if (!this.current(job)) {
+      const error = Error("Switch back to this job's original ComfyUI endpoint before canceling.");
+      return { job, error, receipt: {
+        ...target,
+        requestStatus: "not_sent",
+        verificationStatus: "not_checked",
+        reason: "endpoint_changed",
+        diagnostic: mutationDiagnostic("preflight", error)
+      } };
+    }
+    if (job.pendingPromptAck) {
+      const error = Error("Job submission is not acknowledged. Verify the original submission before canceling.");
+      return { job, error, receipt: {
+        ...target,
+        requestStatus: "not_sent",
+        verificationStatus: "not_checked",
+        reason: "submission_unresolved",
+        diagnostic: mutationDiagnostic("preflight", error)
+      } };
+    }
     const epoch = this.identityEpoch;
     const connection = this.client.getEndpointSignal?.();
-    const res = await this.client.cancelPrompt(job.promptId);
     const readLive = () => this.store.getJob(job.id) || job;
-    const sameOperation = () => !connection?.aborted && this.current(job) && epoch === this.identityEpoch && readLive().promptId === job.promptId;
-    if (!sameOperation()) return readLive();
-    if (res.action === "deleted_pending") {
-      try {
-        const q = await this.client.getQueue();
-        if (!sameOperation()) return readLive();
-        const history = await this.client.getHistory(job.promptId);
-        if (!sameOperation()) return readLive();
-        if (Object.hasOwn(history, job.promptId)) {
-          await this.reconcileHistoryEntry(readLive(), history[job.promptId]);
-          return readLive();
-        }
-        if (q.queue_running?.some((row) => row[1] === job.promptId) || q.queue_pending?.some((row) => row[1] === job.promptId))
-          return readLive();
-      } catch {
-        return readLive();
-      }
+    const sameEndpoint = () => !connection?.aborted && this.current(job) && epoch === this.identityEpoch;
+    const assertSame = () => {
       this.store.syncIfModifiedExternally();
-      const live2 = readLive();
-      if (!sameOperation() || isTerminal(live2.status)) return live2;
-      logger.info("job-manager", `Canceled job ${job.id} (${res.action})`);
-      this.finalizeCanceled(live2, `Canceled (${res.action})`);
-      return readLive();
-    }
-    await this.reconcileSingleJob(job.id);
-    const live = readLive();
-    if (isTerminal(live.status) || res.action === "not_found") return live;
-    if (res.action === "interrupted_running") {
-      for (const delay2 of [0, 30, 100, 250]) {
-        await new Promise((r) => setTimeout(r, delay2));
-        if (!sameOperation()) return readLive();
-        await this.reconcileSingleJob(job.id);
-        const fresh2 = readLive();
-        if (isTerminal(fresh2.status)) return fresh2;
+      if (!sameEndpoint() || readLive().promptId !== target.promptId)
+        throw Error("ComfyUI endpoint or prompt identity changed before cancel readback.");
+    };
+    const before = observation(job);
+    let result;
+    try {
+      result = await this.client.cancelPrompt(job.promptId);
+    } catch (error) {
+      const receipt = mutationWriteFailure(target, error);
+      if (receipt.requestStatus === "not_sent" && !sameEndpoint()) receipt.reason = "endpoint_changed";
+      if (receipt.requestStatus === "unconfirmed" && sameEndpoint()) {
+        this.store.syncIfModifiedExternally();
+        const live = readLive();
+        if (live.promptId === target.promptId && isTerminal(live.status)) {
+          receipt.verificationStatus = "confirmed";
+          receipt.reason = "target_terminal";
+        }
       }
+      return { job: readLive(), error, receipt };
     }
-    return readLive();
+    const requestStatus = result.requestStatus ?? (result.action === "not_found" ? "not_needed" : "acknowledged");
+    const observe = (verificationStatus, reason) => ({ job: readLive(), receipt: { ...target, requestStatus, verificationStatus, reason } });
+    const verifyHistory = async () => {
+      const history = await this.client.getHistory(job.promptId);
+      assertSame();
+      const found = Object.hasOwn(history, job.promptId);
+      if (found) {
+        await this.reconcileHistoryEntry(readLive(), history[job.promptId]);
+        assertSame();
+      }
+      return found;
+    };
+    const verifyQueue = async () => {
+      const q = await this.client.getQueue();
+      assertSame();
+      return [...queueIds(q.queue_running), ...queueIds(q.queue_pending)].includes(job.promptId);
+    };
+    try {
+      assertSame();
+      if (isTerminal(readLive().status)) return observe("confirmed", "target_terminal");
+      if (result.action === "deleted_pending") {
+        const active2 = await verifyQueue();
+        const hasHistory = await verifyHistory();
+        if (isTerminal(readLive().status)) return observe("confirmed", "target_terminal");
+        if (active2) return observe("still_active", "target_still_active");
+        const live = readLive();
+        if (hasHistory || live.status === "running" || !matchesObservation(live, before))
+          return observe("inconclusive", "target_not_verified");
+        const committed = this.finalizeCanceled({ ...live }, "Canceled (deleted_pending)", before);
+        return committed ? observe("confirmed", "pending_removal_observed") : isTerminal(readLive().status) ? observe("confirmed", "target_terminal") : observe("inconclusive", "target_not_verified");
+      }
+      const delays = result.action === "interrupted_running" ? [0, 30, 100, 250] : [0];
+      for (const delay2 of delays) {
+        if (delay2) await new Promise((r) => setTimeout(r, delay2));
+        assertSame();
+        if (isTerminal(readLive().status)) return observe("confirmed", "target_terminal");
+        await verifyHistory();
+        if (isTerminal(readLive().status)) return observe("confirmed", "target_terminal");
+      }
+      if (result.action === "not_found" && requestStatus === "not_needed")
+        return observe("inconclusive", "target_not_in_queue");
+      return await verifyQueue() ? observe("still_active", result.action === "not_found" ? "target_declined" : "target_still_active") : observe("inconclusive", result.action === "not_found" ? "target_declined" : "target_not_verified");
+    } catch (error) {
+      return {
+        job: readLive(),
+        error,
+        receipt: verificationFailure(target, requestStatus, error, sameEndpoint() ? "verification_failed" : "endpoint_changed")
+      };
+    }
   }
   async retryJob(jobId, overrideConversationId, options = {}) {
     options.signal?.throwIfAborted();
@@ -9595,7 +9799,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
     };
     this.commitTerminal(job, "job_failed");
   }
-  finalizeCanceled(job, reason) {
+  finalizeCanceled(job, reason, observed) {
     const completedAt = (/* @__PURE__ */ new Date()).toISOString();
     const startMs = Date.parse(job.startedAt || job.createdAt);
     job.status = "canceled";
@@ -9606,25 +9810,27 @@ var JobManager = class _JobManager extends EventEmitter2 {
       isDeterminate: false,
       label: reason
     };
-    this.commitTerminal(job, "job_canceled");
+    return this.commitTerminal(job, "job_canceled", [], void 0, observed);
   }
-  commitTerminal(job, event, assets = [], onCommitted) {
+  commitTerminal(job, event, assets = [], onCommitted, observed) {
+    delete job.pendingPromptAck;
+    delete job.pendingAckSearchStoppedAt;
+    const actual = this.store.finishJob(job, assets, observed);
+    const committed = actual === job && this.store.getJob(job.id) === actual;
+    if (!isTerminal(actual.status) || !committed && actual === job) return false;
     this.clearRecovery(job.id);
     const ackTimer = this.ackTimers.get(job.id);
     if (ackTimer) {
       clearTimeout(ackTimer);
       this.ackTimers.delete(job.id);
     }
-    delete job.pendingPromptAck;
-    delete job.pendingAckSearchStoppedAt;
-    const actual = this.store.finishJob(job, assets);
-    const committed = actual === job && this.store.getJob(job.id) === actual;
     if (isTerminal(actual.status) && actual.status !== "completed")
       this.archiving.get(job.id)?.abort(new Error("ComfyUI job ended without a completed archive."));
     if (committed) onCommitted?.();
     this.emit("job_updated", actual);
     this.resolveWaiters(actual);
     if (committed) this.emit(event, actual);
+    return committed;
   }
   persistAndNotify(job, observed) {
     const written = this.store.saveJob(job, observed);
@@ -12107,14 +12313,29 @@ var Runtime = class {
           }
           if (this.closing || signal?.aborted) return null;
           const claimId = fresh();
-          (s.state.claims ??= {})[id] = { id: claimId, tag: armedMode, at: Date.now() };
+          const reservation = { id: claimId, tag: armedMode, at: Date.now() };
+          const claims = s.state.claims ??= {};
+          claims[id] = reservation;
           s.state.delivered[id] = "claimed";
           try {
             await this.persist(s);
           } catch {
             delete s.state.delivered[id];
-            delete s.state.claims[id];
+            delete claims[id];
             break;
+          }
+          if (this.closing || signal?.aborted) {
+            delete s.state.delivered[id];
+            delete claims[id];
+            try {
+              await this.persist(s);
+            } catch {
+              claims[id] = reservation;
+              s.state.delivered[id] = "claimed";
+              return null;
+            }
+            this.bump(s, true);
+            return null;
           }
           return {
             notice: {
@@ -13497,6 +13718,11 @@ import fs14 from "node:fs";
 import { randomUUID as randomUUID8 } from "node:crypto";
 import { performance as performance2 } from "node:perf_hooks";
 import path14 from "node:path";
+var MAX_WORKFLOW_TIME = Date.parse("9999-12-31T23:59:59.999Z");
+var workflowTime = (v) => {
+  const n = typeof v === "string" ? Date.parse(v) : NaN;
+  return Number.isSafeInteger(n) && n >= 0 && n <= MAX_WORKFLOW_TIME ? n : 0;
+};
 function createDefaultSettings(paths) {
   return {
     comfyUrl: process.env.COMFYUI_URL || "http://127.0.0.1:8188",
@@ -13568,8 +13794,11 @@ var PluginStore = class {
   load() {
     this.reload();
   }
-  reload() {
-    if (!fs14.existsSync(this.paths.storeFile)) return;
+  reload(required = false) {
+    if (!fs14.existsSync(this.paths.storeFile)) {
+      if (required) throw Error("Shared store is unavailable; the current workflow version cannot be verified.");
+      return;
+    }
     try {
       const stamp = this.fileStamp();
       const raw = JSON.parse(
@@ -13688,6 +13917,17 @@ var PluginStore = class {
     if (matches.length > 1) throw Error("\u5DE5\u4F5C\u6D41\u540D\u79F0\u6709\u591A\u4E2A\u5339\u914D\uFF1B\u8BF7\u4F7F\u7528\u5217\u8868\u4E2D\u51C6\u786E\u7684\u5DE5\u4F5C\u6D41 ID\u3002");
     return editable && matches[0] ? structuredClone(matches[0]) : matches[0];
   }
+  /** Refresh from disk if changed and look up one exact ID, without cloning its graph.
+   * Unlike opportunistic background sync, version fences fail closed on a read error. */
+  getCurrentWorkflowUpdatedAt(exactId) {
+    if (this.fileStamp() !== this.stamp) this.reload(true);
+    return Object.hasOwn(this.state.workflows, exactId) ? this.state.workflows[exactId].updatedAt : void 0;
+  }
+  workflowUpdatedAtFloor() {
+    const floor = this.state.workflowUpdatedAtFloor;
+    if (typeof floor === "number" && Number.isSafeInteger(floor) && floor >= 0 && floor <= MAX_WORKFLOW_TIME) return floor;
+    return Object.values(this.state.workflows).reduce((newest, row) => Math.max(newest, workflowTime(row.updatedAt)), 0);
+  }
   resolveUniqueWorkflowId(desiredName) {
     const base = sanitizeSlug(desiredName, "workflow");
     if (!this.state.workflows[base] && !fs14.existsSync(path14.join(this.paths.workflowsDir, `${base}.json`))) {
@@ -13707,19 +13947,21 @@ var PluginStore = class {
       if (options.expectedUpdatedAt !== void 0 && (!existing || this.state.workflows[record2.id].updatedAt !== options.expectedUpdatedAt))
         throw Error("\u5DE5\u4F5C\u6D41\u5DF2\u88AB\u66F4\u65B0\u6216\u5220\u9664\uFF0C\u8BF7\u91CD\u65B0\u8BFB\u53D6\u540E\u518D\u7F16\u8F91\u3002");
       const id = existing && !options.overwrite ? this.resolveUniqueWorkflowId(record2.id) : record2.id;
-      const saved = { ...record2, id, skillId: `wf-${id}` };
-      if (existing && options.overwrite) {
-        const before = Date.parse(this.state.workflows[id].updatedAt);
-        if (Number.isFinite(before) && !(Date.parse(saved.updatedAt) > before))
-          saved.updatedAt = new Date(before + 1).toISOString();
-      }
+      const prior = this.state.workflows[id];
+      const last = Math.max(this.workflowUpdatedAtFloor(), workflowTime(prior?.updatedAt));
+      const writeTime = Math.max(Date.now(), workflowTime(record2.updatedAt), last + 1);
+      if (writeTime > MAX_WORKFLOW_TIME)
+        throw Error("Cannot assign a newer workflow version; check the shared store's workflow timestamps.");
+      const updatedAt = new Date(writeTime).toISOString();
+      const saved = { ...record2, id, updatedAt, skillId: `wf-${id}` };
       options.prepare?.(saved);
+      saved.updatedAt = updatedAt;
       atomicWriteJson(
         path14.join(this.paths.workflowsDir, `${id}.json`),
         saved.rawWorkflow
       );
-      const prior = this.state.workflows[id];
       this.state.workflows[id] = saved;
+      this.state.workflowUpdatedAtFloor = writeTime;
       try {
         this.save();
       } catch (cause) {
@@ -13734,11 +13976,13 @@ var PluginStore = class {
     return this.change(() => {
       if (!Object.hasOwn(this.state.workflows, id) || !/^[\p{L}\p{N}_-]{1,80}$/u.test(id))
         return false;
-      delete this.state.workflows[id];
+      const floor = Math.max(this.workflowUpdatedAtFloor(), workflowTime(this.state.workflows[id].updatedAt));
       const wfFile = path14.join(this.paths.workflowsDir, `${id}.json`);
       if (fs14.existsSync(wfFile)) {
         fs14.rmSync(wfFile, { force: true });
       }
+      delete this.state.workflows[id];
+      this.state.workflowUpdatedAtFloor = floor;
       this.save();
       return true;
     });
@@ -13980,11 +14224,13 @@ var PluginStore = class {
     });
   }
   /** One atomic durable terminal transition including output index + wakeup, shared by all readers. */
-  finishJob(job, assets = []) {
+  finishJob(job, assets = [], observed) {
     return this.change(() => {
       const prev = this.state.jobs[job.id];
       if (!prev || ["completed", "failed", "canceled"].includes(prev.status))
         return prev || job;
+      if (observed && ((prev.revision ?? 0) !== observed.revision || prev.promptId !== observed.promptId || prev.comfyUrl !== observed.comfyUrl))
+        return prev;
       job.revision = (prev.revision ?? 0) + 1;
       job.notifiedAgent ||= prev.notifiedAgent;
       this.state.jobs[job.id] = job;

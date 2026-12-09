@@ -5,7 +5,7 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import locks from "proper-lockfile";
-import type { ComfyClient, ComfyQueueResponse } from "../comfyui/client.js";
+import { ComfyClientError, ComfyQueueMutationError, type ComfyClient, type ComfyQueueResponse } from "../comfyui/client.js";
 import type { ComfyWsMonitor } from "../comfyui/ws-monitor.js";
 import { safePart, safeSub } from "../scoped/engine/transport.js";
 import {
@@ -174,6 +174,53 @@ export interface WaitJobOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   onProgress?: (job: ComfyJob) => void;
+}
+
+export interface QueueMutationReceipt {
+  requestStatus: "not_sent" | "unconfirmed" | "acknowledged" | "rejected" | "not_needed";
+  verificationStatus: "not_checked" | "confirmed" | "still_active" | "inconclusive" | "failed";
+  reason: "preflight_failed" | "endpoint_changed" | "submission_unresolved" | "queue_already_empty" |
+    "write_unconfirmed" | "write_rejected" | "verification_failed" | "original_prompts_still_present" |
+    "queue_readback_confirmed" | "target_already_terminal" | "target_not_in_queue" | "target_declined" |
+    "target_terminal" | "target_still_active" | "target_not_verified" | "pending_removal_observed";
+  endpoint: string;
+  jobId?: string;
+  promptId?: string;
+  diagnostic?: { phase: "preflight" | "write" | "verify"; message: string; httpStatus?: number };
+}
+
+type MutationTarget = Pick<QueueMutationReceipt, "endpoint" | "jobId" | "promptId">;
+type JobObservation = { revision: number; promptId: string; comfyUrl?: string };
+const observation = (job: ComfyJob): JobObservation => ({
+  revision: job.revision ?? 0, promptId: job.promptId, comfyUrl: job.comfyUrl,
+});
+const matchesObservation = (job: ComfyJob, before: JobObservation) =>
+  (job.revision ?? 0) === before.revision && job.promptId === before.promptId && job.comfyUrl === before.comfyUrl;
+
+function mutationDiagnostic(phase: "preflight" | "write" | "verify", error: unknown): QueueMutationReceipt["diagnostic"] {
+  // The real exception is kept internally. A read or proxy body can include
+  // device data; diagnostics exported to MCP must never serialize that body.
+  const httpStatus = error instanceof ComfyClientError ? error.status ??
+    (error.cause instanceof ComfyClientError ? error.cause.status : undefined) : undefined;
+  const message = phase === "preflight" ? "ComfyUI preflight did not complete." : phase === "write"
+    ? "ComfyUI did not confirm the queue request." : "The result could not be verified against ComfyUI.";
+  return { phase, message, ...(httpStatus !== undefined ? { httpStatus } : {}) };
+}
+
+function mutationWriteFailure(target: MutationTarget, error: unknown): QueueMutationReceipt {
+  const requestStatus = error instanceof ComfyQueueMutationError ? error.requestStatus : "unconfirmed";
+  return { ...target, requestStatus, verificationStatus: "not_checked",
+    reason: requestStatus === "not_sent" ? "preflight_failed" : requestStatus === "rejected" ? "write_rejected" : "write_unconfirmed",
+    diagnostic: mutationDiagnostic(requestStatus === "not_sent" ? "preflight" : "write", error) };
+}
+
+function verificationFailure(target: MutationTarget, requestStatus: QueueMutationReceipt["requestStatus"], error: unknown,
+  reason: "endpoint_changed" | "verification_failed" = "verification_failed"): QueueMutationReceipt {
+  return { ...target, requestStatus, verificationStatus: "failed", reason, diagnostic: mutationDiagnostic("verify", error) };
+}
+
+function queueIds(rows: ComfyQueueResponse["queue_pending"]) {
+  return rows.flatMap(row => typeof row?.[1] === "string" && row[1] ? [row[1]] : []);
 }
 
 interface JobWaiter {
@@ -553,39 +600,83 @@ export class JobManager extends EventEmitter {
   }
 
   async clearPendingQueue(): Promise<{ clearedQueuedJobs: number }> {
+    const result = await this.clearPendingQueueResult();
+    if (result.error && result.receipt.requestStatus !== "acknowledged") throw result.error;
+    return { clearedQueuedJobs: result.clearedQueuedJobs };
+  }
+
+  async clearPendingQueueWithReceipt(): Promise<{ clearedQueuedJobs: number; receipt: QueueMutationReceipt }> {
+    const { clearedQueuedJobs, receipt } = await this.clearPendingQueueResult();
+    return { clearedQueuedJobs, receipt };
+  }
+
+  private async clearPendingQueueResult(): Promise<{ clearedQueuedJobs: number; receipt: QueueMutationReceipt; error?: unknown }> {
     const endpoint = this.client.getBaseUrl();
+    const target = { endpoint };
     const connection = this.client.getEndpointSignal?.();
     const epoch = this.identityEpoch;
     const sameTarget = () => !connection?.aborted && endpoint === this.client.getBaseUrl() && epoch === this.identityEpoch;
-    const queue = await this.client.getQueue();
-    if (!sameTarget())
-      throw Error("ComfyUI endpoint changed before queue clear; no clear request was sent.");
-    const pendingIds = new Set(
-      (queue.queue_pending ?? []).map((row) => row[1]),
-    );
-    await this.client.clearPendingQueue();
-    let count = 0;
-    for (const job of this.store.listJobs({ status: "queued" })) {
-      if (!sameTarget()) break;
-      if (!this.current(job) || !pendingIds.has(job.promptId)) continue;
-      // The queue may have advanced between snapshot and /queue; never cancel the running item locally.
-      const live = await this.client.getQueue();
-      if (!sameTarget()) break;
-      if (
-        live.queue_running?.some((row) => row[1] === job.promptId) ||
-        live.queue_pending?.some((row) => row[1] === job.promptId)
-      )
-        continue;
-      const history = await this.client.getHistory(job.promptId);
-      if (!sameTarget()) break;
-      if (Object.hasOwn(history, job.promptId)) {
-        await this.reconcileHistoryEntry(job, history[job.promptId]);
-        continue;
-      }
-      this.finalizeCanceled(job, "已清空等待队列");
-      count += 1;
+    const endpointChanged = () => Error("ComfyUI endpoint changed before queue clear; no clear request was sent.");
+    let pendingIds: Set<string>;
+    try {
+      const queue = await this.client.getQueue();
+      if (!sameTarget()) throw endpointChanged();
+      pendingIds = new Set(queueIds(queue.queue_pending));
+    } catch (error) {
+      return { clearedQueuedJobs: 0, error,
+        receipt: { ...target, requestStatus: "not_sent", verificationStatus: "not_checked",
+          reason: sameTarget() ? "preflight_failed" : "endpoint_changed", diagnostic: mutationDiagnostic("preflight", error) } };
     }
-    return { clearedQueuedJobs: count };
+    if (!pendingIds.size) return { clearedQueuedJobs: 0,
+      receipt: { ...target, requestStatus: "not_needed", verificationStatus: "confirmed", reason: "queue_already_empty" } };
+    try {
+      await this.client.clearPendingQueue();
+    } catch (error) {
+      return { clearedQueuedJobs: 0, error, receipt: mutationWriteFailure(target, error) };
+    }
+    let clearedQueuedJobs = 0;
+    const requestStatus = "acknowledged";
+    const assertSame = () => { if (!sameTarget()) throw Error("ComfyUI endpoint changed before clear readback."); };
+    try {
+      assertSame();
+      // Capture a single post-write queue snapshot, then inspect exact
+      // histories only for our original candidates that are no longer present.
+      const queue = await this.client.getQueue();
+      assertSame();
+      const active = new Set([...queueIds(queue.queue_running), ...queueIds(queue.queue_pending)]);
+      let incomplete = false;
+      this.store.syncIfModifiedExternally();
+      const jobs = this.store.listJobs().filter(j => !isTerminal(j.status));
+      for (const job of jobs) {
+        if (!this.current(job) || !pendingIds.has(job.promptId) || active.has(job.promptId)) continue;
+        if (job.pendingPromptAck) { incomplete = true; continue; }
+        const before = observation(job);
+        const history = await this.client.getHistory(job.promptId);
+        assertSame();
+        this.store.syncIfModifiedExternally();
+        const live = this.store.getJob(job.id);
+        if (!live || !matchesObservation(live, before)) {
+          if (!live || !isTerminal(live.status)) incomplete = true;
+          continue;
+        }
+        if (Object.hasOwn(history, job.promptId)) {
+          await this.reconcileHistoryEntry(live, history[job.promptId]);
+          if (!isTerminal(this.store.getJob(job.id)?.status ?? "unresolved")) incomplete = true;
+          continue;
+        }
+        if (live.status !== "queued") { incomplete = true; continue; }
+        if (this.finalizeCanceled({ ...live }, "已清空等待队列", before)) clearedQueuedJobs++;
+        else if (!isTerminal(this.store.getJob(job.id)?.status ?? "unresolved")) incomplete = true;
+      }
+      assertSame();
+      const originalStillActive = [...pendingIds].some(id => active.has(id));
+      const verificationStatus = originalStillActive ? "still_active" : incomplete ? "inconclusive" : "confirmed";
+      const reason = originalStillActive ? "original_prompts_still_present" : incomplete ? "target_not_verified" : "queue_readback_confirmed";
+      return { clearedQueuedJobs, receipt: { ...target, requestStatus, verificationStatus, reason } };
+    } catch (error) {
+      return { clearedQueuedJobs, error,
+        receipt: verificationFailure(target, requestStatus, error, sameTarget() ? "verification_failed" : "endpoint_changed") };
+    }
   }
 
   async interruptActive(): Promise<{
@@ -1284,70 +1375,127 @@ export class JobManager extends EventEmitter {
   }
 
   async cancelJob(jobId: string, confirmExternal = false): Promise<ComfyJob> {
+    const result = await this.cancelJobResult(jobId, confirmExternal);
+    if (result.error && result.receipt.verificationStatus !== "confirmed" &&
+      (result.receipt.requestStatus === "not_sent" ||
+      result.receipt.requestStatus === "unconfirmed" || result.receipt.requestStatus === "rejected"))
+      throw result.error;
+    return result.job;
+  }
+
+  async cancelJobWithReceipt(jobId: string, confirmExternal = false): Promise<{ job: ComfyJob; receipt: QueueMutationReceipt }> {
+    const { job, receipt } = await this.cancelJobResult(jobId, confirmExternal);
+    return { job, receipt };
+  }
+
+  private async cancelJobResult(jobId: string, confirmExternal: boolean): Promise<{ job: ComfyJob; receipt: QueueMutationReceipt; error?: unknown }> {
     this.store.syncIfModifiedExternally();
     const job = this.store.getJob(jobId);
     if (!job) {
       throw new Error(`Job "${jobId}" not found.`);
     }
     if (job.origin === "external" && !confirmExternal) throw Error("取消外部任务需要明确确认。");
+    const target = { endpoint: job.comfyUrl || this.client.getBaseUrl(), jobId, promptId: job.promptId };
     if (isTerminal(job.status)) {
-      return job;
+      return { job, receipt: { ...target, requestStatus: "not_needed", verificationStatus: "confirmed", reason: "target_already_terminal" } };
     }
 
-    if (!this.current(job))
-      throw new Error(
-        "Switch back to this job's original ComfyUI endpoint before canceling.",
-      );
+    if (!this.current(job)) {
+      const error = Error("Switch back to this job's original ComfyUI endpoint before canceling.");
+      return { job, error, receipt: { ...target, requestStatus: "not_sent", verificationStatus: "not_checked",
+        reason: "endpoint_changed", diagnostic: mutationDiagnostic("preflight", error) } };
+    }
+    if (job.pendingPromptAck) {
+      // On a legacy device our preallocated UUID may not be the actual ID.
+      // Discovering the true identity is a separate read-only action.
+      const error = Error("Job submission is not acknowledged. Verify the original submission before canceling.");
+      return { job, error, receipt: { ...target, requestStatus: "not_sent", verificationStatus: "not_checked",
+        reason: "submission_unresolved", diagnostic: mutationDiagnostic("preflight", error) } };
+    }
     const epoch = this.identityEpoch;
     const connection = this.client.getEndpointSignal?.();
-    const res = await this.client.cancelPrompt(job.promptId);
     const readLive = () => this.store.getJob(job.id) || job;
-    const sameOperation = () => !connection?.aborted && this.current(job) && epoch === this.identityEpoch &&
-      readLive().promptId === job.promptId;
-    if (!sameOperation()) return readLive();
-    if (res.action === "deleted_pending") {
-      // An item can start and finish before the delete arrives. Check the queue
-      // first, then fresh history; downtime is not evidence of cancellation.
-      try {
-        const q = await this.client.getQueue();
-        if (!sameOperation()) return readLive();
-        const history = await this.client.getHistory(job.promptId);
-        if (!sameOperation()) return readLive();
-        if (Object.hasOwn(history, job.promptId)) {
-          await this.reconcileHistoryEntry(readLive(), history[job.promptId]);
-          return readLive();
-        }
-        if (
-          q.queue_running?.some((row) => row[1] === job.promptId) ||
-          q.queue_pending?.some((row) => row[1] === job.promptId)
-        )
-          return readLive();
-      } catch {
-        return readLive();
-      }
+    const sameEndpoint = () => !connection?.aborted && this.current(job) && epoch === this.identityEpoch;
+    const assertSame = () => {
       this.store.syncIfModifiedExternally();
-      const live = readLive();
-      if (!sameOperation() || isTerminal(live.status)) return live;
-      logger.info("job-manager", `Canceled job ${job.id} (${res.action})`);
-      this.finalizeCanceled(live, `Canceled (${res.action})`);
-      return readLive();
-    }
-    // For running/not-found results, current history always wins.
-    await this.reconcileSingleJob(job.id);
-    const live = readLive();
-    if (isTerminal(live.status) || res.action === "not_found") return live;
-    if (res.action === "interrupted_running") {
-      // Per-job cancel is a request, not proof that the runner stopped.
-      for (const delay of [0, 30, 100, 250]) {
-        await new Promise((r) => setTimeout(r, delay));
-        if (!sameOperation()) return readLive();
-        await this.reconcileSingleJob(job.id);
-        const fresh = readLive();
-        if (isTerminal(fresh.status)) return fresh;
+      if (!sameEndpoint() || readLive().promptId !== target.promptId)
+        throw Error("ComfyUI endpoint or prompt identity changed before cancel readback.");
+    };
+    const before = observation(job);
+    let result: Awaited<ReturnType<ComfyClient["cancelPrompt"]>>;
+    try {
+      result = await this.client.cancelPrompt(job.promptId);
+    } catch (error) {
+      const receipt = mutationWriteFailure(target, error);
+      if (receipt.requestStatus === "not_sent" && !sameEndpoint()) receipt.reason = "endpoint_changed";
+      if (receipt.requestStatus === "unconfirmed" && sameEndpoint()) {
+        // A normal terminal WS event may have independently arrived while a
+        // write returned no usable acknowledgment. This confirms the job's
+        // outcome, not the original API acknowledgment or its effect.
+        this.store.syncIfModifiedExternally();
+        const live = readLive();
+        if (live.promptId === target.promptId && isTerminal(live.status)) {
+          receipt.verificationStatus = "confirmed";
+          receipt.reason = "target_terminal";
+        }
       }
+      return { job: readLive(), error, receipt };
     }
+    const requestStatus = result.requestStatus ?? (result.action === "not_found" ? "not_needed" : "acknowledged");
+    const observe = (verificationStatus: QueueMutationReceipt["verificationStatus"], reason: QueueMutationReceipt["reason"]) =>
+      ({ job: readLive(), receipt: { ...target, requestStatus, verificationStatus, reason } });
+    const verifyHistory = async () => {
+      const history = await this.client.getHistory(job.promptId);
+      assertSame();
+      const found = Object.hasOwn(history, job.promptId);
+      if (found) {
+        await this.reconcileHistoryEntry(readLive(), history[job.promptId]);
+        assertSame();
+      }
+      return found;
+    };
+    const verifyQueue = async () => {
+      const q = await this.client.getQueue();
+      assertSame();
+      return [...queueIds(q.queue_running), ...queueIds(q.queue_pending)].includes(job.promptId);
+    };
 
-    return readLive();
+    try {
+      assertSame();
+      if (isTerminal(readLive().status)) return observe("confirmed", "target_terminal");
+      if (result.action === "deleted_pending") {
+        // Legacy pending deletion has an empty HTTP ACK. An item can move to
+        // running before the delete arrives; exact history takes precedence.
+        const active = await verifyQueue();
+        const hasHistory = await verifyHistory();
+        if (isTerminal(readLive().status)) return observe("confirmed", "target_terminal");
+        if (active) return observe("still_active", "target_still_active");
+        const live = readLive();
+        if (hasHistory || live.status === "running" || !matchesObservation(live, before))
+          return observe("inconclusive", "target_not_verified");
+        const committed = this.finalizeCanceled({ ...live }, "Canceled (deleted_pending)", before);
+        return committed ? observe("confirmed", "pending_removal_observed")
+          : isTerminal(readLive().status) ? observe("confirmed", "target_terminal")
+          : observe("inconclusive", "target_not_verified");
+      }
+
+      // The scoped interrupt acknowledges a request, not that the GPU stopped.
+      const delays = result.action === "interrupted_running" ? [0, 30, 100, 250] : [0];
+      for (const delay of delays) {
+        if (delay) await new Promise((r) => setTimeout(r, delay));
+        assertSame();
+        if (isTerminal(readLive().status)) return observe("confirmed", "target_terminal");
+        await verifyHistory();
+        if (isTerminal(readLive().status)) return observe("confirmed", "target_terminal");
+      }
+      if (result.action === "not_found" && requestStatus === "not_needed")
+        return observe("inconclusive", "target_not_in_queue");
+      return await verifyQueue() ? observe("still_active", result.action === "not_found" ? "target_declined" : "target_still_active")
+        : observe("inconclusive", result.action === "not_found" ? "target_declined" : "target_not_verified");
+    } catch (error) {
+      return { job: readLive(), error,
+        receipt: verificationFailure(target, requestStatus, error, sameEndpoint() ? "verification_failed" : "endpoint_changed") };
+    }
   }
 
   async retryJob(
@@ -1896,7 +2044,7 @@ export class JobManager extends EventEmitter {
     this.commitTerminal(job, "job_failed");
   }
 
-  private finalizeCanceled(job: ComfyJob, reason: string): void {
+  private finalizeCanceled(job: ComfyJob, reason: string, observed?: JobObservation): boolean {
     const completedAt = new Date().toISOString();
     const startMs = Date.parse(job.startedAt || job.createdAt);
     job.status = "canceled";
@@ -1907,7 +2055,7 @@ export class JobManager extends EventEmitter {
       isDeterminate: false,
       label: reason,
     };
-    this.commitTerminal(job, "job_canceled");
+    return this.commitTerminal(job, "job_canceled", [], undefined, observed);
   }
 
   private commitTerminal(
@@ -1915,23 +2063,28 @@ export class JobManager extends EventEmitter {
     event: string,
     assets: AssetRecord[] = [],
     onCommitted?: () => void,
-  ): void {
+    observed?: JobObservation,
+  ): boolean {
+    delete job.pendingPromptAck;
+    delete job.pendingAckSearchStoppedAt;
+    const actual = this.store.finishJob(job, assets, observed);
+    const committed = actual === job && this.store.getJob(job.id) === actual;
+    // Failed compare-and-swap must not clear recovery timers or resolve an
+    // active waiter with this stale cancellation snapshot.
+    if (!isTerminal(actual.status) || (!committed && actual === job)) return false;
     this.clearRecovery(job.id);
     const ackTimer = this.ackTimers.get(job.id);
     if (ackTimer) {
       clearTimeout(ackTimer);
       this.ackTimers.delete(job.id);
     }
-    delete job.pendingPromptAck;
-    delete job.pendingAckSearchStoppedAt;
-    const actual = this.store.finishJob(job, assets);
-    const committed = actual === job && this.store.getJob(job.id) === actual;
     if (isTerminal(actual.status) && actual.status !== "completed")
       this.archiving.get(job.id)?.abort(new Error("ComfyUI job ended without a completed archive."));
     if (committed) onCommitted?.();
     this.emit("job_updated", actual);
     this.resolveWaiters(actual);
     if (committed) this.emit(event, actual);
+    return committed;
   }
 
   private persistAndNotify(

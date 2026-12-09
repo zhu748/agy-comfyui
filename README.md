@@ -19,6 +19,8 @@
 
 ### 3. 精细任务控制、托管批次与参数扫描
 - **精准 Seed 与输出分支控制**：支持 64 位精确大 Seed（推荐传十进制字符串）、多采样器统一随机/联动（`seedKey: "__ALL__"`），以及勾选特定输出节点（`outputNodes`）。
+- **按审核版本运行**：原生模板可用 `get_workflow.parameterView` 分页找参数和候选值；运行时回传模板的 `expectedWorkflowUpdatedAt`，模板已改就先重新审核，不会静默改用新图。
+- **整批只读预演**：把实际的 `paramOverrides`、`batchCount`、Seed 策略和 `outputNodes` 与 `includePlan:true` 一起传给 `comfyui_validate_workflow`，可逐项核对而不占 GPU。预演不锁定种子、模型或设备状态。
 - **托管批次与扫参**：单次或批量运行支持固定、递增、随机 Seed 与多组参数覆盖（`paramOverrides`）；支持优先插队（`front: true`）、接管 ComfyUI 外部已有任务（`comfyui_attach_job`）、暂停待提交队列、跳过单条待执行项、恢复运行与单独/整批重跑失败项。
 - **显存与队列管理**：提供设备级显存释放（`free_memory_only` / `free_vram` / `unload_models`）、历史清理、队列清空、中断当前任务与重连 WebSocket（破坏性操作需 `confirm: true`）。
 

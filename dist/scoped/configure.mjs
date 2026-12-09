@@ -1303,6 +1303,10 @@ function persistBatchTerminal(dataDir, job) {
 }
 
 // src/store/store.ts
+var MAX_WORKFLOW_TIME = Date.parse("9999-12-31T23:59:59.999Z"), workflowTime = (v) => {
+  let n = typeof v == "string" ? Date.parse(v) : NaN;
+  return Number.isSafeInteger(n) && n >= 0 && n <= MAX_WORKFLOW_TIME ? n : 0;
+};
 function createDefaultSettings(paths) {
   return {
     comfyUrl: process.env.COMFYUI_URL || "http://127.0.0.1:8188",
@@ -1366,38 +1370,41 @@ var PluginStore = class {
   load() {
     this.reload();
   }
-  reload() {
-    if (fs4.existsSync(this.paths.storeFile))
-      try {
-        let stamp = this.fileStamp(), raw = JSON.parse(
-          fs4.readFileSync(this.paths.storeFile, "utf8")
-        ), isMap = (v) => v != null && typeof v == "object" && !Array.isArray(v);
-        if (!raw || raw.version !== 1 || !isMap(raw.settings) || !isMap(raw.jobs) || !isMap(raw.workflows) || !isMap(raw.assets))
-          throw new Error(
-            "Unsupported or incomplete store.json (preserved without rewriting)."
-          );
-        let defaults = createDefaultSettings(this.paths);
-        this.state = {
-          ...raw,
-          version: 1,
-          settings: {
-            ...defaults,
-            ...raw.settings || {},
-            outputArchiveDir: raw.settings?.outputArchiveDir || defaults.outputArchiveDir
-          },
-          workflows: raw.workflows || {},
-          jobs: raw.jobs || {},
-          assets: raw.assets || {},
-          pendingWakeups: Array.isArray(raw.pendingWakeups) ? raw.pendingWakeups : []
-        };
-        for (let j of Object.values(this.state.jobs))
-          j.comfyUrl ??= this.state.settings.comfyUrl.replace(/\/+$/, ""), j.status === "queued" && j.pendingPromptAck === void 0 && j.progress?.label === "\u63D0\u4EA4\u56DE\u6267\u4E0D\u786E\u5B9A\uFF0C\u8BF7\u6309\u672C\u4EFB\u52A1 ID \u6062\u590D\uFF0C\u52FF\u91CD\u590D\u63D0\u4EA4" && (j.pendingPromptAck = !0, j.status = "unresolved");
-        this.stamp = stamp, logger.setDebug(this.state.settings.debugLogging);
-      } catch (err2) {
+  reload(required = !1) {
+    if (!fs4.existsSync(this.paths.storeFile)) {
+      if (required) throw Error("Shared store is unavailable; the current workflow version cannot be verified.");
+      return;
+    }
+    try {
+      let stamp = this.fileStamp(), raw = JSON.parse(
+        fs4.readFileSync(this.paths.storeFile, "utf8")
+      ), isMap = (v) => v != null && typeof v == "object" && !Array.isArray(v);
+      if (!raw || raw.version !== 1 || !isMap(raw.settings) || !isMap(raw.jobs) || !isMap(raw.workflows) || !isMap(raw.assets))
         throw new Error(
-          `Cannot read shared store; original was not modified: ${err2?.message || err2}`
+          "Unsupported or incomplete store.json (preserved without rewriting)."
         );
-      }
+      let defaults = createDefaultSettings(this.paths);
+      this.state = {
+        ...raw,
+        version: 1,
+        settings: {
+          ...defaults,
+          ...raw.settings || {},
+          outputArchiveDir: raw.settings?.outputArchiveDir || defaults.outputArchiveDir
+        },
+        workflows: raw.workflows || {},
+        jobs: raw.jobs || {},
+        assets: raw.assets || {},
+        pendingWakeups: Array.isArray(raw.pendingWakeups) ? raw.pendingWakeups : []
+      };
+      for (let j of Object.values(this.state.jobs))
+        j.comfyUrl ??= this.state.settings.comfyUrl.replace(/\/+$/, ""), j.status === "queued" && j.pendingPromptAck === void 0 && j.progress?.label === "\u63D0\u4EA4\u56DE\u6267\u4E0D\u786E\u5B9A\uFF0C\u8BF7\u6309\u672C\u4EFB\u52A1 ID \u6062\u590D\uFF0C\u52FF\u91CD\u590D\u63D0\u4EA4" && (j.pendingPromptAck = !0, j.status = "unresolved");
+      this.stamp = stamp, logger.setDebug(this.state.settings.debugLogging);
+    } catch (err2) {
+      throw new Error(
+        `Cannot read shared store; original was not modified: ${err2?.message || err2}`
+      );
+    }
   }
   syncIfModifiedExternally() {
     try {
@@ -1466,6 +1473,15 @@ var PluginStore = class {
     if (matches.length > 1) throw Error("\u5DE5\u4F5C\u6D41\u540D\u79F0\u6709\u591A\u4E2A\u5339\u914D\uFF1B\u8BF7\u4F7F\u7528\u5217\u8868\u4E2D\u51C6\u786E\u7684\u5DE5\u4F5C\u6D41 ID\u3002");
     return editable && matches[0] ? structuredClone(matches[0]) : matches[0];
   }
+  /** Refresh from disk if changed and look up one exact ID, without cloning its graph.
+   * Unlike opportunistic background sync, version fences fail closed on a read error. */
+  getCurrentWorkflowUpdatedAt(exactId) {
+    return this.fileStamp() !== this.stamp && this.reload(!0), Object.hasOwn(this.state.workflows, exactId) ? this.state.workflows[exactId].updatedAt : void 0;
+  }
+  workflowUpdatedAtFloor() {
+    let floor = this.state.workflowUpdatedAtFloor;
+    return typeof floor == "number" && Number.isSafeInteger(floor) && floor >= 0 && floor <= MAX_WORKFLOW_TIME ? floor : Object.values(this.state.workflows).reduce((newest, row) => Math.max(newest, workflowTime(row.updatedAt)), 0);
+  }
   resolveUniqueWorkflowId(desiredName) {
     let base = sanitizeSlug(desiredName, "workflow");
     if (!this.state.workflows[base] && !fs4.existsSync(path4.join(this.paths.workflowsDir, `${base}.json`)))
@@ -1482,17 +1498,14 @@ var PluginStore = class {
       let existing = Object.hasOwn(this.state.workflows, record2.id);
       if (options.expectedUpdatedAt !== void 0 && (!existing || this.state.workflows[record2.id].updatedAt !== options.expectedUpdatedAt))
         throw Error("\u5DE5\u4F5C\u6D41\u5DF2\u88AB\u66F4\u65B0\u6216\u5220\u9664\uFF0C\u8BF7\u91CD\u65B0\u8BFB\u53D6\u540E\u518D\u7F16\u8F91\u3002");
-      let id = existing && !options.overwrite ? this.resolveUniqueWorkflowId(record2.id) : record2.id, saved = { ...record2, id, skillId: `wf-${id}` };
-      if (existing && options.overwrite) {
-        let before = Date.parse(this.state.workflows[id].updatedAt);
-        Number.isFinite(before) && !(Date.parse(saved.updatedAt) > before) && (saved.updatedAt = new Date(before + 1).toISOString());
-      }
-      options.prepare?.(saved), atomicWriteJson(
+      let id = existing && !options.overwrite ? this.resolveUniqueWorkflowId(record2.id) : record2.id, prior = this.state.workflows[id], last = Math.max(this.workflowUpdatedAtFloor(), workflowTime(prior?.updatedAt)), writeTime = Math.max(Date.now(), workflowTime(record2.updatedAt), last + 1);
+      if (writeTime > MAX_WORKFLOW_TIME)
+        throw Error("Cannot assign a newer workflow version; check the shared store's workflow timestamps.");
+      let updatedAt = new Date(writeTime).toISOString(), saved = { ...record2, id, updatedAt, skillId: `wf-${id}` };
+      options.prepare?.(saved), saved.updatedAt = updatedAt, atomicWriteJson(
         path4.join(this.paths.workflowsDir, `${id}.json`),
         saved.rawWorkflow
-      );
-      let prior = this.state.workflows[id];
-      this.state.workflows[id] = saved;
+      ), this.state.workflows[id] = saved, this.state.workflowUpdatedAtFloor = writeTime;
       try {
         this.save();
       } catch (cause) {
@@ -1505,9 +1518,8 @@ var PluginStore = class {
     return this.change(() => {
       if (!Object.hasOwn(this.state.workflows, id) || !/^[\p{L}\p{N}_-]{1,80}$/u.test(id))
         return !1;
-      delete this.state.workflows[id];
-      let wfFile = path4.join(this.paths.workflowsDir, `${id}.json`);
-      return fs4.existsSync(wfFile) && fs4.rmSync(wfFile, { force: !0 }), this.save(), !0;
+      let floor = Math.max(this.workflowUpdatedAtFloor(), workflowTime(this.state.workflows[id].updatedAt)), wfFile = path4.join(this.paths.workflowsDir, `${id}.json`);
+      return fs4.existsSync(wfFile) && fs4.rmSync(wfFile, { force: !0 }), delete this.state.workflows[id], this.state.workflowUpdatedAtFloor = floor, this.save(), !0;
     });
   }
   // --- Jobs ---
@@ -1653,11 +1665,13 @@ var PluginStore = class {
     });
   }
   /** One atomic durable terminal transition including output index + wakeup, shared by all readers. */
-  finishJob(job, assets = []) {
+  finishJob(job, assets = [], observed) {
     return this.change(() => {
       let prev = this.state.jobs[job.id];
       if (!prev || ["completed", "failed", "canceled"].includes(prev.status))
         return prev || job;
+      if (observed && ((prev.revision ?? 0) !== observed.revision || prev.promptId !== observed.promptId || prev.comfyUrl !== observed.comfyUrl))
+        return prev;
       job.revision = (prev.revision ?? 0) + 1, job.notifiedAgent ||= prev.notifiedAgent, this.state.jobs[job.id] = job;
       for (let asset of assets) this.state.assets[asset.id] = asset;
       return (job.status !== "canceled" || job.noticePlan) && !job.notifiedAgent && !this.state.pendingWakeups.some((w) => w.jobId === job.id) && this.state.pendingWakeups.push({

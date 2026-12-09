@@ -15,9 +15,12 @@ import type {
   WsStatusSnapshot,
 } from "../shared/types.js";
 import { formatBytesGb, formatDuration, t } from "./i18n.js";
-import { callServerJson, connectStudioApp, createStudioApp, revealViewCode, resumeViewCode } from "./rpc.js";
+import { callServerJson, connectStudioApp, createStudioApp, revealViewCode, resumeViewCode, ServerToolError } from "./rpc.js";
 import { classifySubmission, jobSubmissionState, workflowIntentIdentity, type SubmissionLookup } from "./submission-recovery.js";
 import { batchReadback, type BatchView } from "./batch-readback.js";
+import { BatchPreview, draftReadback, type DraftReadback, type ValidationReply } from "./workflow-readback.js";
+import { controlReadback, controlReceipt, type OperatorAction } from "./operator-readback.js";
+import { workflowRevision, workflowRevisionRefusal } from "./workflow-revision.js";
 import { LiveFrame, readBlob } from "./media.js";
 import { JobDetails,RetryJob,type RetryLedger } from "./job-tools.js";
 import {
@@ -53,6 +56,8 @@ import "./styles.css";
 interface UiWorkflowSummary {
   guarded?: boolean;
   lazyDetails?:boolean;
+  /** Stamp actually returned with hydrated details, rather than copied from a list summary. */
+  detailUpdatedAt?: string;
   id: string;
   name: string;
   category: string;
@@ -134,9 +139,6 @@ interface StudioStatePayload {
 }
 
 type TabKey = "queue" | "workflows" | "assets" | "settings";
-type ValidationReply = {
-  validation: { valid: boolean; liveValidated?: boolean; issues?: { severity?: string; message: string }[] };
-};
 
 type PageTrail = { offset: number; previous: number[] };
 const firstPage: PageTrail = { offset: 0, previous: [] };
@@ -223,6 +225,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const scopeEpoch=useRef(0);
   const skillRead=useRef(0);
   const [flowDetail,setFlowDetail]=useState<UiWorkflowSummary|null>(null);
+  const [templateReview,setTemplateReview]=useState<ReadonlyMap<string,string>>(()=>new Map());
   const [selectedWfId, setSelectedWfId] = useState<string | null>(null);
   const [draftIdentity,setDraftIdentity]=useState('');
   const [paramDraft, setParamDraft] = useState<Record<string, unknown>>({});
@@ -255,7 +258,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [working,setWorking]=useState(false), runLock=useRef(false);
   const [uploadBlocks,setUploadBlocks]=useState<Record<string,string>>({});
   const uploading=useRef(new Map<string,symbol>());
-  type WorkflowIntent = { key: string; identity: string };
+  type WorkflowIntent = { key: string; identity: string; workflowRevision?: string };
   type WorkflowAttempt = WorkflowIntent & { stage: "sending" | "unknown" | "checking" | "unrecorded" };
   const uploadEpoch=useRef(0), editEpoch=useRef(0);
   const attempt=useRef(new Map<string,WorkflowAttempt>());
@@ -381,7 +384,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     if(signal?.aborted || appRef.current!==app || n<accepted.current || queryKey!==listQueryKey.current || queryKey!==wantedQuery.current)return;
     if(telemetry.current?.linkedLegacy && !next.linkedLegacy){
       scopeEpoch.current++;lightboxIdentity.current='';rerunLedger.current.clear(); setDetailJob(null);setAssetAttach(false);setCopyFallback('');applyAssetParams.current=null;retryIntent.current.clear();setLightboxAsset(null);setLightboxDataUrl(null);setThumbUrls({});setFlowDetail(null);
-      setSkillContent('');setSkillOpen(false);setSelectedWfId(null);setParamDraft({});attempt.current.clear();
+      setSkillContent('');setSkillOpen(false);setSelectedWfId(null);setParamDraft({});attempt.current.clear();setTemplateReview(new Map());
       setJobPage(firstPage);setAssetPage(firstPage);
     }
     acceptedQuery.current=queryKey;accepted.current=n;telemetry.current=next;setState(next);
@@ -507,12 +510,16 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     if(!appRef.current || !(listedWf?.guarded||listedWf?.lazyDetails) || tab!=='workflows')return;
     const ac=new AbortController();
     void callServerJson<UiWorkflowSummary>(appRef.current,'comfyui_get_workflow',{workflowId:listedWf.id,...(!listedWf.guarded?{includeOutputNodes:true}:{})},ac.signal)
-      .then(w=>{if(!ac.signal.aborted && w.id===listedWf.id)setFlowDetail({...listedWf,...w});})
+      .then(w=>{
+        if(!ac.signal.aborted && w.id===listedWf.id){
+          setFlowDetail({...listedWf,...w,detailUpdatedAt:workflowRevision(w.updatedAt)});
+        }
+      })
       .catch(e=>{if(!ac.signal.aborted)setStatusBanner(String(e));});
     return()=>ac.abort();
   },[listedWf?.id,listedWf?.updatedAt,listedWf?.guarded,listedWf?.lazyDetails,tab]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setOutputNodes([]); setAvailableOutputs([]); setStartPaused(false); setSeedStrategy(""); setSeedKey(""); setBatchCount(1);
     setFrontPriority(false); setWfTopology(null); setLiveChoicesState(null); setAdvOverrides({}); setAdvKey(""); setAdvVal(""); setWfConfirmDelete(null); setWfConfirmPush(null);
   }, [listedWf?.id,listedWf?.updatedAt]);
@@ -526,6 +533,26 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const selectedWorkflowRef = useRef<string | undefined>();
   selectedWorkflowRef.current = selectedWf?.id;
   const showWorkflowFeedback = (id: string) => selectedWorkflowRef.current === id;
+  const noteTemplateReview = (workflowId:string, prior:string) => {
+    setTemplateReview(map=>map.get(workflowId)===prior ? map : new Map(map).set(workflowId,prior));
+    const old=retryIntent.current.get(workflowId);
+    if(old?.workflowRevision===prior){
+      // A user may have allowed a same-key retry before this edit was known.
+      // Put the key back in read-only lookup instead of losing that handle.
+      retryIntent.current.delete(workflowId);
+      if(!attempt.current.has(workflowId)) updateAttempt(workflowId,{...old,stage:"unknown"});
+    }
+  };
+  const priorTemplate = useRef<{ id: string; revision: string }>();
+  useEffect(()=>{
+    const revision=!listedWf?.guarded && workflowRevision(listedWf?.updatedAt);
+    const previous=priorTemplate.current;
+    if(!listedWf || !revision){priorTemplate.current=undefined;return;}
+    if(previous?.id===listedWf.id && previous.revision!==revision)noteTemplateReview(listedWf.id,previous.revision);
+    priorTemplate.current={id:listedWf.id,revision};
+  },[listedWf?.id,listedWf?.updatedAt,listedWf?.guarded]);
+  const reviewRevision=selectedWf && templateReview.get(selectedWf.id);
+  const staleTemplate=!!reviewRevision && selectedWf?.updatedAt===reviewRevision;
   const unresolved = selectedWf && attempt.current.get(selectedWf.id);
   const uncertain = unresolved && unresolved.stage !== "sending" ? unresolved.key : "";
   useLayoutEffect(() => {
@@ -615,12 +642,24 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       | "clear_logs",
     extraArgs: Record<string, unknown> = {},
   ) => {
-    if (!appRef.current) return;
+    const app=appRef.current, scope=scopeEpoch.current;
+    if (!app) return;
+    const isOperator = (candidate: typeof action): candidate is OperatorAction =>
+      candidate==="cancel" || candidate==="clear_pending_queue" || candidate==="interrupt_current" || candidate==="clear_history";
+    const fresh=()=>appRef.current===app && scope===scopeEpoch.current;
     try {
-      await callServerJson(appRef.current, "comfyui_ui_job_action", { action, ...extraArgs });
+      const result=await callServerJson<unknown>(app, "comfyui_ui_job_action", { action, ...extraArgs }).catch((error:unknown)=>{
+        if(isOperator(action) && error instanceof ServerToolError && controlReceipt(error.data))return error.data;
+        throw error;
+      });
+      if(!fresh())return;
       await loadSnapshot();
+      if(fresh() && isOperator(action)){
+        const readback=controlReadback(action,result,lang,typeof extraArgs.jobId==="string"?extraArgs.jobId:undefined);
+        if(readback)setStatusBanner(readback.message);
+      }
     } catch (err: any) {
-      setStatusBanner(err?.message || String(err));
+      if(fresh())setStatusBanner(err?.message || String(err));
     }
   };
 
@@ -911,63 +950,114 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     return {params,...targets};
   };
 
+  const workflowActions = (w: UiWorkflowSummary) => {
+    const draft = readWorkflowDraft(w);
+    const managed = !w.guarded && batchCount>1;
+    // A native eager row carries its own parameters, but a lazy row's display
+    // must be tied to the revision returned with the hydrated parameters.
+    const expectedRevision = w.guarded ? undefined : workflowRevision(listedWf?.lazyDetails ? w.detailUpdatedAt : w.updatedAt);
+    const customSeeds = managed && !!seedStrategy;
+    const seedOptions = customSeeds ? {seedStrategy,
+      ...(seedKey && (seedStrategy==="increment" || seedStrategy==="random") ? {seedKey} : {}),
+    } : {};
+    const source = {workflowId:w.id,...draft};
+    return {
+      count:batchCount,
+      expectedRevision,
+      validate:{action:"validate",...source,...(managed ? {batchCount,...seedOptions} : {}),
+        ...(expectedRevision ? {expectedWorkflowUpdatedAt:expectedRevision} : {}),
+        ...(managed || expectedRevision ? {includePlan:true} : {})},
+      run:{action:"run",...source,batchCount,...seedOptions,
+        ...(!w.guarded && frontPriority ? {front:true} : {}),
+        ...(managed ? {managedBatch:true,startPaused} : {})},
+    };
+  };
+
+  const revisionNotConfirmed = lang==="en"
+    ? "The server did not confirm the displayed workflow revision."
+    : "服务未确认当前显示的工作流版本。";
+  const oldRevisionStopped = lang==="en"
+    ? "The old workflow revision was stopped before submission. Reload and review the current template before running."
+    : "已停止旧版本操作，未提交本次运行。请重新读取并复核当前模板。";
   const validationRead = useRef(0);
-  const [draftCheck, setDraftCheck] = useState<{ fresh: () => boolean; message: string } | null>(null);
+  const [draftCheck, setDraftCheck] = useState<({ fresh: () => boolean } & DraftReadback) | null>(null);
   const validateDraft = async () => {
     const app=appRef.current,w=selectedWf;
-    if(!app || !w || !formReady || runLock.current || Object.keys(uploadBlocks).length) return;
+    if(!app || !w || !formReady || staleTemplate || runLock.current || Object.keys(uploadBlocks).length) return;
     const request=++validationRead.current, before=editEpoch.current, scope=scopeEpoch.current;
     const endpoint=telemetry.current?.settings?.comfyUrl;
     const fresh=()=>request===validationRead.current && before===editEpoch.current && scope===scopeEpoch.current &&
       appRef.current===app && showWorkflowFeedback(w.id) && endpoint===telemetry.current?.settings?.comfyUrl &&
       w.updatedAt===telemetry.current?.workflows.find(item=>item.id===w.id)?.updatedAt;
     setDraftCheck(null);
+    let expected: string | undefined;
     try{
-      const {validation}=await callServerJson<ValidationReply>(app,'comfyui_ui_workflow_action',
-        {action:'validate',workflowId:w.id,...readWorkflowDraft(w)});
+      const intent = workflowActions(w);
+      expected=intent.expectedRevision;
+      const {validation}=await callServerJson<ValidationReply>(app,'comfyui_ui_workflow_action',intent.validate);
       if(!fresh())return;
-      if(typeof validation?.valid!=='boolean')throw Error(lang==="en"?"No usable validation result.":"未取得可核实的验证结果。");
-      const notes=(validation.issues??[]).map(issue=>issue.message).filter(Boolean).join("; ");
-      const message = !validation.valid
-        ? (lang==="en"?"Workflow validation failed.":"工作流验证失败。")
-        : validation.liveValidated===true
-          ? (lang==="en"?"Draft passed validation against the connected ComfyUI.":"当前草稿已通过连接设备的验证。")
-          : (lang==="en"?"Draft passed available checks; live device verification not confirmed.":"当前草稿通过可用检查，但未确认连接设备验证。");
-      setDraftCheck({fresh,message:notes?`${message} ${notes}`:message});
+      const observed=workflowRevision(validation?.executionPlan?.workflowUpdatedAt);
+      if(expected && observed && expected!==observed){
+        noteTemplateReview(w.id,expected);
+        await loadSnapshot();
+        return;
+      }
+      const summary=draftReadback(validation,lang,intent.count);
+      if(!observed || !expected){
+        setDraftCheck({fresh,message:expected
+          ? `${revisionNotConfirmed} ${intent.count>1 && !summary.batch ? summary.message : validation.valid ? "" : summary.message}`.trim()
+          : `${summary.message} ${lang==="en"?"Template revision was not pinned.":"本次未锁定模板版本。"}`});
+      } else setDraftCheck({fresh,...summary});
     }catch(error){
+      if(error instanceof ServerToolError && workflowRevisionRefusal(error.data,w.id,expected) && expected && fresh()){
+        noteTemplateReview(w.id,expected);
+        await loadSnapshot();
+        return;
+      }
       if(fresh())setDraftCheck({fresh,message:error instanceof Error?error.message:String(error)});
     }
   };
 
   const doRun = async () => {
     const app=appRef.current,w=selectedWf;
-    if(!app||!w||!formReady||runLock.current||Object.keys(uploadBlocks).length||attempt.current.has(w.id))return;
+    if(!app||!w||!formReady||staleTemplate||runLock.current||Object.keys(uploadBlocks).length||attempt.current.has(w.id))return;
     const before = editEpoch.current, retry = retryIntent.current.get(w.id);
     const key = retry?.key ?? crypto.randomUUID();
     const scope = scopeEpoch.current;
     const endpoint = telemetry.current?.settings?.comfyUrl;
     let inFlight: WorkflowAttempt | undefined;
+    let expected: string | undefined;
     try {
       runLock.current=true;setWorking(true);
       ++validationRead.current;
-      const draft = readWorkflowDraft(w);
-      const managed = !w.guarded && (batchCount > 1 || startPaused);
-      const runArgs = {action:'run',workflowId:w.id,...draft,batchCount,idempotencyKey:key,
-        ...(frontPriority && !w.guarded ? { front: true } : {}),
-        ...(managed ? {managedBatch:true,startPaused,...(seedStrategy?{seedStrategy}:{}),...(seedKey?{seedKey}:{})} : {})};
+      const intent = workflowActions(w);
+      expected=intent.expectedRevision;
+      const runArgs = {...intent.run,idempotencyKey:key,...(expected ? {expectedWorkflowUpdatedAt:expected} : {})};
       const identity = workflowIntentIdentity(runArgs, w.updatedAt, endpoint);
       if (retry && retry.identity !== identity) {
         throw Error('原提交的参数、工作流版本或设备已更改；未提交。请恢复原设置再使用原键重试。');
       }
-      const checked=await callServerJson<ValidationReply>(app,'comfyui_ui_workflow_action',{action:'validate',workflowId:w.id,...draft});
-      if(!checked.validation.valid)throw Error('工作流校验失败：'+(checked.validation.issues||[]).map(x=>x.message).join('；'));
+      const checked=await callServerJson<ValidationReply>(app,'comfyui_ui_workflow_action',intent.validate);
+      const observed=workflowRevision(checked.validation?.executionPlan?.workflowUpdatedAt);
+      if(expected && observed && expected!==observed){
+        if(scope===scopeEpoch.current && showWorkflowFeedback(w.id)){
+          noteTemplateReview(w.id,expected);
+          setStatusBanner(oldRevisionStopped);
+          await loadSnapshot();
+        }
+        return;
+      }
+      if(checked.validation?.valid!==true)throw Error(draftReadback(checked.validation,lang,intent.count).message);
+      if(expected && !observed)throw Error(revisionNotConfirmed+" "+(lang==="en"
+        ? "Nothing was submitted. Verify the server and template, then try again."
+        : "未提交。请核实服务与模板后再试。"));
       if(before!==editEpoch.current || !showWorkflowFeedback(w.id) || scope!==scopeEpoch.current ||
         endpoint!==telemetry.current?.settings?.comfyUrl ||
         w.updatedAt!==telemetry.current?.workflows.find(item=>item.id===w.id)?.updatedAt) {
         throw Error('验证期间输入已修改；未提交，请确认当前参数和设备。');
       }
       retryIntent.current.delete(w.id);
-      inFlight={key,identity,stage:"sending"};
+      inFlight={key,identity,workflowRevision:workflowRevision(w.updatedAt),stage:"sending"};
       updateAttempt(w.id,inFlight);
       const r=await callServerJson<SubmissionLookup>(app,'comfyui_ui_workflow_action',runArgs);
       if(attempt.current.get(w.id)!==inFlight)return;
@@ -982,6 +1072,19 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       }
       await loadSnapshot();
     }catch(e){
+      if(e instanceof ServerToolError && workflowRevisionRefusal(e.data,w.id,expected) && expected){
+        // Fresh typed refusal is pre-write. A retry may still have an earlier
+        // unresolved outcome; keep its exact key available for read-only lookup.
+        if(inFlight && attempt.current.get(w.id)===inFlight)updateAttempt(w.id,retry?{...inFlight,stage:"unknown"}:undefined);
+        if(scope===scopeEpoch.current && showWorkflowFeedback(w.id)){
+          noteTemplateReview(w.id,expected);
+          setStatusBanner(retry ? (lang==="en"
+            ? "This retry did not submit. Find the earlier attempt by its original key before doing anything else."
+            : "本次重试未提交。请先用原提交键核对此前结果。") : oldRevisionStopped);
+          await loadSnapshot();
+        }
+        return;
+      }
       if(inFlight && attempt.current.get(w.id)===inFlight) {
         updateAttempt(w.id,{...inFlight,stage:"unknown"});
         if (showWorkflowFeedback(w.id)) setStatusBanner('提交结果待确认，请按原提交键找回，不要重复生成。');
@@ -2042,7 +2145,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                       <div class="toolbar-group" style={{ flexWrap: "wrap" }}>
                         <button
                           class="btn sm"
-                          disabled={!formReady || working || Object.keys(uploadBlocks).length>0}
+                          disabled={!formReady || staleTemplate || working || Object.keys(uploadBlocks).length>0}
                           onClick={() => void validateDraft()}
                         >
                           <IconCheck size={12} />
@@ -2183,7 +2286,24 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                       </div>
                     </div>
 
-                    {draftCheck?.fresh() && <p class="muted" role="status">{draftCheck.message}</p>}
+                    {reviewRevision && (
+                      <div class="panel-section" role="status">
+                        <p>{staleTemplate ? oldRevisionStopped : lang==="en"
+                          ? "The saved template changed. Review the reloaded parameters before running again."
+                          : "已重新读取更新的模板。请复核新版本参数，再决定是否运行。"}</p>
+                        {staleTemplate && (
+                          <button class="btn sm" disabled={working} onClick={()=>void loadSnapshot()}>
+                            {lang==="en"?"Reload workflow template":"重新读取模板"}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    {draftCheck?.fresh() && (
+                      <>
+                        <p class="muted" role="status">{draftCheck.message}</p>
+                        {draftCheck.batch && <BatchPreview batch={draftCheck.batch} lang={lang} />}
+                      </>
+                    )}
 
                     {wfTopology && wfTopology.wfId === selectedWf.id && (
                       <div class="topology-box">
@@ -2438,7 +2558,10 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                               if (advVal === "true") parsed = true;
                               else if (advVal === "false") parsed = false;
                               else if (advVal.trim() !== "" && Number.isFinite(Number(advVal))) {
-                                parsed = Number(advVal);
+                                const numeric = Number(advVal);
+                                // Direct Seed overrides also accept precise decimal JSON strings.
+                                // Never round an integer edit through a JS number on the way there.
+                                parsed = /^[+-]?\d+$/.test(advVal.trim()) && !Number.isSafeInteger(numeric) ? advVal.trim() : numeric;
                               }
                               editEpoch.current++;
                               setAdvOverrides((prev) => ({ ...prev, [k]: parsed }));
@@ -2538,7 +2661,9 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                                   value={seedStrategy}
                                   onChange={(e) => {
                                     editEpoch.current++;
-                                    setSeedStrategy(e.currentTarget.value as typeof seedStrategy);
+                                    const strategy = e.currentTarget.value as typeof seedStrategy;
+                                    setSeedStrategy(strategy);
+                                    if (strategy!=="increment" && strategy!=="random")setSeedKey("");
                                   }}
                                 >
                                   <option value="">自动</option>
@@ -2761,6 +2886,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                           class="btn primary run-cta"
                           disabled={
                             !formReady ||
+                            staleTemplate ||
                             working ||
                             !!uncertain ||
                             Object.keys(uploadBlocks).length > 0

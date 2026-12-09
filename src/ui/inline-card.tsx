@@ -2,7 +2,8 @@ import { render } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { ComfyJob, MediaKind, WsStatusSnapshot } from "../shared/types.js";
 import { formatDuration } from "./i18n.js";
-import { callServerJson, connectStudioApp, createStudioApp } from "./rpc.js";
+import { callServerJson, connectStudioApp, createStudioApp, ServerToolError } from "./rpc.js";
+import { controlReadback, controlReceipt } from "./operator-readback.js";
 import { RetryJob, type RetryLedger } from "./job-tools.js";
 import { IconStudio, IconStop, IconSend } from "./icons.js";
 import "./styles.css";
@@ -13,6 +14,7 @@ function InlineJobCard() {
   const [outputMedia, setOutputMedia] = useState<{ dataUrl: string; kind: MediaKind } | null>(null);
   const [progressOnly, setProgressOnly] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [actionMessage,setActionMessage] = useState<string|null>(null);
   const appRef = useRef<ReturnType<typeof createStudioApp> | null>(null);
   const selectRef = useRef<(id: string, data?: ComfyJob, watchProof?: string) => void>(() => {});
   const targetRef = useRef("");
@@ -144,6 +146,7 @@ function InlineJobCard() {
         setConfirmOpen(false);
         setOutputMedia(null);
         setErrorMsg(null);
+        setActionMessage(null);
         setJob(data || null);
       } else if (data) setJob(data);
       if (watchProof) proof = watchProof;
@@ -218,6 +221,7 @@ function InlineJobCard() {
     actionLock.current = true;
     setBusy(true);
     const target = job.id;
+    setActionMessage(null);
     try {
       const res =
         action === "recheck"
@@ -225,10 +229,22 @@ function InlineJobCard() {
               jobId: target,
               reconcile: true,
             })
-          : await callServerJson<{ job: ComfyJob }>(appRef.current, "comfyui_ui_job_action", {
+          : await callServerJson<{ job?: ComfyJob }>(appRef.current, "comfyui_ui_job_action", {
               action,
               jobId: target,
+            }).catch((error:unknown)=>{
+              if(error instanceof ServerToolError && controlReceipt(error.data))return error.data as {job?:ComfyJob};
+              throw error;
             });
+      if (targetRef.current !== target) return;
+      if (action === "cancel") {
+        const readback = controlReadback("cancel",res,"zh-CN",target);
+        if(readback){
+          setActionMessage(readback.message);
+          if(readback.confirmed && res.job?.id===target)selectRef.current(target,res.job);
+          return;
+        }
+      }
       if (res.job?.id !== target) {
         throw Error("任务编号不匹配；未展示其他任务的结果。");
       }
@@ -338,6 +354,7 @@ function InlineJobCard() {
 
         {job?.error && <div class="error-callout">错误: {job.error.message}</div>}
 
+        {actionMessage && <div class="panel-section" role="status">{actionMessage}</div>}
         {errorMsg && (
           <div class="error-callout" style={{ fontSize: "11.5px" }}>
             {errorMsg}

@@ -1,5 +1,5 @@
 import { promptRoles, textNodes } from "./conditioning.js";
-import { isSeedInput, seedInteger, seedValue } from "./seed.js";
+import { isSeedInput, seedInteger, seedValue, type SeedTarget } from "./seed.js";
 import { randomInt } from "node:crypto";
 import type { ParamKind, WorkflowLoadAreaSlot, WorkflowParamSpec } from "../shared/types.js";
 
@@ -572,8 +572,8 @@ export function extractWorkflowTopology(apiPrompt: Record<string, any>) {
     });
 }
 
-function resolveSeed(value: unknown): number | string {
-  if (value === -1 || value === "-1" || value === "random") return generateRandomSeed();
+function resolveSeed(value: unknown, random: () => number | string): number | string {
+  if (value === -1 || value === "-1" || value === "random") return random();
   const integer = seedInteger(value);
   if (integer === undefined) throw Error("Seed 须为精确的无符号 64 位整数。整数较大时，请用十进制字符串。");
   return seedValue(integer);
@@ -595,10 +595,13 @@ export function applyWorkflowParams(
   baseApiPrompt: Record<string, any>,
   paramSpecs: WorkflowParamSpec[],
   overrides: Record<string, unknown> = {},
+  options: { randomSeed?: (target: SeedTarget) => number | string } = {},
 ): { prompt: Record<string, any>; resolvedParams: Record<string, unknown> } {
   const prompt = structuredClone(baseApiPrompt);
   const resolvedParams: Record<string, unknown> = {};
   const specByKey = new Map(paramSpecs.map((s) => [s.key, s]));
+  const rollSeed = (nodeId: string, inputName: string) =>
+    options.randomSeed ? options.randomSeed({ nodeId, nodeType: prompt[nodeId].class_type, inputName }) : generateRandomSeed();
 
   // Preserve current param values first
   for (const spec of paramSpecs) {
@@ -616,7 +619,7 @@ export function applyWorkflowParams(
     const dotMatch = /^([^.]+)\.(.+)$/.exec(rawKey);
     if (dotMatch && Object.hasOwn(prompt, dotMatch[1]) && prompt[dotMatch[1]]?.inputs) {
       const [, nId, inName] = dotMatch;
-      const value = isSeedInput(inName) ? resolveSeed(rawVal) : rawVal;
+      const value = isSeedInput(inName) ? resolveSeed(rawVal, () => rollSeed(nId, inName)) : rawVal;
       prompt[nId].inputs[inName] = value;
       resolvedParams[rawKey] = value;
       for (const s of paramSpecs)
@@ -639,7 +642,7 @@ export function applyWorkflowParams(
 
     let nextVal: unknown = rawVal;
     if (spec.kind === "seed") {
-      nextVal = resolveSeed(rawVal);
+      nextVal = resolveSeed(rawVal, () => rollSeed(spec.nodeId, spec.inputName));
     } else if (spec.valueType === "integer" || spec.valueType === "number") {
       const n = typeof rawVal === "number" || typeof rawVal === "string" && rawVal.trim() !== "" ? Number(rawVal) : NaN;
       if (!Number.isFinite(n)) throw Error("参数必须是有限数值：" + rawKey);

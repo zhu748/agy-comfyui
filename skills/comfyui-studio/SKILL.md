@@ -65,3 +65,7 @@ description: 使用 agy-comfyui 插件操作本地 Windows ComfyUI Desktop 生�
 - 按原键调用 `comfyui_find_submission`。原生多项预留的 `entries` 是按顺序排列的本地证据：`reservation_only` 不表示排队；`unconfirmed` 不表示被拒绝。只对明确存在、属于本次意图的任务 ID 调 `comfyui_get_job` 或 `comfyui_wait_job`。
 - 托管批次用 `comfyui_batch_control({action:"get",batchId})` 看 `batch.diagnostics`。`wrong_endpoint` 先核对原设备；`missing_ws` 是进度通道未就绪；`unconfirmed` 按原条目核对，不新建任务。`active_job` 等 `blockingJobId`；`dispatchable` 只是可派发。诊断的 `nextAction` 是建议，不替用户授权切设备、重跑或恢复批次。
 - 已恢复旧档的 `step/maxSteps` 是当前节点的本地进度，不是整图百分比。达到 `maxSteps` 后仍可能保存失败，必须按任务终态报告结果。
+
+批量运行前，应把真实的 `batchCount` / `paramOverrides`、Seed 策略与输出选择原样送入 `comfyui_validate_workflow(includePlan:true)`。检查每个条目的 `valid`、`liveValidated`；静态预演不证明节点在当前设备可运行，也不锁定 Seed。对清等待队列或取消某项的回答，应分别读 `receipt.requestStatus` 和 `verificationStatus`。已确认写入但未核实结果时不要重新调用控制指令，请回读原设备/任务；没有证据时不要称「已取消」。
+
+看大型保存模板时优先用 `get_workflow` 的 `parameterView` 查准确键、标识和少量下拉选择，而不是先索取完整图和默认提示词。对需保证「按刚看过的版本执行」的操作，用该原生记录的精确 ID 和原样 `updatedAt` 作为 `expectedWorkflowUpdatedAt` 传给验证和实际运行。收到 `WORKFLOW_REVISION_MISMATCH` 时重读、比较、再请用户决定；已有该意图的预留或上传时不要重发。对不支持该能力的旧工作室，不得假装已锁定，可提示导入原生库。

@@ -56,7 +56,8 @@ test('Studio refuses a missing focus target and validates the exact visible draf
     if(name==='comfyui_get_workflow' && args.liveChoices)return success({...workflow,liveCatalogAvailable:false});
     if(name==='comfyui_ui_workflow_action' && args.action==='validate'){
       checks.push(args);
-      if(checks.length===1)return success({validation:{valid:true,liveValidated:false,issues:[{message:'using cached definitions'}]}});
+      if(checks.length===1)return success({validation:{valid:true,liveValidated:false,
+        executionPlan:{workflowUpdatedAt:workflow.updatedAt},issues:[{message:'using cached definitions'}]}});
       if(checks.length===2)return {isError:true,content:[{type:'text',text:'validation transport interrupted'}]};
     }
     throw Error('Unexpected operation '+name);
@@ -83,7 +84,8 @@ test('Studio refuses a missing focus target and validates the exact visible draf
   await validate.click();
   const staticFeedback=f.getByText(/未确认连接设备验证.*using cached definitions/);
   await staticFeedback.waitFor();
-  assert.deepEqual(checks[0],{action:'validate',workflowId:'kept',params:{steps:12,'1.cfg':1.5},outputNodes:['3']});
+  assert.deepEqual(checks[0],{action:'validate',workflowId:'kept',params:{steps:12,'1.cfg':1.5},outputNodes:['3'],
+    expectedWorkflowUpdatedAt:workflow.updatedAt,includePlan:true});
   await steps.fill('13');
   await staticFeedback.waitFor({state:'hidden'});
   await validate.click();

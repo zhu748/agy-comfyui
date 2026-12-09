@@ -147,3 +147,64 @@ test("native rejection includes the stored task ID and node errors instead of re
   assert.equal((await call("find_submission",{idempotencyKey:"rejected"})).job.id,data.job.id);
   assert.equal(m.posts.length,1);
 });
+
+test("MCP control and Studio distinguish a lost queue readback from an unsent write, and never replay",async t=>{
+  let afterWrite=false,blockBefore=false,peer;
+  const {m,open}=await fixture(t,{onQueueSnapshot(){
+    if(blockBefore || afterWrite && peer.cancelRoutes.length) throw Error("simulated readback unavailable");
+  }});
+  peer=m;
+  const {call,raw}=await open();
+  const wf=(await call("import_workflow",{name:"Mutation readback",workflowJson:graph,autoValidate:false})).workflow;
+  const job=(await call("run_workflow",{workflowId:wf.id,mode:"async",idempotencyKey:"r6-queue-control"})).job;
+  afterWrite=true;
+  const cleared=await call("control",{action:"clear_pending_queue",confirm:true});
+  assert.deepEqual([cleared.receipt.requestStatus,cleared.receipt.verificationStatus],["acknowledged","failed"]);
+  assert.equal(cleared.ok,false); assert.equal(cleared.clearedQueuedJobs,0);
+  assert.equal(cleared.receipt.diagnostic.phase,"verify");
+  assert.equal(Object.hasOwn(cleared.receipt.diagnostic,"message"),false);
+  assert.equal(m.cancelRoutes.length,1);
+  blockBefore=true;
+  const denied=await raw("ui_job_action",{action:"clear_pending_queue",confirm:true});
+  assert.equal(denied.isError,true);
+  assert.equal(denied.structuredContent.receipt.requestStatus,"not_sent");
+  assert.equal(m.cancelRoutes.length,1);
+  blockBefore=false; afterWrite=false;
+  const canceled=await call("ui_job_action",{action:"cancel",jobId:job.id});
+  assert.equal(canceled.receipt.requestStatus,"acknowledged");
+  assert.equal(canceled.receipt.verificationStatus,"confirmed");
+  assert.equal(canceled.job.status,"canceled");
+  const observed=await call("cancel_job",{jobId:job.id});
+  assert.equal(observed.receipt.requestStatus,"not_needed");
+  assert.equal(m.cancelRoutes.length,2); assert.equal(m.posts.length,1);
+});
+
+test("saved parameter discovery pages through real device choices, never includes the graph or values",async t=>{
+  const samplers=Array.from({length:610},(_,i)=>"sampler-"+String(i).padStart(3,"0"));
+  const live={...catalog,KSampler:{...catalog.KSampler,input:{required:{
+    ...catalog.KSampler.input.required,sampler_name:["COMBO",{options:samplers}],
+  }}}};
+  const {m,open}=await fixture(t,{objectInfo:live});
+  const {call,raw}=await open();
+  const secret="private-user-default-must-not-leak";
+  const g=structuredClone(graph);
+  g["4"].inputs.sampler_name=samplers[0];g["7"].inputs.filename_prefix=secret;
+  const imported=await call("import_workflow",{name:"Scoped parameter list",workflowJson:g,notes:secret,autoValidate:false});
+  const id=imported.workflow.id;
+  const counts=()=>m.requests.filter(s=>s==="GET /object_info").length;
+  const before=counts();
+  const initial=await call("get_workflow",{workflowId:id,parameterView:{limit:1}});
+  assert.equal(initial.parameterPage.items.length,1);
+  assert.equal(initial.parameterPage.nextOffset,1);
+  assert.equal(initial.catalogState,"not_requested");assert.equal(counts(),before);
+  assert.ok(!("params" in initial));assert.ok(!("apiPrompt" in initial));
+  assert.ok(!JSON.stringify(initial).includes(secret));
+  const page=await call("get_workflow",{id,parameterView:{search:"sampler_name",includeChoices:true,choiceOffset:503,choiceLimit:2}});
+  assert.equal(page.catalogState,"available");assert.equal(page.parameterPage.total,1);
+  const item=page.parameterPage.items[0];assert.equal(item.inputName,"sampler_name");
+  assert.equal(item.choiceCount,610);assert.deepEqual(item.choicePage.items,samplers.slice(503,505));
+  assert.equal(item.choicePage.nextOffset,505);
+  assert.equal((await raw("get_workflow",{workflowId:id,includePromptGraph:true,parameterView:{}})).isError,true);
+  assert.equal((await call("get_workflow",{workflowId:id,liveChoices:false})).notes,secret);
+  assert.equal(m.posts.length,0);
+});

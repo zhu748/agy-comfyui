@@ -97,3 +97,23 @@ agy plugin validate release/agy-comfyui-0.2.0.zip --strict --json
 - **MCP 与 SDK**：本轮打包产物的真实 stdio 入口，通过模拟 ComfyUI HTTP/WS 验证多项提交按原序区分 accepted/rejected/unconfirmed/reservation_only，记录清理后不捏造证据；不会再次 POST。兼容项目单节点 4/4 时整个任务不报 100%，随后发生 SaveImage 错误也能读到失败状态。
 - **Studio**：Chromium 检查九种批次状态的文案和可用操作，包括阻塞项的精确回读和证据不足时不提供重试；完整浏览器→stdio→模拟 ComfyUI 流程确认 18/28 只是节点步数而非全图 64%。
 - **本轮没有验证**：Windows Antigravity 实际宿主、官方 agy CLI、旧正式包与上游安装实物、真实 GPU/自定义模型推理。模拟 HTTP/WS 并不等于可在任意 ComfyUI 安装上执行。
+
+## 第六轮：整批预演与控制回执
+
+在快照 `b6fc61e` 上继续。Node 24.22.3、Chromium 158.0.8127.0：类型检查、构建通过，`AGY_CHROMIUM=/实际路径 node scripts/test.mjs` 共 **342 项，332 通过、0 失败、10 条件跳过**。Node 22.15.0 单独重跑本轮 20 项非浏览器核心用例：**20/20**。两种 ZIP 使用 `node scripts/verify/packages.mjs` 核对文件哈希、运行时一致及独立解包握手。
+
+- `tests/mcp-batch-plan-r6.test.mjs`：通过打包后的 stdio 和 HTTP 替身验证后项选错时零预留、零上传、零入队；选对时实际入队图与预演语义一致；设备重命名的上传文件会用于每项。
+- `tests/workflow-r6-seed-ranges.test.mjs`、`tests/ui-plan-r6.test.mjs`：精确的大 Seed 上限、窄范围、零值、离线未验证；真实 Chromium 的预演、运行与逐项证据一致。Studio/内联卡不将错误或设备写入确认当成取消成功。
+- `tests/jobs-receipt-r6.test.mjs` 和 `tests/integration-control-merge.test.mjs`：确认写入后回读失败、传输结果不明、定向取消、避免旧状态覆盖新终态；清队列或取消不因回执不明而重发。
+- `tests/scoped/review/r6-notice-handoff.test.mjs`：真实回环 Broker 中止尚未交付的认领，无第二次生成。官方 CLI、旧安装包、原生 Windows 宿主和 GPU 的实物验证仍未替代。
+
+## 第七轮：已审核版本与参数发现
+
+同一双轮包的基线是 `b6fc61e`，第六轮留有独立验收截点。Node 24.22.3 + Chromium 158.0.8127.0 整套 **364 项：354 通过、0 失败、10 条件跳过**。最低支持版本 Node 22.15.0 未提供浏览器路径，另整套 **364 项：320 通过、0 失败、44 条件跳过**。检查内容包括 `npm run typecheck`、`npm run build`、`node scripts/test.mjs`、`npm run package`、独立解包校验和及 stdio 握手。
+
+- `tests/mcp-revision-r7.test.mjs`：两个 MCP 进程共享临时资料。一个验图，另一个先更新版本时，第一个不会发出首个 `/prompt`。已派发的旧键在模板编辑/删除后仍找回同一记录；首项已派发时，后续各项使用原来冻结的图。上传期间改版时，保留预留与条件上传标志，不将已有媒体副作用说成「什么都没发生」。
+- `tests/store-revision-r7.test.mjs`：同毫秒、回拨和删除后再建均不能让旧版本误匹配。托管批次首次保存时在实际锁内做最后检查，已有批次重放不用新模板覆盖旧计划。
+- `tests/workflow-r7-parameter-page.test.mjs`、`tests/integration-control-merge.test.mjs`：600 个选择项只读取请求的窗口；stdio 读取含 610 项的设备目录时，能准确分页拿到第 504、505 个。未请求选项时不查设备节点目录，结果不含原图、当前值和作者备注。
+- `tests/ui-revision-r7.test.mjs`、`tests/scoped/review/r7-legacy-metadata.test.mjs`：Chromium 验证过期、缺少匹配回显、确认阶段改版均不自动运行新版，已有键还能只读找回；真实 MCP stdio 的旧工作区拒绝不支持的版本条件/参数页，而原有显式旧流程仍可运行。
+
+以上浏览器连接真实插件页面，ComfyUI 和宿主调用仍用本地协议替身；十个外部条件跳过依旧是官方 agy CLI、上游安装目录和历史正式安装产物。没有将其记作真实 Windows、硬件、节点包或已发布版本上的推理测试。

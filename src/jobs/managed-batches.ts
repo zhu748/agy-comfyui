@@ -218,7 +218,11 @@ export class ManagedBatches extends EventEmitter {
     return batch;
   }
 
-  async create(info: { id: string; scope: string; title: string; endpoint: string; paused?: boolean; plans: StoredPlan[] }) {
+  async create(info: {
+    id: string; scope: string; title: string; endpoint: string; paused?: boolean; plans: StoredPlan[];
+    /** Synchronous caller fence for creating a new batch only; never stored or applied to a replay. */
+    beforeCommit?: () => void;
+  }) {
     this.start();
     if (!info.plans.length || info.plans.length > 8 ||
         info.plans.some(plan => !plan.reservedJobId || !jobIdPattern.test(plan.reservedJobId) ||
@@ -239,6 +243,7 @@ export class ManagedBatches extends EventEmitter {
         paused: !!info.paused, canceled: false, entries: info.plans.map(plan => ({ jobId: plan.reservedJobId!, plan })),
       };
       if (Buffer.byteLength(JSON.stringify(batch), "utf8") > 8 * 1024 * 1024) throw Error("批次计划超过 8 MiB。");
+      info.beforeCommit?.();
       atomicWriteJson(file, batch);
       this.emit("changed");
       this.wake();

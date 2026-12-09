@@ -1,4 +1,4 @@
-import { wirePromptSeeds } from "../workflows/seed.js";
+import { parseObjectInfoJson, wirePromptSeeds } from "../workflows/seed.js";
 import { safePart, safeSub } from "../scoped/engine/transport.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -64,6 +64,20 @@ export class ComfyClientError extends Error {
   ) {
     super(message);
     this.name = "ComfyClientError";
+  }
+}
+
+/** Classifies the dispatch boundary without relying on error-message parsing.
+ * Once fetch is entered, absence of an acknowledgment never proves no mutation. */
+export class ComfyQueueMutationError extends ComfyClientError {
+  constructor(
+    public readonly requestStatus: "not_sent" | "unconfirmed" | "rejected",
+    message: string,
+    status?: number,
+    public override readonly cause?: unknown,
+  ) {
+    super(message, status);
+    this.name = "ComfyQueueMutationError";
   }
 }
 
@@ -181,6 +195,7 @@ export class ComfyClient {
     init: RequestInit = {},
     timeoutMs = 15000,
     allowApiPrefixFallback = true,
+    onDispatch?: () => void,
   ): Promise<Response> {
     const timeout = AbortSignal.timeout(timeoutMs);
     const signal = init.signal
@@ -212,6 +227,8 @@ export class ComfyClient {
     }
     {
       const url = this.buildUrl(route);
+      signal.throwIfAborted();
+      onDispatch?.();
       const res = await fetch(url, {
         ...init,
         signal,
@@ -248,6 +265,7 @@ export class ComfyClient {
     route: string,
     init: RequestInit = {},
     timeoutMs = 15000,
+    parse: (text: string) => unknown = JSON.parse,
   ): Promise<T> {
     const res = await this.requestRaw(route, init, timeoutMs);
     const text = (
@@ -255,7 +273,7 @@ export class ComfyClient {
     ).toString("utf8");
     let parsed: unknown = text;
     try {
-      parsed = text ? JSON.parse(text) : {};
+      parsed = text ? (res.ok ? parse : JSON.parse)(text) : {};
     } catch {
       // leave as raw text
     }
@@ -300,7 +318,7 @@ export class ComfyClient {
       ? `/object_info/${encodeURIComponent(nodeType)}`
       : "/object_info";
     const revision = this.endpointRevision,
-      info = await this.requestJson<Record<string, any>>(route, {}, 30000);
+      info = await this.requestJson<Record<string, any>>(route, {}, 30000, parseObjectInfoJson);
     if (!nodeType && revision === this.endpointRevision)
       this.catalog = { endpoint: this.baseUrl, at: Date.now(), info };
     return info;
@@ -328,7 +346,9 @@ export class ComfyClient {
 
   async getQueue(): Promise<ComfyQueueResponse> {
     const queue = await this.requestJson<ComfyQueueResponse>("/queue");
-    if (!Array.isArray(queue?.queue_running) || !Array.isArray(queue?.queue_pending))
+    const usable = (rows: unknown) => Array.isArray(rows) &&
+      rows.every(row => Array.isArray(row) && typeof row[1] === "string" && !!row[1]);
+    if (!usable(queue?.queue_running) || !usable(queue?.queue_pending))
       throw new ComfyClientError("Endpoint did not return a valid ComfyUI queue.");
     return queue;
   }
@@ -407,21 +427,23 @@ export class ComfyClient {
    */
   async cancelPrompt(promptId: string): Promise<{
     action: "deleted_pending" | "interrupted_running" | "not_found";
+    requestStatus: "acknowledged" | "not_needed";
   }> {
     const revision = this.endpointRevision;
-    const queue = await this.getQueue();
+    let queue: ComfyQueueResponse;
+    try {
+      queue = await this.getQueue();
+    } catch (cause) {
+      throw new ComfyQueueMutationError("not_sent", "ComfyUI queue lookup failed; no cancel was sent.", undefined, cause);
+    }
     if (this.endpointRevision !== revision)
-      throw new ComfyClientError("ComfyUI endpoint changed before cancel; no cancel was sent.");
+      throw new ComfyQueueMutationError("not_sent", "ComfyUI endpoint changed before cancel; no cancel was sent.");
     const pendingMatch = queue.queue_pending?.find(
       (item) => item?.[1] === promptId,
     );
     if (pendingMatch) {
-      await this.requestJson("/queue", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ delete: [promptId] }),
-      });
-      return { action: "deleted_pending" };
+      await this.queueMutation("/queue", { delete: [promptId] });
+      return { action: "deleted_pending", requestStatus: "acknowledged" };
     }
 
     const runningMatch = queue.queue_running?.find(
@@ -430,37 +452,62 @@ export class ComfyClient {
     if (runningMatch) {
       // Older /interrupt handlers may ignore the JSON PID and interrupt whichever
       // job is running when they receive it. Never use that route for a scoped cancel.
-      const r = await this.requestRaw(
-        "/api/jobs/" + encodeURIComponent(promptId) + "/cancel",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: "{}",
-        },
-        10000,
-        false,
-      );
-      let result: unknown;
-      const bytes = await readBounded(r, 64 * 1024);
-      try { result = JSON.parse(bytes.toString("utf8")); } catch { /* older acknowledgments may have no JSON */ }
-      if (!r.ok)
-        throw new ComfyClientError(
-          `设备未确认单任务取消（HTTP ${r.status}）；未调用全局中断。`,
-          r.status,
-        );
-      if (result && typeof result === "object" && "cancelled" in result && result.cancelled === false) return { action: "not_found" };
-      return { action: "interrupted_running" };
+      const canceled = await this.queueMutation("/api/jobs/" + encodeURIComponent(promptId) + "/cancel", {}, true);
+      return { action: canceled ? "interrupted_running" : "not_found", requestStatus: "acknowledged" };
     }
 
-    return { action: "not_found" };
+    return { action: "not_found", requestStatus: "not_needed" };
   }
 
   async clearPendingQueue(): Promise<void> {
-    await this.requestJson("/queue", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ clear: true }),
-    });
+    await this.queueMutation("/queue", { clear: true });
+  }
+
+  private async queueMutation(route: string, body: Record<string, unknown>, targeted = false): Promise<boolean> {
+    let dispatched = false;
+    const noGlobal = targeted ? "；未调用全局中断。" : "";
+    try {
+      const response = await this.requestRaw(route, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }, targeted ? 10000 : 15000, !targeted, () => { dispatched = true; });
+      const status = response.status;
+      if (!response.ok) {
+        // Keep the original HTTP status and a bounded body for internal callers,
+        // without putting backend-controlled content into the public receipt.
+        let original: unknown;
+        try { original = (await readBounded(response, 64 * 1024)).toString("utf8"); }
+        catch (cause) { original = cause; }
+        const operation = targeted ? "设备未确认单任务取消" : "ComfyUI did not acknowledge the queue operation";
+        const message = `${operation} (HTTP ${status})${noGlobal}`;
+        const cause = new ComfyClientError(message, status, original);
+        const rejected = [400, 401, 403, 404, 405, 409, 413, 415, 422, 501].includes(status);
+        throw new ComfyQueueMutationError(rejected ? "rejected" : "unconfirmed", message, status, cause);
+      }
+      if (!targeted) {
+        // The official legacy delete/clear routes acknowledge with an empty 200.
+        // A proxy login/error page is not a ComfyUI acknowledgment.
+        await response.body?.cancel().catch(() => {});
+        if (response.headers.get("content-type")?.toLowerCase().includes("text/html"))
+          throw new ComfyQueueMutationError("unconfirmed", "Unexpected HTML response to ComfyUI queue operation.", status);
+        return true;
+      }
+      let parsed: unknown;
+      try { parsed = JSON.parse((await readBounded(response, 64 * 1024)).toString("utf8")); }
+      catch (cause) {
+        throw new ComfyQueueMutationError("unconfirmed", "设备未返回有效的单任务取消回执；未调用全局中断。", status, cause);
+      }
+      if (parsed && typeof parsed === "object" && "cancelled" in parsed && typeof parsed.cancelled === "boolean")
+        return parsed.cancelled;
+      throw new ComfyQueueMutationError("unconfirmed", "设备未返回有效的单任务取消回执；未调用全局中断。", status);
+    } catch (cause) {
+      if (cause instanceof ComfyQueueMutationError) throw cause;
+      const state = dispatched ? "unconfirmed" : "not_sent";
+      const message = dispatched ? "ComfyUI queue operation outcome could not be verified."
+        : "ComfyUI queue preparation failed; no mutation was sent.";
+      throw new ComfyQueueMutationError(state, message + noGlobal, undefined, cause);
+    }
   }
 
   async interruptActive(promptId?: string): Promise<void> {
