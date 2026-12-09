@@ -20,7 +20,7 @@ const sharedJob=(id,status)=>({
     percent:status==='completed'?100:40,isDeterminate:true,label:'KSampler · 4/10',step:4,maxSteps:10,
   },
 });
-async function fixture(t,file,handler) {
+async function fixture(t,file,handler,initialScene=()=>({content:[{type:'text',text:'{}'}]})) {
   const html=await readFile(join(root,'dist/ui',file),'utf8');
   const bridge=await readFile(new URL('./ui/pipeline-host.mjs',import.meta.url),'utf8');
   const top='<!doctype html><meta charset="utf-8"><style>html,body,iframe{height:100%;width:100%;border:0;margin:0}</style><iframe sandbox="allow-scripts"></iframe><script type="module" src="/bridge"></script>';
@@ -32,7 +32,7 @@ async function fixture(t,file,handler) {
   const browser=await chromium.launch({headless:true,executablePath:chrome});t.after(()=>browser.close());
   const page=await browser.newPage({viewport:{width:900,height:800}});page.setDefaultTimeout(5000);
   const errors=[],calls=[];page.on('pageerror',err=>errors.push(err.message));
-  await page.exposeFunction('initialScene',()=>({content:[{type:'text',text:'{}'}]}));
+  await page.exposeFunction('initialScene',initialScene);
   await page.exposeFunction('abortRelay',()=>{});
   await page.exposeFunction('proxyTool',async(_id,p)=>{
     calls.push(p);try{
@@ -402,5 +402,58 @@ test("release Studio edits an exact Seed, chooses an output and controls the sta
   assert.deepEqual(run.arguments.outputNodes,["7"]);
   assert.equal(run.arguments.seedStrategy,"increment");
   assert.equal(run.arguments.startPaused,true);
+  assert.deepEqual(errors,[]);
+});
+
+test('inline card resumes the original meter after AGY not-ready, renders intermediate ticks, and never passes its proof to another job',opts,async t=>{
+  const id='tracked',proof='1234567891234.'+'a'.repeat(64);
+  const prior={...sharedJob(id,'queued'),progress:{percent:0,isDeterminate:false,label:'等待 GPU / 排队中…'}};
+  const status=(status,percent)=>({id,status,progress:{percent,isDeterminate:true,label:'当前节点'}});
+  let callsForJob=0, emitSecond, emitDone;
+  const second=new Promise(r=>{emitSecond=r;}),done=new Promise(r=>{emitDone=r;});
+  const {page,frame:f,calls,errors}=await fixture(t,'inline-card.html',async(name,args)=>{
+    assert.equal(name,'comfyui_watch_job');
+    if(args.jobId!=='tracked'){
+      assert.equal(args.inlineWatch,undefined);
+      return {job:sharedJob(args.jobId,'completed')};
+    }
+    assert.equal(args.inlineWatch,proof);
+    callsForJob++;
+    if(callsForJob===1)throw Error('[permission_denied] mcp server "agy-comfyui_comfyui" is not ready (status MCP_SERVER_STATUS_ERROR)');
+    if(callsForJob===2){
+      assert.equal(args.waitMs,0);
+      return {progressOnly:true,revision:1,job:status('running',40)};
+    }
+    if(callsForJob===3){
+      assert.equal(args.afterRevision,1);
+      await second;
+      return {progressOnly:true,revision:2,job:status('running',75)};
+    }
+    if(callsForJob===4){
+      assert.equal(args.afterRevision,2);
+      await done;
+      return {progressOnly:true,revision:3,job:status('completed',100)};
+    }
+    throw Error('Unexpected watch after completion');
+  },()=>({structuredContent:{job:prior},content:[],_meta:{'agy-comfyui/inline-watch':proof}}));
+  await f.getByText('排队中',{exact:true}).waitFor();
+  await f.getByText(/MCP 服务未就绪/).waitFor();
+  await f.getByText('40%',{exact:true}).waitFor();
+  assert.equal(await f.getByText('TARGET tracked',{exact:true}).count(),1);
+  assert.equal(await f.getByText('已完成',{exact:true}).count(),0);
+  assert.equal(await f.getByText(/MCP 服务未就绪/).count(),0);
+  assert.equal(await f.getByRole('button',{name:'取消任务',exact:true}).count(),0);
+  emitSecond();
+  await f.getByText('75%',{exact:true}).waitFor();
+  assert.equal(await f.getByText('已完成',{exact:true}).count(),0);
+  emitDone();
+  await f.getByText('100%',{exact:true}).waitFor();
+  await f.getByText('已完成',{exact:true}).waitFor();
+  assert.equal(await f.getByRole('button',{name:'重新运行',exact:true}).count(),0);
+  await page.evaluate(()=>document.querySelector('iframe').contentWindow.postMessage({
+    jsonrpc:'2.0',method:'ui/notifications/tool-input',params:{arguments:{jobId:'next'}}
+  },'*'));
+  await f.getByText('TARGET next',{exact:true}).waitFor();
+  assert.ok(calls.some(c=>c.arguments.jobId==='next'&&!c.arguments.inlineWatch));
   assert.deepEqual(errors,[]);
 });

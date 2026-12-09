@@ -258,3 +258,13 @@ test("local operator CLI scopes native node consent to exact loopback device and
   assert.equal(run("--untrust-device-node", "MyReviewedNode", "--device-url", url).status, 0);
   assert.ok(!(JSON.parse(await readFile(file, "utf8")).endpoints[url] || []).includes("MyReviewedNode"));
 });
+
+test('inline-watch proofs bind the exact job and owner, survive restart, and expire',async t=>{
+ const base=await fixture(t), now=1796848725000, a=new StudioContexts(base), b=new StudioContexts(base);
+ const token=await a.issueInlineWatch('job-a','owner-a',now);
+ assert.equal(await b.verifyInlineWatch(token,'job-a','owner-a',now+100),true);
+ assert.equal(await b.verifyInlineWatch(token,'job-b','owner-a',now+100),false);
+ assert.equal(await b.verifyInlineWatch(token,'job-a','owner-b',now+100),false);
+ assert.equal(await b.verifyInlineWatch(token,'job-a','owner-a',now+5*60*60*1000),false);
+ assert.equal(await b.verifyInlineWatch('not-a-token','job-a','owner-a',now+100),false);
+});

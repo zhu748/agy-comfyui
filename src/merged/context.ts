@@ -1,6 +1,6 @@
 // Root conversation IDs are labels supplied by the host, not reusable credentials. Never persist
 // a private legacy capability or derive one from a chat ID. Every MCP stdio instance owns its map.
-import { createHmac, randomBytes } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { dataHome, KEY } from "../scoped/service/common.js";
@@ -10,6 +10,9 @@ export type StudioContext = { contextId: string; sessionKey?: string; ownerAvail
 export type ContextExtra = { _meta?: Record<string, unknown> };
 const rootMeta = "antigravity.google/root_conversation_id";
 const viewMeta = "agy-comfyui/view-capability";
+export const inlineWatchMeta = "agy-comfyui/inline-watch";
+const inlineWatchTtlMs = 4 * 60 * 60 * 1000 + 60 * 1000;
+const inlineWatchPattern = /^([1-9][0-9]{12})\.([a-f0-9]{64})$/;
 const privateKey = () => randomBytes(32);
 const mac = (key: Buffer, label: string) => createHmac("sha256", key).update(label).digest("hex");
 
@@ -28,6 +31,22 @@ export class StudioContexts {
   trustedConversationId(extra?: ContextExtra) {
     const cid = extra?._meta?.[rootMeta];
     return this.nativeHost && validHostId(cid) ? cid : undefined;
+  }
+  // The originating tool result may delegate progress for exactly one job to its
+  // iframe. This is not a Studio identity, legacy key, or authorization to mutate.
+  async issueInlineWatch(jobId: string, owner: string, now = Date.now()) {
+    const expiry = now + inlineWatchTtlMs;
+    const signature = mac(await this.signingSeed(), JSON.stringify([inlineWatchMeta, jobId, owner, expiry]));
+    return `${expiry}.${signature}`;
+  }
+
+  async verifyInlineWatch(token: unknown, jobId: string, owner: string, now = Date.now()) {
+    const match = typeof token === "string" && inlineWatchPattern.exec(token);
+    if (!match) return false;
+    const expiry = Number(match[1]);
+    if (expiry <= now || expiry > now + inlineWatchTtlMs) return false;
+    const expected = mac(await this.signingSeed(), JSON.stringify([inlineWatchMeta, jobId, owner, expiry]));
+    return timingSafeEqual(Buffer.from(match[2], "hex"), Buffer.from(expected, "hex"));
   }
   private async signingSeed() {
     if (!this.seed)

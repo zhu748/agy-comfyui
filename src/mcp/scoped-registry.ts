@@ -13,7 +13,7 @@ import { KEY, VERSION, toolNames, type Obj, type ToolName } from '../scoped/serv
 import { callScoped, type ScopedCallContext } from './scoped-calls.js';
 import { checkNativeTicket } from '../scoped/service/classic-route.js';
 import { callScopes, visibleJob, visibleAsset } from './call-scope.js';
-import { StudioContexts } from '../merged/context.js';
+import { StudioContexts, inlineWatchMeta } from '../merged/context.js';
 import { projectJob,projectFlow,projectAssets,parseAsset } from '../merged/projection.js';
 import { mergeCatalogPage, type CatalogPage } from './catalog-page.js';
 import { assertNativeNodePolicy } from '../merged/node-policy.js';
@@ -133,6 +133,29 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     if(k==='import_workflow'&&raw.graph!==undefined&&raw.workflowJson!==undefined)
       throw Error('只可指定一个工作流导入源。');
     const scope=await contexts.resolve(e);
+    const trustedConversation=contexts.trustedConversationId(e);
+    if(k==='watch_job' && raw.inlineWatch!==undefined){
+      const {inlineWatch,...watch}=raw;
+      raw=watch;
+      ctx.store.syncIfModifiedExternally();
+      const job=ctx.store.getJob(watch.jobId);
+      // A trusted but different chat must never receive another chat's state.
+      // Without a trusted chat, exact possession of the originating UI result
+      // grants only counters/status for its native job, not preview or outputs.
+      if(!trustedConversation && job?.studioScope && job.studioScope!==scope.contextId){
+        const owner=job.studioScope;
+        if(!(await contexts.verifyInlineWatch(inlineWatch,job.id,owner)))throw Error('当前卡片无权刷新此任务。');
+        return callScopes.run({contextId:owner},async()=>{
+          const result=unpack(await callback('watch_job',{...watch,includePreview:false},e));
+          const {id,status,durationMs,progress}=result.job as ComfyJob;
+          const {percent,isDeterminate,step,maxSteps,queuePosition,executedNodeCount,totalNodes}=progress;
+          const labels:Record<string,string>={queued:'等待 GPU / 排队中…',running:'生成中…',completed:'已完成',failed:'生成失败',canceled:'已取消',unresolved:'结果待确认'};
+          return text({progressOnly:true,revision:result.revision,job:{id,status,durationMs,
+            progress:{percent,isDeterminate,step,maxSteps,queuePosition,executedNodeCount,totalNodes,
+              label:status==='running'&&maxSteps&&step!==undefined?`当前节点 · ${step}/${maxSteps} 步`:labels[status]}}});
+        });
+      }
+    }
     const actionNeedsOwner=([
       'run_workflow','retry_job','create_receipt','find_submission','forget_asset','get_media','get_preview',
       'output_path','cancel_job','attach_job','batch_control','wait_job','get_job','watch_job','upload_media',
@@ -312,7 +335,19 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       if(has(k))return privateCall(k,raw);
       throw Error('未知工作室操作。');
       };
-      const result=await dispatch();
+      let result=await dispatch();
+      if((k==='run_workflow'||k==='wait_job')&&!result.isError){
+        try{
+          const id=unpack(result)?.job?.id;
+          const job=typeof id==='string'?ctx.store.getJob(id):undefined;
+          if(job?.studioScope===scope.contextId && (job.status==='queued'||job.status==='running')){
+            const inlineWatch=await contexts.issueInlineWatch(job.id,scope.contextId);
+            // Result metadata is for the host/iframe, never text or structured
+            // content sent to the model. No token is stored with the job.
+            result={...result,_meta:{...result._meta,[inlineWatchMeta]:inlineWatch}};
+          }
+        }catch{/* A watch grant failure must not turn a committed submission into a tool failure. */}
+      }
       if(key && (k==='import_workflow' || k==='control' && raw.action==='sync_userdata_workflows' || k==='ui_workflow_action' && ['import_json','import_zip','import_comfy_userdata','sync_all_comfy_userdata'].includes(raw.action)))overlap=await collisions();
       return qualifyWorkflowReply(result,overlap);
 
@@ -471,7 +506,10 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     registerTool:(full:string,config:Obj,handler:Handler)=>{
       const k=full.slice(8);const schema=config.inputSchema as Shape;
       handlers.set(k,{schema,cb:handler});
-      const mergedSchema=has(k)?graft(schema,definitions[k][0] as Shape):schema;
+      const unionSchema=has(k)?graft(schema,definitions[k][0] as Shape):schema;
+      // Some hosts strip request metadata on iframe callbacks. Keep the
+      // narrowly scoped bearer in the private wire schema, not model schema.
+      const mergedSchema=k==='watch_job'?unionSchema.extend({inlineWatch:z.string().regex(/^[1-9][0-9]{12}\.[a-f0-9]{64}$/).optional()}):unionSchema;
       // The public schema is the native contract; explicit old wire arguments remain a
       // private compatibility adapter, not a second public calling convention.
       const publicSchema = k==='get_outputs'?schema.extend({includeImage:z.boolean().optional()}):schema;

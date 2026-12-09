@@ -50803,11 +50803,14 @@ function visibleAsset(asset, job2) {
 }
 
 // src/merged/context.ts
-import { createHmac as createHmac2, randomBytes as randomBytes6 } from "node:crypto";
+import { createHmac as createHmac2, randomBytes as randomBytes6, timingSafeEqual as timingSafeEqual2 } from "node:crypto";
 import { promises as fs13 } from "node:fs";
 import path13 from "node:path";
 var rootMeta = "antigravity.google/root_conversation_id";
 var viewMeta = "agy-comfyui/view-capability";
+var inlineWatchMeta = "agy-comfyui/inline-watch";
+var inlineWatchTtlMs = 4 * 60 * 60 * 1e3 + 60 * 1e3;
+var inlineWatchPattern = /^([1-9][0-9]{12})\.([a-f0-9]{64})$/;
 var privateKey = () => randomBytes6(32);
 var mac3 = (key2, label) => createHmac2("sha256", key2).update(label).digest("hex");
 var StudioContexts = class {
@@ -50824,6 +50827,21 @@ var StudioContexts = class {
   trustedConversationId(extra) {
     const cid = extra?._meta?.[rootMeta];
     return this.nativeHost && validHostId(cid) ? cid : void 0;
+  }
+  // The originating tool result may delegate progress for exactly one job to its
+  // iframe. This is not a Studio identity, legacy key, or authorization to mutate.
+  async issueInlineWatch(jobId, owner2, now = Date.now()) {
+    const expiry = now + inlineWatchTtlMs;
+    const signature = mac3(await this.signingSeed(), JSON.stringify([inlineWatchMeta, jobId, owner2, expiry]));
+    return `${expiry}.${signature}`;
+  }
+  async verifyInlineWatch(token, jobId, owner2, now = Date.now()) {
+    const match = typeof token === "string" && inlineWatchPattern.exec(token);
+    if (!match) return false;
+    const expiry = Number(match[1]);
+    if (expiry <= now || expiry > now + inlineWatchTtlMs) return false;
+    const expected = mac3(await this.signingSeed(), JSON.stringify([inlineWatchMeta, jobId, owner2, expiry]));
+    return timingSafeEqual2(Buffer.from(match[2], "hex"), Buffer.from(expected, "hex"));
   }
   async signingSeed() {
     if (!this.seed)
@@ -57869,6 +57887,38 @@ function combinedRegistry(server, broker, ctx) {
     if (k === "import_workflow" && raw.graph !== void 0 && raw.workflowJson !== void 0)
       throw Error("\u53EA\u53EF\u6307\u5B9A\u4E00\u4E2A\u5DE5\u4F5C\u6D41\u5BFC\u5165\u6E90\u3002");
     const scope = await contexts.resolve(e);
+    const trustedConversation = contexts.trustedConversationId(e);
+    if (k === "watch_job" && raw.inlineWatch !== void 0) {
+      const { inlineWatch, ...watch } = raw;
+      raw = watch;
+      ctx.store.syncIfModifiedExternally();
+      const job2 = ctx.store.getJob(watch.jobId);
+      if (!trustedConversation && job2?.studioScope && job2.studioScope !== scope.contextId) {
+        const owner2 = job2.studioScope;
+        if (!await contexts.verifyInlineWatch(inlineWatch, job2.id, owner2)) throw Error("\u5F53\u524D\u5361\u7247\u65E0\u6743\u5237\u65B0\u6B64\u4EFB\u52A1\u3002");
+        return callScopes.run({ contextId: owner2 }, async () => {
+          const result3 = unpack(await callback("watch_job", { ...watch, includePreview: false }, e));
+          const { id: id2, status: status2, durationMs, progress } = result3.job;
+          const { percent, isDeterminate, step, maxSteps, queuePosition, executedNodeCount, totalNodes } = progress;
+          const labels2 = { queued: "\u7B49\u5F85 GPU / \u6392\u961F\u4E2D\u2026", running: "\u751F\u6210\u4E2D\u2026", completed: "\u5DF2\u5B8C\u6210", failed: "\u751F\u6210\u5931\u8D25", canceled: "\u5DF2\u53D6\u6D88", unresolved: "\u7ED3\u679C\u5F85\u786E\u8BA4" };
+          return text2({ progressOnly: true, revision: result3.revision, job: {
+            id: id2,
+            status: status2,
+            durationMs,
+            progress: {
+              percent,
+              isDeterminate,
+              step,
+              maxSteps,
+              queuePosition,
+              executedNodeCount,
+              totalNodes,
+              label: status2 === "running" && maxSteps && step !== void 0 ? `\u5F53\u524D\u8282\u70B9 \xB7 ${step}/${maxSteps} \u6B65` : labels2[status2]
+            }
+          } });
+        });
+      }
+    }
     const actionNeedsOwner = [
       "run_workflow",
       "retry_job",
@@ -58084,7 +58134,18 @@ function combinedRegistry(server, broker, ctx) {
         if (has(k)) return privateCall(k, raw);
         throw Error("\u672A\u77E5\u5DE5\u4F5C\u5BA4\u64CD\u4F5C\u3002");
       };
-      const result3 = await dispatch();
+      let result3 = await dispatch();
+      if ((k === "run_workflow" || k === "wait_job") && !result3.isError) {
+        try {
+          const id2 = unpack(result3)?.job?.id;
+          const job2 = typeof id2 === "string" ? ctx.store.getJob(id2) : void 0;
+          if (job2?.studioScope === scope.contextId && (job2.status === "queued" || job2.status === "running")) {
+            const inlineWatch = await contexts.issueInlineWatch(job2.id, scope.contextId);
+            result3 = { ...result3, _meta: { ...result3._meta, [inlineWatchMeta]: inlineWatch } };
+          }
+        } catch {
+        }
+      }
       if (key2 && (k === "import_workflow" || k === "control" && raw.action === "sync_userdata_workflows" || k === "ui_workflow_action" && ["import_json", "import_zip", "import_comfy_userdata", "sync_all_comfy_userdata"].includes(raw.action))) overlap2 = await collisions();
       return qualifyWorkflowReply(result3, overlap2);
     });
@@ -58293,7 +58354,8 @@ function combinedRegistry(server, broker, ctx) {
       const k = full.slice(8);
       const schema = config2.inputSchema;
       handlers.set(k, { schema, cb: handler });
-      const mergedSchema = has(k) ? graft(schema, definitions[k][0]) : schema;
+      const unionSchema = has(k) ? graft(schema, definitions[k][0]) : schema;
+      const mergedSchema = k === "watch_job" ? unionSchema.extend({ inlineWatch: external_exports.string().regex(/^[1-9][0-9]{12}\.[a-f0-9]{64}$/).optional() }) : unionSchema;
       const publicSchema = k === "get_outputs" ? schema.extend({ includeImage: external_exports.boolean().optional() }) : schema;
       return publish(k, { ...config2, inputSchema: mergedSchema }, (a, e) => route(k, a, e), false, publicSchema);
     }

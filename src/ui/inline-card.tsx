@@ -11,9 +11,10 @@ function InlineJobCard() {
   const [job, setJob] = useState<ComfyJob | null>(null);
   const [ws, setWs] = useState<WsStatusSnapshot | null>(null);
   const [outputMedia, setOutputMedia] = useState<{ dataUrl: string; kind: MediaKind } | null>(null);
+  const [progressOnly, setProgressOnly] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const appRef = useRef<ReturnType<typeof createStudioApp> | null>(null);
-  const selectRef = useRef<(id: string, data?: ComfyJob) => void>(() => {});
+  const selectRef = useRef<(id: string, data?: ComfyJob, watchProof?: string) => void>(() => {});
   const targetRef = useRef("");
   const actionLock = useRef(false);
   const rerunLedger = useRef<RetryLedger>(new Map());
@@ -30,6 +31,10 @@ function InlineJobCard() {
     let controller: AbortController | undefined;
     let timer: number | undefined;
     let current: ComfyJob | undefined;
+    let proof: string | undefined;
+    let revision: number | undefined;
+    let failures = 0;
+    let readOnly = false;
     const stopWatch = () => {
       generation++;
       controller?.abort();
@@ -51,56 +56,89 @@ function InlineJobCard() {
       controller = new AbortController();
       const signal = controller.signal;
       const alive = () => epoch === generation && !closed && !signal.aborted;
+      const loadMedia = async (snapshot: ComfyJob) => {
+        if (snapshot.status !== "completed") return;
+        const output = snapshot.outputs?.find(
+          (o) => o.kind === "image" || o.kind === "video" || o.kind === "audio",
+        );
+        if (!output?.kind) return;
+        const value = await callServerJson<{ dataUrl?: string }>(
+          app, "comfyui_ui_job_media", { assetId: output.id, jobId: id, mode: "asset" }, signal,
+        ).catch(() => ({} as { dataUrl?: string }));
+        if (alive() && value.dataUrl) setOutputMedia({ dataUrl: value.dataUrl, kind: output.kind });
+      };
+      // The invocation can already have delivered a verified terminal result.
+      // No progress call is needed and a callback error must not imply it failed.
+      if (current?.id === id && ["completed", "failed", "canceled"].includes(current.status)) {
+        if (!readOnly) void loadMedia(current);
+        return;
+      }
       const watch = async (first: boolean) => {
         try {
           // The card follows only the job specified by this invocation. A missing,
           // malformed or late host launch is never grounds to read "latest job".
-          const res = await callServerJson<{ ws?: WsStatusSnapshot; job?: ComfyJob }>(
+          const res = await callServerJson<{
+            ws?: WsStatusSnapshot;
+            job?: ComfyJob;
+            revision?: number;
+            progressOnly?: boolean;
+          }>(
             app,
             "comfyui_watch_job",
-            { jobId: id, includePreview: true, waitMs: first ? 0 : 12000 },
+            { jobId: id, includePreview: true, waitMs: first ? 0 : 12000,
+              ...(revision === undefined ? {} : { afterRevision: revision }),
+              ...(proof ? { inlineWatch: proof } : {}) },
             signal,
           );
           if (!alive()) return;
           if (res.job?.id !== id) throw new Error("宿主返回了不同的任务编号；未展示该结果。");
-          current = res.job;
+          failures = 0;
+          readOnly = !!res.progressOnly;
+          setProgressOnly(readOnly);
+          revision = Number.isInteger(res.revision) ? res.revision : undefined;
+          // A job-scoped result can refresh the meter, not replace the original
+          // job data or confer access to previews, assets or controls.
+          current = res.progressOnly && current?.id === id
+            ? { ...current, ...res.job } : res.job;
           setJob(current);
           setErrorMsg(null);
           if (res.ws) setWs(res.ws);
           if (["completed", "failed", "canceled", "unresolved"].includes(current.status)) {
-            const mediaOut = current.outputs?.find(
-              (o) => o.kind === "image" || o.kind === "video" || o.kind === "audio",
-            );
-            if (current.status === "completed" && mediaOut) {
-              const media = await callServerJson<{ dataUrl?: string }>(
-                app,
-                "comfyui_ui_job_media",
-                { assetId: mediaOut.id, jobId: id, mode: "asset" },
-                signal,
-              ).catch(() => ({} as { dataUrl?: string }));
-              if (alive() && media.dataUrl) {
-                setOutputMedia({ dataUrl: media.dataUrl, kind: mediaOut.kind || "image" });
-              }
-            }
+            if (!res.progressOnly) await loadMedia(current);
             return;
           }
           // A broken/older host may ignore waitMs. Yield to the UI instead of spinning.
           if (alive()) timer = window.setTimeout(() => void watch(false), 120);
         } catch (e) {
           if (!alive()) return;
-          setErrorMsg(e instanceof Error ? e.message : String(e));
-          timer = window.setTimeout(() => void watch(true), 1500);
+          const message = e instanceof Error ? e.message : String(e);
+          if (/MCP_SERVER_STATUS_ERROR/i.test(message) && /not ready/i.test(message)) {
+            // AGY can report this as permission_denied while the MCP service
+            // starts/restarts. Retry the same read on the same route, no bypass.
+            setErrorMsg("Antigravity 的 ComfyUI MCP 服务未就绪，暂时无法刷新此卡片。生成可能仍在继续；请勿重复提交。");
+            timer = window.setTimeout(() => void watch(true), Math.min(8000, 750 * 2 ** Math.min(failures++, 4)));
+          } else {
+            setErrorMsg(message);
+            if (!/permission_denied|当前(?:卡片无权刷新|上下文没有)此任务|宿主没有提供可恢复/i.test(message)) {
+              timer = window.setTimeout(() => void watch(true), Math.min(8000, 1500 * 2 ** Math.min(failures++, 3)));
+            }
+          }
         }
       };
       void watch(true);
     };
-    const select = (id: string, data?: ComfyJob) => {
+    const select = (id: string, data?: ComfyJob, watchProof?: string) => {
       if (closed || typeof id !== "string" || !id || id.length > 256 || (data && data.id !== id)) {
         return;
       }
       if (data) current = data;
       else if (targetRef.current !== id) current = undefined;
       if (targetRef.current !== id) {
+        proof = undefined;
+        revision = undefined;
+        failures = 0;
+        readOnly = false;
+        setProgressOnly(false);
         targetRef.current = id;
         setWs(null);
         setConfirmOpen(false);
@@ -108,6 +146,7 @@ function InlineJobCard() {
         setErrorMsg(null);
         setJob(data || null);
       } else if (data) setJob(data);
+      if (watchProof) proof = watchProof;
       start();
     };
     selectRef.current = select;
@@ -118,7 +157,9 @@ function InlineJobCard() {
       try {
         const text = params.content?.find((c) => c.type === "text")?.text;
         const data = params.structuredContent || JSON.parse(text || "{}");
-        if (data.job?.id) select(data.job.id, data.job);
+        const watchProof = params._meta?.["agy-comfyui/inline-watch"];
+        if (data.job?.id) select(data.job.id, data.job,
+          typeof watchProof === "string" && /^[1-9][0-9]{12}\.[a-f0-9]{64}$/.test(watchProof) ? watchProof : undefined);
       } catch {
         /* No verified job to display yet. */
       }
@@ -305,12 +346,12 @@ function InlineJobCard() {
 
         {job && (
           <div class="job-card-footer">
-            {job.status === "unresolved" && (
+            {!progressOnly && job.status === "unresolved" && (
               <button disabled={busy} class="btn sm" onClick={() => void handleAction("recheck")}>
                 核对原任务结果
               </button>
             )}
-            {(job.status === "running" || job.status === "queued") && (
+            {!progressOnly && (job.status === "running" || job.status === "queued") && (
               <button
                 disabled={busy}
                 class="btn danger sm"
@@ -320,7 +361,7 @@ function InlineJobCard() {
                 取消任务
               </button>
             )}
-            {(job.status === "failed" ||
+            {!progressOnly && (job.status === "failed" ||
               job.status === "canceled" ||
               job.status === "completed") && (
               <RetryJob
