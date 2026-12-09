@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { ComfyJob, AssetRecord, UiLanguage } from "../shared/types.js";
 import { callServerJson, type createStudioApp } from "./rpc.js";
+import { classifySubmission, type SubmissionLookup } from "./submission-recovery.js";
 import { t, formatDuration } from "./i18n.js";
 import { IconRefresh, IconAssets } from "./icons.js";
 
@@ -43,29 +44,31 @@ export function RetryJob({
     setStage("pending");
     setError("");
     try {
-      const r = await callServerJson<any>(
+      const r = await callServerJson<SubmissionLookup>(
         app,
         lookup ? "comfyui_find_submission" : "comfyui_ui_job_action",
         lookup
-          ? { idempotencyKey: intent.current }
-          : { action: "retry", jobId: id, idempotencyKey: intent.current },
+          ? { idempotencyKey: key }
+          : { action: "retry", jobId: id, idempotencyKey: key },
       );
-      const job = r.job?.id ? r.job : lookup && r.jobIds?.[0] ? { id: r.jobIds[0] } : null;
-      if (job) {
+      const result = classifySubmission(r);
+      if (result.state === "recorded" && "jobId" in result) {
         if (ledger.get(id)?.key === key) ledger.delete(id);
         if (alive.current) {
           intent.current = "";
           setStage("ready");
-          onSuccess(job);
+          onSuccess({ id: result.jobId });
         }
         return;
       }
       if (!alive.current) return;
-      if (lookup && r.found === false) {
+      if (lookup && result.state === "unrecorded") {
         setStage("unrecorded");
         return;
       }
-      throw Error(en ? "No confirmed job ID." : "没有可确认的任务 ID。");
+      throw Error(result.state === "ambiguous"
+        ? (en ? "Two authorized records use this key. Check the exact job ID." : "两份已授权记录使用同一个提交键，请核对具体任务 ID。")
+        : (en ? "No actual job record yet. Keep this key and check again." : "尚无实际任务记录，请保留原键并重新核对。"));
     } catch (e) {
       if (alive.current) {
         setError(e instanceof Error ? e.message : String(e));

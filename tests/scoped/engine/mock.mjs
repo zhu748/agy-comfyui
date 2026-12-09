@@ -56,11 +56,13 @@ export async function mock(opts = {}) {
       const url = new URL(req.url, 'http://127.0.0.1'),
         route = url.pathname;
       state.requests.push(req.method + ' ' + route);
-      if (route === '/system_stats')
+      if (route === '/system_stats') {
+        if (opts.failStats) return req.socket.destroy();
         return send(res, {
           system: { os: 'mock', comfyui_version: 'fixture', argv: ['--secret=do-not-expose'] },
           devices: [{ name: 'mock CPU' }],
         });
+      }
       if (route === '/object_info' || route.startsWith('/object_info/')) {
         const catalog = opts.objectInfo ?? {
           KSampler: { api_node: false },
@@ -83,7 +85,9 @@ export async function mock(opts = {}) {
         state.wirePrompts.push(bytes.toString("utf8"));
         const d = JSON.parse(bytes);
         if (opts.badPrompt)
-          return send(res, { error: { message: 'Invalid inputs' }, node_errors: { 4: {} } }, 400);
+          return send(res, opts.badPrompt === true
+            ? { error: { message: 'Invalid inputs' }, node_errors: { 4: {} } }
+            : opts.badPrompt, 400);
         const id = opts.legacyIds ? randomUUID() : d.prompt_id;
         state.posts.push({ ...d, id });
         state.queue.set(id, { state: 'queued', d });
@@ -111,25 +115,30 @@ export async function mock(opts = {}) {
         state.cancelRoutes.push({ route, body: b });
         for (const pid of b.delete ?? [])
           if (state.queue.get(pid)?.state === 'queued') state.queue.delete(pid);
-        return send(res, null);
+        // ComfyUI's legacy /queue mutation acknowledges with an empty HTTP 200.
+        res.writeHead(200);
+        return res.end();
       }
       if (route.startsWith('/api/jobs/') && route.endsWith('/cancel')) {
         if (opts.noTargetCancel) return send(res, { error: 'unsupported' }, 404);
         const id = route.split('/')[3];
         state.cancelRoutes.push({ route, id });
+        if (opts.declineTargetCancel) return send(res, { cancelled: false });
         const slot = state.queue.get(id);
         if (slot?.state === 'queued') state.queue.delete(id);
         if (slot?.state === 'running') state.event(id, 'execution_interrupted', {});
         return send(res, { cancelled: !!slot });
       }
       if (route.startsWith('/history/')) {
+        const pid = decodeURIComponent(route.slice(9));
+        if (opts.onHistory) await opts.onHistory(pid);
         if (opts.holdHistoryMs) await snooze(opts.holdHistoryMs);
         if (res.destroyed) return;
-        const pid = decodeURIComponent(route.slice(9));
         const h = state.history.get(pid);
         return send(res, h ? { [pid]: h } : {});
       }
       if (route === '/view') {
+        if (opts.onView && await opts.onView(req,res,url)) return;
         if (opts.redirect) {
           res.writeHead(302, { location: opts.redirect });
           res.end();

@@ -1,19 +1,17 @@
+import { promptRoles, textNodes } from "./conditioning.js";
 import { isSeedInput, seedInteger, seedValue } from "./seed.js";
 import { randomInt } from "node:crypto";
 import type { ParamKind, WorkflowLoadAreaSlot, WorkflowParamSpec } from "../shared/types.js";
-
-const PROMPT_NODE_TYPES = new Set([
-  "CLIPTextEncode",
-  "CLIPTextEncodeSDXL",
-  "CLIPTextEncodeFlux",
-  "ConditioningCombine",
-]);
 
 const SAMPLER_NODE_TYPES = new Set([
   "KSampler",
   "KSamplerAdvanced",
   "SamplerCustom",
   "SamplerCustomAdvanced",
+  "RandomNoise",
+  "BasicScheduler",
+  "KSamplerSelect",
+  "CFGGuider",
 ]);
 
 const MEDIA_LOAD_NODES: Array<{
@@ -27,6 +25,16 @@ const MEDIA_LOAD_NODES: Array<{
   { types: /LoadAudio|VHS_LoadAudio/i, mediaType: "audio", inputName: "audio", labelZh: "输入音频" },
 ];
 
+function promptFields(classType: string): readonly string[] {
+  if (classType === "CLIPTextEncodeFlux") return ["clip_l", "t5xxl"];
+  if (classType === "CLIPTextEncodeSDXL") return ["text_g", "text_l"];
+  return ["text"];
+}
+
+function promptKey(negative: boolean, field: string): string {
+  return field === "text" ? (negative ? "negative_prompt" : "positive_prompt") : `${negative ? "negative" : "positive"}_${field}`;
+}
+
 export function extractWorkflowParams(apiPrompt: Record<string, any>): {
   params: WorkflowParamSpec[];
   loadArea: WorkflowLoadAreaSlot[];
@@ -34,36 +42,28 @@ export function extractWorkflowParams(apiPrompt: Record<string, any>): {
   const params: WorkflowParamSpec[] = [];
   const loadArea: WorkflowLoadAreaSlot[] = [];
 
-  // Identify which CLIPTextEncode nodes feed positive vs negative sampler inputs
-  const positiveNodeIds = new Set<string>();
-  const negativeNodeIds = new Set<string>();
-
-  for (const node of Object.values(apiPrompt)) {
-    if (!node || typeof node !== "object") continue;
-    const inputs = node.inputs || {};
-    if (Array.isArray(inputs.positive) && inputs.positive.length > 0) {
-      positiveNodeIds.add(String(inputs.positive[0]));
-    }
-    if (Array.isArray(inputs.negative) && inputs.negative.length > 0) {
-      negativeNodeIds.add(String(inputs.negative[0]));
-    }
-    // Trace through FluxGuidance / Conditioning nodes cleanly one hop
-    if (node.class_type === "FluxGuidance" && Array.isArray(inputs.conditioning)) {
-      positiveNodeIds.add(String(inputs.conditioning[0]));
-    }
-  }
+  // Follow executable conditioning through common wrappers instead of guessing from
+  // encoder order or titles. This is shared with the guarded API workflow library.
+  const roles = promptRoles(apiPrompt);
+  const connectedPromptKeys = new Set<string>();
+  for (const [id, role] of roles)
+    for (const field of promptFields(apiPrompt[id].class_type))
+      if (typeof apiPrompt[id].inputs[field] === "string")
+        connectedPromptKeys.add(promptKey(role.has("negative"), field));
 
   let imgIdx = 0;
   let vidIdx = 0;
   let audIdx = 0;
   const usedKeys = new Set<string>();
 
-  const claimKey = (preferred: string, nodeId: string, inputName: string): string => {
-    if (!usedKeys.has(preferred)) {
+  const claimKey = (preferred: string, nodeId: string, inputName: string, qualifiedOnly = false): string => {
+    if (!qualifiedOnly && !usedKeys.has(preferred)) {
       usedKeys.add(preferred);
       return preferred;
     }
-    const qualified = `node_${nodeId}_${inputName}`;
+    const base = `node_${nodeId}_${inputName}`;
+    let qualified = base;
+    for (let n = 2; usedKeys.has(qualified); n++) qualified = `${base}_${n}`;
     usedKeys.add(qualified);
     return qualified;
   };
@@ -94,27 +94,24 @@ export function extractWorkflowParams(apiPrompt: Record<string, any>): {
       });
     }
 
-    if (PROMPT_NODE_TYPES.has(classType) || (typeof inputs.text === "string" && /CLIPTextEncode/i.test(classType))) {
+    if (textNodes.has(classType) || (typeof inputs.text === "string" && /CLIPTextEncode/i.test(classType))) {
       const titleLower = (title || "").toLowerCase();
-      const isNegative =
-        negativeNodeIds.has(nodeId) ||
-        titleLower.includes("neg") ||
+      const role = roles.get(nodeId);
+      // Preserve the legacy alias when both actual conditioning sockets use the same encoder.
+      // The caller already bridges that shared-input case without accepting different values.
+      const isNegative = role?.has("negative") ?? (
+        /(?:^|[^a-z0-9])neg(?:ative)?(?:$|[^a-z0-9])/.test(titleLower) ||
         titleLower.includes("负") ||
-        titleLower.includes("反向");
+        titleLower.includes("反向")
+      );
       const kind: ParamKind = isNegative ? "negative_prompt" : "positive_prompt";
-      const textFields =
-        classType === "CLIPTextEncodeFlux"
-          ? (["clip_l", "t5xxl"] as const)
-          : classType === "CLIPTextEncodeSDXL"
-            ? (["text_g", "text_l"] as const)
-            : (["text"] as const);
+      const textFields = promptFields(classType);
 
       for (const field of textFields) {
         if (typeof inputs[field] !== "string") continue;
-        const preferred =
-          field === "text" ? (isNegative ? "negative_prompt" : "positive_prompt") : `${isNegative ? "negative" : "positive"}_${field}`;
+        const preferred = promptKey(isNegative, field);
         params.push({
-          key: claimKey(preferred, nodeId, field),
+          key: claimKey(preferred, nodeId, field, !role && connectedPromptKeys.has(preferred)),
           label: `${isNegative ? "Negative" : "Positive"} Prompt (${field})`,
           labelZh: isNegative ? "反向提示词" : "正向提示词",
           kind,
@@ -592,7 +589,8 @@ export function applyWorkflowParams(
 
   // Preserve current param values first
   for (const spec of paramSpecs) {
-    const val = spec.currentValue ?? spec.defaultValue;
+    const actual = prompt[spec.nodeId]?.inputs?.[spec.inputName];
+    const val = actual ?? spec.currentValue ?? spec.defaultValue;
     if (val !== undefined) {
       resolvedParams[spec.key] = val;
     }
@@ -603,39 +601,41 @@ export function applyWorkflowParams(
 
     // 1. Direct "nodeId.inputName" override
     const dotMatch = /^([^.]+)\.(.+)$/.exec(rawKey);
-    if (dotMatch && prompt[dotMatch[1]]?.inputs) {
+    if (dotMatch && Object.hasOwn(prompt, dotMatch[1]) && prompt[dotMatch[1]]?.inputs) {
       const [, nId, inName] = dotMatch;
       const value = isSeedInput(inName) ? resolveSeed(rawVal) : rawVal;
       prompt[nId].inputs[inName] = value;
       resolvedParams[rawKey] = value;
+      for (const s of paramSpecs)
+        if (s.nodeId === nId && s.inputName === inName) resolvedParams[s.key] = value;
       continue;
     }
 
     // 2. Semantic / LoadArea slot match
-    const spec =
-      specByKey.get(rawKey) ||
-      paramSpecs.find(
-        (s) =>
-          s.loadAreaSlot === rawKey ||
-          s.inputName === rawKey ||
-          (rawKey === "prompt" && s.kind === "positive_prompt"),
-      );
-
-    if (!spec || !prompt[spec.nodeId]?.inputs) {
-      continue;
-    }
+    const exact = specByKey.get(rawKey) ?? (rawKey === "prompt" ? specByKey.get("positive_prompt") : undefined);
+    const matches = exact ? [exact] : paramSpecs.filter(s =>
+      s.loadAreaSlot === rawKey ||
+      s.inputName === rawKey ||
+      (rawKey === "prompt" && s.kind === "positive_prompt"),
+    );
+    if (matches.length > 1)
+      throw Error("参数 " + rawKey + " 对应多个输入，请明确使用 " +
+        matches.slice(0, 6).map(s => s.nodeId + "." + s.inputName).join(" / ") + "。");
+    const spec = matches[0];
+    if (!spec || !prompt[spec.nodeId]?.inputs) continue;
 
     let nextVal: unknown = rawVal;
     if (spec.kind === "seed") {
       nextVal = resolveSeed(rawVal);
-    } else if (spec.valueType === "integer") {
-      const n = Number(rawVal);
-      if (Number.isFinite(n)) nextVal = Math.round(n);
-    } else if (spec.valueType === "number") {
-      const n = Number(rawVal);
-      if (Number.isFinite(n)) nextVal = n;
+    } else if (spec.valueType === "integer" || spec.valueType === "number") {
+      const n = typeof rawVal === "number" || typeof rawVal === "string" && rawVal.trim() !== "" ? Number(rawVal) : NaN;
+      if (!Number.isFinite(n)) throw Error("参数必须是有限数值：" + rawKey);
+      nextVal = spec.valueType === "integer" ? Math.round(n) : n;
     } else if (spec.valueType === "boolean") {
-      nextVal = Boolean(rawVal === true || rawVal === "true" || rawVal === 1);
+      if (![true, false, "true", "false", 0, 1].includes(rawVal as any)) throw Error("参数必须是布尔值：" + rawKey);
+      nextVal = rawVal === true || rawVal === "true" || rawVal === 1;
+    } else if (spec.valueType === "string" && typeof rawVal !== "string") {
+      throw Error("参数必须是字符串：" + rawKey);
     }
 
     prompt[spec.nodeId].inputs[spec.inputName] = nextVal;

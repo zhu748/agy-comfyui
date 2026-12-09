@@ -100,26 +100,36 @@ export async function callScoped(broker: Broker, k: ToolName, raw: Obj, extra: S
     const imageData = out._image;
     delete out._image;
     if (integrated && ['open_session','studio','side_panel','open_panel'].includes(k)) out.toolNamespace = 'integrated';
-    const answer = result(out);
-    if (imageData)
-      answer.content.push({ type: 'image', data: imageData.data, mimeType: imageData.mimeType });
+    const images: Array<{type:'image'; data:string; mimeType:string}> = [];
+    if (imageData) images.push({ type: 'image', data: imageData.data, mimeType: imageData.mimeType });
     if (k === 'get_outputs' && a.includeImage) {
       const im = out.outputs?.find((i: Obj) => i.kind === 'image');
       if (im) {
-        const media = await broker.call(
-          'get_media',
-          { sessionKey: a.sessionKey, jobId: a.jobId, outputId: im.id, limit: 320 * 1024 },
-          extra.signal,
-        );
-        if (
-          media.offset === 0 &&
-          media.nextOffset === undefined &&
-          media.total > 0 &&
-          media.total <= 320 * 1024
-        )
-          answer.content.push({ type: 'image', data: media.data, mimeType: media.mime });
+        try {
+          const media = await broker.call(
+            'get_media',
+            { sessionKey: a.sessionKey, jobId: a.jobId, outputId: im.id, limit: 320 * 1024 },
+            extra.signal,
+          );
+          if (
+            media.offset === 0 &&
+            media.nextOffset === undefined &&
+            media.total > 0 &&
+            media.total <= 320 * 1024 &&
+            typeof media.data === 'string' &&
+            typeof media.mime === 'string' &&
+            media.mime.startsWith('image/')
+          ) images.push({ type: 'image', data: media.data, mimeType: media.mime });
+        } catch {
+          // Archived metadata stays useful even when an optional inline image
+          // is gone or the original ComfyUI media endpoint is unavailable.
+          extra.signal.throwIfAborted();
+          out = {...out, inlineImageUnavailable:true};
+        }
       }
     }
+    const answer = result(out);
+    answer.content.push(...images);
     return answer;
   } catch (e) {
     return {

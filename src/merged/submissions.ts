@@ -11,6 +11,14 @@ function canonical(v:unknown):string {
 }
 type Row={version:1;fingerprint:string;jobIds:string[]};
 const ID=/^job_[0-9a-f]{32}$/;
+function fingerprintFor(request:unknown,count:number) {
+  if(!Number.isInteger(count)||count<1||count>8)throw Error('Invalid idempotent batch size.');
+  return sha(canonical([count,request]));
+}
+function matchReservation(v:Row,fingerprint:string) {
+  if(v.fingerprint!==fingerprint)throw Error('This submission key was already used with different generation parameters; nothing was submitted.');
+  return {fresh:false,jobIds:v.jobIds};
+}
 function keyFile(root:string,context:string,key:string) {
   if(typeof context!=='string'||!context||context.length>1024 || typeof key!=='string'||!key.trim()||key.length>128) throw Error('Invalid Studio context or idempotency key.');
   return path.join(root,'submission-reservations-v1',sha(JSON.stringify([context,key]))+'.json');
@@ -26,11 +34,15 @@ async function read(file:string):Promise<Row|null>{
 export async function findSubmission(root:string,contextId:string,key:string):Promise<{jobIds:string[]}|null>{
   const v=await read(keyFile(root,contextId,key));return v?{jobIds:v.jobIds}:null;
 }
+/** Read-only replay check. Missing keys must still pass live preflight before reserving. */
+export async function replaySubmission(root:string,contextId:string,key:string,request:unknown,count:number):Promise<{jobIds:string[]}|null>{
+  const existing=await read(keyFile(root,contextId,key));
+  return existing?matchReservation(existing,fingerprintFor(request,count)):null;
+}
 export async function reserveSubmission(root:string,contextId:string,key:string,request:unknown,count:number):Promise<{fresh:boolean;jobIds:string[]}> {
-  if(!Number.isInteger(count)||count<1||count>8)throw Error('Invalid idempotent batch size.');
-  const file=keyFile(root,contextId,key),dir=path.dirname(file),fingerprint=sha(canonical([count,request]));
+  const file=keyFile(root,contextId,key),dir=path.dirname(file),fingerprint=fingerprintFor(request,count);
   await mkdir(dir,{recursive:true,mode:0o700});if(!(await lstat(dir)).isDirectory())throw Error('Invalid submission directory.');
-  const same=(v:Row)=>{if(v.fingerprint!==fingerprint)throw Error('This submission key was already used with different generation parameters; nothing was submitted.');return {fresh:false,jobIds:v.jobIds};};
+  const same=(v:Row)=>matchReservation(v,fingerprint);
   const old=await read(file);if(old)return same(old);
   const jobIds=Array.from({length:count},()=> 'job_'+randomUUID().replaceAll('-',''));
   const row:Row={version:1,jobIds,fingerprint};

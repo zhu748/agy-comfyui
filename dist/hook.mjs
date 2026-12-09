@@ -89,7 +89,7 @@ function isWithinDir(baseDir, candidatePath) {
   const resolvedBase = path2.resolve(baseDir);
   const resolvedCandidate = path2.resolve(candidatePath);
   const rel = path2.relative(resolvedBase, resolvedCandidate);
-  return rel === "" || !rel.startsWith("..") && !path2.isAbsolute(rel);
+  return rel === "" || rel !== ".." && !rel.startsWith(".." + path2.sep) && !path2.isAbsolute(rel);
 }
 function canonicalCandidate(candidate) {
   const full = path2.resolve(candidate);
@@ -126,7 +126,7 @@ function evaluateHookPayload(input, dataDir = resolveDataDir()) {
     if (/127\.0\.0\.1|localhost|\[::1\]/i.test(text) && /\/(history|queue|prompt)/i.test(text) && /sleep|curl|Invoke-RestMethod|wget|requests\.get/i.test(text)) {
       return {
         decision: "allow",
-        reason: "[ComfyUI Studio] \u6B64\u7EC8\u7AEF\u68C0\u67E5\u4E0D\u4F1A\u88AB\u963B\u6B62\uFF0C\u4F46\u8BF7\u6539\u7528 comfyui_wait_job\u63A5\u6536 WebSocket \u8FDB\u5EA6\uFF0C\u65E0\u9700\u5FAA\u73AF\u8F6E\u8BE2\u3002"
+        reason: "[ComfyUI Studio] \u6B64\u7EC8\u7AEF\u68C0\u67E5\u4E0D\u4F1A\u88AB\u963B\u6B62\uFF0C\u4F46\u8BF7\u6539\u7528 comfyui_wait_job \u63A5\u6536 WebSocket \u8FDB\u5EA6\uFF0C\u65E0\u9700\u5FAA\u73AF\u8F6E\u8BE2\u3002"
       };
     }
     return { decision: "allow" };
@@ -134,23 +134,28 @@ function evaluateHookPayload(input, dataDir = resolveDataDir()) {
   if (event !== "SessionStart" && event !== "PreInvocation" || !idOK(input.conversationId)) return {};
   const files = getRuntimePaths(dataDir);
   if (!fs2.existsSync(files.storeFile)) return {};
-  const raw = JSON.parse(fs2.readFileSync(files.storeFile, "utf8"));
+  const raw = JSON.parse(fs2.readFileSync(files.storeFile, "utf8")) || {};
   const matching = (Array.isArray(raw.pendingWakeups) ? raw.pendingWakeups : []).filter(
-    (w) => w.conversationId === input.conversationId && idOK(w.jobId) && ["completed", "failed", "canceled"].includes(w.status)
+    (w) => w?.conversationId === input.conversationId && idOK(w.jobId) && ["completed", "failed", "canceled"].includes(w.status)
   );
-  const active = Object.values(raw.jobs || {}).filter(
-    (j) => j.conversationId === input.conversationId && (j.status === "running" || j.status === "queued")
-  );
-  if (!matching.length && !active.length) return {};
+  const jobs = Object.values(raw.jobs || {}).filter((j) => j?.conversationId === input.conversationId && idOK(j.id));
+  const active = jobs.filter((j) => j.status === "running" || j.status === "queued");
+  const unresolved = jobs.filter((j) => j.status === "unresolved");
+  if (!matching.length && !active.length && !unresolved.length) return {};
   const parts = [];
   if (matching.length)
     parts.push(
       `\u672C\u4F1A\u8BDD\u6709 ${matching.length} \u6761\u5B8C\u6210\u8BB0\u5F55\uFF1A${matching.slice(-5).map((w) => w.jobId + "(" + w.status + ")").join(", ")}\u3002\u53EF\u8C03\u7528 comfyui_get_outputs \u6216 comfyui_get_job\u3002`
     );
   if (active.length)
-    parts.push(`\u672C\u4F1A\u8BDD\u6709 ${active.length} \u4E2A\u4EFB\u52A1\u6B63\u5728\u8FD0\u884C\u6216\u6392\u961F\uFF0C\u53EF\u7528 comfyui_wait_job \u7B49\u5F85\u3002`);
+    parts.push(`\u672C\u4F1A\u8BDD\u6709 ${active.length} \u4E2A\u4EFB\u52A1\u6B63\u5728\u8FD0\u884C\u6216\u6392\u961F\uFF1A${active.slice(0, 5).map((j) => j.id).join(", ")}\u3002\u53EF\u7528 comfyui_wait_job \u7B49\u5F85\u3002`);
+  if (unresolved.length)
+    parts.push(`\u672C\u4F1A\u8BDD\u6709 ${unresolved.length} \u4E2A\u4EFB\u52A1\u7ED3\u679C\u5F85\u6838\u5B9E\uFF1A${unresolved.slice(0, 5).map((j) => j.id).join(", ")}\u3002\u8BF7\u7528 comfyui_get_job \u6838\u5BF9\u539F\u4EFB\u52A1 ID\uFF0C\u4E0D\u8981\u91CD\u65B0\u63D0\u4EA4\u3002`);
   const message = "[ComfyUI Studio] " + parts.join(" ");
-  const receipt = path3.join(dataDir, "hook-receipts", sha(input.conversationId) + ".json"), hash = sha(message);
+  const receipt = path3.join(files.dataDir, "hook-receipts", sha(input.conversationId) + ".json"), hash = sha(JSON.stringify([
+    matching.map((w) => [w.jobId, w.status]).sort(),
+    [...active, ...unresolved].map((j) => [j.id, j.status]).sort()
+  ]));
   try {
     if (JSON.parse(fs2.readFileSync(receipt, "utf8")).hash === hash) return {};
   } catch {

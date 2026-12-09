@@ -1,18 +1,63 @@
 import { parseWorkflowJson } from "./seed.js";
-import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
+import { strToU8, unzipSync, zipSync } from "fflate";
 import path from "node:path";
 import type { WorkflowRecord } from "../shared/types.js";
 import type { PluginStore } from "../store/store.js";
 import { buildWorkflowRecord, type AnalyzeContext } from "./analyze.js";
 import {
   ensureWorkflowSkillPack,
+  MAX_SKILL_FILE_BYTES,
   listSkillPackFiles,
+  preflightWorkflowSkillPack,
   readSkillPackFile,
   writeSkillPackFile,
   validateSafeRelativeSkillPath,
 } from "./skillpack.js";
 
 const MAX_ZIP_UNCOMPRESSED_BYTES = 20 * 1024 * 1024;
+const MAX_ZIP_ENTRIES = 512;
+const PRESET_ROOT_FILES = new Set(["meta.json", "workflow.json", "api_prompt.json"]);
+type PresetMeta = Pick<WorkflowRecord, "id" | "name" | "category" | "tags" | "description" | "notes">;
+
+function presetText(bytes: Uint8Array, field: string): string {
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: field.startsWith("skill/") }).decode(bytes);
+  } catch {
+    throw Error(`Preset ${field} must be valid UTF-8 text.`);
+  }
+}
+
+function readPresetMeta(bytes: Uint8Array): Partial<PresetMeta> {
+  if (bytes.length > 256 * 1024) throw Error("Preset metadata is too large.");
+  const value = JSON.parse(presetText(bytes, "meta.json"));
+  if (!value || typeof value !== "object" || Array.isArray(value) || (value.schemaVersion !== undefined && value.schemaVersion !== 1))
+    throw Error("Invalid preset metadata or unsupported schema version.");
+  const meta: Partial<PresetMeta> = {};
+  for (const key of ["id", "name", "category", "description", "notes"] as const) {
+    const text = value[key];
+    if (text === undefined) continue;
+    const max = key === "description" || key === "notes" ? 16_384 : 512;
+    if (typeof text !== "string" || text.length > max || text.includes("\0"))
+      throw Error("Invalid preset metadata field: " + key);
+    meta[key] = text;
+  }
+  if (value.tags !== undefined) {
+    if (!Array.isArray(value.tags) || value.tags.length > 128 || value.tags.some((tag: unknown) => typeof tag !== "string" || tag.length > 512 || tag.includes("\0")))
+      throw Error("Invalid preset metadata field: tags");
+    meta.tags = value.tags;
+  }
+  return meta;
+}
+
+function archivePath(name: string): string {
+  const norm = name.replace(/\\/g, "/");
+  const parts = norm.replace(/\/$/, "").split("/");
+  if (name.length > 600 || !norm || path.isAbsolute(norm) || /^[a-z]:/i.test(norm) ||
+    parts.some(part => !part || part === "." || part === ".." || /[\x00-\x1f\x7f]/.test(part)))
+    throw Error(`SecurityError: Unsafe path entry "${name.slice(0, 120)}" in preset zip.`);
+  return norm;
+}
+
 
 export function importWorkflowJson(
   store: PluginStore,
@@ -26,6 +71,8 @@ export function importWorkflowJson(
     overwrite?: boolean;
     notes?: string;
     verified?: boolean;
+    executionWorkflow?: Record<string, any>;
+    skillFiles?: ReadonlyMap<string, string>;
   },
   ctx: AnalyzeContext = {},
 ): WorkflowRecord {
@@ -36,16 +83,27 @@ export function importWorkflowJson(
     tags: options.tags,
     description: options.description,
     rawWorkflow,
+    executionWorkflow: options.executionWorkflow,
     objectInfo: ctx.objectInfo,
     verified: options.verified,
     notes: options.notes,
   });
 
   // Never overwrite existing workflows unless explicitly requested
+  const skillFiles = options.skillFiles ?? new Map<string, string>();
   const saved = store.upsertWorkflow(draft, {
     overwrite: Boolean(options.overwrite),
+    prepare: row => preflightWorkflowSkillPack(store.paths.skillsDir, row.id, skillFiles.keys()),
   });
-  ensureWorkflowSkillPack(store.paths.skillsDir, saved);
+  try {
+    ensureWorkflowSkillPack(store.paths.skillsDir, saved);
+    for (const [rel, text] of skillFiles)
+      writeSkillPackFile(store.paths.skillsDir, saved.id, rel, text);
+  } catch (cause) {
+    // The graph is committed. Do not blindly roll back files or delete the ID:
+    // another process may already have edited the existing pack or workflow.
+    throw Error(`工作流已保存（ID: ${saved.id}），但技能包可能只写入了一部分。请核对该 ID 的原有参考和本机写入权限；备份后仅补入缺少的参考，不要直接重试导入。 ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+  }
   return saved;
 }
 
@@ -88,6 +146,9 @@ export function exportWorkflowPresetZip(
     files[`skill/${rel}`] = strToU8(content);
   }
 
+  const entries = Object.values(files);
+  if (entries.length > MAX_ZIP_ENTRIES || entries.reduce((sum, bytes) => sum + bytes.byteLength, 0) > MAX_ZIP_UNCOMPRESSED_BYTES)
+    throw Error("Preset zip exceeds size or entry limit.");
   const zipped = zipSync(files, { level: 6 });
   return {
     filename: `${wf.id}-preset.zip`,
@@ -103,66 +164,51 @@ export function importWorkflowPresetZip(
 ): WorkflowRecord {
   if (zipBuffer.length > MAX_ZIP_UNCOMPRESSED_BYTES)
     throw new Error("Preset ZIP too large");
-  let advertised = 0,
-    count = 0;
+  let advertised = 0;
+  let count = 0;
+  const entryNames = new Set<string>();
   const unpacked = unzipSync(new Uint8Array(zipBuffer), {
     filter(file) {
       advertised += file.originalSize;
-      if (advertised > MAX_ZIP_UNCOMPRESSED_BYTES || ++count > 512)
-        throw new Error("Preset zip exceeds size or entry limit.");
-      return true;
+      if (advertised > MAX_ZIP_UNCOMPRESSED_BYTES || ++count > MAX_ZIP_ENTRIES)
+        throw Error("Preset zip exceeds size or entry limit.");
+      const name = archivePath(file.name);
+      const folded = name.toLowerCase();
+      if (entryNames.has(folded)) throw Error("Duplicate preset archive path.");
+      entryNames.add(folded);
+      if (PRESET_ROOT_FILES.has(folded) && name !== folded)
+        throw Error("Preset metadata and graph filenames must use their canonical names.");
+      return PRESET_ROOT_FILES.has(name) || name.startsWith("skill/") && !name.endsWith("/");
     },
   });
-  let totalBytes = 0;
+  const totalBytes = Object.values(unpacked).reduce((sum, bytes) => sum + bytes.byteLength, 0);
+  if (totalBytes > MAX_ZIP_UNCOMPRESSED_BYTES)
+    throw Error("Preset zip exceeds maximum 20 MiB uncompressed limit.");
 
-  for (const [entryPath, bytes] of Object.entries(unpacked)) {
-    const norm = entryPath.replace(/\\/g, "/");
-    if (
-      path.isAbsolute(norm) ||
-      norm.startsWith("../") ||
-      norm.includes("/../") ||
-      norm.includes("\0")
-    ) {
-      throw new Error(
-        `SecurityError: Unsafe path entry "${entryPath}" in preset zip.`,
-      );
-    }
-    totalBytes += bytes.byteLength;
-    if (totalBytes > MAX_ZIP_UNCOMPRESSED_BYTES) {
-      throw new Error("Preset zip exceeds maximum 20 MiB uncompressed limit.");
-    }
-  }
-
-  let meta: {
-    id?: string;
-    name?: string;
-    category?: string;
-    tags?: string[];
-    description?: string;
-    notes?: string;
-  } = {};
-  if (unpacked["meta.json"]) {
-    meta = JSON.parse(strFromU8(unpacked["meta.json"]));
-  }
-
-  const rawBytes = unpacked["workflow.json"] || unpacked["api_prompt.json"];
-  if (!rawBytes) {
-    throw new Error(
-      "Invalid preset zip: missing workflow.json or api_prompt.json.",
-    );
-  }
-  const rawWorkflow = parseWorkflowJson(strFromU8(rawBytes));
+  const meta = unpacked["meta.json"] ? readPresetMeta(unpacked["meta.json"]) : {};
+  const source = unpacked["workflow.json"], execution = unpacked["api_prompt.json"];
+  if (!source && !execution)
+    throw Error("Invalid preset zip: missing workflow.json or api_prompt.json.");
+  const rawWorkflow = parseWorkflowJson(presetText((source ?? execution)!, source ? "workflow.json" : "api_prompt.json"));
+  // Keep the original canvas for round-trip editing, while importing the exact
+  // effective API graph (including changes made in Studio) when the pack has it.
+  const executionWorkflow = execution && parseWorkflowJson(presetText(execution, "api_prompt.json"));
 
   // Validate all relative destinations before publishing a workflow; Windows aliases must not
   // silently replace each other and a rejected skill entry must not leave a phantom workflow.
-  const skillEntries=new Map<string,Uint8Array>();
+  const skillEntries = new Map<string, string>();
   const used=new Set<string>();
   for(const [entryPath,bytes] of Object.entries(unpacked)){
-    const norm=entryPath.replace(/\\/g,"/");
+    const norm = archivePath(entryPath);
     if(!norm.startsWith("skill/") || norm.endsWith("/"))continue;
-    const rel=validateSafeRelativeSkillPath(norm.slice(6)), folded=rel.toLowerCase();
+    const safeRel = validateSafeRelativeSkillPath(norm.slice(6)), folded = safeRel.toLowerCase();
+    const rel = folded === "skill.md" ? "SKILL.md" : safeRel;
     if(used.has(folded))throw Error("Duplicate preset skill destination.");
-    used.add(folded);skillEntries.set(rel,bytes);
+    if (bytes.byteLength > MAX_SKILL_FILE_BYTES) throw Error("Preset skill file is larger than 1 MiB.");
+    const text = presetText(bytes, norm);
+    if (text.includes("\0")) throw Error("Preset skill file must be UTF-8 text.");
+    used.add(folded);
+    skillEntries.set(rel, text);
   }
   for(const name of used){
     const parts=name.split("/");
@@ -170,7 +216,11 @@ export function importWorkflowPresetZip(
     if(name==="references" || name.startsWith("skill.md/") || name.startsWith("references/parameters.json/"))throw Error("Conflicting default skill destination.");
   }
 
-  const saved = importWorkflowJson(
+  // This index must describe the imported ID and actual graph, not a stale attachment.
+  for (const rel of skillEntries.keys()) {
+    if (rel.toLowerCase() === "references/parameters.json") skillEntries.delete(rel);
+  }
+  return importWorkflowJson(
     store,
     rawWorkflow,
     {
@@ -180,13 +230,11 @@ export function importWorkflowPresetZip(
       tags: meta.tags,
       description: meta.description,
       notes: meta.notes,
+      executionWorkflow,
+      skillFiles: skillEntries,
       overwrite: options.overwrite,
     },
     ctx,
   );
 
-  for (const [rel,bytes] of skillEntries)
-    writeSkillPackFile(store.paths.skillsDir,saved.id,rel,strFromU8(bytes));
-
-  return saved;
 }

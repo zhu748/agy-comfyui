@@ -3,7 +3,7 @@ import path from 'node:path';
 import { homedir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 
-export const VERSION = '0.2.3-beta.1';
+export const VERSION = '0.0.1';
 export const KEY = /^[a-f0-9]{32}$/;
 export type Obj = Record<string, any>;
 export const fresh = () => randomBytes(16).toString('hex');

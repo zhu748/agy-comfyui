@@ -117,6 +117,7 @@ export interface JobProgress {
 }
 
 export interface ComfyJob {
+  archiveIndexOnly?: boolean; // limited identity retained for archived assets after job-history pruning
   pendingAckSearchStoppedAt?: string; // exhausted bounded ID recovery; manual recheck remains available
   origin?: "external";
   submissionStatus?: "accepted" | "rejected";

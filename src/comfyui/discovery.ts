@@ -16,10 +16,14 @@ export interface PortLockInfo {
 
 export function normalizeBaseUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
-  const withProto = /^https?:\/\//i.test(trimmed)
+  const withProto = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)
     ? trimmed
     : `http://${trimmed}`;
   const parsed = new URL(withProto);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:")
+    throw new Error(`Unsupported protocol "${parsed.protocol}" for ComfyUI URL. Only http/https allowed.`);
+  if (parsed.username || parsed.password || parsed.search || parsed.hash)
+    throw new Error("ComfyUI endpoint must not contain credentials, a query, or a fragment.");
   return `${parsed.protocol}//${parsed.host}${parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "")}`;
 }
 
@@ -165,11 +169,11 @@ export async function probeComfyEndpoint(
     ]) {
       const res = await fetch(cleanUrl + route, {
         signal: controller.signal,
-        redirect: "error",
+        redirect: "manual",
         credentials: "omit",
       });
       if (!res.ok || !res.body) {
-        await res.body?.cancel();
+        await res.body?.cancel().catch(() => {});
         continue;
       }
       const reader = res.body.getReader(),
@@ -318,9 +322,13 @@ export async function selectBestComfyEndpoint(
     probe: 3,
   };
   // However, if user explicitly specified preferredUrl and no port_lock conflicts, keep reachable order or manual if explicit
-  const preferred = options.preferredUrl
-    ? normalizeBaseUrl(options.preferredUrl)
-    : undefined;
+  let preferred: string | undefined;
+  try {
+    if (options.preferredUrl)
+      preferred = assertAllowedComfyUrl(options.preferredUrl, options.allowRemote);
+  } catch {
+    // An invalid saved preference does not discard verified live candidates.
+  }
   reachable.sort(
     (a, b) =>
       Number(b.url === preferred) - Number(a.url === preferred) ||

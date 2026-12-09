@@ -108,13 +108,14 @@ export class PluginStore {
       const raw = JSON.parse(
         fs.readFileSync(this.paths.storeFile, "utf8"),
       ) as Partial<StoreSnapshot>;
+      const isMap = (v: unknown) => v != null && typeof v === "object" && !Array.isArray(v);
       if (
         !raw ||
         raw.version !== 1 ||
-        !raw.settings ||
-        !raw.jobs ||
-        !raw.workflows ||
-        !raw.assets
+        !isMap(raw.settings) ||
+        !isMap(raw.jobs) ||
+        !isMap(raw.workflows) ||
+        !isMap(raw.assets)
       )
         throw new Error(
           "Unsupported or incomplete store.json (preserved without rewriting).",
@@ -185,7 +186,7 @@ export class PluginStore {
   }
 
   getSettings(): PluginSettings {
-    return { ...this.state.settings };
+    return structuredClone(this.state.settings);
   }
 
   getNotificationEpoch(): string {
@@ -235,14 +236,16 @@ export class PluginStore {
     );
   }
 
-  getWorkflow(idOrName: string): WorkflowRecord | undefined {
+  getWorkflow(idOrName: string, editable = false): WorkflowRecord | undefined {
     if (Object.hasOwn(this.state.workflows, idOrName)) {
-      return this.state.workflows[idOrName];
+      return editable ? structuredClone(this.state.workflows[idOrName]) : this.state.workflows[idOrName];
     }
     const lower = idOrName.trim().toLowerCase();
-    return Object.values(this.state.workflows).find(
+    const matches = Object.values(this.state.workflows).filter(
       (w) => w.id.toLowerCase() === lower || w.name.toLowerCase() === lower,
     );
+    if (matches.length > 1) throw Error("工作流名称有多个匹配；请使用列表中准确的工作流 ID。");
+    return editable && matches[0] ? structuredClone(matches[0]) : matches[0];
   }
 
   resolveUniqueWorkflowId(desiredName: string): string {
@@ -265,7 +268,7 @@ export class PluginStore {
 
   upsertWorkflow(
     record: WorkflowRecord,
-    options: { overwrite?: boolean } = {},
+    options: { overwrite?: boolean; expectedUpdatedAt?: string; prepare?: (saved: WorkflowRecord) => void } = {},
   ): WorkflowRecord {
     return this.change(() => {
       if (
@@ -274,17 +277,37 @@ export class PluginStore {
       )
         throw new Error("Invalid workflow identifier");
       const existing = Object.hasOwn(this.state.workflows, record.id);
+      if (options.expectedUpdatedAt !== undefined &&
+          (!existing || this.state.workflows[record.id].updatedAt !== options.expectedUpdatedAt))
+        throw Error("工作流已被更新或删除，请重新读取后再编辑。");
       const id =
         existing && !options.overwrite
           ? this.resolveUniqueWorkflowId(record.id)
           : record.id;
-      const saved: WorkflowRecord = { ...record, id };
-      this.state.workflows[id] = saved;
+      const saved: WorkflowRecord = { ...record, id, skillId: `wf-${id}` };
+      if (existing && options.overwrite) {
+        const before = Date.parse(this.state.workflows[id].updatedAt);
+        if (Number.isFinite(before) && !(Date.parse(saved.updatedAt) > before))
+          saved.updatedAt = new Date(before + 1).toISOString();
+      }
+      // Validate the actual final ID while the same lock prevents allocation
+      // races. The preparation callback must not publish any files.
+      options.prepare?.(saved);
       atomicWriteJson(
         path.join(this.paths.workflowsDir, `${id}.json`),
         saved.rawWorkflow,
       );
-      this.save();
+      const prior = this.state.workflows[id];
+      this.state.workflows[id] = saved;
+      try {
+        this.save();
+      } catch (cause) {
+        // The raw source may already be present, but a failed index replacement
+        // must not make an uncommitted workflow visible in this process.
+        if (prior) this.state.workflows[id] = prior;
+        else delete this.state.workflows[id];
+        throw Error(`工作流索引未能保存（ID: ${id}）；原始工作流文件可能已写入。请先备份并核对本机磁盘和该 ID 的文件再继续。`, { cause });
+      }
       return saved;
     });
   }
@@ -313,7 +336,7 @@ export class PluginStore {
     conversationId?: string;
     limit?: number;
   }): ComfyJob[] {
-    let jobs = Object.values(this.state.jobs);
+    let jobs = Object.values(this.state.jobs).filter(j => !j.archiveIndexOnly);
     if (filter?.status) {
       jobs = jobs.filter((j) => j.status === filter.status);
     }
@@ -451,12 +474,37 @@ export class PluginStore {
             j.status === "canceled",
         )
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-      if (terminal.length <= keepTerminal) return;
-      for (const old of terminal.slice(keepTerminal)) {
-        if ((old.receiptKeepUntil ?? 0) <= Date.now())
-          delete this.state.jobs[old.id];
+      const now = Date.now();
+      let changed = false;
+      for (const old of terminal.filter(j => !j.archiveIndexOnly).slice(keepTerminal)) {
+        if ((old.receiptKeepUntil ?? 0) > now) continue;
+        // The catalog may retain these outputs indefinitely. A path or an asset ID
+        // alone is not proof of ownership: retain job identity and known outputs.
+        const kept = old.outputs.filter(o => {
+          const a = this.state.assets[o.id];
+          return a?.jobId === old.id && a.promptId === old.promptId;
+        });
+        if (!kept.length) delete this.state.jobs[old.id];
+        else {
+          this.state.jobs[old.id] = {
+            ...old, archiveIndexOnly: true, outputs: kept,
+            promptGraph: undefined, paramsUsed: undefined, preview: undefined, textOutputs: undefined,
+            progress: { label: old.progress.label, percent: old.progress.percent, isDeterminate: old.progress.isDeterminate },
+          };
+        }
+        changed = true;
       }
-      this.save();
+      // Collected after the last forgotten output and after any pinned receipt expires.
+      for (const j of terminal) {
+        if (j.archiveIndexOnly && !j.outputs.length && (j.receiptKeepUntil ?? 0) <= now) {
+          delete this.state.jobs[j.id];
+          changed = true;
+        }
+      }
+      if (changed) {
+        this.state.pendingWakeups = this.state.pendingWakeups.filter(w => Object.hasOwn(this.state.jobs, w.jobId));
+        this.save();
+      }
     });
   }
 
@@ -570,6 +618,9 @@ export class PluginStore {
         }
       }
       delete this.state.assets[assetId];
+      const owner = this.state.jobs[existing.jobId];
+      if (owner?.promptId === existing.promptId)
+        owner.outputs = owner.outputs.filter(o => o.id !== assetId);
       this.save();
       return true;
     });

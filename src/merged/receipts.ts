@@ -150,13 +150,14 @@ async function readArchive(
   const { o, candidate } = rawOutput(store, j, id);
   const handle = await fs.open(
     candidate,
-    constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
+    constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
   );
   try {
     const [st, named] = await Promise.all([handle.stat(), fs.lstat(candidate)]);
     if (
       !st.isFile() ||
       !named.isFile() ||
+      st.nlink !== 1 ||
       named.ino !== st.ino ||
       named.dev !== st.dev ||
       assertPathAuthorized(candidate, [
@@ -171,6 +172,10 @@ async function readArchive(
       if (!r.bytesRead) throw Error("媒体文件读取不完整，请从首块重试。");
       pos += r.bytesRead;
     }
+    const [after, current] = await Promise.all([handle.stat(), fs.lstat(candidate)]);
+    if (!current.isFile() || after.nlink !== 1 || current.ino !== st.ino || current.dev !== st.dev ||
+        after.size !== st.size || after.mtimeMs !== st.mtimeMs || after.ctimeMs !== st.ctimeMs)
+      throw Error("归档文件在读取期间发生变化；请从首块重试。");
     return {
       data: b.toString("base64"),
       mime: mediaMime(o.filename),
@@ -184,8 +189,10 @@ async function readArchive(
   }
 }
 async function inline(store: PluginStore, j: ComfyJob, outs: JobOutputMedia[]) {
+  let attempts=0;
   for (const o of outs) {
     if (o.kind !== "image") continue;
+    if (++attempts>4) break;
     try {
       const b = await readArchive(store, j, o.id, { limit: INLINE });
       if (
@@ -197,9 +204,20 @@ async function inline(store: PluginStore, j: ComfyJob, outs: JobOutputMedia[]) {
     } catch {
       /* missing/oversized/not archivable: do not disclose a path or fallback to a remote URL */
     }
-    break;
   }
   return undefined;
+}
+
+/** Known catalog records may expose a small inline raster, never a remote fetch. */
+export async function readNativeCatalogImage(
+  store:PluginStore,
+  job:ComfyJob,
+  outputId:string,
+  limit:number,
+) {
+  if(!Number.isSafeInteger(limit)||limit<1||limit>INLINE)return;
+  const image=await readArchive(store, job, outputId, {limit});
+  if(image.nextOffset===undefined&&raster(Buffer.from(image.data,"base64"),image.mime))return image;
 }
 
 export async function getNativeOutputs(

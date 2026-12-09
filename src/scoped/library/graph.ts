@@ -1,3 +1,4 @@
+import { promptRoles, textNodes } from "../../workflows/conditioning.js";
 import { isSeedInput, parseWorkflowJson, seedInteger, validateSeed } from "../../workflows/seed.js";
 /** Plain JSON API prompts, never executable files or Comfy frontend widget guesses. */
 export type Primitive = string | number | boolean;
@@ -69,7 +70,8 @@ VAEDecodeAudio VAEEncodeAudio EmptyLatentAudio ConditioningStableAudioSeconds
 const pathClasses: Record<string, Record<string, ParamKind>> = {
     CheckpointLoaderSimple: { ckpt_name: 'model' }, VAELoader: { vae_name: 'model' }, UNETLoader: { unet_name: 'model' }, CLIPLoader: { clip_name: 'model' },
     DualCLIPLoader: { clip_name1: 'model', clip_name2: 'model' }, TripleCLIPLoader: { clip_name1: 'model', clip_name2: 'model', clip_name3: 'model' },
-    LoraLoader: { lora_name: 'model' }, LoraLoaderModelOnly: { lora_name: 'model' }, ControlNetLoader: { control_net_name: 'model' },
+    LoraLoader: { lora_name: 'model' }, LoraLoaderModelOnly: { lora_name: 'model' }, ControlNetLoader: { control_net_name: 'model' }, DiffControlNetLoader: { control_net_name: 'model' },
+    StyleModelLoader: { style_model_name: 'model' }, GLIGENLoader: { gligen_name: 'model' },
     UpscaleModelLoader: { model_name: 'model' }, CLIPVisionLoader: { clip_name: 'model' }, LoadImage: { image: 'image' }, LoadImageMask: { image: 'image' }, LoadAudio: { audio: 'audio' }, LoadVideo: { file: 'video', video: 'video' }
 };
 const labels: Record<ParamKind, string> = { positive: '正向提示词', negative: '反向提示词', prompt: '提示词', seed: 'Seed', width: '宽度', height: '高度', steps: '采样步数', batch: '批量', model: '模型', image: '输入图片', video: '输入视频', audio: '输入音频', option: '选项', number: '数值' };
@@ -169,51 +171,17 @@ function edge(v: unknown): v is [
     string,
     number
 ] { return Array.isArray(v) && v.length === 2 && typeof v[0] === 'string' && Number.isSafeInteger(v[1]) && v[1] >= 0; }
-const conditioningPass = new Set(['ConditioningCombine', 'ConditioningConcat', 'ConditioningAverage', 'ConditioningZeroOut', 'ConditioningSetArea', 'ConditioningSetAreaPercentage', 'ConditioningSetMask', 'ConditioningSetTimestepRange', 'FluxGuidance']);
-const textNodes = new Set(['CLIPTextEncode', 'CLIPTextEncodeSDXL', 'CLIPTextEncodeSDXLRefiner', 'CLIPTextEncodeFlux']);
-function promptRoles(g: WorkflowGraph): Map<string, Set<string>> {
-    const found = new Map<string, Set<string>>(), used = new Set<string>();
-    const stack: Array<[
-        string,
-        number,
-        'positive' | 'negative'
-    ]> = [];
-    for (const n of Object.values(g))
-        for (const k of ['positive', 'negative'] as const) {
-            const v = n.inputs[k];
-            if (edge(v) && !['ControlNetApplyAdvanced', 'InpaintModelConditioning'].includes(n.class_type))
-                stack.push([v[0], v[1], k]);
-        }
-    for (const n of Object.values(g))
-        if (n.class_type === 'BasicGuider' && edge(n.inputs.conditioning))
-            stack.push([n.inputs.conditioning[0], n.inputs.conditioning[1], 'positive']);
-    while (stack.length) {
-        const [id, slot, role] = stack.pop()!;
-        const key = id + '/' + slot + '/' + role;
-        if (used.has(key))
-            continue;
-        used.add(key);
-        const n = g[id];
-        if (!n)
-            continue;
-        if (textNodes.has(n.class_type)) {
-            const s = found.get(id) ?? new Set();
-            s.add(role);
-            found.set(id, s);
-            continue;
-        }
-        if (conditioningPass.has(n.class_type)) {
-            for (const [k, v] of Object.entries(n.inputs))
-                if (k.startsWith('conditioning') && edge(v))
-                    stack.push([v[0], v[1], role]);
-        }
-        else if (['ControlNetApplyAdvanced', 'InpaintModelConditioning'].includes(n.class_type) && slot < 2) {
-            const v = n.inputs[slot === 0 ? 'positive' : 'negative'];
-            if (edge(v))
-                stack.push([v[0], v[1], role]);
-        }
-    }
-    return found;
+/** Classify the same /object_info implementation metadata in native and scoped routes. */
+export function nodeTrustMetadata(def: Record<string, unknown>) {
+    const enabled = (value: unknown) => value === true || value === 1 ||
+        (typeof value === 'string' && ['true', '1'].includes(value.trim().toLowerCase()));
+    const pythonModule = typeof def.python_module === 'string' ? def.python_module : undefined;
+    const modulePath = (pythonModule ?? '').trim().toLowerCase().replace(/[\\/]/g, '.');
+    return {
+        pythonModule,
+        cloud: enabled(def.api_node) || enabled(def.is_api_node) || /(?:^|\.)comfy_api_nodes(?:\.|$)/.test(modulePath),
+        custom: /(?:^|\.)custom_nodes(?:\.|$)/.test(modulePath),
+    };
 }
 function nodeSchema(info: ObjectInfo | undefined, cls: string) { const x = info && own(info, cls) ? info[cls] : undefined; return record(x) ? x : undefined; }
 /** The V3 API flattens the SELECTED dynamic combo branch into literal dotted input keys;
@@ -386,8 +354,34 @@ function matchInstalledModel(value: string, choices: unknown[]): string | undefi
     }
     return result;
 }
+/** Use the exact advertised spelling for a known model input without changing
+ * the stored graph, and never choose if more than one installed option matches. */
+export function alignInstalledModelOptions<T extends Record<string, { class_type: string; inputs: Record<string, any> }>>(graph: T, info?: ObjectInfo): T {
+    if (!info) return graph;
+    let result: T | undefined;
+    for (const [id, n] of Object.entries(graph)) {
+        const known = own(pathClasses, n.class_type) ? pathClasses[n.class_type] : undefined;
+        if (!known) continue;
+        const { fields } = schemaInputs(nodeSchema(info, n.class_type), n.inputs);
+        let inputs: Record<string, any> | undefined;
+        for (const [k, kind] of Object.entries(known)) {
+            const v = n.inputs[k], choices = getSpec(fields[k]).options;
+            if (kind !== 'model' || typeof v !== 'string' || !choices) continue;
+            const picked = matchInstalledModel(v, choices);
+            if (picked !== undefined && picked !== v) {
+                inputs ??= { ...n.inputs };
+                inputs[k] = picked;
+            }
+        }
+        if (inputs) {
+            result ??= { ...graph };
+            (result as typeof graph)[id as keyof T] = { ...n, inputs } as T[keyof T];
+        }
+    }
+    return result ?? graph;
+}
 export function applyOverrides(raw: unknown, overrides: unknown = {}, info?: ObjectInfo, options: ValidationOptions = {}): WorkflowGraph {
-    const g = normalizeWorkflow(raw);
+    let g = normalizeWorkflow(raw);
     if (!record(overrides) || Object.keys(overrides).length > 256)
         throw Error('参数覆盖必须是最多 256 项的对象。');
     // First check inherent local limits, then live limits after every selector is applied.
@@ -415,20 +409,7 @@ export function applyOverrides(raw: unknown, overrides: unknown = {}, info?: Obj
                 delete n.inputs[k];
         }
     }
-    for (const n of Object.values(g)) {
-        const known = own(pathClasses, n.class_type) ? pathClasses[n.class_type]! : undefined;
-        if (!known || !info)
-            continue;
-        const {fields} = schemaInputs(nodeSchema(info, n.class_type), n.inputs);
-        for (const [k, kind] of Object.entries(known)) {
-            const v = n.inputs[k], choices = getSpec(fields[k]).options;
-            if (kind === 'model' && typeof v === 'string' && choices) {
-                const picked = matchInstalledModel(v, choices);
-                if (picked !== undefined)
-                    n.inputs[k] = picked;
-            }
-        }
-    }
+    g = alignInstalledModelOptions(g, info);
     const finalByKey = new Map(parameters(g, info).map(p => [p.key, p]));
     for (const k of Object.keys(overrides)) {
         const p = finalByKey.get(k) ?? byKey.get(k)!, n = g[p.nodeId]!, v=n.inputs[p.input], def = nodeSchema(info, n.class_type), { fields } = schemaInputs(def, n.inputs), receipt = managedMedia(n.class_type, p.input, v, options);
@@ -474,10 +455,13 @@ export function validateWorkflow(raw: unknown, info?: ObjectInfo, options: Valid
             add(prefix + '：当前 ComfyUI 缺少此节点。');
         if (def && (!record(def.input) || !Array.isArray(def.output)))
             add(prefix + '：当前节点声明不完整，请刷新 /object_info。');
-        if (def && (def.api_node === true || def.is_api_node === true || /^comfy_api_nodes(?:\.|$)/.test(String(def.python_module ?? ''))))
-            add(prefix + '：云端/API 节点不可用于本地工作流。');
-        if (def && /^custom_nodes(?:\.|$)/.test(String(def.python_module ?? '')) && !extra.has(cls))
-            add(prefix + '：本机声明该实现来自自定义扩展；即使同名，也不按内置节点信任。');
+        if (def) {
+            const { cloud, custom } = nodeTrustMetadata(def);
+            if (cloud)
+                add(prefix + '：云端/API 节点不可用于本地工作流。');
+            if (custom && !extra.has(cls))
+                add(prefix + '：本机声明该实现来自自定义扩展；即使同名，也不按内置节点信任。');
+        }
         if (def && typeof def.output_node === 'boolean') {
             outputMeta = true;
             if (def.output_node)

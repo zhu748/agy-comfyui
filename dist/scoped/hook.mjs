@@ -1086,6 +1086,29 @@ async function json(file2, fallback) {
 // src/scoped/service/operator.ts
 var digest = (v) => createHash("sha256").update(v).digest("hex");
 var validHostId = (s) => typeof s == "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,179}$/.test(s);
+async function readOperator(dir) {
+  let file2 = path2.join(dir, "operator.json"), st = await fs2.lstat(file2).catch((e) => {
+    if (e.code !== "ENOENT")
+      throw e;
+  });
+  if (st && (!st.isFile() || st.size > 256 * 1024)) throw Error("\u672C\u673A\u6388\u6743\u8BB0\u5F55\u4E0D\u53EF\u8BFB\u53D6\u3002");
+  let record = await json(file2, {});
+  if (!record || typeof record != "object" || Array.isArray(record))
+    throw Error("\u672C\u673A\u6388\u6743\u8BB0\u5F55\u683C\u5F0F\u65E0\u6548\u3002");
+  let p = record;
+  if ([
+    "conversation",
+    "outputDirectory",
+    "modelsDirectory",
+    "workflowsDirectory",
+    "ticketHash",
+    "projectId",
+    "workspaceDigest",
+    "bindingId"
+  ].some((k) => p[k] !== void 0 && typeof p[k] != "string") || p.binding !== void 0 && p.binding !== "new-session" && p.binding !== "existing-session" || p.ticketExpiry !== void 0 && !Number.isFinite(p.ticketExpiry) || p.trustedClasses !== void 0 && (!Array.isArray(p.trustedClasses) || p.trustedClasses.some((v) => typeof v != "string")))
+    throw Error("\u672C\u673A\u6388\u6743\u8BB0\u5F55\u683C\u5F0F\u65E0\u6548\u3002");
+  return p;
+}
 async function withOperator(k, action) {
   let dir = path2.join(dataHome(), "studios", keyOf(k));
   if (!(await fs2.stat(path2.join(dir, "state.json"))).isFile()) throw Error("\u5DE5\u4F5C\u5BA4\u4E0D\u5B58\u5728");
@@ -1095,7 +1118,7 @@ async function withOperator(k, action) {
     stale: 5e3
   });
   try {
-    let file2 = path2.join(dir, "operator.json"), o = await json(file2, {}), result = await action(o);
+    let file2 = path2.join(dir, "operator.json"), o = await readOperator(dir), result = await action(o);
     return await atomic(file2, o), result;
   } finally {
     await release();

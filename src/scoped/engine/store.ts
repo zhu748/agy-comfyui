@@ -98,8 +98,18 @@ export class Store {
     return out;
   }
   async initial(s: StoredJob) {
-    await atom(join(this.dir, s.job.id + '.input.json'), JSON.stringify(s.graph));
-    await this.save(s);
+    const input = join(this.dir, s.job.id + '.input.json');
+    await atom(input, JSON.stringify(s.graph));
+    try {
+      await this.save(s);
+    } catch (e) {
+      // A failed metadata write must not leave an uncounted multi-MiB input
+      // per attempt. Never remove the graph if a job record could exist.
+      await lstat(join(this.dir, s.job.id + '.job.json')).catch(async (cause) => {
+        if (cause.code === 'ENOENT') await unlink(input).catch(() => {});
+      });
+      throw e;
+    }
   }
   async save(s: StoredJob) {
     const { graph, ...metadata } = s;

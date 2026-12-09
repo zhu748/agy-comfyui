@@ -73,8 +73,9 @@ export class ComfySidecarDaemon {
       });
   }
   private syncStore() {
-    if (!this.store.syncIfModifiedExternally()) return;
-    this.storeChanged = true;
+    if (this.store.syncIfModifiedExternally()) this.storeChanged = true;
+    // A shared JobManager or batch tick can already have loaded the same
+    // snapshot. The socket still needs the latest settings in that case.
     this.applyCurrentEndpoint();
   }
   private applyCurrentEndpoint() {
@@ -105,10 +106,12 @@ export class ComfySidecarDaemon {
     const changed = (_: string, name: string | Buffer | null) => {
       if (
         this.stopped ||
-        this.wakeTimer ||
         (name != null && String(name) !== path.basename(this.store.paths.storeFile))
       )
         return;
+      // Record the event even if another consumer already refreshed the store.
+      this.storeChanged = true;
+      if (this.wakeTimer) return;
       this.wakeTimer = setTimeout(() => {
         this.wakeTimer = undefined;
         if (this.stopped) return;
@@ -152,6 +155,7 @@ export class ComfySidecarDaemon {
         if (
           fresh.autoDetect &&
           fresh.comfyUrl === settings.comfyUrl &&
+          fresh.allowRemote === settings.allowRemote &&
           fresh.comfyUrl !== discovered.selected.url
         )
           this.store.updateSettings({ comfyUrl: discovered.selected.url });
@@ -236,7 +240,8 @@ export class ComfySidecarDaemon {
   async handleTerminalJob(
     job: ComfyJob,
   ): Promise<{ dispatched: boolean; method?: string; reason?: string }> {
-    this.store.syncIfModifiedExternally();
+    const signal = this.stopSignal.signal;
+    this.syncStore();
     if (job.notifiedAgent || this.store.getJob(job.id)?.notifiedAgent) {
       return { dispatched: false, reason: "already_notified" };
     }
@@ -257,10 +262,10 @@ export class ComfySidecarDaemon {
     // Old records and jobs submitted while OFF have no grant; never infer one on completion.
     if (!plan) return { dispatched: false, reason: "not_armed_at_submission" };
     const allowed = async () => {
-      this.store.syncIfModifiedExternally();
+      this.syncStore();
       const cfg = this.store.getSettings();
       if (
-        this.stopSignal.signal.aborted ||
+        signal.aborted ||
         cfg.notifyMode !== plan.mode ||
         this.store.getNotificationEpoch() !== plan.epoch
       )
@@ -312,7 +317,7 @@ export class ComfySidecarDaemon {
     try {
       await execFileAsync(this.agentApiBin, args, {
         timeout: 15000,
-        signal: this.stopSignal.signal,
+        signal,
         windowsHide: true,
       });
     } catch (err) {

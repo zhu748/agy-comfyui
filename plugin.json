@@ -3,7 +3,7 @@
   "name": "agy-comfyui",
   "displayName": "ComfyUI Studio",
   "description": "Real-time local ComfyUI Desktop integration with WebSocket progress, background wait tasks, workflow skill packs, and Studio UI.",
-  "version": "0.2.3-beta.1",
+  "version": "0.0.1",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "连接本地 ComfyUI、同步桌面端工作流并查看显存与队列状态",

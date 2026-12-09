@@ -3,11 +3,12 @@ import { newestFirst } from '../../mcp/catalog-page.js';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { loopbackBase } from '../engine/transport.js';
-import { type Operator } from './operator.js';
+import { readOperator, type Operator } from './operator.js';
 import { EndpointGate } from './gate.js';
 import { EventEmitter } from 'node:events';
 import { spawn } from 'node:child_process';
 import { randomUUID, createHash, randomBytes, createHmac } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { JobEngine, type Job } from '../engine/index.js';
 import { WorkflowLibrary, inspectWorkflow, validateWorkflow, applyOverrides } from '../library/index.js';
 import {
@@ -105,14 +106,13 @@ function uriSafeRelative(sub: string, name: string) {
     fail('无效的媒体路径');
   return path.join(sub, name);
 }
-async function policyFor(dir: string) {
-  return json<Operator>(path.join(dir, 'operator.json'), {});
-}
+const policyFor = readOperator;
 const h = (s: string) => createHash('sha256').update(s).digest('hex');
 export class Runtime {
   private receiptSecret?: Promise<Buffer>;
   private pruneAt = 0;
   private sessions = new Map<string, Promise<Session>>();
+  private readonly creationGate = new EndpointGate();
   private readonly bus = new EventEmitter();
   private readonly instance = fresh();
   private serial = Promise.resolve();
@@ -122,16 +122,21 @@ export class Runtime {
   >();
   private fallbackMedia?: { key: string; at: number; bytes: Buffer; mime: string; filename: string };
   private closing = false;
+  private shutdown?: Promise<void>;
   private lastSidecar = 0;
   private scanAt = 0;
   constructor(readonly base: string) {
     this.bus.setMaxListeners(150);
   }
-  private async persist(s: Session) {
-    const data = JSON.stringify(s.state);
+  private async persist(s: Session, patch?: Partial<Store>) {
     s.saving = s.saving
       .catch(() => {})
-      .then(() => atomic(path.join(s.dir, 'state.json'), JSON.parse(data)));
+      .then(async () => {
+        // Serialize snapshots at write time. A log or media write enqueued
+        // during a settings change must not overwrite newly committed settings.
+        await atomic(path.join(s.dir, 'state.json'), patch ? { ...s.state, ...patch } : s.state);
+        if (patch) Object.assign(s.state, patch);
+      });
     await s.saving;
   }
   private noticeSeq = 0;
@@ -148,6 +153,7 @@ export class Runtime {
     return path.join(this.base, 'studios', keyOf(k));
   }
   private async open(k: string): Promise<Session> {
+    if (this.closing) fail('正在退出。');
     keyOf(k);
     const found = this.sessions.get(k);
     if (found) return found;
@@ -222,18 +228,25 @@ export class Runtime {
     }
   }
   private async create() {
+    if (this.closing) fail('正在退出。');
     const k = fresh(),
       dir = this.dir(k);
     await fs.mkdir(path.dirname(dir), { recursive: true, mode: 0o700 });
     const dirs = await fs.readdir(path.dirname(dir));
     if (dirs.length >= 256) fail('已达到工作室上限。请使用已有会话键，或由本机操作人备份并清理旧工作室。');
     await fs.mkdir(dir, { mode: 0o700 });
-    await atomic(path.join(dir, 'state.json'), {
-      settings: { ...defaults },
-      hidden: [],
-      armed: {},
-      delivered: {},
-    });
+    try {
+      await atomic(path.join(dir, 'state.json'), {
+        settings: { ...defaults },
+        hidden: [],
+        armed: {},
+        delivered: {},
+      });
+    } catch (e) {
+      // Only remove this operation's never-published empty directory.
+      await fs.rmdir(dir).catch(() => {});
+      throw e;
+    }
     return this.open(k);
   }
   private grant(s: Session, p: Operator) {
@@ -371,6 +384,16 @@ export class Runtime {
     );
     return { w, p, graph, v, effective };
   }
+  private replay(s: Session, key: string | undefined, workflowId: string, overrides: Obj) {
+    if (key === undefined) return;
+    const prior = s.engine.findByKey(s.key, key);
+    if (!prior) return;
+    // Imported workflow IDs refer to immutable packages. A committed receipt for
+    // these inputs is a read, even if today's server or node policy has changed.
+    if (prior.workflowId !== workflowId || !isDeepStrictEqual(prior.params ?? {}, overrides))
+      fail('此幂等键已用于不同的工作流或覆盖参数。');
+    return prior;
+  }
   private async changeEndpoint<T>(s: Session, fn: () => Promise<T>) {
     const old = s.state.settings.baseUrl;
     try {
@@ -423,10 +446,12 @@ export class Runtime {
     await atomic(path.join(dir, h(receipt) + '.json'), { key: s.key, id, expiresAt });
     if (now - this.pruneAt > 3600000) {
       this.pruneAt = now;
-      for (const name of (await fs.readdir(dir)).slice(0, 5000)) {
+      for (const name of (await fs.readdir(dir).catch(() => [])).slice(0, 5000)) {
         if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
         const file = path.join(dir, name);
-        if (now - (await fs.stat(file)).mtimeMs > 3 * 86400000) await fs.rm(file, { force: true });
+        const existing = await fs.lstat(file).catch(() => null);
+        if (existing?.isFile() && now - existing.mtimeMs > 3 * 86400000)
+          await fs.rm(file, { force: true }).catch(() => {});
       }
     }
     return { receipt, expiresAt };
@@ -501,17 +526,22 @@ export class Runtime {
           }
           if (!terminal(job.status)) continue;
           // Claim durably BEFORE the external hand-off. Never launch a second AI turn after an uncertain delivery.
-          const { receipt } = await this.issue(s, id);
+          let receipt;
+          try {
+            ({ receipt } = await this.issue(s, id));
+          } catch {
+            continue; // A broken receipt must not block every later ready job.
+          }
           if (this.closing || signal?.aborted) return null;
           const claimId = fresh();
           (s.state.claims ??= {})[id] = { id: claimId, tag: armedMode, at: Date.now() };
           s.state.delivered[id] = 'claimed';
           try {
             await this.persist(s);
-          } catch (e) {
+          } catch {
             delete s.state.delivered[id];
             delete s.state.claims![id];
-            throw e;
+            break; // No claim for this studio can be saved; let other studios deliver.
           }
           return {
             notice: {
@@ -547,9 +577,11 @@ export class Runtime {
   async dispatch(method: string, a: Obj, signal?: AbortSignal): Promise<Obj> {
     if (this.closing) fail('正在退出。');
     if (method === 'internal_take_notice') return this.notice(signal);
+    if (signal?.aborted) fail('工作室请求已停止。');
     if (method === 'read_completion') return this.redemption(a);
     if (method === 'open_session' || ['open_panel', 'studio', 'side_panel'].includes(method)) {
-      const s = a.sessionKey ? await this.open(keyOf(a.sessionKey)) : await this.create();
+      const s = a.sessionKey ? await this.open(keyOf(a.sessionKey)) :
+        await this.creationGate.with('write', () => this.create(), signal);
       return this.snapshot(s);
     }
     const s = await this.open(keyOf(a.sessionKey));
@@ -642,12 +674,12 @@ export class Runtime {
           target = a.url ? safeURL(a.url) : old,
           hasJobs = s.engine.list(s.key).length > 0;
         if (hasJobs && target !== old) fail('工作室已有任务，不能改绑端点；请创建新工作室。');
-        const con = await this.changeEndpoint(s, () =>
-          a.detect && !hasJobs ? s.engine.detect() : s.engine.connect(target),
-        );
-        if (con.baseUrl !== old) s.state.uploaded = [];
-        s.state.settings.baseUrl = con.baseUrl;
-        await this.persist(s);
+        const con = await this.changeEndpoint(s, async () => {
+          const connected = await (a.detect && !hasJobs ? s.engine.detect() : s.engine.connect(target));
+          if (connected.baseUrl !== old)
+            await this.persist(s, { settings: { ...s.state.settings, baseUrl: connected.baseUrl }, uploaded: [] });
+          return connected;
+        });
         this.bump(s);
         return {
           connection: con,
@@ -702,7 +734,12 @@ export class Runtime {
       }
       case 'validate_workflow':
       case 'run_workflow': {
-        const { w, p, graph, v, effective } = await this.prepare(s, a.workflowId, a.overrides || {});
+        const overrides = a.overrides || {};
+        if (method === 'run_workflow') {
+          const prior = this.replay(s, a.idempotencyKey, a.workflowId, overrides);
+          if (prior) return { job: this.job(s, prior) };
+        }
+        const { w, p, graph, v, effective } = await this.prepare(s, a.workflowId, overrides);
         if (method === 'validate_workflow') return { ...v };
         if (!v.valid || !v.liveValidated) fail('工作流验证失败：' + v.errors.slice(0, 8).join('；'));
         const tag = this.grant(s, p);
@@ -710,7 +747,7 @@ export class Runtime {
           workflow: graph,
           workflowId: w.id,
           label: a.label || w.name,
-          params: a.overrides || {},
+          params: overrides,
           scope: s.key,
           idempotencyKey: a.idempotencyKey,
           notificationTag: tag,
@@ -813,6 +850,8 @@ export class Runtime {
         const old = s.engine.get(s.key, a.jobId);
         if (!['failed', 'cancelled'].includes(old.status) || !old.workflowId)
           fail('仅对已失败或取消的工作流重试；成功任务请明确发起一次新的 run。');
+        const prior = this.replay(s, a.idempotencyKey, old.workflowId, old.params ?? {});
+        if (prior) return { job: this.job(s, prior) };
         const { p, v, graph, effective } = await this.prepare(s, old.workflowId, old.params || {});
         if (!v.valid || !v.liveValidated)
           fail('当前本机策略或节点目录未通过重新验证：' + v.errors.slice(0, 5).join('；'));
@@ -989,14 +1028,16 @@ export class Runtime {
         }
         if (a.requestTimeoutMs !== undefined) cfg.requestTimeoutMs = a.requestTimeoutMs;
         if (a.waitTimeoutMs !== undefined) cfg.waitTimeoutMs = a.waitTimeoutMs;
-        if (cfg.baseUrl !== before) await this.changeEndpoint(s, () => s.engine.connect(cfg.baseUrl));
-        if (cfg.baseUrl !== before) s.state.uploaded = [];
+        const patch: Partial<Store> = { settings: cfg };
+        if (cfg.baseUrl !== before) patch.uploaded = [];
         if (a.notificationMode !== undefined) {
-          s.state.grant = stagedVote.grant;
-          if (stagedVote.clearLegacy) s.state.armed = {};
+          patch.grant = stagedVote.grant;
+          if (stagedVote.clearLegacy) patch.armed = {};
         }
-        s.state.settings = cfg;
-        await this.persist(s);
+        await this.changeEndpoint(s, async () => {
+          if (cfg.baseUrl !== before) await s.engine.connect(cfg.baseUrl);
+          await this.persist(s, patch);
+        });
         this.bump(s, true);
         return { settings: await this.settings(s), requestTimeoutApplies: 'next coordinator start' };
       }
@@ -1004,8 +1045,11 @@ export class Runtime {
         throw Error('未知工具。');
     }
   }
-  async close() {
+  close() {
     this.closing = true;
+    return this.shutdown ??= this.closeSessions();
+  }
+  private async closeSessions() {
     this.bus.emit('wake');
     for (const v of this.sessions.values()) {
       const s = await v.catch(() => null);

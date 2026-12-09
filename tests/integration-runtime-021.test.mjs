@@ -174,13 +174,14 @@ test("mixed extension output collections keep recognized video/audio/image, norm
   assert.deepEqual(all[0].nodeIds, ["x", "y"]);
   const bytes = Buffer.alloc(120000, 7);
   m.media.set("clip.mkv", bytes);
-  client.viewMedia = async () => {
+  client.streamMedia = async () => {
     throw Error("local archive temporarily unavailable");
   };
   const j = await run();
   m.finish(j.promptId, { outputs });
   const done = await jm.waitForJob(j.id, { timeoutMs: 2200 });
   assert.equal(done.outputs.length, 4);
+  assert.ok(done.outputs.every((output) => !output.localPath));
   const id = done.outputs[0].id;
   await assert.rejects(
     getNativeMedia(store, j.id, "different-context", {

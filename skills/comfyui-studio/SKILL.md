@@ -43,6 +43,13 @@ description: 使用 agy-comfyui 插件操作本地 Windows ComfyUI Desktop 生�
      - [工作流选型与参数规范](references/workflow-patterns.md)
      - [常见错误排查手册](references/error-troubleshooting.md)
 
+## 如何区分提交、等待和重试
+
+- 一次生成意图只分配一个非空 `idempotencyKey`。先记录它，再提交；请求超时、断线或用户换工作流都不要自动分配新键。没有确认创建新生成的意图，不用 `comfyui_retry_job` 补救。
+- `submitted: true` 表示至少一项被接受，不表示已出图；批量可能部分成功，检查每个任务的提交状态。`pendingConfirmation: true` 或只有预留 `jobIds` 时，按**原键、原会话**调用 `comfyui_find_submission`。看到真实任务记录再按其 ID 等待；不要把预留 ID 当作已进队列的证据。
+- 设备明确拒绝时，读取对应任务的节点和错误；修正工作流并获准新一轮生成后，才使用新键。等待超时不等于生成失败，查看 `comfyui_get_job({jobId,reconcile:true})` 核对，不要再发一遍。
+- 第一次连接某台 ComfyUI 时，可先导入 `examples/01-local-smoke.api.json`：它仅用 EmptyImage 和 SaveImage。通过导入、验证、提交、等待和获取 128×96 图片后，再判断具体模型或节点的问题。
+
 ## 任务控制
 
 - 用户已通过 `comfyui_get_queue` 或外部 HTTP 提交时，使用可信的 `prompt_id` 和 `comfyui_attach_job`，然后复用 Studio 任务 ID。取消外部任务须明确确认原设备与目标 ID。

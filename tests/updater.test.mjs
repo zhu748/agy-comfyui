@@ -17,6 +17,7 @@ import {
   compareSemver,
   detectInstallInfo,
   isTestVersion,
+  parseSemver,
 } from "../.test-dist/config/updater.js";
 
 const rootDir = path.resolve(import.meta.dirname, "..");
@@ -113,9 +114,14 @@ describe("GitHub main-branch update detection & self-updater", () => {
   test("semver ordering and test/beta version detection", () => {
     assert.equal(isTestVersion("0.2.3-beta.1"), true);
     assert.equal(isTestVersion("0.2.3"), false);
+    assert.equal(isTestVersion("0.0.1"), false);
+    assert.equal(compareSemver("0.0.1", "0.2.3-beta.1"), -1);
     assert.equal(compareSemver("0.2.3-beta.1", "0.2.2"), 1);
     assert.equal(compareSemver("0.2.3-beta.2", "0.2.3-beta.1"), 1);
     assert.equal(compareSemver("0.2.3", "0.2.3-beta.2"), 1);
+    assert.equal(parseSemver("0.2.3-beta..1"),null);
+    assert.equal(parseSemver("0.2.3-beta.01"),null);
+    assert.equal(compareSemver("0.2.3-beta.9007199254740993","0.2.3-beta.9007199254740992"),1);
     assert.equal(compareSemver("0.2.3-rc.1", "0.2.3-beta.9"), 1);
   });
 
@@ -153,6 +159,17 @@ describe("GitHub main-branch update detection & self-updater", () => {
       );
 
       state.failCommit = false;
+      const savedVersion=state.remoteVersion;
+      state.remoteVersion="0.2.3-beta.1";
+      const versionOnly=await checkPluginUpdate({pluginRoot:pluginDir,dataDir,...mockSrv});
+      assert.equal(versionOnly.updateReason,"version_match_only");assert.equal(versionOnly.updateAvailable,false);
+      state.remoteVersion=savedVersion;
+      const checkedZip = state.zipBuffer;
+      state.zipBuffer = makeArchiveZip("0.2.3-beta.3", "different-build");
+      await assert.rejects(() => applyPluginUpdate({confirm: true, pluginRoot: pluginDir, dataDir, ...mockSrv}), /不一致/);
+      assert.equal(detectInstallInfo(pluginDir, dataDir).currentVersion, "0.2.3-beta.1");
+      assert.match(fs.readFileSync(path.join(pluginDir, "dist/mcp-server.mjs"), "utf8"), /initial/);
+      state.zipBuffer = checkedZip;
       const applied = await applyPluginUpdate({
         confirm: true,
         pluginRoot: pluginDir,
@@ -225,12 +242,13 @@ describe("GitHub main-branch update detection & self-updater", () => {
       runGit(seedRepo, ["push", "origin", "main"]);
       const headSha = runGit(seedRepo, ["rev-parse", "HEAD"]);
 
-      mockSrv = await startMockUpdateServer({
+      const remoteState = {
         remoteVersion: "0.2.3",
         remoteSha: headSha,
         commitMessage: "release 0.2.3",
         zipBuffer: Buffer.alloc(0),
-      });
+      };
+      mockSrv = await startMockUpdateServer(remoteState);
 
       const info = detectInstallInfo(cloneRepo, dataDir);
       assert.equal(info.installMode, "git");
@@ -245,6 +263,11 @@ describe("GitHub main-branch update detection & self-updater", () => {
       );
       fs.rmSync(path.join(cloneRepo, "dirty.txt"));
 
+      const beforeUpdate = runGit(cloneRepo, ["rev-parse", "HEAD"]);
+      remoteState.remoteSha = "f".repeat(40);
+      await assert.rejects(() => applyPluginUpdate({confirm: true, pluginRoot: cloneRepo, dataDir, ...mockSrv}), /不一致/);
+      assert.equal(runGit(cloneRepo, ["rev-parse", "HEAD"]), beforeUpdate);
+      remoteState.remoteSha = headSha;
       const updated = await applyPluginUpdate({
         confirm: true,
         pluginRoot: cloneRepo,
@@ -320,7 +343,9 @@ describe("GitHub main-branch update detection & self-updater", () => {
       const chkData = chk.structuredContent || JSON.parse(chk.content[0].text);
       assert.equal(chkData.updateAvailable, true);
       assert.equal(chkData.remoteVersion, "0.9.0");
-      assert.equal(chkData.isTestBuild, true);
+      const currentVersion = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8")).version;
+      assert.equal(chkData.currentVersion, currentVersion);
+      assert.equal(chkData.isTestBuild, isTestVersion(currentVersion));
 
       const denied = await client.callTool({ name: "comfyui_update_plugin", arguments: {} });
       assert.equal(denied.isError, true);

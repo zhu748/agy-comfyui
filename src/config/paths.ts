@@ -138,7 +138,7 @@ export function isWithinDir(baseDir: string, candidatePath: string): boolean {
   const resolvedBase = path.resolve(baseDir);
   const resolvedCandidate = path.resolve(candidatePath);
   const rel = path.relative(resolvedBase, resolvedCandidate);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  return rel === "" || (rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel));
 }
 
 /**

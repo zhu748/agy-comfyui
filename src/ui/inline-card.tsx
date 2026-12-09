@@ -172,7 +172,7 @@ function InlineJobCard() {
     }
   };
 
-  const handleAction = async (action: "cancel" | "retry" | "recheck") => {
+  const handleAction = async (action: "cancel" | "recheck") => {
     if (!appRef.current || !job || actionLock.current) return;
     actionLock.current = true;
     setBusy(true);
@@ -188,7 +188,7 @@ function InlineJobCard() {
               action,
               jobId: target,
             });
-      if (action === "recheck" && res.job?.id !== target) {
+      if (res.job?.id !== target) {
         throw Error("任务编号不匹配；未展示其他任务的结果。");
       }
       if (action === "recheck" && targetRef.current === target) {
@@ -198,7 +198,7 @@ function InlineJobCard() {
             : null,
         );
       }
-      if (targetRef.current === target && res.job?.id) selectRef.current(res.job.id, res.job);
+      if (targetRef.current === target) selectRef.current(target, res.job);
     } catch (err: any) {
       if (targetRef.current === target) setErrorMsg(err?.message || String(err));
     } finally {

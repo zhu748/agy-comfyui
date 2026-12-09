@@ -40,10 +40,22 @@ export class Broker {
   private unlock?: () => Promise<void>;
   private own?: Endpoint;
   private electing?: Promise<Endpoint>;
+  private stopping?: Promise<void>;
+  private closing?: Promise<void>;
   private closed = false;
   constructor(readonly base = dataHome()) {}
   private desc() {
     return path.join(this.base, 'broker-v1.json');
+  }
+  private async descriptor() {
+    try {
+      return await json<Endpoint | null>(this.desc(), null);
+    } catch (e) {
+      // A malformed descriptor is not a healthy owner. Election still
+      // requires the exclusive writer lock before replacing the descriptor.
+      if (e instanceof SyntaxError) return null;
+      throw e;
+    }
   }
   private async endpoint(): Promise<Endpoint> {
     if (this.closed) fail('Broker closed');
@@ -57,7 +69,7 @@ export class Broker {
     await fs.mkdir(this.base, { recursive: true, mode: 0o700 });
     const end = Date.now() + 21_000;
     while (!this.closed && Date.now() < end) {
-      const existing = await json<Endpoint | null>(this.desc(), null);
+      const existing = await this.descriptor();
       if (
         existing &&
         Number.isInteger(existing.port) &&
@@ -87,7 +99,7 @@ export class Broker {
           lockfilePath: path.join(this.base, 'writer.lock'),
           onCompromised: () => {
             this.closed = true;
-            void this.stopOwner();
+            void this.stopOwner().catch(() => {});
           },
         });
       } catch (e) {
@@ -96,6 +108,7 @@ export class Broker {
         continue;
       }
       try {
+        if (this.closed) fail('Broker closed');
         const token = randomBytes(32).toString('hex');
         const rt = new Runtime(this.base);
         this.rt = rt;
@@ -139,6 +152,8 @@ export class Broker {
             }
             const q = JSON.parse(Buffer.concat(chunks).toString());
             if (
+              q === null ||
+              typeof q !== 'object' ||
               typeof q.method !== 'string' ||
               q.args === null ||
               typeof q.args !== 'object' ||
@@ -160,7 +175,7 @@ export class Broker {
             if (!res.destroyed) res.end(JSON.stringify({ ok: true, result }));
           } catch (e) {
             if (!res.destroyed)
-              res.end(JSON.stringify({ ok: false, error: (e as Error).message.slice(0, 1400) }));
+              res.end(JSON.stringify({ ok: false, error: (e instanceof Error ? e.message : String(e)).slice(0, 1400) }));
           } finally {
             srvCurrent--;
           }
@@ -179,6 +194,7 @@ export class Broker {
         const addr = srv.address() as { port: number };
         const ep: Endpoint = { port: addr.port, token, pid: process.pid, version: 1 };
         await atomic(this.desc(), ep);
+        if (this.closed) fail('Broker closed');
         this.own = ep;
         return ep;
       } catch (e) {
@@ -219,6 +235,7 @@ export class Broker {
     return v.result as Obj;
   }
   async call(method: string, args: Obj, signal?: AbortSignal): Promise<Obj> {
+    if (signal?.aborted) fail('协调器请求已停止。');
     const start = Date.now();
     const invoke = (ep: Endpoint, a: Obj) => {
       if (this.own?.token === ep.token)
@@ -228,6 +245,11 @@ export class Broker {
       return this.remote(ep, method, a, 130000, signal);
     };
     const ep = await this.endpoint();
+    if (this.closed || signal?.aborted) fail('协调器请求已停止。');
+    // Only a failed broker wire hop can suggest coordinator replacement.
+    // On the owner, an upstream ComfyUI socket failure must not be reclassified
+    // as a lost broker reply (nor replay even a read).
+    if (this.own?.token === ep.token) return invoke(ep, args);
     try {
       return await invoke(ep, args);
     } catch (e) {
@@ -236,36 +258,44 @@ export class Broker {
         throw Error('本地协调器在答复前断开：操作结果未知，插件不会重发。请恢复工作室并查询已有记录。');
       // Only reissue side-effect-free reads. A failed run/upload/cancel is NEVER replayed.
       const replacement = await this.endpoint();
+      if (this.closed || signal?.aborted) fail('协调器请求已停止。');
       const next = { ...args };
       if ((method === 'watch_job' || method === 'wait_job') && typeof args.timeoutMs === 'number')
         next.timeoutMs = Math.max(0, args.timeoutMs - (Date.now() - start));
       return invoke(replacement, next);
     }
   }
-  private async stopOwner() {
+  private stopOwner() {
+    return this.stopping ??= this.closeOwner();
+  }
+  private async closeOwner() {
     const ep = this.own;
+    const srv = this.http, runtime = this.rt, unlock = this.unlock;
     this.own = undefined;
-    if (this.http) {
-      this.http.closeAllConnections();
-      await new Promise<void>((ok) => this.http!.close(() => ok()));
-      this.http = undefined;
-    }
-    if (this.rt) {
-      await this.rt.close();
-      this.rt = undefined;
-    }
-    if (ep) {
-      const current = await json<Endpoint | null>(this.desc(), null);
-      if (current?.token === ep.token) await fs.rm(this.desc(), { force: true });
-    }
-    if (this.unlock) {
-      await this.unlock().catch(() => {});
-      this.unlock = undefined;
+    this.http = undefined;
+    this.rt = undefined;
+    this.unlock = undefined;
+    try {
+      if (srv) {
+        await new Promise<void>((ok) => {
+          srv.close(() => ok());
+          srv.closeAllConnections();
+        });
+      }
+      await runtime?.close();
+      if (ep) {
+        const current = await this.descriptor();
+        if (current?.token === ep.token) await fs.rm(this.desc(), { force: true });
+      }
+    } finally {
+      await unlock?.().catch(() => {});
     }
   }
-  async close() {
+  close() {
     this.closed = true;
-    await this.electing?.catch(() => {});
-    await this.stopOwner();
+    return this.closing ??= (async () => {
+      await this.electing?.catch(() => {});
+      await this.stopOwner();
+    })();
   }
 }

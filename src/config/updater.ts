@@ -4,6 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { unzipSync } from "fflate";
+import locks from "proper-lockfile";
+import { BUNDLE_TRANSACTION_DIR, recoverBundleSwap, swapBundleEntries } from "./bundle-update.js";
+import { snapshotManagedInstall, managedHandoff } from "./managed-backup.js";
 import { atomicWriteJson } from "./paths.js";
 import { VERSION } from "../scoped/service/common.js";
 
@@ -61,7 +64,7 @@ const MANAGED_SYNC_ENTRIES = [
 ];
 
 export type InstallMode = "git" | "managed" | "bundle";
-export type UpdateReason = "version_newer" | "commit_ahead" | "up_to_date" | "local_ahead";
+export type UpdateReason = "version_newer" | "commit_ahead" | "up_to_date" | "version_match_only" | "local_ahead";
 
 export interface LocalInstallInfo {
   pluginRoot: string;
@@ -146,8 +149,11 @@ export function isTestVersion(version: string): boolean {
 }
 
 export function parseSemver(raw: string): ParsedSemver | null {
-  const m = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(raw.trim());
-  if (!m) return null;
+  const text=raw.trim();
+  if(text.length>160) return null;
+  const m = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(text);
+  if (!m || !m.slice(1,4).every(n=>Number.isSafeInteger(Number(n))) ||
+      m[4]?.split(".").some(x=>/^0[0-9]+$/.test(x))) return null;
   return {
     major: Number(m[1]),
     minor: Number(m[2]),
@@ -180,8 +186,8 @@ export function compareSemver(aRaw: string, bRaw: string): number {
     const aNum = /^\d+$/.test(ai);
     const bNum = /^\d+$/.test(bi);
     if (aNum && bNum) {
-      const an = Number(ai);
-      const bn = Number(bi);
+      const an = BigInt(ai);
+      const bn = BigInt(bi);
       if (an !== bn) return an > bn ? 1 : -1;
     } else if (aNum !== bNum) {
       return aNum ? -1 : 1;
@@ -365,15 +371,34 @@ export function detectInstallInfo(pluginRootInput?: string, dataDir?: string): L
 }
 
 async function fetchBoundedBuffer(url: string, maxBytes: number, timeoutMs: number, headers: Record<string, string> = {}): Promise<Buffer> {
-  const res = await fetch(url, {
+  const signal=AbortSignal.timeout(timeoutMs);
+  let current=url;
+  let res:Response;
+  for(let hop=0;;hop++){
+    res=await fetch(current, {
+    redirect:"manual",
     headers: {
       "Cache-Control": "no-cache",
       "User-Agent": `agy-comfyui/${VERSION}`,
       ...headers,
     },
-    signal: AbortSignal.timeout(timeoutMs),
-  });
+    signal,
+    });
+    if (![301,302,303,307,308].includes(res.status)) break;
+    const location=res.headers.get("location");
+    await res.body?.cancel();
+    if(!location || hop>=3) throw Error("更新源重定向无效或次数过多。");
+    const from=new URL(current), target=new URL(location,from);
+    const codeload=target.origin==="https://codeload.github.com" &&
+      target.pathname.startsWith(`/${UPDATE_REPO_OWNER}/${UPDATE_REPO_NAME}/`);
+    const loopback=["127.0.0.1","localhost","[::1]"].includes(from.hostname);
+    if(target.username || target.password || (loopback && target.origin!==from.origin))
+      throw Error("更新重定向不属于同一受信来源。");
+    if(!codeload) assertTrustedUrl(target.href,loopback);
+    current=target.href;
+  }
   if (!res.ok) {
+    await res.body?.cancel();
     throw new Error(`HTTP ${res.status} (${res.statusText || "请求失败"}): ${url}`);
   }
   const cl = Number(res.headers.get("content-length"));
@@ -482,6 +507,16 @@ export async function checkPluginUpdate(options: {
   ) {
     updateAvailable = true;
     updateReason = "commit_ahead";
+    if(info.installMode === "git"){
+      try {
+        // Check locally known ancestry without fetching or modifying the checkout.
+        runGit(info.pluginRoot,["merge-base","--is-ancestor",remoteCommitSha,info.localCommitSha],5000);
+        updateReason="local_ahead"; updateAvailable=false;
+      } catch { /* Remote may not be fetched or branches may have diverged; apply checks exact SHA. */ }
+    }
+  } else if(!info.localCommitSha || !remoteCommitSha) {
+    updateReason = "version_match_only";
+    commitCheckNote ??= "清单版本一致，但没有足够的提交信息，无法确认安装内容与 main 完全相同。";
   }
 
   const checkedAt = new Date().toISOString();
@@ -522,7 +557,19 @@ function sanitizeZipRelativePath(rawEntry: string): string | null {
 }
 
 function extractArchiveToStage(zipBuf: Buffer, stageDir: string): string {
-  const unpacked = unzipSync(new Uint8Array(zipBuf));
+  let expanded = 0, entries = 0;
+  const names = new Set<string>();
+  const unpacked = unzipSync(new Uint8Array(zipBuf), { filter: entry => {
+    // Validate the central directory before allowing allocation/inflation.
+    const file = entry.name.endsWith("/") ? entry.name.slice(0,-1) : entry.name;
+    if (file.startsWith("/") || !sanitizeZipRelativePath(file) || names.has(file))
+      throw Error("更新压缩包包含无效或重复的路径，未安装。");
+    names.add(file);
+    expanded += entry.originalSize;
+    if (++entries > 10000 || entry.originalSize > 48*1024*1024 || expanded > 192*1024*1024)
+      throw Error("更新包的解压大小或条目数超过上限，未安装。");
+    return !entry.name.endsWith("/");
+  }});
   const keys = Object.keys(unpacked)
     .map((k) => sanitizeZipRelativePath(k))
     .filter((k): k is string => Boolean(k));
@@ -591,7 +638,7 @@ function findOfficialAgyCli(explicitPath?: string): string | null {
   return null;
 }
 
-export async function applyPluginUpdate(options: {
+type UpdateOptions = {
   confirm?: boolean;
   pluginRoot?: string;
   dataDir?: string;
@@ -599,11 +646,30 @@ export async function applyPluginUpdate(options: {
   commitUrl?: string;
   archiveUrl?: string;
   agyBin?: string;
-} = {}): Promise<UpdateApplyResult> {
-  if (options.confirm !== true) {
-    throw new Error("执行插件更新会替换当前插件文件，请传 confirm: true 明确确认。");
+};
+const managedEntries = new Set([...MANAGED_SYNC_ENTRIES, "sidecars"]);
+export async function applyPluginUpdate(options: UpdateOptions = {}): Promise<UpdateApplyResult> {
+  if (options.confirm !== true) throw Error("执行插件更新会替换当前插件文件，请传 confirm: true 明确确认。");
+  let root: string;
+  try { root=resolvePluginRoot(options.pluginRoot); }
+  catch (error) {
+    // During the manifest rename window a healthy secondary copy of the CLI
+    // must be able to restore a named interrupted installation without plugin.json.
+    const target=process.env.AGY_COMFYUI_PLUGIN_ROOT?.trim() || options.pluginRoot;
+    if(!target || !fs.lstatSync(path.join(target,BUNDLE_TRANSACTION_DIR),{throwIfNoEntry:false})?.isDirectory())
+      throw error;
+    root=path.resolve(target);
   }
-
+  const release = await locks.lock(root, { realpath:false, stale:300000, retries:0,
+    lockfilePath:root+".agy-comfyui-update.lock" });
+  try {
+    // This precedes version detection: a crash may have replaced plugin.json but
+    // not the runtime, so "up to date" would otherwise leave a mixed install.
+    recoverBundleSwap(root, managedEntries);
+    return await applyCheckedUpdate(options);
+  } finally { await release(); }
+}
+async function applyCheckedUpdate(options: UpdateOptions): Promise<UpdateApplyResult> {
   const check = await checkPluginUpdate(options);
   const info = detectInstallInfo(check.pluginRoot, options.dataDir);
   const { archiveUrl } = resolveUpdateEndpoints(options);
@@ -623,15 +689,15 @@ export async function applyPluginUpdate(options: {
       newVersion: check.remoteVersion,
       previousSha: info.localCommitSha,
       newSha: check.remoteCommitSha,
-      message: `当前本地版本 (${info.currentVersion}) 高于 main 分支 (${check.remoteVersion})，已拒绝降级覆盖。`,
+      message: `本地版本或提交领先于 main (${info.currentVersion})，已拒绝降级覆盖。`,
     };
   }
 
-  if (!check.updateAvailable && check.updateReason === "up_to_date") {
+  if (!check.updateAvailable && (check.updateReason === "up_to_date" || check.updateReason === "version_match_only")) {
     return {
       ok: true,
       updated: false,
-      alreadyUpToDate: true,
+      alreadyUpToDate: check.updateReason === "up_to_date",
       method: "none",
       requiresReload: false,
       repository: check.repository,
@@ -642,24 +708,47 @@ export async function applyPluginUpdate(options: {
       newVersion: check.remoteVersion,
       previousSha: info.localCommitSha,
       newSha: check.remoteCommitSha,
-      message: `当前已是 GitHub main 分支最新版本 (${info.currentVersion})。`,
+      message: check.updateReason==="version_match_only" ? `清单版本相同 (${info.currentVersion})；未确认提交相同，未更新。` : `当前已是 GitHub main 分支最新版本 (${info.currentVersion})。`,
     };
   }
 
   if (info.installMode === "git") {
-    if (info.dirty) {
-      throw new Error("当前 Git 工作区存在未提交的本地修改，已中止更新；请先提交或暂存更改后重试。");
+    if (info.dirty !== false) {
+      throw new Error("当前 Git 工作区存在未提交的本地修改，已中止更新；请先提交更改或妥善保存后恢复干净的工作区。");
     }
-    if (info.localBranch && info.localBranch !== UPDATE_BRANCH) {
+    if (info.localBranch !== UPDATE_BRANCH) {
       throw new Error(`当前位于分支 "${info.localBranch}" 而非 "${UPDATE_BRANCH}"，已中止自动更新以避免覆盖分支历史。`);
     }
+    // origin may be a fork and main can move between the API check and git fetch.
+    // Validate the exact fetched commit *before* it can replace this checkout.
+    if (!check.remoteCommitSha || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(check.remoteCommitSha)) {
+      throw new Error("无法确认官方 main 完整提交 ID，未自动更新。请稍后重新检查。");
+    }
     runGit(info.pluginRoot, ["fetch", "origin", UPDATE_BRANCH], 30000);
-    const remoteJson = runGit(info.pluginRoot, ["show", `origin/${UPDATE_BRANCH}:plugin.json`], 10000);
+    const fetched = runGit(info.pluginRoot, ["rev-parse", "FETCH_HEAD^{commit}"], 5000);
+    if (fetched.toLowerCase() !== check.remoteCommitSha.toLowerCase()) {
+      throw new Error("获取的 origin/main 与本次检查的官方提交不一致，未合并。请核对远端后重新检查。");
+    }
+    const remoteJson = runGit(info.pluginRoot, ["show", `${fetched}:plugin.json`], 10000);
     const parsedRemote = JSON.parse(remoteJson) as { name?: string; version?: string };
     if (parsedRemote?.name !== UPDATE_REPO_NAME || !parsedRemote?.version || !parseSemver(parsedRemote.version)) {
       throw new Error("origin/main 的 plugin.json 校验失败，未合并。");
     }
-    runGit(info.pluginRoot, ["merge", "--ff-only", `origin/${UPDATE_BRANCH}`], 25000);
+    if (parsedRemote.version !== check.remoteVersion) {
+      throw new Error("获取的插件清单版本与本次检查不一致，未合并。请重新检查。");
+    }
+    // A broken release must not move HEAD and then fail validation.
+    for (const rel of REQUIRED_RUNTIME_FILES) {
+      if (runGit(info.pluginRoot, ["cat-file", "-t", `${fetched}:${rel}`], 5000) !== "blob") {
+        throw new Error(`origin/main 缺少运行文件 ${rel}，未合并。`);
+      }
+    }
+    // A maintainer's local main may contain additional commits; 'merge --ff-only'
+    // would print Already up to date and we would misreport a successful update.
+    if (runGit(info.pluginRoot, ["merge-base", "HEAD", fetched], 5000) !== info.localCommitSha) {
+      throw new Error("本地 main 领先或与官方提交分叉，无法快进，未合并。");
+    }
+    runGit(info.pluginRoot, ["merge", "--ff-only", fetched], 25000);
     const newVersion = validateExtractedPluginDir(info.pluginRoot);
     const newSha = runGit(info.pluginRoot, ["rev-parse", "HEAD"], 5000);
     const now = new Date().toISOString();
@@ -690,10 +779,18 @@ export async function applyPluginUpdate(options: {
   const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-comfyui-update-"));
   let keepStage = false;
   try {
-    const zipBuf = await fetchBoundedBuffer(archiveUrl, MAX_ARCHIVE_BYTES, ARCHIVE_TIMEOUT_MS);
+    // A branch archive can advance independently of the version/commit displayed to
+    // the user. For production downloads select GitHub's immutable commit archive.
+    const downloadUrl = archiveUrl === DEFAULT_ARCHIVE_URL && check.remoteCommitSha
+      ? `${UPDATE_REPO_URL}/archive/${check.remoteCommitSha}.zip`
+      : archiveUrl;
+    const zipBuf = await fetchBoundedBuffer(downloadUrl, MAX_ARCHIVE_BYTES, ARCHIVE_TIMEOUT_MS);
     extractArchiveToStage(zipBuf, stageDir);
     const stagedVersion = validateExtractedPluginDir(stageDir);
 
+    if (stagedVersion !== check.remoteVersion) {
+      throw new Error("下载包版本与本次检查的 plugin.json 不一致，未安装。请重新检查。");
+    }
     if (compareSemver(stagedVersion, info.currentVersion) < 0) {
       throw new Error(`远程包版本 (${stagedVersion}) 低于当前版本 (${info.currentVersion})，已中止。`);
     }
@@ -716,19 +813,27 @@ export async function applyPluginUpdate(options: {
           timeout: 45000,
           windowsHide: true,
         });
-        execFileSync(process.execPath, [oldManage, "uninstall"], {
-          cwd: info.pluginRoot,
-          env: extraEnv,
-          encoding: "utf8",
-          timeout: 45000,
-          windowsHide: true,
-        });
-        execFileSync(process.execPath, [newManage, "install", ...sidecarFlag], {
-          cwd: stageDir,
-          env: extraEnv,
-          encoding: "utf8",
-          timeout: 60000,
-          windowsHide: true,
+        const checked = JSON.parse(execFileSync(process.execPath,[oldManage,"inspect"],{
+          cwd:info.pluginRoot,env:extraEnv,encoding:"utf8",timeout:45000,windowsHide:true,
+        }));
+        if(checked.installed!==true || checked.version!==info.currentVersion || checked.integrity!=="verified")
+          throw Error("无法核验当前受管版本，未卸载。");
+        const updatesRoot=path.join(options.dataDir || path.join(os.homedir(),".gemini","agy-comfyui"),"updates");
+        const backup=snapshotManagedInstall(info.pluginRoot,updatesRoot);
+        const common={env:extraEnv,encoding:"utf8" as const,timeout:120000,windowsHide:true};
+        managedHandoff(backup,()=>{
+          execFileSync(process.execPath,[oldManage,"uninstall"],{...common,cwd:info.pluginRoot});
+          execFileSync(process.execPath,[newManage,"install",...sidecarFlag],{...common,cwd:stageDir});
+        },()=>{
+          const rows=JSON.parse(execFileSync(agyCli,["plugin","list","--json"],common));
+          return Array.isArray(rows) && !rows.some(row=>String(row?.name).toLowerCase()===UPDATE_REPO_NAME)
+            && !fs.lstatSync(info.pluginRoot,{throwIfNoEntry:false});
+        },()=>{
+          execFileSync(agyCli,["plugin","install",backup],common);
+          const restored=JSON.parse(execFileSync(process.execPath,
+            [path.join(backup,"scripts","windows","manage.mjs"),"inspect"],{...common,cwd:backup}));
+          if(restored.version!==info.currentVersion || restored.installed!==true || restored.integrity!=="verified")
+            throw Error("没有原版恢复成功的收据。");
         });
         const now = new Date().toISOString();
         writeUpdateState(options.dataDir, {
@@ -757,8 +862,7 @@ export async function applyPluginUpdate(options: {
 
       const updatesRoot = options.dataDir ? path.join(options.dataDir, "updates") : path.join(os.tmpdir(), "agy-comfyui-updates");
       fs.mkdirSync(updatesRoot, { recursive: true });
-      const stagedPersistent = path.join(updatesRoot, `main-${stagedVersion}`);
-      fs.rmSync(stagedPersistent, { recursive: true, force: true });
+      const stagedPersistent = fs.mkdtempSync(path.join(updatesRoot, `main-${stagedVersion}-`));
       fs.cpSync(stageDir, stagedPersistent, { recursive: true });
       keepStage = false;
       return {
@@ -789,19 +893,7 @@ export async function applyPluginUpdate(options: {
     if (fs.existsSync(path.join(info.pluginRoot, "sidecars"))) {
       entriesToSync.push("sidecars");
     }
-    for (const rel of entriesToSync) {
-      const srcPath = path.join(stageDir, rel);
-      if (!fs.existsSync(srcPath)) continue;
-      const dstPath = path.join(info.pluginRoot, rel);
-      const st = fs.statSync(srcPath);
-      if (st.isDirectory()) {
-        fs.rmSync(dstPath, { recursive: true, force: true });
-        fs.cpSync(srcPath, dstPath, { recursive: true });
-      } else {
-        fs.mkdirSync(path.dirname(dstPath), { recursive: true });
-        fs.copyFileSync(srcPath, dstPath);
-      }
-    }
+    swapBundleEntries(info.pluginRoot,stageDir,managedEntries,entriesToSync);
 
     const now = new Date().toISOString();
     writeUpdateState(options.dataDir, {

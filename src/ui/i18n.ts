@@ -73,6 +73,13 @@ const DICT = {
     settingsNotify: "任务完成通知策略 (默认不自动新建对话)",
     settingsDebug: "开启调试日志",
     settingsSave: "保存设置",
+    watchReconnecting: "任务状态连接中断，正在恢复；不会重新提交生成。",
+    noComfyDetected: "未找到可连接的 ComfyUI。请确认 ComfyUI Desktop 已启动，或检查 API 地址。",
+    parametersSaved: "参数默认配置已保存",
+    downloadUnsupported: "当前宿主不支持下载预设。",
+    downloadInvalid: "未收到可下载的预设文件。",
+    downloadRefused: "宿主拒绝下载文件。",
+    largeDownload: "大文件请从本机输出目录打开。",
     logsTitle: "运行诊断日志",
     clearLogs: "清空日志",
     pluginVersion: "插件版本",
@@ -85,6 +92,7 @@ const DICT = {
     applyingUpdate: "更新中...",
     confirmApplyUpdate: "确认更新插件 (main)",
     updateUpToDate: "已是最新",
+    updateVersionMatchOnly: "版本一致，提交未核实",
     updateAvailable: "发现可用更新",
     updateLocalAhead: "本地领先 main",
     updateCommitAhead: "main 有新提交",
@@ -162,6 +170,13 @@ const DICT = {
     settingsNotify: "Completion Notification Policy (no auto sessions by default)",
     settingsDebug: "Enable Debug Logging",
     settingsSave: "Save Settings",
+    watchReconnecting: "Lost the job status connection. Reconnecting without resubmitting any jobs.",
+    noComfyDetected: "No reachable ComfyUI found. Start ComfyUI Desktop or check its API address.",
+    parametersSaved: "Parameter defaults saved",
+    downloadUnsupported: "This host does not support downloads.",
+    downloadInvalid: "No downloadable preset was returned.",
+    downloadRefused: "The host refused the download.",
+    largeDownload: "Open large files from the local output folder.",
     logsTitle: "Diagnostic Logs",
     clearLogs: "Clear Logs",
     pluginVersion: "Plugin Version",
@@ -174,6 +189,7 @@ const DICT = {
     applyingUpdate: "Updating...",
     confirmApplyUpdate: "Confirm Plugin Update (main)",
     updateUpToDate: "Up to date",
+    updateVersionMatchOnly: "Version matches; commit unverified",
     updateAvailable: "Update available",
     updateLocalAhead: "Ahead of main",
     updateCommitAhead: "New commits on main",
@@ -188,11 +204,11 @@ export function t(lang: UiLanguage, key: I18nKey): string {
 }
 
 export function formatDuration(ms?: number): string {
-  if (!ms || ms < 0) return "0.0s";
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return "0.0s";
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
 export function formatBytesGb(bytes?: number): string {
-  if (!bytes || bytes <= 0) return "0.0 GB";
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) return "0.0 GB";
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
 }

@@ -3,7 +3,8 @@
  * migration, service, scheduler, credentials, downloads or network calls.
  * Hash checks protect against accidents, not another process with this user's privileges.
  */
-import { lstat, mkdir, mkdtemp, readFile, readdir, cp, rm, writeFile, rmdir } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, stat as fileStat, lstat, mkdir, mkdtemp, readFile, readdir, cp, rm, writeFile, rmdir } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 import { join, dirname, resolve, relative, isAbsolute, delimiter } from "node:path";
@@ -46,6 +47,7 @@ const included = [
   "scripts/install.ps1",
   "scripts/uninstall.ps1",
   "docs/host",
+  "docs/AUDIT.md",
   "docs/SCOPED-LICENSE.txt",
   "docs/CONTROL-MERGE.md",
   "docs/INTEGRATION.md",
@@ -89,13 +91,16 @@ async function nativeCli() {
     if (!dir || !isAbsolute(dir)) continue;
     const p = join(dir, leaf);
     try {
-      const s = await lstat(p);
-      if (s.isFile() || s.isSymbolicLink()) {
+      // Follow legitimate CLI symlinks, but do not let a stale PATH entry or a
+      // non-executable file shadow a working CLI in a later PATH directory.
+      const s = await fileStat(p);
+      if (s.isFile()) {
+        if (process.platform !== "win32") await access(p, constants.X_OK);
         cli = p;
         return p;
       }
     } catch (e) {
-      if (e.code !== "ENOENT" && e.code !== "ENOTDIR") throw e;
+      if (!["ENOENT", "ENOTDIR", "EACCES", "EPERM", "ELOOP"].includes(e.code)) throw e;
     }
   }
   fail(

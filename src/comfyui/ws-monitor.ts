@@ -9,6 +9,7 @@ import { assertAllowedComfyUrl } from "./discovery.js";
 const BINARY_PREVIEW_IMAGE = 1;
 const BINARY_TEXT = 3;
 const BINARY_PREVIEW_IMAGE_WITH_METADATA = 4;
+const MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024;
 
 export interface ComfyWsEventMap {
   open: [];
@@ -94,6 +95,7 @@ export class ComfyWsMonitor extends EventEmitter {
   private reconnectAttempt = 0;
   private maxReconnectDelayMs: number;
   private heartbeatIntervalMs: number;
+  private handshakeTimeoutMs: number;
   private pongTimeoutMs: number;
   private supportsPong = false;
   private lastActivityAtMs = 0;
@@ -103,21 +105,36 @@ export class ComfyWsMonitor extends EventEmitter {
   private serverFeatures?: Record<string, unknown>;
   private activePromptId?: string;
   private runningIds = new Set<string>();
+  private runningRevision = 0;
   private unambiguous(): string | undefined {
     return this.runningIds.size === 1
       ? this.runningIds.values().next().value
       : undefined;
   }
   private finishPrompt(id: string) {
+    if (!id) return;
+    this.runningRevision++;
     this.runningIds.delete(id);
     if (this.activePromptId === id) this.activePromptId = undefined;
   }
   syncRunningIds(ids: string[]): void {
+    this.runningRevision++;
     this.runningIds.clear();
     for (const id of ids) {
       if (id) this.runningIds.add(id);
     }
     this.activePromptId = ids.length === 1 ? ids[0] : undefined;
+  }
+
+  /** A reconnect's HTTP snapshot may seed identity only if its socket and
+   * running-state revision survived the round trip unchanged. */
+  async refreshRunningIds(load: () => Promise<string[]>): Promise<void> {
+    const socket = this.ws;
+    const revision = this.runningRevision;
+    if (!socket || !this.connected) return;
+    const ids = await load();
+    if (socket === this.ws && this.connected && revision === this.runningRevision)
+      this.syncRunningIds(ids);
   }
   async ready(timeoutMs = 5000): Promise<void> {
     if (this.connected) return;
@@ -143,6 +160,7 @@ export class ComfyWsMonitor extends EventEmitter {
       clientId?: string;
       maxReconnectDelayMs?: number;
       heartbeatIntervalMs?: number;
+      handshakeTimeoutMs?: number;
       pongTimeoutMs?: number;
     } = {},
   ) {
@@ -155,6 +173,7 @@ export class ComfyWsMonitor extends EventEmitter {
     );
     this.maxReconnectDelayMs = options.maxReconnectDelayMs ?? 15000;
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 25000;
+    this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 5000;
     this.pongTimeoutMs = options.pongTimeoutMs ?? 10000;
   }
 
@@ -273,6 +292,9 @@ export class ComfyWsMonitor extends EventEmitter {
     this.connected = false;
     this.activePromptId = undefined;
     this.runningIds.clear();
+    this.queueRemaining = 0;
+    this.serverFeatures = undefined;
+    this.lastEventAt = undefined;
     if (this.ws) {
       const sock = this.ws;
       this.ws = null;
@@ -299,7 +321,10 @@ export class ComfyWsMonitor extends EventEmitter {
 
     let sock: WebSocket;
     try {
-      sock = new WebSocket(wsUrl);
+      sock = new WebSocket(wsUrl, {
+        handshakeTimeout: this.handshakeTimeoutMs,
+        maxPayload: MAX_WS_MESSAGE_BYTES,
+      });
       sock.binaryType = "arraybuffer";
     } catch (err: any) {
       this.lastError = err?.message || String(err);
@@ -403,6 +428,8 @@ export class ComfyWsMonitor extends EventEmitter {
       this.connected = false;
       this.activePromptId = undefined;
       this.runningIds.clear();
+      this.queueRemaining = 0;
+      this.serverFeatures = undefined;
       this.ws = null;
       this.emit("close", { code, reason });
       if (!this.closedExplicitly) {
@@ -464,6 +491,7 @@ export class ComfyWsMonitor extends EventEmitter {
       case "execution_start": {
         const promptId = String(data.prompt_id || "");
         if (promptId) {
+          this.runningRevision++;
           this.activePromptId = promptId;
           this.runningIds.add(promptId);
           this.emit("execution_start", {
@@ -500,6 +528,7 @@ export class ComfyWsMonitor extends EventEmitter {
         if (promptId && nodeId === null) {
           this.finishPrompt(promptId);
         } else if (promptId && nodeId !== null) {
+          this.runningRevision++;
           this.activePromptId = promptId;
           this.runningIds.add(promptId);
         }
@@ -519,11 +548,14 @@ export class ComfyWsMonitor extends EventEmitter {
           typeof data.prompt_id === "string"
             ? data.prompt_id
             : this.unambiguous();
+        const value = Number(data.value ?? 0), max = Number(data.max ?? 0);
+        if (!Number.isFinite(value) || !Number.isFinite(max) || value < 0 || max < 0)
+          break;
         this.emit("progress", {
           promptId,
           nodeId: data.node !== undefined ? String(data.node) : undefined,
-          value: Number(data.value ?? 0),
-          max: Number(data.max ?? 0),
+          value,
+          max,
         });
         break;
       }

@@ -6,6 +6,7 @@ import locks from "proper-lockfile";
 import { atomic, dataHome } from "../scoped/service/common.js";
 import {
   LOCAL_NODE_CLASSES,
+  nodeTrustMetadata,
   record,
   validateWorkflow,
   type ValidationResult,
@@ -146,50 +147,36 @@ export async function checkNativeNodePolicy(
     deviceInputMedia: options.mediaInputs,
   });
   if (!record(graph)) return result;
-  const enabled = (v: unknown) =>
-    v === true ||
-    v === 1 ||
-    (typeof v === "string" && v.toLowerCase() === "true");
+  const cloudNodes = new Set<string>();
   const untrustedMap = new Map<string, UntrustedNodeDetail>();
   for (const [nodeId, n] of Object.entries(graph)) {
     if (!record(n) || typeof n.class_type !== "string") continue;
     const cls = n.class_type,
       def = Object.hasOwn(objectInfo, cls) ? objectInfo[cls] : undefined;
     if (!record(def)) continue;
-    const rawModule = typeof def.python_module === "string" ? def.python_module : undefined;
-    const module = String(rawModule ?? "")
-      .toLowerCase()
-      .replaceAll("\\", "/")
-      .replaceAll("/", ".");
-    if (
-      enabled(def.api_node) ||
-      enabled(def.is_api_node) ||
-      /(?:^|\.)comfy_api_nodes(?:\.|$)/.test(module)
-    ) {
-      result.errors.unshift(
-        "当前设备将 " +
-          cls.slice(0, 160) +
-          " 声明为云端/API 节点，任何本地授权均不能放行。",
-      );
-      break;
+    const { pythonModule, cloud, custom } = nodeTrustMetadata(def);
+    if (cloud) {
+      cloudNodes.add(cls);
+      continue;
     }
-    if (
-      (!LOCAL_NODE_CLASSES.has(cls) ||
-        /(?:^|\.)custom_nodes(?:\.|$)/.test(module)) &&
-      !grants.includes(cls)
-    ) {
+    if ((!LOCAL_NODE_CLASSES.has(cls) || custom) && !grants.includes(cls)) {
       const existing = untrustedMap.get(cls);
       if (existing) {
         if (!existing.nodeIds.includes(nodeId)) existing.nodeIds.push(nodeId);
       } else {
         untrustedMap.set(cls, {
           classType: cls,
-          ...(rawModule ? { pythonModule: rawModule } : {}),
+          ...(pythonModule ? { pythonModule } : {}),
           nodeIds: [nodeId],
         });
       }
     }
   }
+  if (cloudNodes.size)
+    result.errors.unshift(
+      "当前设备声明了云端/API 节点，任何本地授权均不能放行：" +
+        [...cloudNodes].slice(0, 6).map(name => name.slice(0, 160)).join(", ") + "。",
+    );
   const untrustedNodes = [...untrustedMap.values()];
   if (untrustedNodes.length)
     result.errors.unshift(

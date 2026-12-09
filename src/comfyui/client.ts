@@ -18,15 +18,22 @@ export interface ComfyPromptResponse {
   node_errors?: Record<string, unknown>;
 }
 
+export class ComfyResponseTooLargeError extends Error {
+  constructor(public readonly limit: number, public readonly sizeBytes?: number) {
+    super(`Local ComfyUI response exceeds the ${limit} byte limit.`);
+    this.name = "ComfyResponseTooLargeError";
+  }
+}
+
 async function readBounded(res: Response, limit: number): Promise<Buffer> {
-  const err = () =>
-    new Error(
-      "Local ComfyUI response exceeds " +
-        Math.round(limit / 1024 / 1024) +
-        " MiB limit.",
-    );
-  if (Number(res.headers.get("content-length")) > limit) {
-    await res.body?.cancel();
+  const lengthHeader = res.headers.get("content-length");
+  const declared = lengthHeader && /^\d+$/.test(lengthHeader) ? Number(lengthHeader) : 0;
+  const encoding = res.headers.get("content-encoding")?.toLowerCase();
+  const sizeBytes = Number.isSafeInteger(declared) && declared > 0 &&
+    (!encoding || encoding === "identity") ? declared : undefined;
+  const err = () => new ComfyResponseTooLargeError(limit, sizeBytes);
+  if (declared > limit) {
+    await res.body?.cancel().catch(() => {});
     throw err();
   }
   if (!res.body) return Buffer.alloc(0);
@@ -39,7 +46,7 @@ async function readBounded(res: Response, limit: number): Promise<Buffer> {
       if (r.done) break;
       total += r.value.byteLength;
       if (total > limit) {
-        await reader.cancel();
+        await reader.cancel().catch(() => {});
         throw err();
       }
       chunks.push(r.value);
@@ -69,12 +76,15 @@ interface StoredUploadReceipt {
 }
 
 const UPLOAD_RECEIPT_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_MEDIA_BYTES = 256 * 1024 * 1024;
 
 export class ComfyClient {
   private baseUrl: string;
   private allowRemote: boolean;
   private apiPrefix = "";
   private routeKnown = false;
+  private endpointRevision = 0;
+  private endpointAbort = new AbortController();
   private uploadReceiptsFile?: string;
   private deviceUploads = new Map<string, StoredUploadReceipt>();
 
@@ -138,9 +148,21 @@ export class ComfyClient {
     return this.baseUrl;
   }
 
+  /** Lifetime of this exact endpoint selection, including switch-away-and-back. */
+  getEndpointSignal(): AbortSignal {
+    return this.endpointAbort.signal;
+  }
+
   setEndpoint(baseUrl: string, allowRemote = this.allowRemote): void {
+    const next = assertAllowedComfyUrl(baseUrl, allowRemote);
+    if (next !== this.baseUrl) {
+      this.endpointRevision++;
+      const previousEndpoint = this.endpointAbort;
+      this.endpointAbort = new AbortController();
+      previousEndpoint.abort(new Error("ComfyUI output endpoint changed."));
+    }
     this.allowRemote = allowRemote;
-    this.baseUrl = assertAllowedComfyUrl(baseUrl, allowRemote);
+    this.baseUrl = next;
     this.catalog = undefined;
     this.apiPrefix = "";
     this.routeKnown = false;
@@ -162,6 +184,7 @@ export class ComfyClient {
       ? AbortSignal.any([init.signal, timeout])
       : timeout;
     const selectedBase = this.baseUrl;
+    const selectedRevision = this.endpointRevision;
     const isRead = ["GET", "HEAD"].includes(
       (init.method || "GET").toUpperCase(),
     );
@@ -170,17 +193,16 @@ export class ComfyClient {
       try {
         await this.getSystemStats();
       } catch (error) {
-        if (this.baseUrl !== selectedBase) throw error;
+        if (this.endpointRevision !== selectedRevision) throw error;
         // Older proxies may only expose /queue. Verify its schema before any write.
-        const queue = await this.getQueue();
-        if (
-          !Array.isArray(queue?.queue_running) ||
-          !Array.isArray(queue?.queue_pending)
-        )
+        try {
+          await this.getQueue();
+        } catch {
           throw error;
-        this.routeKnown = true;
+        }
+        if (this.endpointRevision === selectedRevision) this.routeKnown = true;
       }
-      if (this.baseUrl !== selectedBase)
+      if (this.endpointRevision !== selectedRevision)
         throw Error(
           "ComfyUI target changed before write; no operation was sent.",
         );
@@ -209,7 +231,7 @@ export class ComfyClient {
         });
         if (altRes.ok) {
           await res.body?.cancel();
-          if (this.baseUrl === selectedBase) this.apiPrefix = "/api";
+          if (this.endpointRevision === selectedRevision) this.apiPrefix = "/api";
           return altRes;
         } else {
           await altRes.body?.cancel();
@@ -246,6 +268,7 @@ export class ComfyClient {
   }
 
   async getSystemStats(): Promise<ComfySystemStats> {
+    const revision = this.endpointRevision;
     const stats = await this.requestJson<ComfySystemStats>("/system_stats");
     if (
       !stats?.system ||
@@ -253,7 +276,7 @@ export class ComfyClient {
       !Array.isArray(stats.devices)
     )
       throw new Error("Endpoint did not return ComfyUI system_stats");
-    this.routeKnown = true;
+    if (this.endpointRevision === revision) this.routeKnown = true;
     return stats;
   }
 
@@ -273,10 +296,10 @@ export class ComfyClient {
     const route = nodeType
       ? `/object_info/${encodeURIComponent(nodeType)}`
       : "/object_info";
-    const base = this.baseUrl,
+    const revision = this.endpointRevision,
       info = await this.requestJson<Record<string, any>>(route, {}, 30000);
-    if (!nodeType && base === this.baseUrl)
-      this.catalog = { endpoint: base, at: Date.now(), info };
+    if (!nodeType && revision === this.endpointRevision)
+      this.catalog = { endpoint: this.baseUrl, at: Date.now(), info };
     return info;
   }
 
@@ -301,14 +324,22 @@ export class ComfyClient {
   }
 
   async getQueue(): Promise<ComfyQueueResponse> {
-    return this.requestJson<ComfyQueueResponse>("/queue");
+    const queue = await this.requestJson<ComfyQueueResponse>("/queue");
+    if (!Array.isArray(queue?.queue_running) || !Array.isArray(queue?.queue_pending))
+      throw new ComfyClientError("Endpoint did not return a valid ComfyUI queue.");
+    return queue;
   }
 
-  async getHistory(promptId?: string): Promise<Record<string, any>> {
+  async getHistory(promptId?: string, maxItems?: number): Promise<Record<string, any>> {
+    if (maxItems !== undefined && (!Number.isSafeInteger(maxItems) || maxItems < 1))
+      throw new Error("Invalid ComfyUI history limit.");
     const route = promptId
       ? `/history/${encodeURIComponent(promptId)}`
-      : "/history";
-    return this.requestJson<Record<string, any>>(route);
+      : maxItems === undefined ? "/history" : `/history?max_items=${maxItems}`;
+    const history = await this.requestJson<Record<string, any>>(route);
+    if (!history || typeof history !== "object" || Array.isArray(history))
+      throw new ComfyClientError("Endpoint did not return a valid ComfyUI history.");
+    return history;
   }
 
   async getJobs(limit = 50): Promise<unknown> {
@@ -320,9 +351,10 @@ export class ComfyClient {
       false,
     );
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       throw new ComfyClientError(`HTTP ${res.status}`, res.status);
     }
-    return res.json();
+    return JSON.parse((await readBounded(res, 32 * 1024 * 1024)).toString("utf8"));
   }
 
   async queuePrompt(
@@ -368,12 +400,15 @@ export class ComfyClient {
   /**
    * Cancels only the target promptId safely:
    * - If present in pending queue, removes that specific item from queue_pending.
-   * - If actively executing, interrupts with { prompt_id }.
+   * - If actively executing, uses a dedicated per-job cancel route, never a global interrupt.
    */
   async cancelPrompt(promptId: string): Promise<{
     action: "deleted_pending" | "interrupted_running" | "not_found";
   }> {
+    const revision = this.endpointRevision;
     const queue = await this.getQueue();
+    if (this.endpointRevision !== revision)
+      throw new ComfyClientError("ComfyUI endpoint changed before cancel; no cancel was sent.");
     const pendingMatch = queue.queue_pending?.find(
       (item) => item?.[1] === promptId,
     );
@@ -594,9 +629,7 @@ export class ComfyClient {
     throw Error("设备输出不再可读，或不支持指定分片。");
   }
 
-  async viewMedia(
-    ref: ComfyMediaRef,
-  ): Promise<{ buffer: Buffer; mimeType: string }> {
+  private async fetchMedia(ref: ComfyMediaRef, init: RequestInit = {}) {
     if (
       !safePart(ref.filename) ||
       !safeSub(ref.subfolder || "") ||
@@ -610,19 +643,19 @@ export class ComfyClient {
     });
     const res = await this.requestRaw(
       `/view?${params.toString()}`,
-      { method: "GET" },
+      { ...init, method: "GET" },
       30000,
     );
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       throw new ComfyClientError(
         `View failed HTTP ${res.status} for ${ref.filename}`,
         res.status,
       );
     }
-    const media = await readBounded(res, 256 * 1024 * 1024);
     const headerMime = res.headers.get("content-type")?.split(";")[0]?.trim();
     return {
-      buffer: media,
+      res,
       mimeType:
         headerMime &&
         /^(?:image|audio|video)\/[a-zA-Z0-9.+-]+$/.test(headerMime) &&
@@ -631,6 +664,86 @@ export class ComfyClient {
           ? headerMime
           : guessMimeType(ref.filename),
     };
+  }
+
+  async viewMedia(
+    ref: ComfyMediaRef,
+    maxBytes = MAX_MEDIA_BYTES,
+    signal?: AbortSignal,
+  ): Promise<{ buffer: Buffer; mimeType: string }> {
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 1)
+      throw new Error("Invalid ComfyUI media byte limit.");
+    const endpoint = this.getEndpointSignal();
+    const active = signal ? AbortSignal.any([signal, endpoint]) : endpoint;
+    active.throwIfAborted();
+    const { res, mimeType } = await this.fetchMedia(ref, { signal: active });
+    const buffer = await readBounded(res, Math.min(maxBytes, MAX_MEDIA_BYTES));
+    active.throwIfAborted();
+    return { buffer, mimeType };
+  }
+
+  /** Backpressured full output transfer. Callers must not publish the sink until
+   * this resolves; a short body or interrupted write is not a complete file. */
+  async streamMedia(
+    ref: ComfyMediaRef,
+    options: {
+      signal?: AbortSignal;
+      maxBytes?: number;
+      write: (chunk: Uint8Array) => Promise<void>;
+    },
+  ): Promise<{ sizeBytes: number; mimeType: string }> {
+    const requested = options.maxBytes ?? MAX_MEDIA_BYTES;
+    if (!Number.isSafeInteger(requested) || requested < 1)
+      throw new Error("Invalid ComfyUI media byte limit.");
+    const limit = Math.min(requested, MAX_MEDIA_BYTES);
+    const endpointSignal = this.getEndpointSignal();
+    const signal = options.signal
+      ? AbortSignal.any([options.signal, endpointSignal])
+      : endpointSignal;
+    signal.throwIfAborted();
+    const { res, mimeType } = await this.fetchMedia(ref, {
+      headers: { "Accept-Encoding": "identity" },
+      signal,
+    });
+    const declared = res.headers.get("content-length");
+    const expected = declared === null || !/^\d+$/.test(declared) ? undefined : Number(declared);
+    const encoding = res.headers.get("content-encoding")?.toLowerCase();
+    const oversize = () => new Error("ComfyUI media exceeds the archive byte limit.");
+    if (
+      signal.aborted || !res.body || res.status !== 200 ||
+      (encoding && encoding !== "identity") ||
+      (declared !== null && (!Number.isSafeInteger(expected) || expected === 0)) ||
+      (expected !== undefined && expected > limit)
+    ) {
+      await res.body?.cancel().catch(() => {});
+      signal.throwIfAborted();
+      if (expected !== undefined && expected > limit) throw oversize();
+      throw new Error("ComfyUI did not provide a complete archive response.");
+    }
+    const reader = res.body.getReader();
+    let sizeBytes = 0;
+    let complete = false;
+    try {
+      for (;;) {
+        signal.throwIfAborted();
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value.byteLength) continue;
+        sizeBytes += value.byteLength;
+        if (sizeBytes > limit) throw oversize();
+        if (expected !== undefined && sizeBytes > expected)
+          throw new Error("ComfyUI media differs from its declared size.");
+        await options.write(value);
+      }
+      signal.throwIfAborted();
+      if (!sizeBytes || (expected !== undefined && sizeBytes !== expected))
+        throw new Error("ComfyUI media is empty or incomplete.");
+      complete = true;
+      return { sizeBytes, mimeType };
+    } finally {
+      if (!complete) await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
   }
 
   async clearHistory(promptId?: string): Promise<void> {

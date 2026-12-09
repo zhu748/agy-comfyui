@@ -26,7 +26,7 @@ export function evaluateHookPayload(input: HookInput, dataDir = resolveDataDir()
       return {
         decision: "allow",
         reason:
-          "[ComfyUI Studio] 此终端检查不会被阻止，但请改用 comfyui_wait_job接收 WebSocket 进度，无需循环轮询。",
+          "[ComfyUI Studio] 此终端检查不会被阻止，但请改用 comfyui_wait_job 接收 WebSocket 进度，无需循环轮询。",
       };
     }
     return { decision: "allow" };
@@ -34,18 +34,18 @@ export function evaluateHookPayload(input: HookInput, dataDir = resolveDataDir()
   if ((event !== "SessionStart" && event !== "PreInvocation") || !idOK(input.conversationId)) return {};
   const files = getRuntimePaths(dataDir);
   if (!fs.existsSync(files.storeFile)) return {};
-  const raw = JSON.parse(fs.readFileSync(files.storeFile, "utf8")) as Partial<StoreSnapshot>;
+  const raw = (JSON.parse(fs.readFileSync(files.storeFile, "utf8")) || {}) as Partial<StoreSnapshot>;
   // Never share unscoped jobs across projects, or place filenames/prompts in an instruction.
   const matching = (Array.isArray(raw.pendingWakeups) ? raw.pendingWakeups : []).filter(
     (w) =>
-      w.conversationId === input.conversationId &&
+      w?.conversationId === input.conversationId &&
       idOK(w.jobId) &&
       ["completed", "failed", "canceled"].includes(w.status),
   );
-  const active = Object.values(raw.jobs || {}).filter(
-    (j) => j.conversationId === input.conversationId && (j.status === "running" || j.status === "queued"),
-  );
-  if (!matching.length && !active.length) return {};
+  const jobs = Object.values(raw.jobs || {}).filter(j => j?.conversationId === input.conversationId && idOK(j.id));
+  const active = jobs.filter(j => j.status === "running" || j.status === "queued");
+  const unresolved = jobs.filter(j => j.status === "unresolved");
+  if (!matching.length && !active.length && !unresolved.length) return {};
   const parts = [];
   if (matching.length)
     parts.push(
@@ -55,10 +55,17 @@ export function evaluateHookPayload(input: HookInput, dataDir = resolveDataDir()
         .join(", ")}。可调用 comfyui_get_outputs 或 comfyui_get_job。`,
     );
   if (active.length)
-    parts.push(`本会话有 ${active.length} 个任务正在运行或排队，可用 comfyui_wait_job 等待。`);
+    parts.push(`本会话有 ${active.length} 个任务正在运行或排队：${active.slice(0, 5).map(j => j.id).join(", ")}。可用 comfyui_wait_job 等待。`);
+  if (unresolved.length)
+    parts.push(`本会话有 ${unresolved.length} 个任务结果待核实：${unresolved.slice(0, 5).map(j => j.id).join(", ")}。请用 comfyui_get_job 核对原任务 ID，不要重新提交。`);
   const message = "[ComfyUI Studio] " + parts.join(" ");
-  const receipt = path.join(dataDir, "hook-receipts", sha(input.conversationId) + ".json"),
-    hash = sha(message);
+  const receipt = path.join(files.dataDir, "hook-receipts", sha(input.conversationId) + ".json"),
+    // Include identities outside the bounded cue as well. Equal job counts do not
+    // mean the same work is still running.
+    hash = sha(JSON.stringify([
+      matching.map(w => [w.jobId, w.status]).sort(),
+      [...active, ...unresolved].map(j => [j.id, j.status]).sort(),
+    ]));
   try {
     if (JSON.parse(fs.readFileSync(receipt, "utf8")).hash === hash) return {};
   } catch {

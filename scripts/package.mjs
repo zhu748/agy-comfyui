@@ -18,7 +18,7 @@ JSON.parse(inventory);
 await writeFile(path.join(root,'docs/MCP-INVENTORY.json'),inventory);
 const common = ['plugin.json','mcp_config.json','hooks.json','sidecars','rules','skills','assets','dist','examples',
   'Install.ps1','Uninstall.ps1','scripts/install.ps1','scripts/install.cmd','scripts/uninstall.ps1','scripts/windows',
-  'LICENSE','NOTICE','README.md','THIRD_PARTY_NOTICES.md','ARCHITECTURE.md','RESEARCH.md','TEST_REPORT.md','CHANGELOG.md','docs/host','docs/SCOPED-LICENSE.txt','docs/CONTROL-MERGE.md','docs/INTEGRATION.md','docs/PARITY-0.2.1.md','docs/PRIOR-INVENTORY.json','docs/MCP-INVENTORY.json','docs/INTEGRATED-TOOLS.md','docs/MERGED-UI.md','docs/upstream/SCOPED-RESEARCH.md','docs/upstream/SHARED-RESEARCH.md'];
+  'LICENSE','NOTICE','README.md','THIRD_PARTY_NOTICES.md','ARCHITECTURE.md','RESEARCH.md','TEST_REPORT.md','CHANGELOG.md','docs/host','docs/AUDIT.md','docs/SCOPED-LICENSE.txt','docs/CONTROL-MERGE.md','docs/INTEGRATION.md','docs/PARITY-0.2.1.md','docs/PRIOR-INVENTORY.json','docs/MCP-INVENTORY.json','docs/INTEGRATED-TOOLS.md','docs/MERGED-UI.md','docs/upstream/SCOPED-RESEARCH.md','docs/upstream/SHARED-RESEARCH.md'];
 const source = [...common,'src','tests','scripts','package.json','package-lock.json','tsconfig.json','.gitignore','.gitattributes','.github','docs/upstream'];
 async function gather(relative, list) {
   const full = path.join(root, relative);

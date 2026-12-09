@@ -10,11 +10,14 @@ import type { ComfyClient } from "../comfyui/client.js";
 import type { ComfyWsMonitor } from "../comfyui/ws-monitor.js";
 
 const batchIdPattern = /^batch_[a-f0-9]{32}$/;
+const jobIdPattern = /^job_[a-f0-9]{32}$/;
 const done = (status?: string) => status === "completed" || status === "failed" || status === "canceled";
+type StoredPlan = Omit<SubmitJobOptions, "signal" | "beforeDispatch">;
+class DispatchWithdrawn extends Error {}
 
 type Entry = {
   jobId: string;
-  plan: SubmitJobOptions;
+  plan: StoredPlan;
   claimedAt?: number;
   skipped?: boolean;
   dispatchFailed?: boolean;
@@ -52,6 +55,7 @@ export class ManagedBatches extends EventEmitter {
   private watcher?: fs.FSWatcher;
   private timer?: NodeJS.Timeout;
   private running = false;
+  private refreshRequested = false;
   private closed = false;
 
   constructor(private store: PluginStore, private jobs: JobManager, private client: ComfyClient, private ws: ComfyWsMonitor) {
@@ -86,6 +90,10 @@ export class ManagedBatches extends EventEmitter {
 
   private kick(wait: number) {
     if (this.closed) return;
+    if (this.running) {
+      this.refreshRequested = true;
+      return;
+    }
     clearTimeout(this.timer);
     this.timer = setTimeout(() => {
       this.timer = undefined;
@@ -104,7 +112,16 @@ export class ManagedBatches extends EventEmitter {
       const stat = fs.lstatSync(file);
       if (!stat.isFile() || stat.size > 8 * 1024 * 1024) throw Error("批次计划不可读取。");
       const batch = JSON.parse(fs.readFileSync(file, "utf8")) as Batch;
-      if (batch.id !== id || !Array.isArray(batch.entries) || batch.entries.length > 8) throw Error("批次计划不完整。");
+      if (!batch || batch.id !== id || typeof batch.scope !== "string" ||
+          typeof batch.title !== "string" || typeof batch.endpoint !== "string" ||
+          typeof batch.createdAt !== "string" || typeof batch.paused !== "boolean" ||
+          typeof batch.canceled !== "boolean" || !Array.isArray(batch.entries) ||
+          batch.entries.length < 1 || batch.entries.length > 8 ||
+          batch.entries.some(e => !e || typeof e.jobId !== "string" ||
+            !jobIdPattern.test(e.jobId) || !e.plan || e.plan.reservedJobId !== e.jobId ||
+            e.plan.studioScope !== batch.scope || e.plan.endpoint !== batch.endpoint) ||
+          new Set(batch.entries.map(e => e.jobId)).size !== batch.entries.length)
+        throw Error("批次计划不完整。");
       return batch;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
@@ -135,6 +152,7 @@ export class ManagedBatches extends EventEmitter {
   }
 
   list(scope: string) {
+    this.store.syncIfModifiedExternally();
     return this.ids().flatMap(id => {
       try { const b = this.read(id); return b?.scope === scope ? [b] : []; }
       catch { return []; }
@@ -142,6 +160,7 @@ export class ManagedBatches extends EventEmitter {
   }
 
   details(scope: string, id: string) {
+    this.store.syncIfModifiedExternally();
     return this.view(this.get(scope, id));
   }
 
@@ -151,10 +170,12 @@ export class ManagedBatches extends EventEmitter {
     return batch;
   }
 
-  async create(info: { id: string; scope: string; title: string; endpoint: string; paused?: boolean; plans: SubmitJobOptions[] }) {
+  async create(info: { id: string; scope: string; title: string; endpoint: string; paused?: boolean; plans: StoredPlan[] }) {
     this.start();
     if (!info.plans.length || info.plans.length > 8 ||
-        info.plans.some(plan => !plan.reservedJobId || plan.studioScope !== info.scope || plan.endpoint !== info.endpoint)) {
+        info.plans.some(plan => !plan.reservedJobId || !jobIdPattern.test(plan.reservedJobId) ||
+          plan.studioScope !== info.scope || plan.endpoint !== info.endpoint) ||
+        new Set(info.plans.map(plan => plan.reservedJobId)).size !== info.plans.length) {
       throw Error("批次计划不完整。");
     }
     const file = this.file(info.id);
@@ -224,7 +245,12 @@ export class ManagedBatches extends EventEmitter {
     for (const entry of batch.entries) {
       if (entry.skipped && !entry.claimedAt) continue;
       const j = this.store.getJob(entry.jobId);
-      if (!j || done(j.status)) continue;
+      if (!j) {
+        if (entry.claimedAt && !entry.dispatchFailed)
+          results.push({ jobId: entry.jobId, status: "unconfirmed" });
+        continue;
+      }
+      if (done(j.status)) continue;
       if (j.pendingPromptAck) {
         results.push({ jobId: j.id, status: "unconfirmed" });
         continue;
@@ -236,6 +262,7 @@ export class ManagedBatches extends EventEmitter {
   }
 
   failedPlans(scope: string, id: string, jobId?: string) {
+    this.store.syncIfModifiedExternally();
     const batch = this.get(scope, id);
     const failed = batch.entries.filter(entry =>
       (!jobId || entry.jobId === jobId) &&
@@ -253,46 +280,81 @@ export class ManagedBatches extends EventEmitter {
       this.store.syncIfModifiedExternally();
       for (const id of this.ids()) {
         if (this.closed) break;
-        const snapshot = this.read(id);
-        if (!snapshot || snapshot.paused || snapshot.canceled || snapshot.endpoint !== this.client.getBaseUrl()) continue;
-        if (!snapshot.entries.some(entry => !entry.claimedAt && !entry.skipped)) continue;
-        active = true;
-        let plan: SubmitJobOptions | undefined;
-        await this.change(snapshot.scope, id, batch => {
-          if (batch.paused || batch.canceled || batch.endpoint !== this.client.getBaseUrl()) return false;
-          this.store.syncIfModifiedExternally();
-          if (batch.entries.some(entry => entry.claimedAt && !entry.dispatchFailed && !done(this.store.getJob(entry.jobId)?.status))) return false;
-          const next = batch.entries.find(entry => !entry.claimedAt && !entry.skipped);
-          if (!next) return false;
-          next.claimedAt = Date.now();
-          plan = next.plan;
-          return true;
-        });
-        if (!plan) continue;
-        // A claimed local ID is recorded before initiating the normal idempotent submit path.
-        // Across processes or crashes no worker repeats a possibly accepted attempt.
         try {
-          const job = await this.jobs.submitWorkflow(plan);
-          if (job.submissionStatus === "rejected") await this.pause(snapshot.scope, id, true);
-          else if (this.get(snapshot.scope, id).canceled && !job.pendingPromptAck && !done(job.status)) await this.jobs.cancelJob(job.id);
+          const snapshot = this.read(id);
+          if (!snapshot || snapshot.paused || snapshot.canceled ||
+              snapshot.endpoint !== this.client.getBaseUrl() ||
+              !snapshot.entries.some(entry => !entry.claimedAt && !entry.skipped))
+            continue;
+          active = true;
+          await this.dispatchOne(snapshot);
         } catch (error) {
-          const issue = String(error).slice(0, 420);
-          await this.change(snapshot.scope, id, row => {
-            row.paused = true;
-            const attempted = row.entries.find(entry => entry.jobId === plan!.reservedJobId);
-            if (attempted) {
-              attempted.problem = issue;
-              this.store.syncIfModifiedExternally();
-              // The normal submit path writes the job before any network dispatch.
-              attempted.dispatchFailed = !this.store.getJob(attempted.jobId);
-            }
-            return true;
-          });
+          // A malformed, unreadable or locked batch cannot stall others.
+          logger.warn("batches", `Could not advance ${id}: ${String(error).slice(0, 420)}`);
         }
       }
     } finally {
       this.running = false;
-      if (active && !this.timer) this.kick(3500);
+      const refresh = this.refreshRequested;
+      this.refreshRequested = false;
+      if (!this.timer && (refresh || active)) this.kick(refresh ? 40 : 3500);
+    }
+  }
+
+  private async dispatchOne(snapshot: Batch) {
+    const { id, scope } = snapshot;
+    let claim: Entry | undefined;
+    await this.change(scope, id, batch => {
+      if (this.closed || batch.paused || batch.canceled || batch.endpoint !== this.client.getBaseUrl())
+        return false;
+      this.store.syncIfModifiedExternally();
+      if (batch.entries.some(entry => entry.claimedAt && !entry.dispatchFailed && !done(this.store.getJob(entry.jobId)?.status))) return false;
+      const next = batch.entries.find(entry => !entry.claimedAt && !entry.skipped);
+      if (!next) return false;
+      next.claimedAt = Date.now();
+      claim = next;
+      return true;
+    });
+    if (!claim) return;
+    const picked = claim;
+    try {
+      const job = await this.jobs.submitWorkflow({
+        ...picked.plan,
+        beforeDispatch: () => {
+          // Preflight can await the catalog/connection for seconds. Re-read
+          // this admission at the last safe point before the durable write.
+          const live = this.get(scope, id);
+          const item = live.entries.find(e => e.jobId === picked.jobId);
+          if (this.closed || live.paused || live.canceled ||
+              live.endpoint !== this.client.getBaseUrl() ||
+              item?.claimedAt !== picked.claimedAt || item?.skipped)
+            throw new DispatchWithdrawn("批次已暂停、取消或切换设备；未提交此任务。");
+        },
+      });
+      if (job.submissionStatus === "rejected") {
+        if (!this.get(scope, id).canceled) await this.pause(scope, id, true);
+      } else if (this.get(scope, id).canceled && !job.pendingPromptAck && !done(job.status)) {
+        await this.jobs.cancelJob(job.id);
+      }
+    } catch (error) {
+      const issue = String(error).slice(0, 420);
+      await this.change(scope, id, row => {
+        const attempted = row.entries.find(entry => entry.jobId === picked.jobId);
+        if (!attempted || attempted.claimedAt !== picked.claimedAt) return false;
+        this.store.syncIfModifiedExternally();
+        const noDurableJob = !this.store.getJob(attempted.jobId);
+        if (error instanceof DispatchWithdrawn && noDurableJob) {
+          // This worker proved that no request was sent. A resumed batch may
+          // claim this exact reservation again; never do this after a crash.
+          delete attempted.claimedAt;
+          delete attempted.problem;
+          return true;
+        }
+        row.paused = true;
+        attempted.problem = issue;
+        attempted.dispatchFailed = noDurableJob;
+        return true;
+      });
     }
   }
 }

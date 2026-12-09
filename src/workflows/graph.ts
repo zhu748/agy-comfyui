@@ -17,17 +17,27 @@ export interface UiNode {
   widgets_values?: unknown;
   inputs?: Array<{
     name: string;
-    type?: string | string[];
+    type?: string | string[] | number;
     link: number | null;
     widget?: { name?: string };
   }>;
   outputs?: Array<{
     name: string;
-    type?: string;
+    type?: string | string[] | number;
     links?: number[] | null;
   }>;
   properties?: Record<string, unknown>;
 }
+
+export type UiLinkTuple = [number, number | string, number, number | string, number, string];
+export type UiLinkRow = UiLinkTuple | {
+  id: number;
+  origin_id: number | string;
+  origin_slot: number | string;
+  target_id: number | string;
+  target_slot: number | string;
+  type?: string | number | string[];
+};
 
 export interface UiSubgraphDefinition {
   id: string;
@@ -35,15 +45,12 @@ export interface UiSubgraphDefinition {
   inputs?: Array<{ id?: string; name?: string; type?: string; linkIds?: number[] }>;
   outputs?: Array<{ id?: string; name?: string; type?: string; linkIds?: number[] }>;
   nodes?: UiNode[];
-  links?: Array<
-    | [number, number | string, number, number | string, number, string]
-    | { id: number; origin_id: number | string; origin_slot: number; target_id: number | string; target_slot: number; type?: string }
-  >;
+  links?: UiLinkRow[];
 }
 
 export interface UiWorkflowGraph {
   nodes: UiNode[];
-  links: Array<[number, number | string, number, number | string, number, string]>;
+  links: UiLinkRow[];
   groups?: unknown[];
   definitions?: { subgraphs?: UiSubgraphDefinition[] };
   extra?: Record<string, unknown>;
@@ -54,6 +61,7 @@ const VIRTUAL_NON_EXEC_TYPES = new Set([
   "MarkdownNote",
   "PrimitiveNode",
   "Reroute",
+  "Reroute (rgthree)",
   "SetNode",
   "GetNode",
   "easy setNode",
@@ -63,47 +71,46 @@ const VIRTUAL_NON_EXEC_TYPES = new Set([
   "Bookmark (rgthree)",
 ]);
 
-export function detectWorkflowFormat(raw: unknown): WorkflowFormat {
-  if (!raw || typeof raw !== "object") {
+function workflowObject(v: unknown): v is Record<string, any> {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+export function identifyWorkflowSource(raw: unknown): {
+  format: WorkflowFormat;
+  graph: Record<string, any>;
+} {
+  if (!workflowObject(raw)) {
     throw new Error("Invalid workflow JSON: expected an object.");
   }
-  const obj = raw as Record<string, unknown>;
-  if (Array.isArray(obj.nodes)) {
-    return "ui";
-  }
-  // ComfyUI API prompt format: object mapping nodeId -> { class_type, inputs }
-  const values = Object.values(obj);
-  const looksLikeApi =
-    values.length > 0 &&
-    values.every(
-      (v) =>
-        v &&
-        typeof v === "object" &&
-        typeof (v as Record<string, unknown>).class_type === "string" &&
-        typeof (v as Record<string, unknown>).inputs === "object",
-    );
-  if (looksLikeApi) {
-    return "api";
-  }
-  // Some wrapped exports place UI workflow inside { workflow: { nodes: [...] } } or { output: {...} }
-  if (obj.workflow && typeof obj.workflow === "object" && Array.isArray((obj.workflow as any).nodes)) {
-    return "ui";
-  }
-  if (obj.output && typeof obj.output === "object") {
-    return detectWorkflowFormat(obj.output);
-  }
+  const seen = new Set<unknown>();
+  const recognize = (obj: unknown, depth: number): { format: WorkflowFormat; graph: Record<string, any> } | undefined => {
+    if (!workflowObject(obj) || depth > 32 || seen.has(obj)) return undefined;
+    seen.add(obj);
+    if (Array.isArray(obj.nodes)) return { format: "ui", graph: obj };
+    const values = Object.values(obj);
+    if (values.length && values.every(v => workflowObject(v) && typeof v.class_type === "string" && workflowObject(v.inputs))) {
+      return { format: "api", graph: obj };
+    }
+    // graphToPrompt() provides both output (the exact execution graph) and workflow
+    // (the canvas). Prefer the execution graph rather than reconstructing widgets.
+    for (const key of ["output", "prompt", "workflow"]) {
+      if (!Object.hasOwn(obj, key)) continue;
+      const result = recognize(obj[key], depth + 1);
+      if (result) return result;
+    }
+    return undefined;
+  };
+  const result = recognize(raw, 0);
+  if (result) return result;
   throw new Error("Unrecognized ComfyUI workflow JSON format (neither API prompt nor UI graph).");
 }
 
+export function detectWorkflowFormat(raw: unknown): WorkflowFormat {
+  return identifyWorkflowSource(raw).format;
+}
+
 export function unwrapWorkflowObject(raw: Record<string, any>): Record<string, any> {
-  if (raw.nodes && Array.isArray(raw.nodes)) return raw;
-  if (raw.workflow && typeof raw.workflow === "object" && Array.isArray(raw.workflow.nodes)) {
-    return raw.workflow;
-  }
-  if (raw.output && typeof raw.output === "object" && !Array.isArray(raw.output)) {
-    return raw.output;
-  }
-  return raw;
+  return identifyWorkflowSource(raw).graph;
 }
 
 /**
@@ -117,79 +124,101 @@ export interface ResolvedOrigin {
   literalValue?: unknown;
 }
 
+/** Both legacy v0.4 tuple links and v1.0 object links occur at the root and inside subgraphs. */
+export function normalizeUiLink(row: UiLinkRow): UiLinkTuple | null {
+  const parts = Array.isArray(row)
+    ? row.length >= 5 ? row : null
+    : row && typeof row === "object"
+      ? [row.id, row.origin_id, row.origin_slot, row.target_id, row.target_slot, row.type]
+      : null;
+  if (!parts) return null;
+  const [rawId, origin, rawOriginSlot, target, rawTargetSlot, type] = parts;
+  const slot = (v: unknown) => typeof v === "number" || typeof v === "string" && /^\d+$/.test(v) ? Number(v) : NaN;
+  const nodeId = (v: unknown): v is number | string =>
+    typeof v === "number" && Number.isSafeInteger(v) || typeof v === "string" && v.length > 0;
+  const id = slot(rawId), originSlot = slot(rawOriginSlot), targetSlot = slot(rawTargetSlot);
+  if (![id, originSlot, targetSlot].every(v => Number.isSafeInteger(v) && v >= 0) || !nodeId(origin) || !nodeId(target)) return null;
+  return [id, origin, originSlot, target, targetSlot, String(type || "*")];
+}
+
 export function indexUiLinks(graph: UiWorkflowGraph): Map<number, UiGraphLink> {
   const map = new Map<number, UiGraphLink>();
   for (const row of graph.links || []) {
-    if (!Array.isArray(row) || row.length < 5) continue;
-    const [id, originId, originSlot, targetId, targetSlot, linkType] = row;
-    map.set(Number(id), {
-      id: Number(id),
+    const link = normalizeUiLink(row);
+    if (!link) continue;
+    const [id, originId, originSlot, targetId, targetSlot, linkType] = link;
+    if (map.has(id)) throw Error(`Duplicate canvas link ${id}. Export Workflow (API) from ComfyUI to resolve the graph.`);
+    map.set(id, {
+      id,
       originNodeId: String(originId),
-      originSlot: Number(originSlot),
+      originSlot,
       targetNodeId: String(targetId),
-      targetSlot: Number(targetSlot),
-      type: String(linkType || "*"),
+      targetSlot,
+      type: linkType,
     });
   }
   return map;
+}
+
+type SocketType = string | number | string[] | undefined;
+function socketTypesMatch(a: SocketType, b: SocketType): boolean {
+  if (a == null || b == null || a === "" || b === "" || a === "*" || b === "*") return true;
+  const accepted = new Set(String(b).split(",").map(t => t.trim()));
+  return String(a).split(",").some(t => accepted.has(t.trim()));
 }
 
 export function resolveUiOrigin(
   linkId: number | null | undefined,
   nodeMap: Map<string, UiNode>,
   linkMap: Map<number, UiGraphLink>,
-  setNodeMap: Map<string, UiNode>,
+  setNodeMap: Map<string, UiNode[]>,
   visited = new Set<string>(),
 ): ResolvedOrigin | null {
   if (linkId === null || linkId === undefined) return null;
   const link = linkMap.get(Number(linkId));
-  if (!link) return null;
+  if (!link) throw Error(`Canvas link ${linkId} is missing or invalid. Export Workflow (API) from ComfyUI to resolve the graph.`);
 
   const visitKey = `${link.originNodeId}:${link.originSlot}`;
-  if (visited.has(visitKey)) return null;
+  if (visited.has(visitKey))
+    throw Error(`Canvas link ${linkId} contains a virtual cycle. Correct the connections and export the workflow again.`);
   visited.add(visitKey);
 
   const originNode = nodeMap.get(link.originNodeId);
-  if (!originNode) return null;
+  if (!originNode)
+    throw Error(`Canvas link ${linkId} refers to missing node ${link.originNodeId}. Export Workflow (API) from ComfyUI to resolve the graph.`);
 
   // Skip disabled/muted nodes
   if (originNode.mode === 2) return null;
 
-  // Bypassed node passes matching output type (and ordinal slot index) straight through
+  // Match the frontend's bypass preference: socket at the same index, then exact
+  // target type, then a compatible socket. An unplugged matching socket has no
+  // upstream value; never substitute another connected input just to fill it.
   if (originNode.mode === 4) {
-    const outSlot = Number(link.originSlot ?? 0);
-    const outSocket = originNode.outputs?.[outSlot];
-    const expectedType =
-      outSocket?.type || (link.type && link.type !== "*" ? link.type : undefined);
+    const outSlot = link.originSlot;
+    const outputType = originNode.outputs?.[outSlot]?.type;
+    const targetType = nodeMap.get(link.targetNodeId)?.inputs?.[link.targetSlot]?.type ?? link.type;
     const inputs = originNode.inputs || [];
-    let passIn: (typeof inputs)[number] | undefined;
-
-    if (expectedType) {
-      const sameTypeOutIdx = (originNode.outputs || [])
-        .slice(0, outSlot)
-        .filter((o) => String(o?.type) === String(expectedType)).length;
-      const sameTypeLinkedIns = inputs.filter(
-        (i) => i.link !== null && i.link !== undefined && String(i.type) === String(expectedType),
-      );
-      passIn = sameTypeLinkedIns[sameTypeOutIdx] || sameTypeLinkedIns[0];
-    }
-    if (!passIn && inputs[outSlot]?.link !== null && inputs[outSlot]?.link !== undefined) {
-      passIn = inputs[outSlot];
-    }
-    if (!passIn) {
-      passIn = inputs.find((i) => i.link !== null && i.link !== undefined);
-    }
-    if (passIn && passIn.link !== null && passIn.link !== undefined) {
-      return resolveUiOrigin(passIn.link, nodeMap, linkMap, setNodeMap, visited);
-    }
-    return null;
+    const opposite = inputs[outSlot];
+    const compatible = (input: (typeof inputs)[number]) =>
+      socketTypesMatch(input.type, outputType) && socketTypesMatch(input.type, targetType);
+    const passIn = targetType === "*" || targetType === ""
+      ? opposite ?? inputs[0]
+      : opposite && compatible(opposite)
+        ? opposite
+        : inputs.find(i => i.type === targetType) ?? inputs.find(compatible);
+    return resolveUiOrigin(passIn?.link, nodeMap, linkMap, setNodeMap, visited);
   }
 
   if (originNode.type === "PrimitiveNode") {
-    const val = Array.isArray(originNode.widgets_values)
-      ? originNode.widgets_values[0]
-      : undefined;
-    return { kind: "literal", literalValue: val };
+    const widgets = originNode.widgets_values;
+    if (Array.isArray(widgets) && widgets.length)
+      return { kind: "literal", literalValue: widgets[0] };
+    if (workflowObject(widgets)) {
+      if (Object.hasOwn(widgets, "value")) return { kind: "literal", literalValue: widgets.value };
+      const values = Object.values(widgets);
+      if (values.length === 1) return { kind: "literal", literalValue: values[0] };
+    }
+    throw Error(`Cannot resolve PrimitiveNode ${originNode.id}. Export Workflow (API) from ComfyUI to resolve the widget.`);
   }
 
   if (originNode.type === "Reroute" || originNode.type === "Reroute (rgthree)") {
@@ -201,9 +230,12 @@ export function resolveUiOrigin(
     const varName = Array.isArray(originNode.widgets_values)
       ? String(originNode.widgets_values[0] || "")
       : String(originNode.title || "");
-    const setter = setNodeMap.get(varName);
-    if (!setter) return null;
-    const setterLink = setter.inputs?.[0]?.link;
+    const setters = setNodeMap.get(varName) ?? [];
+    if (setters.length !== 1)
+      throw Error(`Workflow node ${originNode.id} (${originNode.type}): "${varName}" has ${setters.length} active setters. Export Workflow (API) from ComfyUI to resolve virtual links.`);
+    const setterLink = setters[0].inputs?.[0]?.link;
+    if (setterLink == null)
+      throw Error(`Workflow node ${originNode.id} (${originNode.type}): setter "${varName}" has no linked value. Check the source in ComfyUI and export Workflow (API).`);
     return resolveUiOrigin(setterLink, nodeMap, linkMap, setNodeMap, visited);
   }
 

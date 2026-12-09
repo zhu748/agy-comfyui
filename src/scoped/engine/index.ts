@@ -35,6 +35,11 @@ const clone = <T>(x: T): T => structuredClone(x);
 const done = (s: Job['status']) => ['succeeded', 'failed', 'cancelled'].includes(s);
 const active = (s: StoredJob) => !done(s.job.status);
 const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const RECOVERY_HISTORY_LIMIT = 4;
+const ARCHIVE_HISTORY_LIMIT = 2;
+const ARCHIVE_BATCH = 16;
+const ARCHIVE_RECHECK_MS = 30000;
+type RecoveryOptions = { target?: StoredJob; offline?: boolean; explicit?: boolean; scope?: string };
 const idOk = (x: unknown): x is string =>
   typeof x === 'string' && /^[a-zA-Z0-9._-]{1,160}$/.test(x) && x !== '.' && x !== '..';
 // Node IDs are not paths. Exported ComfyUI subgraphs may use colon-delimited identifiers.
@@ -121,12 +126,21 @@ export class JobEngine extends EventEmitter {
   private revisions = new WeakMap<StoredJob, number>();
   private pendingHttp = new Set<string>();
   private submitFlights = new Map<string, { signature: string; promise: Promise<Job> }>();
+  private cancelFlights = new Map<string, Promise<Job>>();
   private previews = new Map<string, BytesMedia>();
   private previewWriters = new Map<string, Promise<void>>();
   private dirty = new Map<string, NodeJS.Timeout>();
   private saves = new Map<string, Promise<void>>();
   private terminalChecks = new Map<string, { hint: boolean; promise: Promise<void> }>();
-  private checks = new Map<string, Promise<void>>();
+  private checks = new Map<string, { promise: Promise<void>; signal: AbortSignal }>();
+  private recoveryAbort = new AbortController();
+  private reconnectRecoveryAbort = new AbortController();
+  private recoveryUrgent: (() => void)[] = [];
+  private recoveryArchive: (() => void)[] = [];
+  private historyRunning = 0;
+  private archiveRunning = 0;
+  private archiveFlights = new WeakSet<StoredJob>();
+  private archiveCheckedAt = new WeakMap<StoredJob, number>();
   private early = new Map<string, { at: number; messages: any[] }>();
   private graphBytes = 0;
   private readonly submissions = new Set<Promise<Job>>();
@@ -332,6 +346,20 @@ export class JobEngine extends EventEmitter {
       }
     }
   }
+  private setNode(s: StoredJob, node: unknown, reportedClass?: unknown) {
+    const id = typeof node === 'number' ? String(node) : node;
+    if (!nodeOk(id)) return;
+    const j = s.job;
+    if (j.nodeId !== id) {
+      j.nodeId = id;
+      j.nodeType = s.graph[id]?.class_type;
+      delete j.step;
+      delete j.totalSteps;
+      delete j.nodePercent;
+    }
+    // An expanded subgraph node need not appear in the submitted graph.
+    if (!j.nodeType && classOk(reportedClass)) j.nodeType = reportedClass;
+  }
   private schedule(ms?: number) {
     if (!this.auto || this.closed || this.reconnect || this.socket?.readyState === WebSocket.OPEN) return;
     this.reconnect = setTimeout(
@@ -344,6 +372,10 @@ export class JobEngine extends EventEmitter {
       ms ?? Math.min(12000, 250 * 2 ** Math.min(6, this.tries++)) + Math.floor(Math.random() * 100),
     );
     this.reconnect.unref();
+  }
+  private resetReconnectRecovery() {
+    this.reconnectRecoveryAbort.abort();
+    this.reconnectRecoveryAbort = new AbortController();
   }
   private ensureWs(): Promise<void> {
     this.enforceOpen();
@@ -381,6 +413,9 @@ export class JobEngine extends EventEmitter {
           if (sock.readyState === WebSocket.OPEN) sock.ping();
         }, 25000);
         this.pulse.unref();
+        // Do not join a pre-disconnect pass that captured an older job list;
+        // a new WS can be the first chance to recover work submitted since then.
+        this.resetReconnectRecovery();
         this.emit('connection', this.connection());
         void this.recover().catch(() => {});
         resolve();
@@ -408,7 +443,7 @@ export class JobEngine extends EventEmitter {
           // Recovery traffic only while WS is down, never a healthy-connection poll.
           if (this.tries >= 2 && Date.now() - this.lastOfflineCheck >= 3000) {
             this.lastOfflineCheck = Date.now();
-            void this.recover().catch(() => {});
+            void this.recover({ offline: true }).catch(() => {});
           }
         }
       });
@@ -437,6 +472,10 @@ export class JobEngine extends EventEmitter {
         clearInterval(this.pulse);
         if (this.reconnect) clearTimeout(this.reconnect);
         this.reconnect = undefined;
+        this.recoveryAbort.abort();
+        this.recoveryAbort = new AbortController();
+        this.resetReconnectRecovery();
+        this.early.clear();
         this.base = b;
         this.nodeCache = undefined;
         this.nodeFlight = undefined;
@@ -754,7 +793,7 @@ export class JobEngine extends EventEmitter {
       return clone(s.job);
     } finally {
       this.pendingHttp.delete(id);
-      if (s.job.status === 'unknown' && !this.closed) void this.recover(true).catch(() => {});
+      if (s.job.status === 'unknown' && !this.closed) void this.recover({ target: s }).catch(() => {});
     }
   }
   private replay(pid: string) {
@@ -849,18 +888,6 @@ export class JobEngine extends EventEmitter {
       j.startedAt ??= Date.now();
       delete j.error;
     };
-    const setNode = (n: any) => {
-      if (typeof n !== 'string' && typeof n !== 'number') return;
-      const id = String(n);
-      if (!nodeOk(id)) return;
-      if (j.nodeId !== id) {
-        j.nodeId = id;
-        j.nodeType = s.graph[id]?.class_type;
-        delete j.step;
-        delete j.totalSteps;
-        delete j.nodePercent;
-      }
-    };
     switch (type) {
       case 'execution_start':
         running();
@@ -876,7 +903,7 @@ export class JobEngine extends EventEmitter {
           return;
         }
         running();
-        setNode(d.node);
+        this.setNode(s, d.node);
         break;
       case 'progress':
         if (
@@ -888,14 +915,14 @@ export class JobEngine extends EventEmitter {
         )
           return;
         running();
-        setNode(d.node);
+        this.setNode(s, d.node);
         j.step = d.value;
         j.totalSteps = d.max;
         j.nodePercent = Math.round((d.value / d.max) * 100);
         break;
       case 'executed':
         running();
-        setNode(d.node);
+        this.setNode(s, d.node);
         if (nodeOk(String(d.node))) this.mergeOutputs(s, outputs(String(d.node), d.output));
         break;
       case 'execution_success':
@@ -905,6 +932,7 @@ export class JobEngine extends EventEmitter {
         this.setTerminal(s, 'cancelled', 'Execution interrupted.');
         return;
       case 'execution_error':
+        this.setNode(s, d.node_id, d.node_type);
         this.setTerminal(
           s,
           'failed',
@@ -918,17 +946,18 @@ export class JobEngine extends EventEmitter {
     }
     this.changed(s);
   }
-  private async history(s: StoredJob, enrich = false, timeoutMs = this.httpMs): Promise<boolean> {
+  private async history(s: StoredJob, enrich = false, timeoutMs = this.httpMs, signal?: AbortSignal): Promise<boolean> {
     if (!s.job.promptId || (done(s.job.status) && !enrich) || s.server !== this.base)
       return done(s.job.status);
     const pid = s.job.promptId;
     const result = await json(
       s.server,
       '/history/' + encodeURIComponent(pid),
-      {},
+      { signal },
       timeoutMs,
       12 * 1024 * 1024,
     );
+    if (signal?.aborted) return done(s.job.status);
     return this.applyHistory(
       s,
       pid,
@@ -977,13 +1006,14 @@ export class JobEngine extends EventEmitter {
       return true;
     }
     if (interrupt) this.setTerminal(s, 'cancelled', 'Execution interrupted.');
-    else if (st?.status_str === 'error' || issue)
+    else if (st?.status_str === 'error' || issue) {
+      this.setNode(s, issue?.[1]?.node_id, issue?.[1]?.node_type);
       this.setTerminal(
         s,
         'failed',
         safeError(issue?.[1]?.exception_message ?? 'ComfyUI reported an execution error.'),
       );
-    else if (success) {
+    } else if (success) {
       s.historyComplete = true;
       this.setTerminal(s, 'succeeded');
     } else return false;
@@ -1028,59 +1058,120 @@ export class JobEngine extends EventEmitter {
       }
     })().finally(() => this.terminalChecks.delete(s.job.id));
   }
-  private async recover(requireFresh = false): Promise<void> {
-    if (this.closed) return;
-    const base = this.base,
-      key = base;
-    const existing = this.checks.get(key);
-    if (existing) {
-      await existing;
-      if (this.checks.get(key) === existing) this.checks.delete(key);
-      if (requireFresh && this.base === base && !this.closed) return this.recover(false);
-      return;
+  private drainRecoveryHistory() {
+    while (this.historyRunning < RECOVERY_HISTORY_LIMIT) {
+      const start = this.recoveryUrgent.shift() ??
+        (this.archiveRunning < ARCHIVE_HISTORY_LIMIT ? this.recoveryArchive.shift() : undefined);
+      if (!start) break;
+      start();
     }
-    const group = [...this.jobs.values()].filter(
-      (s) => s.server === base && active(s) && !this.pendingHttp.has(s.job.id),
+  }
+  private recoveryHistory<T>(archive: boolean, work: () => Promise<T>): Promise<T> {
+    return new Promise((resolve, reject) => {
+      (archive ? this.recoveryArchive : this.recoveryUrgent).push(() => {
+        this.historyRunning++;
+        if (archive) this.archiveRunning++;
+        void Promise.resolve().then(work).then(resolve, reject).finally(() => {
+          this.historyRunning--;
+          if (archive) this.archiveRunning--;
+          this.drainRecoveryHistory();
+        });
+      });
+      this.drainRecoveryHistory();
+    });
+  }
+  private async recover(options: RecoveryOptions = {}): Promise<void> {
+    if (this.closed) return;
+    const coalesce = !options.target && !options.explicit;
+    const base = this.base;
+    const { signal } = coalesce ? this.reconnectRecoveryAbort : this.recoveryAbort;
+    const existing = coalesce ? this.checks.get(base) : undefined;
+    if (existing?.signal === signal) return existing.promise;
+    const group = (options.target ? [options.target] : [...this.jobs.values()]).filter(
+      (s) => s.server === base && active(s) && !this.pendingHttp.has(s.job.id) &&
+        (options.scope === undefined || s.job.scope === options.scope),
     );
-    if (!group.length) return;
+    if (!group.length || (options.offline && group.every(s => s.job.status === 'unknown'))) return;
+    const current = () => !this.closed && this.base === base && !signal.aborted;
     const observed = new Map(group.map((s) => [s, this.revisions.get(s) ?? 0]));
-    const p = (async () => {
+    const unchanged = (s: StoredJob) => current() && active(s) && !this.pendingHttp.has(s.job.id) &&
+      observed.get(s) === (this.revisions.get(s) ?? 0) && !this.terminalChecks.has(s.job.id);
+    const promise = (async () => {
       let queue: any;
       try {
-        queue = await json(base, '/queue', {}, this.httpMs, 24 * 1024 * 1024);
+        queue = await json(base, '/queue', { signal }, this.httpMs, 24 * 1024 * 1024);
       } catch {
         /* history can still reconcile terminal jobs */
       }
-      if (this.closed || this.base !== base) return;
+      if (!current()) return;
       const valid = Array.isArray(queue?.queue_running) && Array.isArray(queue?.queue_pending);
-      const entries: Array<{ e: any; state: 'running' | 'queued' }> = valid
-        ? [
-            ...queue.queue_running.map((e: any) => ({ e, state: 'running' })),
-            ...queue.queue_pending.map((e: any) => ({ e, state: 'queued' })),
-          ]
-        : [];
+      type QueueRow = { pid: string; meta: unknown; state: 'running' | 'queued' };
+      const byPid = new Map<string, QueueRow | null>(), byJobMarker = new Map<string, QueueRow | null>();
+      const index = (map: Map<string, QueueRow | null>, id: string, row: QueueRow) => {
+        // Duplicates cannot prove which live queue slot owns this identity.
+        map.set(id, map.has(id) ? null : row);
+      };
+      if (valid) {
+        for (const [state, rows] of [['running', queue.queue_running], ['queued', queue.queue_pending]] as const) {
+          for (const e of rows) {
+            if (!Array.isArray(e) || !idOk(e[1])) continue;
+            const row = { pid: e[1], meta: e[3], state };
+            index(byPid, row.pid, row);
+            if (isObj(row.meta) && row.meta.client_id === this.store.clientId && idOk(row.meta.agy_comfyui_job_id))
+              index(byJobMarker, row.meta.agy_comfyui_job_id, row);
+          }
+        }
+      }
+      // Match current queue entries first. No slow history lookup (including
+      // legacy ID recovery) should hide that another job is already running.
+      const missing: StoredJob[] = [];
+      const absent = new Set<StoredJob>();
+      for (const s of group) {
+        if (!unchanged(s)) continue;
+        const fromPrompt = byPid.get(s.job.promptId ?? '');
+        const fromMarker = byJobMarker.get(s.job.id);
+        const exact = fromPrompt && this.matchingMeta(s, fromPrompt.meta) ? fromPrompt : undefined;
+        const marked = fromMarker && byPid.get(fromMarker.pid) === fromMarker ? fromMarker : undefined;
+        const conflicting = fromPrompt === null || fromMarker === null ||
+          (fromMarker && !marked) || (exact && marked && exact !== marked);
+        const ent = conflicting ? undefined : exact ?? marked;
+        if (ent && this.identify(s, ent.pid)) {
+          s.acknowledged = true;
+          s.job.status = ent.state;
+          if (ent.state === 'running') s.job.startedAt ??= Date.now();
+          delete s.job.error;
+          this.changed(s, true);
+          this.replay(ent.pid);
+        } else {
+          missing.push(s);
+          if (fromPrompt === undefined && fromMarker === undefined) absent.add(s);
+        }
+      }
       // Old servers may mint a different ID, finish, and lose the POST acknowledgement.
       // Check only a few exact IDs observed on this client's WS and require BOTH original
       // request marker and client, never time proximity, queue position, or a global history scan.
-      const uncertain = new Map(group.filter((s) => !s.acknowledged).map((s) => [s.job.id, s]));
-      if (uncertain.size && this.early.size) {
+      const uncertain = new Map(missing
+        .filter((s) => !s.acknowledged && (!options.offline || s.job.status !== 'unknown'))
+        .map((s) => [s.job.id, s]));
+      const legacy = (async () => {
+        if (!uncertain.size || !this.early.size) return;
         const ids = [...this.early]
           .filter(
             ([pid, slot]) =>
-              Date.now() - slot.at <= 20000 && !entries.some(({ e }) => Array.isArray(e) && e[1] === pid),
+              Date.now() - slot.at <= 20000 && !byPid.has(pid),
           )
           .reverse()
           .slice(0, 8)
           .map(([pid]) => pid);
         for (let i = 0; i < ids.length && uncertain.size; i += 2) {
           await Promise.all(
-            ids.slice(i, i + 2).map(async (pid) => {
-              if (this.closed || this.base !== base) return;
+            ids.slice(i, i + 2).map((pid) => this.recoveryHistory(false, async () => {
+              if (!current() || !uncertain.size) return;
               try {
                 const response = await json(
                   base,
                   '/history/' + encodeURIComponent(pid),
-                  {},
+                  { signal },
                   Math.min(this.httpMs, 1000),
                   6 * 1024 * 1024,
                 );
@@ -1099,10 +1190,7 @@ export class JobEngine extends EventEmitter {
                 if (
                   !s ||
                   s.acknowledged ||
-                  done(s.job.status) ||
-                  this.closed ||
-                  this.base !== base ||
-                  observed.get(s) !== (this.revisions.get(s) ?? 0) ||
+                  !unchanged(s) ||
                   !this.identify(s, pid)
                 )
                   return;
@@ -1117,78 +1205,76 @@ export class JobEngine extends EventEmitter {
               } catch {
                 /* Unverifiable identity stays unknown; never replay the POST. */
               }
-            }),
+            })),
           );
         }
-      }
-      // For restored legacy servers, an uncertain POST may have received a server-generated prompt ID.
-      for (const s of group) {
-        if (this.closed || base !== this.base) return;
-        if (
-          done(s.job.status) ||
-          this.pendingHttp.has(s.job.id) ||
-          observed.get(s) !== (this.revisions.get(s) ?? 0) ||
-          this.terminalChecks.has(s.job.id)
-        )
-          continue;
-        const ent = entries.find(
-          ({ e }) =>
-            Array.isArray(e) &&
-            idOk(e[1]) &&
-            this.matchingMeta(s, e[3]) &&
-            (e[1] === s.job.promptId ||
-              (e[3]?.agy_comfyui_job_id === s.job.id && e[3]?.client_id === this.store.clientId)),
-        );
-        if (ent && this.identify(s, ent.e[1])) {
-          s.acknowledged = true;
-          s.job.status = ent.state;
-          if (ent.state === 'running') s.job.startedAt ??= Date.now();
-          delete s.job.error;
-          this.changed(s, true);
-          this.replay(ent.e[1]);
-          continue;
-        }
-        try {
-          if (await this.history(s)) continue;
-        } catch {
-          continue;
-        }
-        if (
-          valid &&
-          !this.closed &&
-          !done(s.job.status) &&
-          observed.get(s) === (this.revisions.get(s) ?? 0) &&
-          !this.terminalChecks.has(s.job.id)
-        ) {
-          if (s.job.cancelRequested && s.queuedCancel && s.job.status !== 'running') {
+      })();
+      const probe = async (s: StoredJob, archive: boolean) => {
+        // Original IDs for unknown legacy jobs are only definitive after an
+        // observed alternate ID is considered; known jobs need not wait on it.
+        if (uncertain.has(s.job.id)) await legacy;
+        await this.recoveryHistory(archive, async () => {
+          if (!unchanged(s)) return;
+          if (archive) this.archiveCheckedAt.set(s, Date.now());
+          try {
+            if (await this.history(s, false, archive ? Math.min(this.httpMs, 2000) : this.httpMs, signal)) return;
+          } catch {
+            return;
+          }
+          if (!valid || !unchanged(s)) return;
+          if (absent.has(s) && s.job.cancelRequested && s.queuedCancel && s.job.status !== 'running') {
             this.setTerminal(s, 'cancelled', 'Job removed from queue.');
-          } else {
+            return;
+          }
+          const error = 'Not in the current ComfyUI queue or history; it may have been cleared. No generation was repeated.';
+          if (s.job.status !== 'unknown' || s.job.error !== error) {
             s.job.status = 'unknown';
-            s.job.error =
-              'Not in the current ComfyUI queue or history; it may have been cleared. No generation was repeated.';
+            s.job.error = error;
             this.changed(s, true);
           }
-        }
-      }
+        });
+      };
+      const urgent = missing.filter(s => options.target || s.job.status !== 'unknown').map(s => probe(s, false));
+      // Reconnecting is an event, not a polling loop. Give old unknown records
+      // a bounded best-effort pass without delaying the current queue or waits.
+      // Least-recently-checked first gives a later reconnect a different batch.
+      const now = Date.now();
+      const archive = options.offline || options.target ? [] : missing
+        .filter(s => s.job.status === 'unknown' && !this.archiveFlights.has(s) &&
+          (options.explicit || now - (this.archiveCheckedAt.get(s) ?? 0) >= ARCHIVE_RECHECK_MS))
+        .sort((a, b) => (this.archiveCheckedAt.get(a) ?? 0) - (this.archiveCheckedAt.get(b) ?? 0) ||
+          b.job.createdAt - a.job.createdAt)
+        .slice(0, ARCHIVE_BATCH)
+        .map(s => {
+          this.archiveFlights.add(s);
+          return probe(s, true).finally(() => this.archiveFlights.delete(s));
+        });
+      const archived = Promise.all(archive);
+      if (!options.explicit) void archived.catch(() => {});
+      await Promise.all([legacy, ...urgent, ...(options.explicit ? [archived] : [])]);
     })();
-    this.checks.set(key, p);
+    const check = { promise, signal };
+    if (coalesce) this.checks.set(base, check);
     try {
-      await p;
+      await promise;
     } finally {
-      if (this.checks.get(key) === p) this.checks.delete(key);
+      if (this.checks.get(base) === check) this.checks.delete(base);
     }
   }
   /** An explicit asset request can recover media if /history was published only after WS completion. */
   async refreshOutputs(scope: string, id: string): Promise<Job> {
     const s = this.owned(scope, id);
-    if (s.job.status === 'succeeded' && !s.historyComplete && s.server === this.base)
-      await this.history(s, true);
+    if (s.job.status === 'succeeded' && !s.historyComplete && s.server === this.base) {
+      // History enrichment is opportunistic. Previously recorded outputs
+      // remain readable metadata even when the source server is now offline.
+      await this.history(s, true).catch(() => {});
+    }
     return clone(s.job);
   }
   /** User-triggered reconciliation; not a polling API used by the agent. */
   async reconcile(scope?: string) {
     if (scope !== undefined) requireScope(scope);
-    await this.recover();
+    await this.recover({ explicit: true, scope });
   }
   async wait(scope: string, id: string, opts: WaitOptions = {}): Promise<Job> {
     const initial = this.get(scope, id);
@@ -1227,30 +1313,54 @@ export class JobEngine extends EventEmitter {
   async cancel(scope: string, id: string): Promise<Job> {
     const s = this.owned(scope, id);
     if (done(s.job.status)) return clone(s.job);
+    this.enforceOpen();
+    const running = this.cancelFlights.get(id);
+    if (running) return clone(await running);
+    const cancel = this.cancelOnce(s);
+    this.cancelFlights.set(id, cancel);
+    try {
+      return await cancel;
+    } finally {
+      this.cancelFlights.delete(id);
+    }
+  }
+  private async cancelOnce(s: StoredJob): Promise<Job> {
+    const id = s.job.id;
     if (!s.job.promptId || s.server !== this.base || this.pendingHttp.has(id))
       throw Error('Cannot cancel a job with unconfirmed server or identity.');
     const pid = s.job.promptId;
+    const checkIdentity = () => {
+      if (this.closed || s.server !== this.base || s.job.promptId !== pid)
+        throw Error('Job identity changed before cancellation.');
+    };
     let queuedOnly = false;
-    // Local ownership of an old record does not establish ownership of this live server
-    // slot. Check current Comfy metadata before a targeted mutation, even on newer servers.
-    const queue = await json(s.server, '/queue', {}, this.httpMs, 24 * 1024 * 1024);
-    if (!Array.isArray(queue?.queue_running) || !Array.isArray(queue?.queue_pending))
-      throw Error('Cannot verify live queue ownership. No cancellation was sent.');
     const mentions = (x: any) => Array.isArray(x) && x[1] === pid;
     const mine = (x: any) =>
       mentions(x) &&
       this.matchingMeta(s, x[3]) &&
       (x[3]?.client_id === this.store.clientId || x[3]?.agy_comfyui_job_id === s.job.id);
-    const live = [...queue.queue_running, ...queue.queue_pending].filter(mentions);
-    if (!live.length) {
-      if (await this.history(s)) return clone(s.job);
-      throw Error('No live queue entry confirms this job identity. No cancellation was sent.');
-    }
-    if (live.length !== 1 || !mine(live[0]))
-      throw Error('Cannot verify live queue ownership. No cancellation was sent.');
-    const wasPending = queue.queue_pending.some(mine);
-    if (this.closed || s.server !== this.base || s.job.promptId !== pid)
-      throw Error('Job identity changed before cancellation.');
+    const liveState = async () => {
+      // A durable local record is not enough to authorize a current ComfyUI
+      // queue mutation. Recheck ownership on both the initial and fallback path.
+      const queue = await json(s.server, '/queue', {}, this.httpMs, 24 * 1024 * 1024);
+      if (done(s.job.status)) return 'terminal';
+      checkIdentity();
+      if (!Array.isArray(queue?.queue_running) || !Array.isArray(queue?.queue_pending))
+        throw Error('Cannot verify live queue ownership. No cancellation was sent.');
+      const running = queue.queue_running.filter(mentions), pending = queue.queue_pending.filter(mentions);
+      const live = [...running, ...pending];
+      if (!live.length) {
+        if (await this.history(s)) return 'terminal';
+        throw Error('No live queue entry confirms this job identity. No cancellation was sent.');
+      }
+      if (live.length !== 1 || !mine(live[0]))
+        throw Error('Cannot verify live queue ownership. No cancellation was sent.');
+      return running.length ? 'running' : 'queued';
+    };
+    const before = await liveState();
+    if (before === 'terminal' || done(s.job.status)) return clone(s.job);
+    checkIdentity();
+    let declined = false;
     try {
       const res = await json(
         s.server,
@@ -1260,27 +1370,34 @@ export class JobEngine extends EventEmitter {
       );
       if (!isObj(res) || typeof res.cancelled !== 'boolean')
         throw Error('ComfyUI did not confirm targeted cancellation.');
+      declined = res.cancelled === false;
       if (res.cancelled && !done(s.job.status)) {
-        s.queuedCancel = wasPending && s.job.status !== 'running';
+        s.queuedCancel = before === 'queued' && s.job.status !== 'running';
         s.job.cancelRequested = true;
         this.changed(s, true);
       }
     } catch (e) {
       if (!(e instanceof HttpError) || ![404, 405].includes(e.httpStatus)) throw e;
-      const q = await json(s.server, '/queue', {}, this.httpMs, 24 * 1024 * 1024);
-      if (q?.queue_pending?.some(mine)) {
+      const fallback = await liveState();
+      if (fallback === 'terminal' || done(s.job.status)) return clone(s.job);
+      checkIdentity();
+      if (fallback === 'queued') {
         await json(s.server, '/queue', postJson({ delete: [pid] }), this.httpMs);
-        queuedOnly = true;
-        s.queuedCancel = true;
-        s.job.cancelRequested = true;
-        this.changed(s, true);
-      } else if (q?.queue_running?.some(mine)) {
+        if (!done(s.job.status)) {
+          queuedOnly = true;
+          s.queuedCancel = s.job.status !== 'running';
+          s.job.cancelRequested = true;
+          this.changed(s, true);
+        }
+      } else {
         throw Error(
           'This ComfyUI version has no confirmed per-job interrupt API; global interrupt is disabled. Cancel the job in ComfyUI.',
         );
       }
     }
-    await this.recover(true);
+    await this.recover({ target: s });
+    if (declined && !done(s.job.status))
+      throw Error('ComfyUI did not confirm cancellation. Check the job status before trying again.');
     if (queuedOnly && s.job.status === 'running') {
       delete s.job.cancelRequested;
       delete s.queuedCancel;
@@ -1410,6 +1527,8 @@ export class JobEngine extends EventEmitter {
     if (this.closed) return;
     this.closed = true;
     this.auto = false;
+    this.recoveryAbort.abort();
+    this.reconnectRecoveryAbort.abort();
     this.emit('closed');
     clearTimeout(this.reconnect);
     clearInterval(this.pulse);

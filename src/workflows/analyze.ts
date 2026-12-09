@@ -8,9 +8,13 @@ import type {
 } from "../shared/types.js";
 import { sanitizeSlug } from "../config/paths.js";
 import { convertWorkflowToApi } from "./convert.js";
+import { detectWorkflowFormat } from "./graph.js";
+import { alignInstalledModelOptions } from "../scoped/library/graph.js";
+export { alignInstalledModelOptions };
+import { isWindowsDeviceName } from "./reference-name.js";
 import { extractWorkflowParams } from "./params.js";
 
-const OUTPUT_NODE_PATTERNS = /SaveImage|PreviewImage|SaveAnimated|SaveVideo|SaveAudio|VHS_VideoCombine/i;
+const OUTPUT_NODE_PATTERNS = /SaveImage|PreviewImage|SaveAnimated|SaveVideo|SaveAudio|PreviewAudio|VHS_VideoCombine/i;
 
 const MODEL_INPUT_TO_FOLDER: Record<string, string[]> = {
   ckpt_name: ["checkpoints"],
@@ -54,6 +58,13 @@ const DEFAULT_MODEL_FOLDERS = [
 
 function getModelFoldersForInput(classType: string, inputName: string): string[] | undefined {
   return CLASS_INPUT_TO_FOLDER[classType]?.[inputName] || MODEL_INPUT_TO_FOLDER[inputName];
+}
+
+function declaredModelChoices(def: any, input: string): string[] | undefined {
+  const spec = def?.input?.required?.[input] ?? def?.input?.optional?.[input];
+  if (!Array.isArray(spec)) return undefined;
+  const choices = Array.isArray(spec[0]) ? spec[0] : spec[0] === "COMBO" ? spec[1]?.options : undefined;
+  return Array.isArray(choices) && choices.every(v => typeof v === "string") ? choices : undefined;
 }
 
 export interface AnalyzeContext {
@@ -105,11 +116,13 @@ export function validateWorkflow(
   rawWorkflow: Record<string, any>,
   ctx: AnalyzeContext = {},
 ): WorkflowValidationResult {
-  const { format, apiPrompt } = convertWorkflowToApi(rawWorkflow, ctx.objectInfo);
+  const { format, apiPrompt: converted } = convertWorkflowToApi(rawWorkflow, ctx.objectInfo);
+  const apiPrompt = alignInstalledModelOptions(converted, ctx.objectInfo);
   const issues: WorkflowValidationIssue[] = [];
   const missingNodesSet = new Set<string>();
   const missingModels: WorkflowValidationResult["missingModels"] = [];
   const detectedMediaOutputs: string[] = [];
+  let knownOutput = false;
 
   const nodeEntries = Object.entries(apiPrompt);
   if (nodeEntries.length === 0) {
@@ -132,11 +145,12 @@ export function validateWorkflow(
       continue;
     }
 
-    if (OUTPUT_NODE_PATTERNS.test(classType)) {
-      detectedMediaOutputs.push(`${classType}#${nodeId}`);
-    }
+    const def = ctx.objectInfo && Object.hasOwn(ctx.objectInfo, classType) ? ctx.objectInfo[classType] : undefined;
+    const mediaOutput = def?.output_node !== false && OUTPUT_NODE_PATTERNS.test(classType);
+    knownOutput ||= mediaOutput || def?.output_node === true;
+    if (mediaOutput) detectedMediaOutputs.push(`${classType}#${nodeId}`);
 
-    if (ctx.objectInfo && Object.keys(ctx.objectInfo).length > 0 && !(classType in ctx.objectInfo)) {
+    if (ctx.objectInfo && Object.keys(ctx.objectInfo).length > 0 && !def) {
       missingNodesSet.add(classType);
       issues.push({
         severity: "error",
@@ -167,8 +181,11 @@ export function validateWorkflow(
 
       // Check local model file existence when live model lists are available
       const modelFolders = getModelFoldersForInput(classType, inputName);
-      if (typeof value === "string" && value.trim() && modelFolders && ctx.modelsByFolder) {
-        const availableLists = modelFolders
+      if (typeof value === "string" && value.trim() && modelFolders) {
+        // The node may customize /models or use a different folder alias. Its own live
+        // input choices are the executable contract, not the generic folder catalog.
+        const declared = declaredModelChoices(def, inputName);
+        const availableLists = declared ? [declared] : modelFolders
           .map((f) => ctx.modelsByFolder?.[f])
           .filter((arr): arr is string[] => Array.isArray(arr));
         if (availableLists.length > 0) {
@@ -197,7 +214,7 @@ export function validateWorkflow(
     }
   }
 
-  if (detectedMediaOutputs.length === 0 && nodeEntries.length > 0) {
+  if (!knownOutput && nodeEntries.length > 0) {
     issues.push({
       severity: "warning",
       code: "NO_OUTPUT_NODE",
@@ -246,16 +263,27 @@ export function buildWorkflowRecord(options: {
   tags?: string[];
   description?: string;
   rawWorkflow: Record<string, any>;
+  executionWorkflow?: Record<string, any>;
   objectInfo?: Record<string, any>;
   verified?: boolean;
   notes?: string;
 }): WorkflowRecord {
-  const { format, apiPrompt } = convertWorkflowToApi(options.rawWorkflow, options.objectInfo);
+  const converted = convertWorkflowToApi(options.executionWorkflow ?? options.rawWorkflow, options.objectInfo);
+  if (options.executionWorkflow && converted.format !== "api")
+    throw Error("Preset api_prompt.json must contain a ComfyUI API graph.");
+  const format = options.executionWorkflow ? detectWorkflowFormat(options.rawWorkflow) : converted.format;
+  const { apiPrompt } = converted;
   const extracted = extractWorkflowParams(apiPrompt);
   const params = enrichParamsWithObjectInfo(extracted.params, options.objectInfo);
   const loadArea: WorkflowLoadAreaSlot[] = extracted.loadArea;
   const now = new Date().toISOString();
-  const id = sanitizeSlug(options.id || options.name, "workflow");
+  // A duplicate workflow can have a suffix past the 64-char base slug.
+  // Preserve existing canonical IDs during replace or preset round trips.
+  const sourceId = options.id;
+  const slug = sourceId && /^(?:[\p{L}\p{N}_-]{1,64}|[\p{L}\p{N}_-]{1,64}-[1-9][0-9]{0,13})$/u.test(sourceId)
+    ? sourceId
+    : sanitizeSlug(sourceId || options.name, "workflow");
+  const id = isWindowsDeviceName(slug) ? `wf-${slug}` : slug;
 
   const inferredCategory =
     options.category ||

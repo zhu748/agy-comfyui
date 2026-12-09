@@ -64,6 +64,27 @@ export function nativeUploadPath(store:PluginStore,candidate:string) {
   if(withinNamedRoot(store,p))throw Error("用途限定目录不能用作任意媒体上传源。");
   return p;
 }
+export function readNativeUpload(store:PluginStore,candidate:string,maximum:number) {
+  const file=nativeUploadPath(store,candidate);
+  const fd=fs.openSync(file,fs.constants.O_RDONLY|(fs.constants.O_NOFOLLOW??0)|(fs.constants.O_NONBLOCK??0));
+  try {
+    const first=fs.fstatSync(fd),named=fs.lstatSync(file);
+    if(!first.isFile()||!named.isFile()||first.ino!==named.ino||first.dev!==named.dev||
+       first.size<1||first.size>maximum||nativeUploadPath(store,candidate)!==file)
+      throw Error("请选择大小在上传限制内的本机普通媒体文件。");
+    const bytes=Buffer.alloc(first.size);
+    for(let offset=0;offset<bytes.length;){
+      const count=fs.readSync(fd,bytes,offset,bytes.length-offset,offset);
+      if(!count)throw Error("媒体在读取期间发生变化，未上传。");
+      offset+=count;
+    }
+    const last=fs.fstatSync(fd),current=fs.lstatSync(file);
+    if(!current.isFile()||current.ino!==first.ino||current.dev!==first.dev||last.size!==first.size||
+       last.mtimeMs!==first.mtimeMs||last.ctimeMs!==first.ctimeMs)
+      throw Error("媒体在读取期间发生变化，未上传。");
+    return {file,bytes};
+  }finally{fs.closeSync(fd);}
+}
 export function readWorkflowFile(store:PluginStore,file:string):string {
   if(!/\.json$/i.test(file))throw Error("工作流文件必须是 JSON。");
   const p=path.resolve(file), real=fs.realpathSync(p);
@@ -77,8 +98,11 @@ export function readWorkflowFile(store:PluginStore,file:string):string {
     if(!st.isFile()||!named.isFile()||named.ino!==st.ino||named.dev!==st.dev||st.size<2||st.size>8*1024*1024)throw Error("工作流必须是 8 MiB 以内的普通 JSON 文件。");
     const b=Buffer.alloc(st.size);let n=0;
     while(n<b.length){const q=fs.readSync(fd,b,n,b.length-n,n);if(!q)throw Error("工作流文件在读取时发生变化。");n+=q;}
-    if(fs.fstatSync(fd).mtimeMs!==st.mtimeMs||fs.fstatSync(fd).size!==b.length)throw Error("工作流文件在读取时发生变化。");
-    return b.toString("utf8");
+    const last=fs.fstatSync(fd),current=fs.lstatSync(p);
+    if(last.mtimeMs!==st.mtimeMs||last.ctimeMs!==st.ctimeMs||last.size!==b.length||
+       !current.isFile()||current.ino!==st.ino||current.dev!==st.dev)throw Error("工作流文件在读取时发生变化。");
+    try{return new TextDecoder("utf-8",{fatal:true}).decode(b);}
+    catch{throw Error("工作流 JSON 必须使用有效的 UTF-8 编码。");}
   }finally{fs.closeSync(fd);}
 }
 /** Explicit filename discovery only. Never open model binaries or start an implicit crawl. */

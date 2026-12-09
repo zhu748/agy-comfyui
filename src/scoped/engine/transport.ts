@@ -101,6 +101,30 @@ export function safeError(value: unknown): string {
     .replace(/[\x00-\x1f\x7f]/g, ' ')
     .slice(0, 400);
 }
+const errorIdentifier = (x: unknown): x is string =>
+  typeof x === 'string' && /^[a-z0-9_.:-]{1,64}$/i.test(x);
+function promptErrorSummary(v: unknown): string {
+  if (!isObj(v)) return 'Invalid workflow';
+  const issues: string[] = [];
+  if (isObj(v.node_errors)) {
+    for (const [id, item] of Object.entries(v.node_errors).slice(0, 12)) {
+      if (!errorIdentifier(id)) continue;
+      let nodeIssue = false;
+      for (const e of Array.isArray(item?.errors) ? item.errors.slice(0, 3) : []) {
+        if (!isObj(e) || !errorIdentifier(e.type)) continue;
+        const input = e.extra_info?.input_name;
+        issues.push(id + (errorIdentifier(input) ? '.' + input : '') + ': ' + e.type);
+        nodeIssue = true;
+      }
+      if (!nodeIssue) issues.push(id);
+      if (issues.length >= 4) break;
+    }
+  }
+  // Use only diagnostic identifiers; details and the rest of extra_info can
+  // contain input values, prompt text, model locations, or a traceback.
+  const summary = safeError(v.error?.message || v.error?.type || 'Invalid workflow');
+  return issues.length ? summary.slice(0, 130) + ' (nodes: ' + issues.slice(0, 4).join('; ') + ')' : summary;
+}
 export async function fetchBytes(
   base: string,
   path: string,
@@ -121,11 +145,7 @@ export async function fetchBytes(
     if (res.status === 400 && path === '/prompt') {
       try {
         const b = await capped(res, 64 * 1024);
-        const v = JSON.parse(b.toString('utf8'));
-        const issues = isObj(v.node_errors) ? Object.keys(v.node_errors).slice(0, 12).map(safeError) : [];
-        msg =
-          safeError(v?.error?.message || v?.error?.type || 'Invalid workflow') +
-          (issues.length ? ' (nodes: ' + issues.join(', ') + ')' : '');
+        msg = promptErrorSummary(JSON.parse(b.toString('utf8')));
       } catch {}
     } else {
       await res.body?.cancel().catch(() => {});

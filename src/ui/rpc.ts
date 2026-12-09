@@ -1,4 +1,5 @@
 import { version } from "../../package.json";
+import { JSONRPCMessageSchema } from "@modelcontextprotocol/sdk/types.js";
 import {
   App,
   applyDocumentTheme,
@@ -11,16 +12,27 @@ import {
  * Serialized tool-call queue honoring Antigravity MCP Apps limit (max 4 concurrent calls).
  * Three active calls leave space under the host cap; one slot may be a long-lived change wait.
  */
-class ConcurrentToolQueue {
+export class ConcurrentToolQueue {
   private active = 0;
   private readonly maxConcurrent = 3;
   private queue: Array<() => void> = [];
 
-  async run<T>(fn: () => Promise<T>): Promise<T> {
+  async run<T>(fn: () => Promise<T>, signal: AbortSignal): Promise<T> {
+    signal.throwIfAborted();
     if (this.active >= this.maxConcurrent) {
-      await new Promise<void>((resolve) => this.queue.push(resolve));
+      await new Promise<void>((resolve, reject) => {
+        const start = () => { signal.removeEventListener("abort", cancel); resolve(); };
+        const cancel = () => {
+          const index = this.queue.indexOf(start);
+          if (index >= 0) this.queue.splice(index, 1);
+          reject(signal.reason);
+        };
+        this.queue.push(start);
+        signal.addEventListener("abort", cancel, { once: true });
+      });
     } else this.active += 1;
     try {
+      signal.throwIfAborted();
       return await fn();
     } finally {
       const next = this.queue.shift();
@@ -45,6 +57,34 @@ export function resumeViewCode(raw: string) {
   viewAbort.abort(); viewAbort=new AbortController(); viewCapability=match[1].toLowerCase();frameInstance=randomCode();
 }
 const appConnections=new WeakMap<App,Promise<void>>();
+
+type AppTransport = NonNullable<Parameters<App["connect"]>[0]>;
+// The SDK's default transport logs raw incoming and outgoing messages to the
+// browser console. Keep the same parent-only routing and schema validation,
+// without logging view capabilities, chat receipts, or workflow contents.
+export function studioTransport(view: Window, parent = view.parent): AppTransport {
+  let closed = false;
+  const receive = (event: MessageEvent) => {
+    if (closed || event.source !== parent || event.data?.jsonrpc !== "2.0") return;
+    const parsed = JSONRPCMessageSchema.safeParse(event.data);
+    if (parsed.success) transport.onmessage?.(parsed.data);
+    else transport.onerror?.(new Error("Invalid JSON-RPC message from the MCP Apps host."));
+  };
+  const transport: AppTransport = {
+    async start() { view.addEventListener("message", receive); },
+    async send(message) {
+      if (closed) throw Error("MCP Apps transport closed.");
+      parent.postMessage(message, "*");
+    },
+    async close() {
+      if (closed) return;
+      closed = true;
+      view.removeEventListener("message", receive);
+      transport.onclose?.();
+    },
+  };
+  return transport;
+}
 
 export function createStudioApp(
   name: string,
@@ -83,7 +123,7 @@ export async function connectStudioApp(
   onHostContext?: (ctx: McpUiHostContext) => void,
 ): Promise<void> {
   let pending=appConnections.get(app);
-  if(!pending){pending=app.connect();appConnections.set(app,pending);}
+  if(!pending){pending=app.connect(studioTransport(window));appConnections.set(app,pending);}
   await pending;
   const ctx = app.getHostContext();
   if (ctx) {
@@ -107,11 +147,10 @@ export async function callServerJson<T = any>(
   args: Record<string, unknown> = {},
   signal?: AbortSignal,
 ): Promise<T> {
-  const scope=viewCapability, viewSignal=viewAbort.signal;
+  const scope=viewCapability, frame=frameInstance, viewSignal=viewAbort.signal;
   const active=signal ? AbortSignal.any([viewSignal,signal]) : viewSignal;
   return rpcQueue.run(async () => {
-    active.throwIfAborted();
-    const res = await app.callServerTool({ name, arguments: args, _meta: { "agy-comfyui/view-capability":scope,"agy-comfyui/frame-instance":frameInstance } }, {signal:active});
+    const res = await app.callServerTool({ name, arguments: args, _meta: { "agy-comfyui/view-capability":scope,"agy-comfyui/frame-instance":frame } }, {signal:active});
     active.throwIfAborted();
     if(scope!==viewCapability)throw Error('视图已恢复；旧请求结果已忽略。');
     const firstText = res.content?.find((c) => c.type === "text")?.text;
@@ -125,5 +164,5 @@ export async function callServerJson<T = any>(
       throw new Error(typeof error === 'string' ? error : firstText || `Tool ${name} failed`);
     }
     return (parsed ?? {}) as T;
-  });
+  }, active);
 }

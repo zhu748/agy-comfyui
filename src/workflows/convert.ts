@@ -1,10 +1,12 @@
 import {
-  detectWorkflowFormat,
+  identifyWorkflowSource,
   indexUiLinks,
   isNonExecutableUiNodeType,
   resolveUiOrigin,
-  unwrapWorkflowObject,
+  normalizeUiLink,
+  type UiLinkTuple,
   type UiNode,
+  type UiSubgraphDefinition,
   type UiWorkflowGraph,
 } from "./graph.js";
 
@@ -63,83 +65,101 @@ const BUILTIN_WIDGET_FALLBACKS: Record<string, string[]> = {
 
 const CONTROL_WIDGET_INPUTS = new Set(["seed", "noise_seed", "rand_seed"]);
 
+const DYNAMIC_COMBO_V3 = "COMFY_DYNAMICCOMBO_V3";
+const INPUT_SECTIONS = ["required", "optional"] as const;
+
+function isRecord(value: unknown): value is Record<string, any> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function selectedComboInputs(spec: unknown, value: unknown): Record<string, any> | undefined {
+  if (!Array.isArray(spec) || spec[0] !== DYNAMIC_COMBO_V3 || !Array.isArray(spec[1]?.options)) return undefined;
+  const input = spec[1].options.find((o: unknown) => isRecord(o) && o.key === value)?.inputs;
+  return isRecord(input) ? input : undefined;
+}
+
+function comboValue(value: unknown): { value: string; values: Record<string, any> } | undefined {
+  return isRecord(value) && typeof value.value === "string" && isRecord(value.values)
+    ? { value: value.value, values: value.values }
+    : undefined;
+}
+
 /**
- * Unwraps ComfyUI V3 DynamicCombo nested objects (`{ value, values }`) into clean API values.
+ * Older exports used `{ value, values }` envelopes for dynamic widgets.
+ * The live V3 schema declares dotted branch names; without a schema preserve
+ * the legacy flat-envelope compatibility behavior.
  */
-export function flattenDynamicComboInputs(inputs: Record<string, any>): Record<string, any> {
-  const out: Record<string, any> = {};
-  for (const [k, v] of Object.entries(inputs)) {
-    if (
-      v &&
-      typeof v === "object" &&
-      !Array.isArray(v) &&
-      typeof v.value === "string" &&
-      v.values &&
-      typeof v.values === "object"
-    ) {
-      out[k] = v.value;
-      for (const [subKey, subVal] of Object.entries(v.values as Record<string, any>)) {
-        if (!(subKey in inputs) && !(subKey in out)) {
-          out[subKey] = subVal;
+export function flattenDynamicComboInputs(
+  inputs: Record<string, any>,
+  inputSchema?: Record<string, any>,
+): Record<string, any> {
+  const out: Record<string, any> = Object.assign(Object.create(null), inputs);
+  const expand = (prefix: string, values: Record<string, any>, schema?: Record<string, any>, depth = 0) => {
+    if (depth > 12) return;
+    for (const [name, candidate] of Object.entries(values)) {
+      const key = prefix ? `${prefix}.${name}` : name;
+      if (prefix && Object.hasOwn(out, key)) continue; // explicit dotted values override envelope defaults
+      const section = INPUT_SECTIONS.find(section => isRecord(schema?.[section]) && Object.hasOwn(schema[section], name));
+      const spec = section ? schema![section][name] : undefined;
+      const wrapped = !schema || spec?.[0] === DYNAMIC_COMBO_V3 ? comboValue(candidate) : undefined;
+      const entry = wrapped?.value ?? candidate;
+      if (prefix || wrapped) out[key] = entry;
+      if (!wrapped) continue;
+      const branch = selectedComboInputs(spec, wrapped.value);
+      if (branch) {
+        expand(key, wrapped.values, branch, depth + 1);
+      } else if (!schema) {
+        for (const [child, value] of Object.entries(wrapped.values)) {
+          if (!Object.hasOwn(out, child)) out[child] = value;
         }
       }
-    } else {
-      out[k] = v;
     }
-  }
+  };
+  expand("", inputs, inputSchema);
+  return { ...out };
+}
+
+function positionalWidgetInputs(
+  def: Record<string, any>,
+  node: UiNode,
+  values: unknown[],
+): Record<string, any> {
+  const out: Record<string, any> = Object.create(null);
+  let cursor = 0;
+  const read = (schema: Record<string, any>, inputOrder: unknown, prefix = "", depth = 0) => {
+    if (depth > 12) throw new Error(`Workflow node ${node.id} (${node.type}): dynamic widgets are nested too deeply. Export the API workflow instead.`);
+    for (const section of INPUT_SECTIONS) {
+      const group = schema[section];
+      if (!isRecord(group)) continue;
+      const declaredOrder = isRecord(inputOrder) && Array.isArray(inputOrder[section]) ? inputOrder[section] : [];
+      const names = new Set([...declaredOrder.filter((n: unknown) => typeof n === "string" && Object.hasOwn(group, n)), ...Object.keys(group)]);
+      for (const name of names) {
+        if (cursor >= values.length) return;
+        const spec = group[name];
+        if (!isWidgetInputSpec(spec)) continue;
+        const key = prefix ? `${prefix}.${name}` : name;
+        const value = values[cursor++];
+        out[key] = value;
+        const [type, rawOptions] = spec;
+        const options = isRecord(rawOptions) ? rawOptions : undefined;
+        if (type === DYNAMIC_COMBO_V3) {
+          const wrapped = comboValue(value);
+          const branch = selectedComboInputs(spec, wrapped?.value ?? value);
+          if (!branch) throw new Error(`Workflow node ${node.id} (${node.type}).${key}: unknown dynamic combo choice. Export the API workflow instead.`);
+          if (!wrapped) read(branch, undefined, key, depth + 1);
+          continue;
+        }
+        if (options?.control_after_generate === true ||
+          (type === "INT" && CONTROL_WIDGET_INPUTS.has(name) && options?.control_after_generate !== false)) cursor++;
+        if (options?.image_upload === true || options?.video_upload === true || options?.audio_upload === true) cursor++;
+      }
+    }
+  };
+  read(def.input, def.input_order);
   return out;
 }
 
-function getWidgetNamesFromObjectInfo(
-  nodeType: string,
-  node: UiNode,
-  objectInfo?: Record<string, any>,
-): string[] | undefined {
-  const def = objectInfo?.[nodeType];
-  if (!def?.input) return undefined;
-
-  const connectedWidgetNames = new Set(
-    (node.inputs || [])
-      .filter((i) => i.widget?.name && i.link !== null)
-      .map((i) => String(i.widget!.name)),
-  );
-
-  const widgets: string[] = [];
-  for (const section of ["required", "optional"] as const) {
-    const group = def.input?.[section];
-    if (!group || typeof group !== "object") continue;
-
-    for (const [inputName, spec] of Object.entries<any>(group)) {
-      const isWidget = isWidgetInputSpec(spec);
-      if (!isWidget) continue;
-
-      widgets.push(inputName);
-
-      // ComfyUI LiteGraph automatically inserts control_after_generate after INT widgets named seed/noise_seed
-      // or when spec[1]?.control_after_generate === true
-      const rawType = Array.isArray(spec) ? spec[0] : undefined;
-      const opts = Array.isArray(spec) && spec[1] && typeof spec[1] === "object" ? spec[1] : {};
-      if (
-        opts.control_after_generate === true ||
-        (rawType === "INT" && CONTROL_WIDGET_INPUTS.has(inputName) && opts.control_after_generate !== false)
-      ) {
-        widgets.push(`${inputName}:ctrl`);
-      }
-      if (
-        opts.image_upload === true ||
-        opts.video_upload === true ||
-        opts.audio_upload === true
-      ) {
-        widgets.push("upload");
-      }
-
-      void connectedWidgetNames;
-    }
-  }
-  return widgets;
-}
-
-function isWidgetInputSpec(spec: unknown): boolean {
+function isWidgetInputSpec(spec: unknown): spec is unknown[] {
   if (!Array.isArray(spec) || spec.length === 0) return false;
   const first = spec[0];
   const opts = spec[1];
@@ -148,7 +168,7 @@ function isWidgetInputSpec(spec: unknown): boolean {
   }
   if (Array.isArray(first)) return true; // COMBO choices list
   const t = String(first || "").toUpperCase();
-  if (["INT", "FLOAT", "STRING", "BOOLEAN", "COMBO", "DYNAMICCOMBO"].includes(t)) {
+  if (["INT", "FLOAT", "STRING", "BOOLEAN", "COMBO", "DYNAMICCOMBO", DYNAMIC_COMBO_V3].includes(t)) {
     return true;
   }
   if (opts && typeof opts === "object" && "default" in opts) {
@@ -157,32 +177,43 @@ function isWidgetInputSpec(spec: unknown): boolean {
   return false;
 }
 
-function normalizeLinkTuple(
-  row:
-    | [number, number | string, number, number | string, number, string]
-    | { id: number; origin_id: number | string; origin_slot: number; target_id: number | string; target_slot: number; type?: string },
-): [number, number | string, number, number | string, number, string] | null {
-  if (Array.isArray(row) && row.length >= 5) {
-    return [
-      Number(row[0]),
-      row[1],
-      Number(row[2] ?? 0),
-      row[3],
-      Number(row[4] ?? 0),
-      String(row[5] || "*"),
-    ];
+function apiExportRequired(node: UiNode, reason: string): Error {
+  return new Error(`Workflow node ${node.id} (${node.type}): ${reason}. Export Workflow (API) in ComfyUI and import that file.`);
+}
+
+/** A promoted Widget on a modern subgraph is a literal at one of its typed input ports.
+ * Do not guess when an older frontend serialized opaque proxy metadata or omitted widget names. */
+function subgraphWidgets(node: UiNode, def: UiSubgraphDefinition): Map<number, string | number | boolean> {
+  const promoted = new Map<number, string | number | boolean>();
+  const proxy = node.properties?.proxyWidgets;
+  if (Array.isArray(proxy) && proxy.length)
+    throw apiExportRequired(node, "legacy proxy widgets require frontend migration");
+  const values = node.widgets_values;
+  if (!values) return promoted;
+  const sockets = (node.inputs ?? []).filter(v => v.widget?.name);
+  let entries: Array<[string, unknown]>;
+  if (Array.isArray(values)) {
+    if (!values.length) return promoted;
+    if (sockets.length !== values.length)
+      throw apiExportRequired(node, "cannot identify the promoted widget positions");
+    entries = sockets.map((s, i) => [s.widget!.name!, values[i]]);
+  } else if (isRecord(values)) {
+    entries = Object.entries(values);
+  } else {
+    throw apiExportRequired(node, "unsupported promoted widget data");
   }
-  if (row && typeof row === "object" && "id" in row) {
-    return [
-      Number(row.id),
-      row.origin_id,
-      Number(row.origin_slot ?? 0),
-      row.target_id,
-      Number(row.target_slot ?? 0),
-      String(row.type || "*"),
-    ];
+  for (const [widget, value] of entries) {
+    const host = sockets.find(s => s.widget?.name === widget);
+    if (host?.link != null) continue; // the actual network link is authoritative
+    const port = host?.name ?? widget;
+    const slots = (def.inputs ?? []).flatMap((v, i) => v.name === port ? [i] : []);
+    if (slots.length !== 1 || promoted.has(slots[0]))
+      throw apiExportRequired(node, `ambiguous promoted input "${port}"`);
+    if (typeof value !== "string" && typeof value !== "boolean" && !(typeof value === "number" && Number.isFinite(value)))
+      throw apiExportRequired(node, `unsupported promoted input value for "${port}"`);
+    promoted.set(slots[0], value);
   }
-  return null;
+  return promoted;
 }
 
 function flattenUiSubgraphs(
@@ -190,19 +221,23 @@ function flattenUiSubgraphs(
   subgraphsById = new Map(
     (rootGraph.definitions?.subgraphs || []).map((sg) => [String(sg.id), sg] as const),
   ),
-  counters = { nextNode: 10000, nextLink: 10000 },
-  depth = 0,
+  counters = { nextNode: 10000, nextLink: 10000, nodes: 0, links: 0 },
+  ancestry = new Set<string>(),
 ): UiWorkflowGraph {
-  if (subgraphsById.size === 0 || depth > 8) return rootGraph;
+  if (subgraphsById.size === 0) return rootGraph;
+  counters.nodes += rootGraph.nodes?.length ?? 0;
+  counters.links += rootGraph.links?.length ?? 0;
+  if (counters.nodes > 5000 || counters.links > 50000)
+    throw new Error("Workflow subgraph expansion exceeds the canvas limits. Export Workflow (API) from ComfyUI instead.");
 
-  let nodes: UiNode[] = (rootGraph.nodes || []).map((n) => ({
+  const nodes: UiNode[] = (rootGraph.nodes || []).map((n) => ({
     ...n,
     inputs: n.inputs ? n.inputs.map((i) => ({ ...i })) : undefined,
     outputs: n.outputs ? n.outputs.map((o) => ({ ...o, links: o.links ? [...o.links] : o.links })) : undefined,
   }));
-  let links: Array<[number, number | string, number, number | string, number, string]> = [];
+  let links: UiLinkTuple[] = [];
   for (const row of rootGraph.links || []) {
-    const t = normalizeLinkTuple(row);
+    const t = normalizeUiLink(row);
     if (t) links.push(t);
   }
 
@@ -223,9 +258,13 @@ function flattenUiSubgraphs(
       continue;
     }
 
-    const sgLinksRaw: Array<[number, number | string, number, number | string, number, string]> = [];
+    if (ancestry.has(node.type) || ancestry.size >= 8)
+      throw apiExportRequired(node, "recursive or deeply nested subgraph");
+    const promoted = subgraphWidgets(node, sgDef);
+
+    const sgLinksRaw: UiLinkTuple[] = [];
     for (const row of sgDef.links || []) {
-      const t = normalizeLinkTuple(row);
+      const t = normalizeUiLink(row);
       if (t) sgLinksRaw.push(t);
     }
 
@@ -238,7 +277,7 @@ function flattenUiSubgraphs(
       },
       subgraphsById,
       counters,
-      depth + 1,
+      new Set([...ancestry, node.type]),
     );
 
     const innerIdMap = new Map<string, string>();
@@ -257,14 +296,22 @@ function flattenUiSubgraphs(
     }
 
     const subInTargets = new Map<number, Array<{ targetNodeId: string; targetSlot: number; type: string }>>();
-    const subOutOrigin = new Map<number, { originNodeId: string; originSlot: number }>();
+    const subOutOrigin = new Map<number,
+      { originNodeId: string; originSlot: number } | { inputSlot: number }
+    >();
 
-    for (const l of flatSg.links || []) {
+    for (const row of flatSg.links || []) {
+      const l = normalizeUiLink(row);
+      if (!l) continue;
       const [, origIdRaw, origSlot, tgtIdRaw, tgtSlot, lType] = l;
       const origStr = String(origIdRaw);
       const tgtStr = String(tgtIdRaw);
 
       if (origStr === "-10") {
+        if (tgtStr === "-20") {
+          subOutOrigin.set(tgtSlot, { inputSlot: origSlot });
+          continue;
+        }
         const mappedTgt = innerIdMap.get(tgtStr);
         if (mappedTgt) {
           const list = subInTargets.get(origSlot) || [];
@@ -292,27 +339,61 @@ function flattenUiSubgraphs(
       }
     }
 
-    // Rewire parent links targeting or leaving the subgraph instance node
+    // Serialized host inputs may be compressed/reordered; prefer a unique
+    // name match to the definition's stable port name, then legacy position.
+    const portIndex = (direction: "inputs" | "outputs", slot: number) => {
+      const name = node[direction]?.[slot]?.name;
+      const matches = name === undefined ? [] : (sgDef[direction] ?? []).flatMap((p, i) => p.name === name ? [i] : []);
+      if (matches.length > 1) throw apiExportRequired(node, `ambiguous subgraph ${direction} port "${name}"`);
+      return matches.length === 1 ? matches[0] : slot;
+    };
+    const incoming = new Map<number, { id: number | string; slot: number }>();
+    for (const l of links) {
+      if (String(l[3]) !== String(node.id) || String(l[1]) === String(node.id)) continue;
+      const input = portIndex("inputs", l[4]);
+      if (incoming.has(input)) throw apiExportRequired(node, `multiple cables feeding subgraph input ${l[4]}`);
+      incoming.set(input, { id: l[1], slot: l[2] });
+    }
     const nextLinks: typeof links = [];
+    const linkPort = (port: number, source: { id: number | string; slot: number }) => {
+      for (const t of subInTargets.get(port) ?? []) {
+        const id = counters.nextLink++;
+        nextLinks.push([id, source.id, source.slot, t.targetNodeId, t.targetSlot, t.type]);
+        const target = clonedInners.get(t.targetNodeId)?.inputs?.[t.targetSlot];
+        if (target) target.link = id;
+      }
+    };
+    for (const [port, value] of promoted) {
+      if (incoming.has(port)) continue;
+      const id = String(counters.nextNode++);
+      expandedNodes.push({ id, type: "PrimitiveNode", widgets_values: [value] });
+      const origin = { id, slot: 0 };
+      incoming.set(port, origin);
+      linkPort(port, origin);
+    }
+
+    // Rewire parent links targeting or leaving the subgraph instance node.
     for (const l of links) {
       let [lid, origId, origSlot, tgtId, tgtSlot, lType] = l;
       if (String(origId) === String(node.id)) {
-        const mappedOut = subOutOrigin.get(origSlot);
-        if (mappedOut) {
+        const mappedOut = subOutOrigin.get(portIndex("outputs", origSlot));
+        if (mappedOut && "inputSlot" in mappedOut) {
+          const parent = incoming.get(mappedOut.inputSlot);
+          if (!parent) throw apiExportRequired(node, `subgraph output ${origSlot} has no connected or promoted source`);
+          origId = parent.id;
+          origSlot = parent.slot;
+        } else if (mappedOut) {
           origId = mappedOut.originNodeId;
           origSlot = mappedOut.originSlot;
+        } else {
+          throw apiExportRequired(node, `subgraph output ${origSlot} has no resolvable source`);
         }
       }
       if (String(tgtId) === String(node.id)) {
-        const targets = subInTargets.get(tgtSlot) || [];
-        for (const t of targets) {
-          const freshLinkId = counters.nextLink++;
-          nextLinks.push([freshLinkId, origId, origSlot, t.targetNodeId, t.targetSlot, lType]);
-          const innerTgt = clonedInners.get(t.targetNodeId);
-          if (innerTgt?.inputs?.[t.targetSlot]) {
-            innerTgt.inputs[t.targetSlot].link = freshLinkId;
-          }
-        }
+        const port = portIndex("inputs", tgtSlot);
+        if (!subInTargets.has(port) && ![...subOutOrigin.values()].some(v => "inputSlot" in v && v.inputSlot === port))
+          throw apiExportRequired(node, `subgraph input ${tgtSlot} has no resolvable target`);
+        linkPort(port, { id: origId, slot: origSlot });
         continue;
       }
       nextLinks.push([lid, origId, origSlot, tgtId, tgtSlot, lType]);
@@ -327,8 +408,7 @@ export function convertWorkflowToApi(
   rawWorkflow: Record<string, any>,
   objectInfo?: Record<string, any>,
 ): { format: "api" | "ui"; apiPrompt: Record<string, any> } {
-  const format = detectWorkflowFormat(rawWorkflow);
-  const unwrapped = unwrapWorkflowObject(rawWorkflow);
+  const { format, graph: unwrapped } = identifyWorkflowSource(rawWorkflow);
 
   if (format === "api") {
     const cleaned: Record<string, any> = {};
@@ -336,7 +416,7 @@ export function convertWorkflowToApi(
       if (!node || typeof node !== "object") continue;
       cleaned[nodeId] = {
         ...node,
-        inputs: flattenDynamicComboInputs({ ...(node.inputs || {}) }),
+        inputs: flattenDynamicComboInputs(node.inputs, objectInfo?.[node.class_type]?.input),
       };
     }
     return { format: "api", apiPrompt: cleaned };
@@ -344,15 +424,19 @@ export function convertWorkflowToApi(
 
   const graph = flattenUiSubgraphs(unwrapped as UiWorkflowGraph);
   const nodeMap = new Map<string, UiNode>();
-  const setNodeMap = new Map<string, UiNode>();
+  const setNodeMap = new Map<string, UiNode[]>();
 
   for (const node of graph.nodes || []) {
     nodeMap.set(String(node.id), node);
-    if (node.type === "SetNode" || node.type === "easy setNode") {
+    if ((node.type === "SetNode" || node.type === "easy setNode") && node.mode !== 2 && node.mode !== 4) {
       const varName = Array.isArray(node.widgets_values)
         ? String(node.widgets_values[0] || "")
         : String(node.title || "");
-      if (varName) setNodeMap.set(varName, node);
+      if (varName) {
+        const setters = setNodeMap.get(varName) ?? [];
+        setters.push(node);
+        setNodeMap.set(varName, setters);
+      }
     }
   }
 
@@ -368,11 +452,12 @@ export function convertWorkflowToApi(
     const nodeId = String(node.id);
 
     // 1. Resolve all widget values first
-    const widgetNames =
-      getWidgetNamesFromObjectInfo(node.type, node, objectInfo) ||
-      BUILTIN_WIDGET_FALLBACKS[node.type];
+    const def = objectInfo?.[node.type];
+    const widgetNames = BUILTIN_WIDGET_FALLBACKS[node.type];
 
-    if (Array.isArray(node.widgets_values) && widgetNames) {
+    if (Array.isArray(node.widgets_values) && isRecord(def?.input)) {
+      Object.assign(inputs, positionalWidgetInputs(def, node, node.widgets_values));
+    } else if (Array.isArray(node.widgets_values) && widgetNames) {
       let wIdx = 0;
       for (const wName of widgetNames) {
         if (wIdx >= node.widgets_values.length) break;
@@ -412,7 +497,7 @@ export function convertWorkflowToApi(
 
     apiPrompt[nodeId] = {
       class_type: node.type,
-      inputs: flattenDynamicComboInputs(inputs),
+      inputs: flattenDynamicComboInputs(inputs, def?.input),
       ...(node.title ? { _meta: { title: node.title } } : {}),
     };
   }

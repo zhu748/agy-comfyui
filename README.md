@@ -1,12 +1,12 @@
-# ComfyUI Studio · agy-comfyui 0.2.3-beta.1（测试版）
+# ComfyUI Studio · agy-comfyui 0.0.1（正式版）
 
 用 Google Antigravity 驱动已安装的本机 ComfyUI Desktop。保留 GitHub 项目原来的**一个 ComfyUI Studio**、一套常用工具和一个任务队列。它主要监听 ComfyUI 的 WebSocket，不需要 Agent 写命令每 90 秒查一次。生成仍由你的模型和 GPU 完成。
 
 0.2.1 对之前两个交付版本重新做了行为审查：修复重试重复入队、历史结果找不全、同 ID 工作流误选、中文参考资料丢失和通知关后补发等问题。[逐项对照、取舍与证据](docs/PARITY-0.2.1.md)
 
-## 0.2.3-beta.1（测试版）与 0.2.2 任务控制
+## 正式版功能与任务控制
 
-- **检测与从 `main` 分支更新。** 当前版本标记为测试版（`0.2.3-beta.1`）。可在 **Studio 设置 → 版本与更新 (main 分支)**、Antigravity 对话工具（`comfyui_check_update` / `comfyui_update_plugin({confirm:true})`）或本机 CLI（`node dist/scoped/configure.mjs --check-update` / `--update`）中，以 GitHub `main` 分支的 `plugin.json` 与最新提交为基准检测并更新插件，完成后重载 Antigravity 即可生效。
+- **检测与从 `main` 分支更新。** 可在 **Studio 设置 → 版本与更新 (main 分支)**、Antigravity 对话工具（`comfyui_check_update` / `comfyui_update_plugin({confirm:true})`）或本机 CLI（`node dist/scoped/configure.mjs --check-update` / `--update`）中，以 GitHub `main` 分支的 `plugin.json` 与最新提交为基准检测并更新插件，完成后重载 Antigravity 即可生效。
 
 - **接管已有任务。** 在任务队列填入当前 ComfyUI 设备的 `prompt_id`，或使用 `comfyui_attach_job`。Studio 归档该会话可访问的输出。取消外部任务需要明确确认，逐步进度和预览取决于原客户端的事件路由。
 - **精确 Seed 和选定输出。** 导入原始 Workflow JSON 或以十进制字符串传大 Seed。可在「选择输出节点」勾选需要的分支，或先使用 `comfyui_get_workflow({workflowId, includeOutputNodes:true})` 查询可用输出，再传 `outputNodes`。
@@ -19,6 +19,8 @@
 
 ## Windows 安装（不改 ComfyUI）
 
+**从旧测试版迁移：** 正式版从 `0.0.1` 编号。SemVer 会把 `0.2.x` 判为更高版本，内置更新器不会自动覆盖。请先备份数据并按原安装包的受管卸载步骤卸载，再用 `0.0.1` 安装包安装；不要覆盖已有插件目录。
+
 1. 安装或确认已有 Node.js **22.15 或以上**和可用的官方 `agy` CLI。下载本次 **安装 ZIP** 到本机，核对发布方提供的 SHA-256，解压到新的空目录；不要覆盖旧插件。
 2. 在解压目录打开 PowerShell：
    ```powershell
@@ -29,7 +31,7 @@
 3. 重新载入插件/MCP。先启动 ComfyUI Desktop，让 Agent “打开 ComfyUI Studio，连接本机 ComfyUI”。优先尝试动态端口发现，或明确提供 Desktop 显示的回环地址；不要把局域网或公网服务当作本机。
 4. 已有同名安装？先备份，不要覆盖、不要用两个同名版本并行访问旧工作室。见[升级、授权、回退和卸载](docs/host/WINDOWS.md)。
 
-可直接在**此整合版本源码**目录运行 `agy plugin validate . --strict` 或按相同方式安装；仓库保留零构建发布形式。**本交付不代表 GitHub main 已更新**：合并前从公开仓库地址安装得到的是该远端版本，不是这个 ZIP。
+可直接在**此整合版本源码**目录运行 `agy plugin validate . --strict` 或按相同方式安装；仓库保留零构建发布形式。建议从 [GitHub Releases](https://github.com/zhu748/agy-comfyui/releases) 下载对应版本的安装 ZIP。
 
 ## 日常用法：只打开 ComfyUI Studio
 
@@ -55,8 +57,8 @@ npm test
 npm run package
 ```
 
-生成 `release/agy-comfyui-0.2.2.zip` 和 `release/agy-comfyui-0.2.2-source.zip`（包根含 `plugin.json` 与 SHA256SUMS.txt）。源码包包含对应可直接启动的产物和 CI。正式验证设置 `AGY_REQUIRE_CLI=1` 并提供 `agy`，否则本地脚本会说明只做了结构检查。安装脚本、安全升级与卸载：[Windows](docs/host/WINDOWS.md)。
+生成 `release/agy-comfyui-<版本>.zip` 和 `release/agy-comfyui-<版本>-source.zip`（版本取自 `plugin.json`，包根含 `plugin.json` 与 SHA256SUMS.txt）。源码包包含对应可直接启动的产物和 CI。正式验证设置 `AGY_REQUIRE_CLI=1` 并提供 `agy`，否则本地脚本会说明只做了结构检查。安装脚本、安全升级与卸载：[Windows](docs/host/WINDOWS.md)。
 
 - [三方功能对照与迁移决定](docs/INTEGRATION.md) · [统一工具名与权限边界](docs/INTEGRATED-TOOLS.md) · [面板与权限](docs/MERGED-UI.md) · [实际发布入口清单](docs/MCP-INVENTORY.json)
-- [架构](ARCHITECTURE.md) · [宿主能力与协议来源](RESEARCH.md) · [测试、指标与未测项](TEST_REPORT.md)
+- [本次源码审查、修复和未测项](docs/AUDIT.md) · [架构](ARCHITECTURE.md) · [宿主能力与协议来源](RESEARCH.md) · [测试、指标与未测项](TEST_REPORT.md)
 - [MIT](LICENSE) · [仓库原有归属](NOTICE) · [实际依赖许可证全文](THIRD_PARTY_NOTICES.md)

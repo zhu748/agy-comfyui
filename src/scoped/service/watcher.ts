@@ -10,22 +10,26 @@ type Outcome =
   | "host-refused"
   | "timeout-or-interrupted"
   | "route-unavailable";
-function agentapi(args: string[], signal: AbortSignal): Promise<Outcome> {
+export function invokeScopedAgentApi(args: string[], signal: AbortSignal, timeoutMs = 8000): Promise<Outcome> {
   return new Promise((resolve) => {
-    let timedOut = false;
+    if (signal.aborted) return resolve("timeout-or-interrupted");
     const p = spawn(process.platform === "win32" ? "agentapi.exe" : "agentapi", args, {
       shell: false,
       stdio: "ignore",
       windowsHide: true,
       signal,
     });
+    const terminate = () => {
+      try { p.kill("SIGKILL"); } catch { /* child already exited */ }
+    };
     const t = setTimeout(() => {
-      timedOut = true;
-      p.kill();
-    }, 8000);
+      terminate();
+      resolve("timeout-or-interrupted");
+    }, timeoutMs);
     t.unref();
     p.once("error", (e) => {
       clearTimeout(t);
+      if (signal.aborted) terminate();
       resolve(
         (e as NodeJS.ErrnoException).code === "ENOENT"
           ? "agentapi-missing"
@@ -37,7 +41,7 @@ function agentapi(args: string[], signal: AbortSignal): Promise<Outcome> {
     p.once("close", (code) => {
       clearTimeout(t);
       resolve(
-        timedOut || signal.aborted ? "timeout-or-interrupted" : code === 0 ? "accepted" : "host-refused",
+        signal.aborted ? "timeout-or-interrupted" : code === 0 ? "accepted" : "host-refused",
       );
     });
   });
@@ -76,7 +80,7 @@ export async function runScopedWatcher(signal: AbortSignal) {
               signal,
             );
             if (!check.allowed) continue;
-            outcome = await agentapi(args, signal);
+            outcome = await invokeScopedAgentApi(args, signal);
           }
         } catch {
           /* ambiguous hand-off: do not automatically send another message */

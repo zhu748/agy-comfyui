@@ -4,7 +4,8 @@ import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
-import type { ComfyClient } from "../comfyui/client.js";
+import locks from "proper-lockfile";
+import type { ComfyClient, ComfyQueueResponse } from "../comfyui/client.js";
 import type { ComfyWsMonitor } from "../comfyui/ws-monitor.js";
 import { safePart, safeSub } from "../scoped/engine/transport.js";
 import {
@@ -26,6 +27,124 @@ import type { NativeNoticePlan } from "../shared/types.js";
 import type { PluginStore } from "../store/store.js";
 
 const MAX_STEP_PREVIEW_BYTES = 1024 * 1024;
+const MAX_ARCHIVE_JOB_BYTES = 768 * 1024 * 1024;
+const MAX_ARCHIVE_FILE_BYTES = 256 * 1024 * 1024;
+
+function checkedArchiveDir(dir: string, root: string): fs.Stats {
+  const st = fs.lstatSync(dir);
+  if (!st.isDirectory() || st.isSymbolicLink() || assertPathAuthorized(dir, [root]) !== dir)
+    throw Error("Archive directory no longer belongs to this job.");
+  return st;
+}
+
+function sameFile(a: fs.Stats, b: fs.Stats) {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
+type StagedOutput = {
+  name: string; sizeBytes: number; mimeType: string; stat: fs.Stats;
+};
+
+function checkArchiveFile(file: string, expected: fs.Stats) {
+  const named = fs.lstatSync(file);
+  if (!named.isFile() || !sameFile(named, expected) || named.size !== expected.size)
+    throw Error("Archive file was replaced during transfer.");
+}
+
+/** Private same-volume staging. Only closed, validated files reach 'ready'. */
+class ArchiveStage {
+  readonly work: string;
+  readonly ready: string;
+  readonly pending: string;
+  private readonly identity: fs.Stats;
+  private readonly readyIdentity: fs.Stats;
+  private readonly pendingIdentity: fs.Stats;
+  private published: Array<{ file: string; stat: fs.Stats }> = [];
+
+  constructor(private readonly root: string) {
+    checkedArchiveDir(root, root);
+    this.work = fs.mkdtempSync(path.join(root, ".archive-"));
+    this.identity = checkedArchiveDir(this.work, root);
+    this.ready = path.join(this.work, "ready");
+    this.pending = path.join(this.work, "pending");
+    try {
+      fs.mkdirSync(this.ready, { mode: 0o700 });
+      fs.mkdirSync(this.pending, { mode: 0o700 });
+      this.readyIdentity = checkedArchiveDir(this.ready, this.work);
+      this.pendingIdentity = checkedArchiveDir(this.pending, this.work);
+    } catch (error) {
+      this.dispose(false);
+      throw error;
+    }
+  }
+
+  assertIntact() {
+    if (
+      !sameFile(this.identity, checkedArchiveDir(this.work, this.root)) ||
+      !sameFile(this.pendingIdentity, checkedArchiveDir(this.pending, this.work)) ||
+      !sameFile(this.readyIdentity, checkedArchiveDir(this.ready, this.work))
+    )
+      throw Error("Archive staging directory changed.");
+  }
+
+  /** Names and archive ownership stay compatible with the existing receipt reader. */
+  publish(jobDir: string, files: StagedOutput[]): Map<string, string> {
+    this.assertIntact();
+    const result = new Map<string, string>();
+    if (assertPathAuthorized(jobDir, [this.root]) !== jobDir)
+      throw Error("Archive job path was redirected.");
+    for (const { name, stat } of files) checkArchiveFile(path.join(this.ready, name), stat);
+    if (!fs.existsSync(jobDir)) {
+      fs.renameSync(this.ready, jobDir);
+      for (const { name, stat } of files) {
+        const file = path.join(jobDir, name);
+        this.published.push({ file, stat });
+        result.set(name, file);
+      }
+      return result;
+    }
+    checkedArchiveDir(jobDir, this.root);
+    // Upgrades/crash recovery can leave an existing job directory. Never
+    // replace an existing file: publish a uniquely named link when needed.
+    const tag = `archive-${randomUUID().slice(0, 8)}-`;
+    for (const { name, stat } of files) {
+      const source = path.join(this.ready, name);
+      let file = path.join(jobDir, name);
+      try {
+        fs.linkSync(source, file);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        file = path.join(jobDir, tag + name);
+        fs.linkSync(source, file);
+      }
+      this.published.push({ file, stat });
+      checkArchiveFile(file, stat);
+      result.set(name, file);
+    }
+    return result;
+  }
+
+  dispose(keepPublished: boolean) {
+    if (!keepPublished) {
+      for (const { file, stat } of this.published) {
+        try {
+          if (assertPathAuthorized(file, [this.root]) === file && sameFile(stat, fs.lstatSync(file)))
+            fs.unlinkSync(file);
+        } catch { /* do not remove a replaced path */ }
+      }
+    }
+    try {
+      if (sameFile(this.identity, checkedArchiveDir(this.work, this.root)))
+        fs.rmSync(this.work, { recursive: true, force: true });
+    } catch { /* do not follow a replaced or removed directory */ }
+  }
+}
+
+// ComfyUI uses a heap for its pending queue. The raw array is not run order
+// (for example, a front-priority item can leave earlier keys later in the array).
+function pendingInExecutionOrder(queue: ComfyQueueResponse) {
+  return [...(queue.queue_pending ?? [])].sort((a, b) => Number(a[0]) - Number(b[0]));
+}
 
 export interface SubmitJobOptions {
   verifiedCatalog?: Record<string, unknown>; // internal only, bound to the live client
@@ -42,6 +161,10 @@ export interface SubmitJobOptions {
   outputNodes?: string[];
   front?: boolean;
   endpoint?: string;
+  /** For immediate runs only: honored before dispatch, never cancels a live prompt. */
+  signal?: AbortSignal;
+  /** Internal managed-admission fence; never persisted or supplied by MCP. */
+  beforeDispatch?: () => void;
   noticePlan?: NativeNoticePlan | null;
 }
 
@@ -51,11 +174,24 @@ export interface WaitJobOptions {
   onProgress?: (job: ComfyJob) => void;
 }
 
+interface JobWaiter {
+  done: (job: ComfyJob) => void;
+  progress?: (job: ComfyJob) => void;
+}
+
+interface JobWaitCheck {
+  timer?: NodeJS.Timeout;
+  verifyUnresolved: boolean;
+  advance?: () => void;
+}
+
 export class JobManager extends EventEmitter {
-  private waiters = new Map<string, Set<(job: ComfyJob) => void>>();
+  private waiters = new Map<string, Set<JobWaiter>>();
+  private waitChecks = new Map<string, JobWaitCheck>();
   private activeReconcilePromise: Promise<void> | null = null;
   private boundHandlers = false;
   private completing = new Map<string, Promise<void>>();
+  private archiving = new Map<string, AbortController>();
   private recoveries = new Map<
     string,
     { timer?: NodeJS.Timeout; step: number }
@@ -377,9 +513,21 @@ export class JobManager extends EventEmitter {
     private readonly store: PluginStore,
     private readonly client: ComfyClient,
     private readonly ws: ComfyWsMonitor,
+    // Limits can be tightened internally without widening the safety boundary.
+    private readonly archiveLimits: { jobBytes?: number; fileBytes?: number } = {},
   ) {
     super();
     this.bindWsEvents();
+    this.on("job_updated", (updated: ComfyJob) => {
+      for (const waiter of [...(this.waiters.get(updated.id) ?? [])]) {
+        try {
+          waiter.progress?.(updated);
+        } catch (error) {
+          // A host progress reporter is advisory, never part of committing the job.
+          logger.warn("job-manager", "Job wait progress reporter failed: " + String(error));
+        }
+      }
+    });
   }
 
   getExternalExecution():
@@ -389,23 +537,32 @@ export class JobManager extends EventEmitter {
   }
 
   async clearPendingQueue(): Promise<{ clearedQueuedJobs: number }> {
+    const endpoint = this.client.getBaseUrl();
+    const epoch = this.identityEpoch;
+    const sameTarget = () => endpoint === this.client.getBaseUrl() && epoch === this.identityEpoch;
     const queue = await this.client.getQueue();
+    if (!sameTarget())
+      throw Error("ComfyUI endpoint changed before queue clear; no clear request was sent.");
     const pendingIds = new Set(
       (queue.queue_pending ?? []).map((row) => row[1]),
     );
     await this.client.clearPendingQueue();
     let count = 0;
     for (const job of this.store.listJobs({ status: "queued" })) {
+      if (!sameTarget()) break;
       if (!this.current(job) || !pendingIds.has(job.promptId)) continue;
       // The queue may have advanced between snapshot and /queue; never cancel the running item locally.
       const live = await this.client.getQueue();
+      if (!sameTarget()) break;
       if (
         live.queue_running?.some((row) => row[1] === job.promptId) ||
         live.queue_pending?.some((row) => row[1] === job.promptId)
       )
         continue;
-      if ((await this.client.getHistory(job.promptId))[job.promptId]) {
-        await this.reconcileSingleJob(job.id);
+      const history = await this.client.getHistory(job.promptId);
+      if (!sameTarget()) break;
+      if (Object.hasOwn(history, job.promptId)) {
+        await this.reconcileHistoryEntry(job, history[job.promptId]);
         continue;
       }
       this.finalizeCanceled(job, "已清空等待队列");
@@ -418,11 +575,17 @@ export class JobManager extends EventEmitter {
     interruptedJobId?: string;
     interruptedExternalPromptId?: string;
   }> {
+    const endpoint = this.client.getBaseUrl();
+    const epoch = this.identityEpoch;
     const queue = await this.client.getQueue();
+    if (endpoint !== this.client.getBaseUrl() || epoch !== this.identityEpoch)
+      throw Error("ComfyUI endpoint changed before interrupt; no interrupt request was sent.");
     const id = queue.queue_running?.[0]?.[1];
     if (!id) return {};
     const job = this.find(id);
-    await this.client.interruptActive(id); // Never send a bare interrupt when there is no known target.
+    // This is the explicitly confirmed device-wide control. Individual job
+    // cancellation must use cancelPrompt's scoped route instead.
+    await this.client.interruptActive(id);
     if (job) {
       await this.reconcileSingleJob(job.id);
       return { interruptedJobId: job.id };
@@ -443,26 +606,31 @@ export class JobManager extends EventEmitter {
     ])
       this.ws.on(name, (ev) => this.rememberEarly(name, ev));
     const stopRecoveries = () => {
+      for (const archive of this.archiving.values())
+        archive.abort(new Error("ComfyUI archive endpoint changed or monitor stopped."));
       for (const id of this.recoveries.keys()) this.clearRecovery(id);
       for (const t of this.ackTimers.values()) clearTimeout(t);
       this.ackTimers.clear();
       this.early.clear();
+      this.externalExecution = null;
       this.identityEpoch++;
     };
     this.ws.on("stopped", stopRecoveries);
     this.ws.on("endpoint_changing", stopRecoveries);
 
     this.ws.on("reconnected", () => {
-      void this.client
-        .getQueue()
-        .then((q) => {
-          const running = (q.queue_running || [])
+      const endpoint = this.client.getEndpointSignal?.();
+      void this.ws
+        .refreshRunningIds(async () => {
+          const q = await this.client.getQueue();
+          endpoint?.throwIfAborted();
+          return (q.queue_running || [])
             .map((row) => String(row?.[1] || ""))
             .filter(Boolean);
-          this.ws.syncRunningIds(running);
         })
         .catch(() => {})
         .finally(() => {
+          if (endpoint?.aborted) return;
           void this.reconcileActiveJobs({ includeUnresolved: true }).catch(
             (err) => {
               logger.warn(
@@ -768,14 +936,18 @@ export class JobManager extends EventEmitter {
   }
 
   async submitWorkflow(opts: SubmitJobOptions): Promise<ComfyJob> {
+    opts.signal?.throwIfAborted();
     const comfyUrl = this.client.getBaseUrl();
+    const endpoint = this.client.getEndpointSignal?.();
     if (opts.endpoint && comfyUrl !== opts.endpoint) throw Error("请先连接原任务所用的 ComfyUI 端点。");
     const catalog = await this.client.catalogForSubmit(opts.verifiedCatalog);
+    opts.signal?.throwIfAborted();
     await this.ws.ready();
+    opts.signal?.throwIfAborted();
     await assertNativeNodePolicy(opts.prompt, catalog, comfyUrl, {
       mediaInputs: this.client.recentInputMedia(opts.studioScope),
     });
-    if (this.client.getBaseUrl() !== comfyUrl)
+    if (endpoint?.aborted || this.client.getBaseUrl() !== comfyUrl)
       throw new Error(
         "ComfyUI endpoint changed before submission; no prompt was sent.",
       );
@@ -804,7 +976,7 @@ export class JobManager extends EventEmitter {
       submittedAt,
       opts.studioScope,
     ) : opts.noticePlan;
-    if (this.client.getBaseUrl() !== comfyUrl)
+    if (endpoint?.aborted || this.client.getBaseUrl() !== comfyUrl)
       throw new Error(
         "ComfyUI endpoint changed before submission; no prompt was sent.",
       );
@@ -836,6 +1008,8 @@ export class JobManager extends EventEmitter {
     };
 
     // Save job BEFORE POST /prompt so ultra-fast WS execution events always correlate cleanly!
+    opts.signal?.throwIfAborted();
+    opts.beforeDispatch?.();
     this.store.saveJob(job);
     this.emit("job_updated", job);
 
@@ -890,16 +1064,11 @@ export class JobManager extends EventEmitter {
     options: WaitJobOptions = {},
   ): Promise<ComfyJob> {
     this.store.syncIfModifiedExternally();
-    let existing = this.store.getJob(jobId);
+    const existing = this.store.getJob(jobId);
     if (!existing) {
       throw new Error(`Job "${jobId}" not found.`);
     }
-    if (existing.status === "unresolved") {
-      await this.reconcileSingleJob(jobId);
-      existing = this.store.getJob(jobId) || existing;
-      if (existing.status === "unresolved") return existing;
-    }
-    if (existing.historySignalAt) this.recoverEnd(existing);
+    const initiallyUnresolved = existing.status === "unresolved";
     if (isTerminal(existing.status)) {
       return existing;
     }
@@ -910,25 +1079,21 @@ export class JobManager extends EventEmitter {
     return new Promise<ComfyJob>((resolve, reject) => {
       let settled = false;
       let timer: NodeJS.Timeout | null = null;
-      let reconcileSafetyTimer: NodeJS.Timeout | null = null;
-
       let watch: fs.FSWatcher | undefined;
       const cleanup = () => {
         watch?.close();
         if (timer) clearTimeout(timer);
-        if (reconcileSafetyTimer) clearTimeout(reconcileSafetyTimer);
-        this.off("job_updated", onProgressListener);
         const set = this.waiters.get(jobId);
         if (set) {
-          set.delete(onDoneListener);
-          if (set.size === 0) this.waiters.delete(jobId);
+          set.delete(waiter);
+          if (set.size === 0) {
+            this.waiters.delete(jobId);
+            const check = this.waitChecks.get(jobId);
+            clearTimeout(check?.timer);
+            this.waitChecks.delete(jobId);
+          }
         }
         options.signal?.removeEventListener("abort", onAbort);
-      };
-
-      const onProgressListener = (updated: ComfyJob) => {
-        if (updated.id !== jobId) return;
-        options.onProgress?.(updated);
       };
 
       const onDoneListener = (doneJob: ComfyJob) => {
@@ -952,8 +1117,8 @@ export class JobManager extends EventEmitter {
       if (!this.waiters.has(jobId)) {
         this.waiters.set(jobId, new Set());
       }
-      this.waiters.get(jobId)!.add(onDoneListener);
-      this.on("job_updated", onProgressListener);
+      const waiter: JobWaiter = { done: onDoneListener, progress: options.onProgress };
+      this.waiters.get(jobId)!.add(waiter);
 
       if (options.signal) {
         if (options.signal.aborted) {
@@ -970,7 +1135,7 @@ export class JobManager extends EventEmitter {
           cleanup();
           reject(
             new Error(
-              `Timed out waiting ${Math.round(timeoutMs / 1000)}s for job ${jobId}; task continues in background.`,
+              `Timed out waiting ${timeoutMs < 1000 ? timeoutMs + "ms" : Math.round(timeoutMs / 1000) + "s"} for job ${jobId}; task continues in background.`,
             ),
           );
         }, timeoutMs);
@@ -987,7 +1152,7 @@ export class JobManager extends EventEmitter {
           const updated = this.store.getJob(jobId);
           if (
             updated &&
-            (isTerminal(updated.status) || updated.status === "unresolved")
+            (isTerminal(updated.status) || (!initiallyUnresolved && updated.status === "unresolved"))
           )
             onDoneListener(updated);
         });
@@ -996,11 +1161,66 @@ export class JobManager extends EventEmitter {
         /* WS and bounded history reconciliation remain available */
       }
 
-      // Trigger one async queue/history reconciliation check in case job already completed between calls
-      reconcileSafetyTimer = setTimeout(() => {
-        void this.reconcileSingleJob(jobId);
-      }, 150);
+      if (existing.historySignalAt) this.recoverEnd(existing);
+      // Even the first reconciliation of an unresolved ID is inside the
+      // caller's deadline. A timeout ends waiting, not the original run.
+      this.scheduleWaitCheck(jobId, initiallyUnresolved);
     });
+  }
+
+  /** WebSocket remains the fast path. A connected socket can still miss the final
+   * event (e.g. an adopted job belongs to another client). Probe exact history with
+   * backoff only while at least one caller is actively waiting on that ID. */
+  private scheduleWaitCheck(jobId: string, verifyUnresolved = false): void {
+    const previous = this.waitChecks.get(jobId);
+    if (previous) {
+      previous.verifyUnresolved ||= verifyUnresolved;
+      if (verifyUnresolved) previous.advance?.();
+      return;
+    }
+    const check: JobWaitCheck = { verifyUnresolved };
+    this.waitChecks.set(jobId, check);
+    const delays = [150, 1000, 2000, 4000, 8000];
+    let next = 0;
+    const schedule = (immediate = false) => {
+      check.timer = setTimeout(() => {
+        check.timer = undefined;
+        void run();
+      }, immediate ? 0 : delays[Math.min(next++, delays.length - 1)]).unref();
+    };
+    const run = async () => {
+      if (this.waitChecks.get(jobId) !== check) return;
+      try {
+        // If a WebSocket end signal has arrived, the durable history-recovery
+        // loop already checks this job. Avoid a second competing probe.
+        this.store.syncIfModifiedExternally();
+        let current = this.store.getJob(jobId);
+        let probed = false;
+        if (current?.status === "unresolved" && check.verifyUnresolved && this.current(current)) {
+          check.verifyUnresolved = false;
+          probed = true;
+          await this.reconcileSingleJob(jobId, false, false);
+          if (this.waitChecks.get(jobId) !== check) return;
+          this.store.syncIfModifiedExternally();
+          current = this.store.getJob(jobId);
+        }
+        if (current && (isTerminal(current.status) || current.status === "unresolved")) {
+          this.resolveWaiters(current);
+          return;
+        }
+        if (!probed && current && this.current(current) && !this.recoveries.has(jobId))
+          await this.reconcileSingleJob(jobId, false, false);
+      } catch (error) {
+        logger.warn("job-manager", "Job wait history check failed: " + String(error));
+      }
+      if (this.waitChecks.get(jobId) === check) schedule();
+    };
+    check.advance = () => {
+      if (!check.timer) return; // An already-running exact probe is enough.
+      clearTimeout(check.timer);
+      schedule(true);
+    };
+    schedule(verifyUnresolved);
   }
 
   async attachExternalJob(promptId: string, studioScope: string, name?: string): Promise<ComfyJob> {
@@ -1019,7 +1239,7 @@ export class JobManager extends EventEmitter {
 
     const queue = await this.client.getQueue();
     const running = queue.queue_running?.find(row => row[1] === promptId);
-    const pending = [...(queue.queue_pending || [])].sort((a, b) => Number(a[0]) - Number(b[0]));
+    const pending = pendingInExecutionOrder(queue);
     const rank = pending.findIndex(row => row[1] === promptId);
     const history = running || rank >= 0 ? undefined : (await this.client.getHistory(promptId))[promptId];
     assertEndpoint();
@@ -1042,6 +1262,7 @@ export class JobManager extends EventEmitter {
   }
 
   async cancelJob(jobId: string, confirmExternal = false): Promise<ComfyJob> {
+    this.store.syncIfModifiedExternally();
     const job = this.store.getJob(jobId);
     if (!job) {
       throw new Error(`Job "${jobId}" not found.`);
@@ -1055,41 +1276,64 @@ export class JobManager extends EventEmitter {
       throw new Error(
         "Switch back to this job's original ComfyUI endpoint before canceling.",
       );
+    const epoch = this.identityEpoch;
     const res = await this.client.cancelPrompt(job.promptId);
-    // Queue removal races with normal completion. Current history always wins.
-    await this.reconcileSingleJob(job.id);
-    const live = this.store.getJob(job.id) || job;
-    if (isTerminal(live.status)) return live;
-    if (res.action === "not_found") return live;
+    const readLive = () => this.store.getJob(job.id) || job;
+    const sameOperation = () => this.current(job) && epoch === this.identityEpoch &&
+      readLive().promptId === job.promptId;
+    if (!sameOperation()) return readLive();
     if (res.action === "deleted_pending") {
-      const q = await this.client.getQueue();
-      if (
-        q.queue_running?.some((row) => row[1] === job.promptId) ||
-        q.queue_pending?.some((row) => row[1] === job.promptId)
-      )
-        return live;
+      // An item can start and finish before the delete arrives. Check the queue
+      // first, then fresh history; downtime is not evidence of cancellation.
+      try {
+        const q = await this.client.getQueue();
+        if (!sameOperation()) return readLive();
+        const history = await this.client.getHistory(job.promptId);
+        if (!sameOperation()) return readLive();
+        if (Object.hasOwn(history, job.promptId)) {
+          await this.reconcileHistoryEntry(readLive(), history[job.promptId]);
+          return readLive();
+        }
+        if (
+          q.queue_running?.some((row) => row[1] === job.promptId) ||
+          q.queue_pending?.some((row) => row[1] === job.promptId)
+        )
+          return readLive();
+      } catch {
+        return readLive();
+      }
+      this.store.syncIfModifiedExternally();
+      const live = readLive();
+      if (!sameOperation() || isTerminal(live.status)) return live;
+      logger.info("job-manager", `Canceled job ${job.id} (${res.action})`);
+      this.finalizeCanceled(live, `Canceled (${res.action})`);
+      return readLive();
     }
+    // For running/not-found results, current history always wins.
+    await this.reconcileSingleJob(job.id);
+    const live = readLive();
+    if (isTerminal(live.status) || res.action === "not_found") return live;
     if (res.action === "interrupted_running") {
-      // /interrupt is a request, not proof that the runner stopped.
+      // Per-job cancel is a request, not proof that the runner stopped.
       for (const delay of [0, 30, 100, 250]) {
         await new Promise((r) => setTimeout(r, delay));
+        if (!sameOperation()) return readLive();
         await this.reconcileSingleJob(job.id);
-        const fresh = this.store.getJob(job.id) || live;
+        const fresh = readLive();
         if (isTerminal(fresh.status)) return fresh;
       }
-      return this.store.getJob(job.id) || live;
     }
 
-    logger.info("job-manager", `Canceled job ${job.id} (${res.action})`);
-    this.finalizeCanceled(live, `Canceled (${res.action})`);
-    return this.store.getJob(live.id) || live;
+    return readLive();
   }
 
   async retryJob(
     jobId: string,
     overrideConversationId?: string,
-    options: { reservedJobId?: string; studioScope?: string } = {},
+    options: { reservedJobId?: string; studioScope?: string; signal?: AbortSignal } = {},
   ): Promise<ComfyJob> {
+    options.signal?.throwIfAborted();
+    this.store.syncIfModifiedExternally();
     const prev = this.store.getJob(jobId);
     if (!prev) {
       throw new Error(`Job "${jobId}" not found.`);
@@ -1123,6 +1367,7 @@ export class JobManager extends EventEmitter {
       requeuedFromJobId: prev.id,
       outputNodes: prev.outputNodes,
       endpoint: prev.comfyUrl,
+      signal: options.signal,
     });
   }
 
@@ -1174,7 +1419,7 @@ export class JobManager extends EventEmitter {
         (queue.queue_running || []).map((q) => String(q?.[1] || "")),
       );
       const pendingOrder = new Map<string, number>();
-      (queue.queue_pending || []).forEach((q, idx) => {
+      pendingInExecutionOrder(queue).forEach((q, idx) => {
         if (q?.[1]) pendingOrder.set(String(q[1]), idx + 1);
       });
 
@@ -1233,6 +1478,7 @@ export class JobManager extends EventEmitter {
   async reconcileSingleJob(
     jobId: string,
     ackAlreadyChecked = false,
+    updateExternalQueue = true,
   ): Promise<void> {
     this.store.syncIfModifiedExternally();
     const before = this.store.getJob(jobId);
@@ -1249,17 +1495,20 @@ export class JobManager extends EventEmitter {
       return;
     }
     if (!this.current(job)) return;
+    const epoch = this.identityEpoch;
+    const endpoint = this.client.getEndpointSignal?.();
 
     try {
       const history = await this.client.getHistory(job.promptId);
+      if (endpoint?.aborted || epoch !== this.identityEpoch || !this.current(job)) return;
       const entry = history?.[job.promptId];
       if (!entry) {
-        if (job.origin === "external" && this.current(job)) {
+        if (updateExternalQueue && job.origin === "external") {
           const observed = {revision: job.revision ?? 0, promptId: job.promptId, comfyUrl: job.comfyUrl};
           const queue = await this.client.getQueue();
-          if (!this.current(job)) return;
+          if (endpoint?.aborted || epoch !== this.identityEpoch || !this.current(job)) return;
           const running = queue.queue_running?.some(row => row[1] === job.promptId);
-          const pending = [...(queue.queue_pending || [])].sort((a,b) => Number(a[0]) - Number(b[0]));
+          const pending = pendingInExecutionOrder(queue);
           const rank = pending.findIndex(row => row[1] === job.promptId);
           if (running && job.status !== "running") {
             this.persistAndNotify({...job, status:"running", startedAt:job.startedAt || new Date().toISOString(),
@@ -1270,216 +1519,297 @@ export class JobManager extends EventEmitter {
         }
         return;
       }
-      const row = entry.prompt;
-      const meta = Array.isArray(row) ? row[3] : undefined;
-      if (
-        (Array.isArray(row) && row[1] && row[1] !== job.promptId) ||
-        (job.origin !== "external" && meta?.agy_job_id && meta.agy_job_id !== job.id) ||
-        (meta?.client_id && meta.client_id !== job.clientId)
-      )
-        return;
-
-      const statusStr = String(entry?.status?.status_str || "");
-      if (!this.current(job)) return;
-      const messages = Array.isArray(entry?.status?.messages)
-        ? entry.status.messages
-        : [];
-      if (
-        messages.some(
-          (m: any) => Array.isArray(m) && m[0] === "execution_interrupted",
-        )
-      ) {
-        this.finalizeCanceled(job, "ComfyUI execution interrupted (history)");
-        return;
-      }
-      if (statusStr === "error") {
-        const msgs = Array.isArray(entry?.status?.messages)
-          ? entry.status.messages
-          : [];
-        const errTuple = msgs.find(
-          (m: any) => Array.isArray(m) && m[0] === "execution_error",
-        );
-        const errPayload = (errTuple?.[1] || {}) as Record<string, any>;
-        this.finalizeError(job, {
-          message: String(
-            errPayload.exception_message || "Execution failed (from history)",
-          ),
-          nodeId: errPayload.node_id ? String(errPayload.node_id) : undefined,
-          nodeType: errPayload.node_type
-            ? String(errPayload.node_type)
-            : undefined,
-          exceptionType: errPayload.exception_type
-            ? String(errPayload.exception_type)
-            : undefined,
-        });
-        return;
-      }
-
-      if (
-        entry?.status?.completed ||
-        statusStr === "success" ||
-        (!entry.status && entry.outputs)
-      ) {
-        await this.handlePromptSuccess(job.promptId, entry);
-      }
+      await this.reconcileHistoryEntry(job, entry);
     } catch {
       // ignore if ComfyUI unreachable during reconcile
     }
   }
 
+  private async reconcileHistoryEntry(job: ComfyJob, entry: any) {
+    this.store.syncIfModifiedExternally();
+    const live = this.store.getJob(job.id);
+    if (!entry || !live || live.promptId !== job.promptId || !this.current(live) || isTerminal(live.status)) return;
+    job = live;
+    const row = entry.prompt;
+    const meta = Array.isArray(row) ? row[3] : undefined;
+    if (
+      (Array.isArray(row) && row[1] && row[1] !== job.promptId) ||
+      (job.origin !== "external" && meta?.agy_job_id && meta.agy_job_id !== job.id) ||
+      (meta?.client_id && meta.client_id !== job.clientId)
+    )
+      return;
+
+    const statusStr = String(entry?.status?.status_str || "");
+    const messages = Array.isArray(entry?.status?.messages)
+      ? entry.status.messages
+      : [];
+    if (
+      messages.some(
+        (m: any) => Array.isArray(m) && m[0] === "execution_interrupted",
+      )
+    ) {
+      this.finalizeCanceled(job, "ComfyUI execution interrupted (history)");
+      return;
+    }
+    if (statusStr === "error") {
+      const errTuple = messages.find(
+        (m: any) => Array.isArray(m) && m[0] === "execution_error",
+      );
+      const errPayload = (errTuple?.[1] || {}) as Record<string, any>;
+      this.finalizeError(job, {
+        message: String(
+          errPayload.exception_message || "Execution failed (from history)",
+        ),
+        nodeId: errPayload.node_id ? String(errPayload.node_id) : undefined,
+        nodeType: errPayload.node_type
+          ? String(errPayload.node_type)
+          : undefined,
+        exceptionType: errPayload.exception_type
+          ? String(errPayload.exception_type)
+          : undefined,
+      });
+      return;
+    }
+
+    if (
+      entry?.status?.completed ||
+      statusStr === "success" ||
+      (!entry.status && entry.outputs)
+    ) {
+      await this.handlePromptSuccess(job, entry);
+    }
+  }
+
   private async handlePromptSuccess(
-    promptId: string,
+    job: ComfyJob,
     history?: any,
   ): Promise<void> {
-    const prior = this.completing.get(promptId);
+    const prior = this.completing.get(job.id);
     if (prior) return prior;
-    const pending = this.complete(promptId, history).finally(() =>
-      this.completing.delete(promptId),
+    const pending = this.complete(job, history).finally(() =>
+      this.completing.delete(job.id),
     );
-    this.completing.set(promptId, pending);
+    this.completing.set(job.id, pending);
     return pending;
   }
   private async complete(
-    promptId: string,
+    job: ComfyJob,
     preloadedHistoryEntry?: any,
   ): Promise<void> {
-    const job = this.find(promptId);
-    if (!job || isTerminal(job.status)) return;
-
     const entry = preloadedHistoryEntry;
-    if (!entry || !this.current(job)) return;
-    const latest = this.store.getJob(job.id);
-    if (latest && isTerminal(latest.status)) {
-      this.resolveWaiters(latest);
-      return;
-    }
+    const epoch = this.identityEpoch;
     if (
-      entry.status &&
-      !entry.status.completed &&
-      entry.status.status_str !== "success"
-    ) {
-      if (entry.status.status_str === "error")
-        await this.reconcileSingleJob(job.id);
-      return;
-    }
-
-    const refs = entry?.outputs
+      !entry || !this.current(job) ||
+      (entry.status && !entry.status.completed && entry.status.status_str !== "success")
+    ) return;
+    const abort = new AbortController();
+    const endpoint = this.client.getEndpointSignal?.();
+    const signal = endpoint ? AbortSignal.any([abort.signal, endpoint]) : abort.signal;
+    let previousCheck = -Infinity;
+    const assertActive = (force = false) => {
+      signal.throwIfAborted();
+      if (epoch !== this.identityEpoch || !this.current(job))
+        throw Error("ComfyUI archive endpoint changed.");
+      if (!force && performance.now() - previousCheck < 200) return;
+      previousCheck = performance.now();
+      this.store.syncIfModifiedExternally();
+      const live = this.store.getJob(job.id);
+      if (!live || live.promptId !== job.promptId || isTerminal(live.status)) {
+        if (live && isTerminal(live.status)) this.resolveWaiters(live);
+        const error = new Error("ComfyUI archive job is no longer active.");
+        abort.abort(error);
+        throw error;
+      }
+      return live;
+    };
+    const refs = entry.outputs
       ? extractMediaRefsFromOutputMap(entry.outputs)
       : [];
-    const savedOutputs: JobOutputMedia[] = [];
-    const assets: AssetRecord[] = [];
-    const jobOutputDir = assertPathAuthorized(
-      path.join(this.store.paths.outputsDir, job.id),
-      [this.store.paths.outputsDir],
-    );
-    fs.mkdirSync(jobOutputDir, { recursive: true });
-
-    const modelSummary = inferModelSummary(job.promptGraph);
-    const results: Array<{ mediaItem: JobOutputMedia; assetRecord: AssetRecord } | null> =
-      new Array(refs.length).fill(null);
-    const now = new Date().toISOString();
-
-    let nextIdx = 0;
-    const workerCount = Math.min(4, Math.max(1, refs.length));
-    await Promise.all(
-      Array.from({ length: workerCount }, async () => {
-        for (;;) {
-          const idx = nextIdx++;
-          if (idx >= refs.length) break;
-          const ref = refs[idx];
-          let localPath: string | undefined;
-          let mimeType = guessMimeType(ref.filename);
-          let sizeBytes: number | undefined;
-
-          try {
-            if (!this.current(job)) return;
-            const fetched = await this.client.viewMedia(ref);
-            mimeType = fetched.mimeType || mimeType;
-            sizeBytes = fetched.buffer.length;
-            const safeName = path
-              .basename(ref.filename)
-              .replace(/[^\w.\-()]+/g, "_");
-            const destName =
-              refs.length > 1
-                ? `${String(idx + 1).padStart(2, "0")}_${safeName}`
-                : safeName;
-            const dest = assertPathAuthorized(path.join(jobOutputDir, destName), [
-              jobOutputDir,
-            ]);
-            atomicWriteFile(dest, fetched.buffer);
-            localPath = dest;
-          } catch (err: any) {
-            logger.warn(
-              "job-manager",
-              `Could not download media ${ref.filename}: ${err?.message || err}`,
-            );
-          }
-
-          const mediaItem: JobOutputMedia = {
-            ...ref,
-            id: `asset_${job.id}_${idx + 1}`,
-            kind: ref.kind || guessMediaKind(ref.filename),
-            mimeType,
-            sizeBytes,
-            localPath,
-            createdAt: now,
-          };
-
-          const assetRecord: AssetRecord = {
-            ...mediaItem,
-            studioScope: job.studioScope,
-            jobId: job.id,
-            promptId: job.promptId,
-            workflowId: job.workflowId,
-            workflowName: job.workflowName,
-            paramsSummary: job.paramsUsed,
-            modelSummary,
-            conversationId: job.conversationId,
-          };
-          results[idx] = { mediaItem, assetRecord };
+    let stage: ArchiveStage | undefined;
+    let unlock: (() => Promise<void>) | undefined;
+    let committed = false;
+    this.archiving.set(job.id, abort);
+    try {
+      assertActive(true);
+      const root = this.store.paths.outputsDir;
+      const jobOutputDir = path.join(root, job.id);
+      let staged: Array<StagedOutput | undefined> = [];
+      if (refs.length && safePart(job.id)) {
+        try {
+          // Competing native processes must not race a successful transfer
+          // against an early remote-only terminal commit. This lock is per
+          // job; a busy owner never blocks other jobs or unboundedly waits.
+          checkedArchiveDir(root, root);
+          unlock = await locks.lock(jobOutputDir, {
+            realpath: false,
+            retries: { retries: 4, minTimeout: 25, maxTimeout: 200 },
+            onCompromised: (error) => abort.abort(error),
+          });
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ELOCKED") return;
+          logger.warn("job-manager", "Could not lock media archive: " + String(error));
         }
-      }),
-    );
+        if (unlock) {
+          // The winner may already have finished while this lock was awaited.
+          assertActive(true);
+          try {
+            stage = new ArchiveStage(root);
+          } catch (error) {
+            logger.warn("job-manager", "Could not create media archive staging: " + String(error));
+          }
+        }
+        if (stage)
+          staged = await this.stageArchiveOutputs(stage, refs, signal, assertActive);
+      }
 
-    if (!this.current(job)) return;
-    for (const item of results) {
-      if (!item) continue;
-      savedOutputs.push(item.mediaItem);
-      assets.push(item.assetRecord);
-    }
-
-    if (entry?.outputs && typeof entry.outputs === "object") {
-      for (const [nodeId, outObj] of Object.entries<any>(entry.outputs)) {
-        const rawText = outObj?.text;
-        const textVal = Array.isArray(rawText)
-          ? rawText.map((x) => String(x ?? "")).filter(Boolean).join("\n")
-          : typeof rawText === "string"
-            ? rawText
-            : "";
-        if (textVal.trim()) {
-          this.appendTextOutput(job, nodeId, textVal, false);
+      let published = new Map<string, string>();
+      const ready = staged.flatMap(item => item ? [item] : []);
+      if (stage && ready.length) {
+        assertActive(true);
+        try {
+          published = stage.publish(jobOutputDir, ready);
+        } catch (error) {
+          // Remote references still work if the output directory or disk is unavailable.
+          logger.warn("job-manager", "Could not publish media archive: " + String(error));
+          stage.dispose(false);
+          stage = undefined;
         }
       }
+
+      // Preserve progress/text from newer WebSocket events during the transfer.
+      job = { ...assertActive(true)! };
+      const modelSummary = inferModelSummary(job.promptGraph);
+      const now = new Date().toISOString();
+      const savedOutputs = refs.map((ref, idx): JobOutputMedia => {
+        const archived = staged[idx];
+        const localPath = archived && published.get(archived.name);
+        return {
+          ...ref,
+          id: `asset_${job.id}_${idx + 1}`,
+          kind: ref.kind || guessMediaKind(ref.filename),
+          mimeType: archived?.mimeType || guessMimeType(ref.filename),
+          ...(localPath ? { localPath, sizeBytes: archived.sizeBytes } : {}),
+          createdAt: now,
+        };
+      });
+      const assets: AssetRecord[] = savedOutputs.map(mediaItem => ({
+        ...mediaItem,
+        studioScope: job.studioScope,
+        jobId: job.id,
+        promptId: job.promptId,
+        workflowId: job.workflowId,
+        workflowName: job.workflowName,
+        paramsSummary: job.paramsUsed,
+        modelSummary,
+        conversationId: job.conversationId,
+      }));
+
+      if (entry.outputs && typeof entry.outputs === "object") {
+        for (const [nodeId, outObj] of Object.entries<any>(entry.outputs)) {
+          const rawText = outObj?.text;
+          const textVal = Array.isArray(rawText)
+            ? rawText.map((x) => String(x ?? "")).filter(Boolean).join("\n")
+            : typeof rawText === "string"
+              ? rawText
+              : "";
+          if (textVal.trim()) this.appendTextOutput(job, nodeId, textVal, false);
+        }
+      }
+
+      const durationMs = Math.max(0, Date.parse(now) - Date.parse(job.startedAt || job.createdAt));
+      job.status = "completed";
+      job.completedAt = now;
+      job.durationMs = durationMs;
+      job.outputs = savedOutputs;
+      job.progress = {
+        ...job.progress,
+        percent: 100,
+        isDeterminate: true,
+        queuePosition: 0,
+        label: `已完成 · 耗时 ${(durationMs / 1000).toFixed(1)} 秒`,
+      };
+      this.commitTerminal(job, "job_completed", assets, () => { committed = true; });
+      if (committed) this.store.pruneOldJobs(120);
+    } finally {
+      stage?.dispose(committed);
+      if (this.archiving.get(job.id) === abort) this.archiving.delete(job.id);
+      await unlock?.().catch(error => logger.warn("job-manager", "Archive lock release failed: " + String(error)));
     }
+  }
 
-    const completedAt = new Date().toISOString();
-    const startMs = Date.parse(job.startedAt || job.createdAt);
-    const durationMs = Math.max(0, Date.parse(completedAt) - startMs);
-
-    job.status = "completed";
-    job.completedAt = completedAt;
-    job.durationMs = durationMs;
-    job.outputs = savedOutputs;
-    job.progress = {
-      ...job.progress,
-      percent: 100,
-      isDeterminate: true,
-      queuePosition: 0,
-      label: `已完成 · 耗时 ${(durationMs / 1000).toFixed(1)} 秒`,
-    };
-
-    this.commitTerminal(job, "job_completed", assets);
-    this.store.pruneOldJobs(120);
+  private async stageArchiveOutputs(
+    stage: ArchiveStage,
+    refs: ComfyMediaRef[],
+    signal: AbortSignal,
+    assertActive: (force?: boolean) => unknown,
+  ) {
+    const jobLimit = Math.min(this.archiveLimits.jobBytes ?? MAX_ARCHIVE_JOB_BYTES, MAX_ARCHIVE_JOB_BYTES);
+    const fileLimit = Math.min(this.archiveLimits.fileBytes ?? MAX_ARCHIVE_FILE_BYTES, MAX_ARCHIVE_FILE_BYTES);
+    const archived: Array<StagedOutput | undefined> = new Array(refs.length);
+    let reserved = 0;
+    let nextIdx = 0;
+    await Promise.all(Array.from({ length: Math.min(4, refs.length) }, async () => {
+      for (;;) {
+        const idx = nextIdx++;
+        if (idx >= refs.length || signal.aborted) return;
+        const ref = refs[idx];
+        const temp = path.join(stage.pending, idx + ".part");
+        let bytesWritten = 0;
+        let partCreated = false;
+        try {
+          assertActive(true);
+          const maxBytes = Math.min(fileLimit, jobLimit - reserved);
+          if (maxBytes < 1) continue;
+          stage.assertIntact();
+          const handle = await fs.promises.open(temp, "wx", 0o600);
+          partCreated = true;
+          let downloaded: { sizeBytes: number; mimeType: string };
+          let stat: fs.Stats;
+          try {
+            downloaded = await this.client.streamMedia(ref, {
+              signal, maxBytes,
+              write: async chunk => {
+                assertActive();
+                if (reserved + chunk.byteLength > jobLimit)
+                  throw Error("Run outputs exceed the local archive byte budget.");
+                reserved += chunk.byteLength;
+                bytesWritten += chunk.byteLength;
+                for (let offset = 0; offset < chunk.byteLength; ) {
+                  const part = await handle.write(chunk, offset, chunk.byteLength - offset);
+                  if (!part.bytesWritten) throw Error("Writing the archive made no progress.");
+                  offset += part.bytesWritten;
+                }
+              },
+            });
+            stat = await handle.stat();
+          } finally {
+            await handle.close();
+          }
+          if (!stat.isFile() || stat.size !== bytesWritten || downloaded.sizeBytes !== bytesWritten)
+            throw Error("Device transfer did not match the local archive byte count.");
+          assertActive(true);
+          stage.assertIntact();
+          const clean = path.basename(ref.filename).replace(/[^\w.\-()]+/g, "_");
+          const ext = path.extname(clean);
+          const name = (refs.length > 1 ? `${String(idx + 1).padStart(2, "0")}_` : "") +
+            (clean.length <= 210 ? clean : clean.slice(0, 195) + ext.slice(0, 15));
+          checkArchiveFile(temp, stat);
+          fs.renameSync(temp, path.join(stage.ready, name));
+          archived[idx] = { ...downloaded, name, stat };
+        } catch (error) {
+          reserved -= bytesWritten;
+          if (!signal.aborted)
+            logger.warn("job-manager", `Could not archive media ${ref.filename}: ${String(error)}`);
+          if (partCreated) {
+            try {
+              stage.assertIntact();
+              fs.unlinkSync(temp);
+            } catch { /* the pending directory never publishes */ }
+          }
+        }
+      }
+    }));
+    return archived;
   }
 
   private appendTextOutput(
@@ -1543,6 +1873,7 @@ export class JobManager extends EventEmitter {
     job: ComfyJob,
     event: string,
     assets: AssetRecord[] = [],
+    onCommitted?: () => void,
   ): void {
     this.clearRecovery(job.id);
     const ackTimer = this.ackTimers.get(job.id);
@@ -1553,9 +1884,13 @@ export class JobManager extends EventEmitter {
     delete job.pendingPromptAck;
     delete job.pendingAckSearchStoppedAt;
     const actual = this.store.finishJob(job, assets);
+    const committed = actual === job && this.store.getJob(job.id) === actual;
+    if (isTerminal(actual.status) && actual.status !== "completed")
+      this.archiving.get(job.id)?.abort(new Error("ComfyUI job ended without a completed archive."));
+    if (committed) onCommitted?.();
     this.emit("job_updated", actual);
     this.resolveWaiters(actual);
-    if (actual === job) this.emit(event, actual);
+    if (committed) this.emit(event, actual);
   }
 
   private persistAndNotify(
@@ -1572,9 +1907,9 @@ export class JobManager extends EventEmitter {
   private resolveWaiters(job: ComfyJob): void {
     const set = this.waiters.get(job.id);
     if (!set) return;
-    for (const cb of Array.from(set)) {
+    for (const waiter of Array.from(set)) {
       try {
-        cb(job);
+        waiter.done(job);
       } catch {
         // ignore listener failure
       }

@@ -6,14 +6,35 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: ['22.15.0', '24']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
+      - name: Enable Chromium tests on the current LTS lane
+        if: matrix.node == '24'
+        shell: bash
+        run: |
+          if chrome="$(command -v google-chrome || command -v chromium)"; then
+            echo "AGY_CHROMIUM=$chrome" >> "$GITHUB_ENV"
+          else
+            npx --no-install playwright-core install --with-deps chromium
+          fi
+      - name: Check that the browser gate really launches
+        if: matrix.node == '24'
+        run: node --input-type=module -e "import {chromium} from 'playwright-core'; const b=await chromium.launch({headless:true,executablePath:process.env.AGY_CHROMIUM}); await b.close();"
       - run: npm run verify
+      - run: node scripts/verify/packages.mjs
+      - name: Check committed runtime and inventory match sources
+        run: git diff --exit-code -- dist docs/MCP-INVENTORY.json

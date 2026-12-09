@@ -4,7 +4,6 @@ import { decodeWorkflowHandle,intersectWorkflowIds,qualifyWorkflowReply } from '
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { assertPathAuthorized } from '../config/paths.js';
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { ListToolsRequestSchema, type CallToolResult, type Tool } from '@modelcontextprotocol/sdk/types.js';
@@ -13,16 +12,17 @@ import { definitions } from '../scoped/contracts.js';
 import { KEY, VERSION, toolNames, type Obj, type ToolName } from '../scoped/service/common.js';
 import { callScoped, type ScopedCallContext } from './scoped-calls.js';
 import { checkNativeTicket } from '../scoped/service/classic-route.js';
-import { callScopes, visibleJob } from './call-scope.js';
+import { callScopes, visibleJob, visibleAsset } from './call-scope.js';
 import { StudioContexts } from '../merged/context.js';
 import { projectJob,projectFlow,projectAssets,parseAsset } from '../merged/projection.js';
 import { mergeCatalogPage, type CatalogPage } from './catalog-page.js';
 import { assertNativeNodePolicy } from '../merged/node-policy.js';
-import { findSubmission,reserveSubmission } from '../merged/submissions.js';
+import { findSubmission,replaySubmission,reserveSubmission } from '../merged/submissions.js';
 import { waitForStudioChange } from '../merged/ui-events.js';
 import { guardedUiAction } from '../merged/guarded-ui.js';
 import * as native from '../merged/receipts.js';
-import { summarizeJobForModel,compactDetailParams, type ToolRuntimeContext } from './tools.js';
+import { summarizeJobForModel,compactDetailParams,submissionState,openLocalFolder, type ToolRuntimeContext } from './tools.js';
+import type { ComfyJob } from '../shared/types.js';
 
 type Shape=z.ZodObject;
 type Extra = ScopedCallContext;
@@ -41,15 +41,19 @@ function boundedStudio(snapshot:Obj){
   for(const [name,budget] of [['jobs',290000],['workflows',280000],['assets',150000]] as const){
     const rows:Obj[]=snapshot[name]??[];const visible:Obj[]=[];let used=0,shortened=0;
     for(let row of rows){let bytes=cost(row);
-      if(name==='workflows'&&bytes>6500){row={id:row.id,name:String(row.name).slice(0,180),category:String(row.category||'').slice(0,100),tags:(row.tags??[]).slice(0,12),sourceFormat:row.sourceFormat,nodeCount:row.nodeCount,verified:row.verified,guarded:row.guarded,updatedAt:row.updatedAt,params:[],loadArea:[],skillFiles:[],lazyDetails:true};bytes=cost(row);}
-      if(name==='jobs'&&bytes>60000){row={...row,preview:undefined,paramsUsed:undefined,outputs:row.outputs?.slice(0,4),error:row.error?{message:String(row.error.message??'').slice(0,400)}:undefined};bytes=cost(row);}
-      if(name==='assets'&&bytes>12000){row={...row,paramsSummary:undefined};bytes=cost(row);}
-      if(used+bytes>budget){shortened++;continue;}visible.push(row);used+=bytes;
+      if(name==='workflows'&&bytes>6500){row={id:row.id,name:String(row.name).slice(0,180),category:String(row.category||'').slice(0,100),tags:(row.tags??[]).slice(0,12).map((s:unknown)=>String(s).slice(0,64)),sourceFormat:row.sourceFormat,nodeCount:row.nodeCount,verified:row.verified,guarded:row.guarded,updatedAt:row.updatedAt,params:[],loadArea:[],skillFiles:[],lazyDetails:true};bytes=cost(row);}
+      if(name==='jobs'&&bytes>60000){row=catalogJob(row);bytes=cost(row);}
+      if(name==='assets'&&bytes>12000){row={id:row.id,jobId:row.jobId,outputId:row.outputId,filename:String(row.filename??'').slice(0,512),kind:row.kind,mimeType:row.mimeType,sizeBytes:row.sizeBytes,workflowName:String(row.workflowName??'').slice(0,180),createdAt:row.createdAt,guarded:row.guarded};bytes=cost(row);}
+      if(used+bytes>budget){shortened=rows.length-visible.length;break;}visible.push(row);used+=bytes;
     }
     snapshot[name]=visible;if(shortened)trimmed[name]=shortened;
   }
   if(snapshot.externalExecution){const x=snapshot.externalExecution;snapshot.externalExecution={promptId:'外部设备任务',percent:x.percent,step:x.step,maxSteps:x.maxSteps,updatedAt:x.updatedAt,startedAt:x.startedAt,currentNodeType:'外部任务'};}
   snapshot.truncated=trimmed;
+  for(const [collection,prefix] of [['jobs','job'],['assets','asset']]){
+    const taken=snapshot[collection]?.length??0, next=snapshot[prefix+'Offset']+taken;
+    if(taken&&next<snapshot[prefix+'Total'])snapshot[prefix+'NextOffset']=next;
+  }
   if(cost(snapshot)>890000){snapshot.logs=[];snapshot.systemStats=null;snapshot.ws={connected:snapshot.ws?.connected,reconnecting:snapshot.ws?.reconnecting,queueRemaining:snapshot.ws?.queueRemaining};}
   if(cost(snapshot)>900000)throw Error('当前设备状态元数据过大；请用分页列表与指定任务 ID 查看。');
   return snapshot;
@@ -57,6 +61,23 @@ function boundedStudio(snapshot:Obj){
 const unpack=(r:CallToolResult):Obj=>r.structuredContent??JSON.parse((r.content.find(b=>b.type==='text') as {text:string}).text);
 const keep=(o:Obj)=>Object.fromEntries(Object.entries(o).filter(([,v])=>v!==undefined));
 const requiredKey=(k?:string)=>{if(!k)throw Error('请先在同一 Studio 的设置中恢复此旧工作区；不会查找或猜测其他工作区。');return k;};
+const catalogJob=(j:Obj)=>{
+  const {textOutputs,paramsUsed,preview,...rest}=j;
+  const {nodeStates,...progressFields}=rest.progress??{};
+  const progress=Object.fromEntries(Object.entries(progressFields)
+    .filter(([,v])=>v===null||['string','number','boolean'].includes(typeof v))
+    .map(([k,v])=>[k,typeof v==='string'?v.slice(0,240):v]));
+  const outputs=Array.isArray(rest.outputs)?rest.outputs:[];
+  return {...rest,progress,
+    workflowName:String(rest.workflowName??'').slice(0,180),
+    submissionIssues:Array.isArray(rest.submissionIssues)?rest.submissionIssues.slice(0,3).map((v:Obj)=>({nodeId:v.nodeId,message:String(v.message??'').slice(0,220)})):undefined,
+    outputs:outputs.slice(0,4).map(o=>({id:o.id,outputId:o.outputId,filename:String(o.filename??'').slice(0,180),kind:o.kind,mimeType:o.mimeType})),
+    outputCount:j.outputCount??outputs.length,textOutputCount:j.textOutputCount??textOutputs?.length??0,
+    error:rest.error?{message:String(rest.error.message??'').slice(0,600)}:undefined};
+};
+const catalogFlow=(value:Obj)=>({...value,name:String(value.name??'').slice(0,180),
+  category:String(value.category??'').slice(0,100),description:String(value.description??'').slice(0,384),
+  tags:(value.tags??[]).slice(0,16).map((s:unknown)=>String(s).slice(0,64))});
 function graft(a:Shape,b?:Shape):Shape {
   if(!b)return a;
   const props:Record<string,z.ZodType>={};
@@ -84,7 +105,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       advertised.push({name:full,title:config.title,description:config.description,inputSchema:schema as Tool['inputSchema'],
         ...(config._meta?{_meta:config._meta}:{}), ...(config.annotations?{annotations:config.annotations}:{})});
     }
-    return server.registerTool(full,config as {inputSchema:Shape},(a,e)=>handler(a,e));
+    return server.registerTool(full,config as {inputSchema:Shape},(a,e)=>{e.signal.throwIfAborted();return handler(a,e);});
   }
   async function route(k:string,raw:Obj,e:Extra):Promise<CallToolResult>{
     const explicit=Object.hasOwn(raw,'sessionKey');
@@ -107,6 +128,10 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       if(!KEY.test(raw.sessionKey||''))throw Error('旧工作区密钥无效。');
       return callScoped(broker,k,raw,e);
     }
+    if(k==='get_outputs'&&raw.includeImage!==undefined&&raw.includeImageBlocks!==undefined&&raw.includeImage!==raw.includeImageBlocks)
+      throw Error('includeImage 与 includeImageBlocks 不一致；请仅指定一个开关。');
+    if(k==='import_workflow'&&raw.graph!==undefined&&raw.workflowJson!==undefined)
+      throw Error('只可指定一个工作流导入源。');
     const scope=await contexts.resolve(e);
     const actionNeedsOwner=([
       'run_workflow','retry_job','create_receipt','find_submission','forget_asset','get_media','get_preview',
@@ -140,7 +165,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       const isPrivateFlow=h?h.origin==='legacy':legacyFlow(fid) && ctx.store.getWorkflow(fid)?.id!==fid;
       const targetPrivate=isPrivateFlow||legacyJob(raw.jobId)||!!parseAsset(raw.assetId);
       const dispatch=async():Promise<CallToolResult>=>{
-      const submissionOp=k==='run_workflow'||k==='retry_job'||k==='ui_workflow_action'&&raw.action==='run'||k==='ui_job_action'&&raw.action==='retry';
+      const submissionOp=k==='run_workflow'||k==='retry_job'||k==='ui_workflow_action'&&raw.action==='run'||k==='ui_job_action'&&raw.action==='retry'||k==='batch_control'&&raw.action==='retry_failed';
       if(submissionOp&&key&&raw.idempotencyKey){
         // Older engines used independent per-workspace key namespaces. Once a studio
         // links one, never turn an ambiguous replay into an extra submission.
@@ -154,9 +179,13 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
         const value=await guardedUiAction(k,raw,requiredKey(key),broker,e);
         if(!value)throw Error('此操作不适用于已恢复的旧资料；未修改或提交任何任务。');return value;
       }
-      if(raw.jobId && k!=='batch_control' && !legacyJob(raw.jobId))visibleNativeJob(raw.jobId);
-      if(raw.assetId&&!parseAsset(raw.assetId)){const a=ctx.store.getAsset(raw.assetId);if(!a)throw Error('资产不存在');const job=ctx.store.getJob(a.jobId);
-        if(job)visibleNativeJob(job.id);else if(a.studioScope&&a.studioScope!==scope.contextId)throw Error('当前上下文没有此归档记录');}
+      const retryNative=(k==='retry_job'||k==='ui_job_action'&&raw.action==='retry')&&!targetPrivate;
+      if(raw.jobId && !retryNative && k!=='batch_control' && !legacyJob(raw.jobId))visibleNativeJob(raw.jobId);
+      if(raw.assetId&&!parseAsset(raw.assetId)){
+        const a=ctx.store.getAsset(raw.assetId);
+        if(!a||!visibleAsset(a,ctx.store.getJob(a.jobId)))throw Error('当前上下文没有此归档记录');
+        if(raw.jobId&&raw.jobId!==a.jobId)throw Error('任务与资产标识不一致；未执行。');
+      }
       if(k==='read_completion'){
         const r=await native.readNativeCompletion(ctx.store,raw.receipt,raw.includeImage??false);
         if(!r)return callScoped(broker,k,raw,e);
@@ -167,7 +196,12 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       if(k==='get_preview'&&!targetPrivate)return text(await native.getNativePreview(ctx.store,raw.jobId,owner,raw));
       if(k==='output_path'&&!targetPrivate){
         const p=await native.nativeOutputPath(ctx.store,raw.jobId,owner,raw as any);
-        if(raw.openDirectory)await callback('ui_job_action',{action:'open_dir',jobId:raw.jobId,assetId:raw.outputId},e);
+        if(raw.openDirectory){
+          e.signal.throwIfAborted();
+          const dir=path.dirname(p.path);
+          await openLocalFolder(dir);
+          return text({...p,openedDir:dir});
+        }
         return text(p);
       }
       if(k==='forget_asset'&&!targetPrivate)return text(await native.forgetNativeAsset(ctx.store,raw.jobId,owner,raw as any));
@@ -176,25 +210,35 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
         const old=key?await broker.call('find_submission',{sessionKey:key,idempotencyKey:raw.idempotencyKey},e.signal):undefined;
         if(r&&old?.found)return text({found:true,ambiguous:true,jobIds:[...r.jobIds,old.job.id],message:'两份已授权的历史记录曾使用同一键。请按具体任务 ID 查看，不会自动选择或再次生成。'});
         if(r && ctx.batches){try {return text({found:true, batch:ctx.batches.details(scope.contextId,"batch_"+r.jobIds[0].slice(4)),jobIds:r.jobIds});}catch{/* not a managed batch */}}
-        if(r){const jobs=r.jobIds.map(id=>ctx.store.getJob(id)).filter(visibleJob);return text({found:true,jobIds:r.jobIds,job:jobs[0]?summarizeJobForModel(jobs[0]):undefined,pendingConfirmation:jobs.length!==r.jobIds.length});}
+        if(r){const jobs=r.jobIds.map(id=>ctx.store.getJob(id)).filter((j):j is ComfyJob=>!!j&&visibleJob(j));return text({found:true,jobIds:r.jobIds,job:jobs[0]?summarizeJobForModel(jobs[0]):undefined,...submissionState(jobs,r.jobIds.length)});}
         return old?.found?text({found:true,jobIds:[old.job.id],job:projectJob(old.job)}):text({found:false,jobIds:[]});
       }
-      if((k==='retry_job'||(k==='ui_job_action'&&raw.action==='retry'))&&!targetPrivate){
-        const source=visibleNativeJob(raw.jobId), key=raw.idempotencyKey;
+      if(retryNative){
+        const jobId=z.string().trim().min(1).max(128).parse(raw.jobId), key=raw.idempotencyKey;
+        const request={operation:'retry',sourceJobId:jobId},root=ctx.store.paths.dataDir;
+        const replay=(jobIds:string[])=>{
+          ctx.store.syncIfModifiedExternally();
+          const stored=ctx.store.getJob(jobIds[0]),j=stored&&visibleJob(stored)?stored:undefined;
+          const rejected=j?.submissionStatus==='rejected';
+          return text({ok:!rejected,replayed:true,jobIds,...submissionState(j?[j]:[],1),job:j?summarizeJobForModel(j):undefined},rejected);
+        };
+        if(key){const existing=await replaySubmission(root,scope.contextId,key,request,1);if(existing)return replay(existing.jobIds);}
+        const source=visibleNativeJob(jobId);
         if(!['failed','completed','canceled'].includes(source.status)||!source.promptGraph)throw Error('此任务尚未确认终态或没有可重跑的图；不会重提。');
-        const request={operation:'retry',sourceJobId:source.id},root=ctx.store.paths.dataDir;
-        if(!key || !await findSubmission(root,scope.contextId,key)){
-          const endpoint=ctx.client.getBaseUrl();
-          if(source.comfyUrl&&source.comfyUrl!==endpoint)throw Error('请先返回原设备端点；未提交。');
-          const info=await ctx.client.getObjectInfo();
-          await assertNativeNodePolicy(source.promptGraph,info,endpoint,{mediaInputs:ctx.client.recentInputMedia(scope.contextId)});
-          if(ctx.client.getBaseUrl()!==endpoint)throw Error('设备连接已切换；未提交。');
-        }
+        const endpoint=ctx.client.getBaseUrl(),serial=ctx.endpointEpoch?.value;
+        if(source.comfyUrl&&source.comfyUrl!==endpoint)throw Error('请先返回原设备端点；未提交。');
+        const info=await ctx.client.getObjectInfo();
+        await assertNativeNodePolicy(source.promptGraph,info,endpoint,{mediaInputs:ctx.client.recentInputMedia(scope.contextId)});
+        const check=()=>{
+          e.signal.throwIfAborted();
+          if(ctx.client.getBaseUrl()!==endpoint||ctx.endpointEpoch?.value!==serial)throw Error('设备连接已切换；未提交。');
+        };
+        check();
         const reservation=key?await reserveSubmission(root,scope.contextId,key,request,1):undefined;
-        if(reservation&&!reservation.fresh){ctx.store.syncIfModifiedExternally();const j=ctx.store.getJob(reservation.jobIds[0]);
-          return text({ok:true,replayed:true,jobIds:reservation.jobIds,pendingConfirmation:!j,job:visibleJob(j)?summarizeJobForModel(j!):undefined});}
-        const job=await ctx.jobManager.retryJob(source.id,contexts.trustedConversationId(e),{studioScope:scope.contextId,reservedJobId:reservation?.jobIds[0]});
-        return text({ok:job.submissionStatus!=='rejected',job:summarizeJobForModel(job),jobIds:[job.id]},job.submissionStatus==='rejected');
+        if(reservation&&!reservation.fresh)return replay(reservation.jobIds);
+        check();
+        const job=await ctx.jobManager.retryJob(source.id,contexts.trustedConversationId(e),{studioScope:scope.contextId,reservedJobId:reservation?.jobIds[0],signal:e.signal});
+        return text({ok:job.submissionStatus!=='rejected',job:summarizeJobForModel(job),jobIds:[job.id],...submissionState([job])},job.submissionStatus==='rejected');
       }
       if(k==='get_outputs'&&legacyJob(raw.jobId))await broker.call('get_outputs',{sessionKey:requiredKey(key),jobId:raw.jobId},e.signal);
       if(['list_jobs','list_workflows','get_outputs','ui_state','snapshot'].includes(k))
@@ -213,7 +257,11 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
           if((raw.batchCount??1)!==1||raw.loadArea||raw.workflowJson)throw Error('旧工作流不接受批量/原始图/共享上传路径；未提交。');
           args={workflowId:raw.workflowId,mode:raw.mode,overrides:raw.params??raw.overrides,idempotencyKey:raw.idempotencyKey,label:raw.workflowName??raw.label,timeoutMs:raw.timeoutMs??(raw.waitTimeoutSec?Math.min(raw.waitTimeoutSec*1000,110000):undefined)};
         }
-        if(k==='validate_workflow')args={workflowId:raw.workflowId,overrides:raw.params??raw.overrides};
+        if(k==='validate_workflow'){
+          if(raw.checkRemoteServer===false)throw Error('此旧工作区验证仅支持联网核对。可用 get_workflow(includePromptGraph:true) 获取 API 图，再作为 workflowJson 做静态检查。');
+          if(raw.workflowJson!==undefined)throw Error('只可指定一个工作流验证源。');
+          args={workflowId:raw.workflowId,overrides:raw.params??raw.overrides};
+        }
         if(k==='workflow_skill'){
           if(raw.action&&raw.action!=='read')throw Error('旧工作流资料不可变；不会修改。');
           args={id:raw.id??raw.workflowId,reference:raw.reference??(raw.relPath==='SKILL.md'?undefined:raw.relPath?.replace(/^references\//,''))};
@@ -276,7 +324,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     const app=k==='ui_state'||k==='snapshot', nativeName=app?'ui_state':k;
     const isJobs=k==='list_jobs',isFlows=k==='list_workflows',isOutputs=k==='get_outputs';
     const nativeArgs=app?keep({jobLimit:1,assetLimit:1,includePreviews:false}):
-      isFlows?keep({category:a.category,search:a.search??a.query,tag:a.tag,includeComfyUserData:a.includeComfyUserData}):
+      isFlows?keep({category:a.category,search:a.search??a.query,tag:a.tag,includeComfyUserData:a.includeComfyUserData,offset:a.offset,limit:a.limit}):
       isJobs?keep({status:a.status,currentConversationOnly:a.currentConversationOnly,limit:a.limit}):isOutputs?keep({jobId:a.jobId,kind:a.kind,search:a.search,limit:a.limit,includeImageBlocks:a.includeImage??a.includeImageBlocks}):rest;
     const guardSnapshot=()=>key?broker.call('snapshot',{sessionKey:key},e.signal):Promise.resolve(undefined);
     const batchesDir=path.join(ctx.store.paths.dataDir,'managed-batches');
@@ -293,7 +341,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       }catch{}
       try{const s=fs.statSync(ctx.store.paths.storeFile,{bigint:true});return [s.ino,s.mtimeNs,s.size,batchStamp].join(':');}catch{return batchStamp;}
     }
-    const hash=(prev:Obj|undefined)=>createHash('sha256').update([instance,scopeId,!!key,nativeStamp(),JSON.stringify(ctx.ws.getStatus()),prev?.serverInstanceId,prev?.revision].join('|')).digest('hex');
+    const hash=(prev:Obj|undefined)=>createHash('sha256').update([instance,scopeId,key??'',nativeStamp(),JSON.stringify(ctx.ws.getStatus()),prev?.serverInstanceId,prev?.revision].join('|')).digest('hex');
     if (app&&afterRevision&&watchMs&&afterRevision===hash(old)){
       const before=old;
       await waitForStudioChange({previousRevision:afterRevision,watchMs,signal:e.signal,
@@ -315,12 +363,16 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       const status=app?a.jobStatus:a.status,offset=app?a.jobOffset??0:a.offset??0,limit=app?a.jobLimit??30:a.limit??20;
       const cid=a.currentConversationOnly?contexts.trustedConversationId(e):undefined;
       const allowed=!a.currentConversationOnly||!!cid;
-      const jobs=allowed ? ctx.store.listJobs({status,conversationId:cid}).filter(visibleJob).map(j=>{
-        // Do not clone every output record to pick a page. Public detail remains on-demand.
-        const v=summarizeJobForModel({...j,outputs:j.outputs.slice(0,10)});return v;
-      }):[];
-      const page=await mergeCatalogPage(jobs,allowed?read('jobs',{status}):undefined,offset,limit);
-      s.jobs=page.rows;s.jobTotal=page.total;s.jobOffset=offset;
+      // Sort and merge by lightweight row keys, summarizing only the selected jobs.
+      const jobs=allowed ? ctx.store.listJobs({status,conversationId:cid}).filter(visibleJob).map(j=>({id:j.id,createdAt:j.createdAt,nativeJob:j})): [];
+      // Linking an old workspace grants a view, not proof that its imported jobs
+      // originated in this conversation. Never label them current-chat results.
+      const page=await mergeCatalogPage(jobs,allowed&&!a.currentConversationOnly?read('jobs',{status}):undefined,offset,limit);
+      s.jobs=page.rows.map(row=>{
+        const j=row.nativeJob as ComfyJob|undefined;
+        const view=j?{...summarizeJobForModel({...j,outputs:j.outputs.slice(0,10)}),outputCount:j.outputs.length}:row;
+        return isJobs?catalogJob(view):view;
+      });s.jobTotal=page.total;s.jobOffset=offset;
       // Only the selected, authorized page may contribute small live thumbnails.
       // Full-size/older frames remain available via the canonical get_preview tool.
       if(app && a.includePreviews!==false){let budget=180*1024;
@@ -332,10 +384,24 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
           row.preview={dataUrl:p.dataUrl,mimeType:p.mimeType,updatedAt:p.updatedAt,nodeId:p.nodeId,promptId:p.promptId};budget-=p.dataUrl.length;
         }
       }
-      if(isJobs){s.total=page.total;s.offset=offset;}
+      if(isJobs){s.total=page.total;s.offset=offset;if(page.rows.length&&offset+page.rows.length<page.total)s.nextOffset=offset+page.rows.length;}
     }
-    if((app||isFlows)&&key){
-      const offset=a.offset??0, max=500;
+    if(isFlows){
+      const offset=s.offset??0, limit=a.limit??50, nativeTotal=s.total??0;
+      if(key){
+        // Native-first order is the original catalog contract. The older engine
+        // is queried only for the remainder of this page and its total count.
+        const take=limit-s.workflows.length;
+        const old=await broker.call('list_workflows',keep({sessionKey:key,query:a.search??a.query,tag:a.tag,category:a.category,
+          offset:Math.max(0,offset-nativeTotal),limit:Math.max(1,take)}),e.signal);
+        s.total=nativeTotal+old.total;
+        if(take>0)s.workflows.push(...old.workflows.slice(0,take).map(projectFlow));
+      }
+      s.workflows=s.workflows.map(catalogFlow);
+      if(s.workflows.length&&offset+s.workflows.length<s.total)s.nextOffset=offset+s.workflows.length;
+    }
+    if(app&&key){
+      const max=500;
       const oldflows:Obj[]=[];
       for(let page=0;page<max;page+=250){
         const f=await broker.call('list_workflows',keep({sessionKey:key,query:a.query??a.search,tag:a.tag,category:a.category,offset:page,limit:250}),e.signal);
@@ -343,14 +409,12 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       }
       const publicFlows=oldflows.map(projectFlow);
       s.workflows=[...(s.workflows??[]),...publicFlows];
-      if(isFlows){s.total=s.workflows.length;s.offset=offset;s.workflows=s.workflows.slice(offset,a.limit===undefined?undefined:offset+a.limit);}
     }
-    if(isFlows&&!key){s.total=s.workflows.length;s.offset=a.offset??0;s.workflows=s.workflows.slice(s.offset,a.limit===undefined?undefined:s.offset+a.limit);}
     if(app||isOutputs){
       const kind=app?a.assetKind:a.kind,search=app?a.assetSearch:a.search,offset=app?a.assetOffset??0:a.offset??0,limit=app?a.assetLimit??60:a.limit??12;
-      const candidates=ctx.store.listAssets({kind,search}).filter(a=>{const j=ctx.store.getJob(a.jobId);return j?visibleJob(j):!a.studioScope||a.studioScope===scopeId;})
+      const candidates=ctx.store.listAssets({kind,search}).filter(a=>visibleAsset(a,ctx.store.getJob(a.jobId)))
         .filter(row=>!a.jobId||a.jobId===row.jobId);
-      const p=await mergeCatalogPage(candidates,read('assets',{kind,search,jobId:a.jobId}),offset,limit);
+      const p=await mergeCatalogPage(candidates,!a.jobId||legacyJob(a.jobId)?read('assets',{kind,search,jobId:a.jobId}):undefined,offset,limit);
       s.assets=p.rows;s.assetTotal=p.total;s.assetOffset=offset;
       if(isOutputs){
         s.total=p.total;s.offset=offset;
@@ -374,14 +438,13 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
             let media:Obj;
             if(o.guarded){media=await broker.call('get_media',{sessionKey:key,jobId:o.jobId,outputId:o.outputId,limit:Math.min(remaining,320*1024)},e.signal);}
             else{
-              // Archive-only original GitHub rows remain readable through the authorized
-              // shared catalog. Never read a path outside this plugin's output archive.
-              if(!o.localPath)continue;
-              const target=assertPathAuthorized(o.localPath,[ctx.store.paths.outputsDir]);const st=fs.statSync(target);
-              if(!st.isFile()||st.size>remaining||st.size>320*1024)continue;
-              const bytes=await fs.promises.readFile(target);media={data:bytes.toString('base64'),total:bytes.length,mime:o.mimeType};
+              const job=ctx.store.getJob(o.jobId);
+              if(!job||!visibleJob(job))continue;
+              const verified=await native.readNativeCatalogImage(ctx.store,job,o.outputId??o.id,Math.min(remaining,320*1024));
+              if(!verified)continue;
+              media=verified;
             }
-            if(media.nextOffset===undefined&&media.total>0&&media.total<=remaining&&String(media.mime).startsWith('image/')){
+            if(media.nextOffset===undefined&&media.total>0&&media.total<=remaining&&typeof media.data==='string'&&String(media.mime).startsWith('image/')){
               result.content.push({type:'image',mimeType:media.mime,data:media.data});remaining-=media.total;
             }
           }catch{/* Unavailable inline rendering does not hide record metadata. */}
@@ -411,8 +474,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       const mergedSchema=has(k)?graft(schema,definitions[k][0] as Shape):schema;
       // The public schema is the native contract; explicit old wire arguments remain a
       // private compatibility adapter, not a second public calling convention.
-      const publicSchema = k==='list_workflows'?schema.extend({offset:z.number().int().min(0).optional(),limit:z.number().int().min(1).max(250).optional()}):
-        k==='get_outputs'?schema.extend({includeImage:z.boolean().optional()}):schema;
+      const publicSchema = k==='get_outputs'?schema.extend({includeImage:z.boolean().optional()}):schema;
       return publish(k,{...config,inputSchema:mergedSchema},(a,e)=>route(k,a,e),false,publicSchema);
     },
   } as Pick<McpServer,'registerTool'|'registerResource'>;
@@ -421,9 +483,10 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       if(handlers.has(k)||k==='studio'||k==='side_panel')continue;
       const [schema,description,readOnlyHint]=definitions[k];
       const shape=schema as Shape;
-      const opt=shape.shape.sessionKey?shape.partial({sessionKey:true}):shape;
+      const snapshot=k==='snapshot'?handlers.get('ui_state')?.schema:undefined;
+      const opt=snapshot?graft(snapshot,shape):shape.shape.sessionKey?shape.partial({sessionKey:true}):shape;
       const desc=k==='bind_chat'?'确认本机配置程序签发的票据；绑定工作由宿主 PostToolUse 处理。':k==='snapshot'?'读取当前 Studio 可见的统一队列、工作流和资产快照。':description;
-      let pub = shape.shape.sessionKey?shape.omit({sessionKey:true}):shape;
+      let pub = snapshot??(shape.shape.sessionKey?shape.omit({sessionKey:true}):shape);
       if(k==='update_settings')pub=z.strictObject({baseUrl:z.string().max(180).optional(),waitTimeoutMs:z.number().int().min(1000).max(110000).optional(),notificationMode:z.literal('off').optional()});
       const purpose = k==='update_settings'?'更新可修改的地址/等待时长，或关闭通知。目录和通知路由由本机操作人单独授权。':
         k==='find_submission'?'按当前 Studio 的原幂等键查找原始提交。找不到也不要自动重新生成。':

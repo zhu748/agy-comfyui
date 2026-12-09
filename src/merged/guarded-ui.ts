@@ -63,8 +63,12 @@ export async function guardedUiAction(k:string,a:Obj,sessionKey:string,broker:Br
     if(a.action==='run'){
       const count=a.batchCount??1,key=a.idempotencyKey||randomUUID();
       if(!Number.isInteger(count)||count<1||count>8)throw Error('批次数应为 1–8。');
+      if(count>1&&key.length>126)throw Error('旧工作流的批量幂等键最多 126 个字符；未提交。');
       const jobs=[];
-      for(let i=0;i<count;i++){const r=await call('run_workflow',{workflowId:wid,overrides:a.params||{},mode:'async',idempotencyKey:i?key+':'+i:key});jobs.push(projectJob(r.job));}
+      for(let i=0;i<count;i++){
+        extra.signal.throwIfAborted();
+        const r=await call('run_workflow',{workflowId:wid,overrides:a.params||{},mode:'async',idempotencyKey:i?key+':'+i:key});jobs.push(projectJob(r.job));
+      }
       return result({ok:true,job:jobs[0],jobs,batchCount:count});
     }
     if(a.action==='read_skill'){
