@@ -1,3 +1,4 @@
+import { wirePromptSeeds } from "../../workflows/seed.js";
 import { EventEmitter } from 'node:events';
 import { createHash, randomUUID } from 'node:crypto';
 import WebSocket, { type RawData } from 'ws';
@@ -723,7 +724,7 @@ export class JobEngine extends EventEmitter {
           postJson({
             client_id: this.store.clientId,
             prompt_id: id,
-            prompt: s.graph,
+            prompt: wirePromptSeeds(s.graph),
             extra_data: { agy_comfyui_job_id: id },
           }),
           this.httpMs,

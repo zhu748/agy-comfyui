@@ -1,8 +1,17 @@
-# ComfyUI Studio · agy-comfyui 0.2.1
+# ComfyUI Studio · agy-comfyui 0.2.2
 
 用 Google Antigravity 驱动已安装的本机 ComfyUI Desktop。保留 GitHub 项目原来的**一个 ComfyUI Studio**、一套常用工具和一个任务队列。它主要监听 ComfyUI 的 WebSocket，不需要 Agent 写命令每 90 秒查一次。生成仍由你的模型和 GPU 完成。
 
 0.2.1 对之前两个交付版本重新做了行为审查：修复重试重复入队、历史结果找不全、同 ID 工作流误选、中文参考资料丢失和通知关后补发等问题。[逐项对照、取舍与证据](docs/PARITY-0.2.1.md)
+
+## 0.2.2 的任务控制
+
+- **接管已有任务。** 在任务队列填入当前 ComfyUI 设备的 `prompt_id`，或使用 `comfyui_attach_job`。Studio 归档该会话可访问的输出。取消外部任务需要明确确认，逐步进度和预览取决于原客户端的事件路由。
+- **精确 Seed 和选定输出。** 导入原始 Workflow JSON 或以十进制字符串传大 Seed。可在「选择输出节点」勾选需要的分支，或先使用 `comfyui_get_workflow({workflowId, includeOutputNodes:true})` 查询可用输出，再传 `outputNodes`。
+- **托管批次。** 在同一工作台选多项生成时，可固定、递增或随机 Seed。暂停作用于仍在 Studio 中的待提交项，取消会停掉余项并按 ID 请求取消已提交项。Agent 可给 `comfyui_run_workflow` 传 `managedBatch:true`，用 `comfyui_batch_control` 暂停、恢复、确认取消或重跑失败项。
+- **明确提交结果。** 已接受、已拒绝和待确认分别返回。失败记录带原任务 ID 和节点问题。核对时使用 `comfyui_get_job({jobId,reconcile:true})` 或按原幂等键查找。
+
+[合并记录与兼容范围](docs/CONTROL-MERGE.md)
 
 ## Windows 安装（不改 ComfyUI）
 
@@ -42,7 +51,7 @@ npm test
 npm run package
 ```
 
-生成 `release/agy-comfyui-0.2.1.zip` 和 `release/agy-comfyui-0.2.1-source.zip`（包根含 `plugin.json` 与 SHA256SUMS.txt）。源码包包含对应可直接启动的产物和 CI。正式验证设置 `AGY_REQUIRE_CLI=1` 并提供 `agy`，否则本地脚本会说明只做了结构检查。安装脚本、安全升级与卸载：[Windows](docs/host/WINDOWS.md)。
+生成 `release/agy-comfyui-0.2.2.zip` 和 `release/agy-comfyui-0.2.2-source.zip`（包根含 `plugin.json` 与 SHA256SUMS.txt）。源码包包含对应可直接启动的产物和 CI。正式验证设置 `AGY_REQUIRE_CLI=1` 并提供 `agy`，否则本地脚本会说明只做了结构检查。安装脚本、安全升级与卸载：[Windows](docs/host/WINDOWS.md)。
 
 - [三方功能对照与迁移决定](docs/INTEGRATION.md) · [统一工具名与权限边界](docs/INTEGRATED-TOOLS.md) · [面板与权限](docs/MERGED-UI.md) · [实际发布入口清单](docs/MCP-INVENTORY.json)
 - [架构](ARCHITECTURE.md) · [宿主能力与协议来源](RESEARCH.md) · [测试、指标与未测项](TEST_REPORT.md)

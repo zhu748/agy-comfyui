@@ -41,3 +41,9 @@ description: 使用 agy-comfyui 插件操作本地 Windows ComfyUI Desktop 生�
    - 遇到参数选型、缺失节点/模型、显存不足等问题，请参阅：
      - [工作流选型与参数规范](references/workflow-patterns.md)
      - [常见错误排查手册](references/error-troubleshooting.md)
+
+## 任务控制
+
+- 用户已通过 HTTP 提交时，使用可信的 `prompt_id` 和 `comfyui_attach_job`，然后复用 Studio 任务 ID。取消外部任务须明确确认原设备与目标 ID。
+- 大 Seed 用十进制字符串传递。有多个输出时，先查询 `includeOutputNodes:true`，再选择 `outputNodes`。
+- 可暂停批次使用 `managedBatch:true` 和稳定的 `idempotencyKey`。暂停、继续或重跑明确失败项使用 `comfyui_batch_control`。保留正在核对的任务 ID。

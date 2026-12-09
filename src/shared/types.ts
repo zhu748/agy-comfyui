@@ -118,6 +118,10 @@ export interface JobProgress {
 
 export interface ComfyJob {
   pendingAckSearchStoppedAt?: string; // exhausted bounded ID recovery; manual recheck remains available
+  origin?: "external";
+  submissionStatus?: "accepted" | "rejected";
+  submissionIssues?: { nodeId: string; code?: string; message: string }[];
+  outputNodes?: string[];
   pendingPromptAck?: boolean; // set before POST; retained until server identity is proven
 
   studioScope?: string; // trusted native Studio context; not an MCP credential

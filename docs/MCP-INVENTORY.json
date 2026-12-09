@@ -3,8 +3,10 @@
     "name": "agy-comfyui",
     "version": "0.2.1"
   },
-  "normalToolCount": 38,
+  "normalToolCount": 40,
   "tools": [
+    "comfyui_attach_job",
+    "comfyui_batch_control",
     "comfyui_bind_chat",
     "comfyui_cancel_job",
     "comfyui_connect",
@@ -48,14 +50,14 @@
     {
       "uri": "ui://agy-comfyui/studio.html",
       "mime": "text/html;profile=mcp-app",
-      "bytes": 659208,
-      "sha256": "d497eb898d3fc93785bba3d3f9c281c0315a04412ed2c699761206df8a8fd78f"
+      "bytes": 664519,
+      "sha256": "07265f483b23fe10db242faf09e6b61289935b6d89ec6c1867090a36b9bc56df"
     },
     {
       "uri": "ui://agy-comfyui/inline-card.html",
       "mime": "text/html;profile=mcp-app",
       "bytes": 609760,
-      "sha256": "dd6bf7b0d370cfd05803666228f77a40a7f4d9154ce904db4188e5e215b00849"
+      "sha256": "003db58c65343e19b5add5e19374527f13279eb9de1ff137509a53817679ecd9"
     }
   ],
   "entrypoints": [

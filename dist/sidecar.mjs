@@ -57,54 +57,54 @@ var require_polyfills = __commonJS({
     }
     var chdir;
     module.exports = patch;
-    function patch(fs12) {
+    function patch(fs13) {
       if (constants3.hasOwnProperty("O_SYMLINK") && process.version.match(/^v0\.6\.[0-2]|^v0\.5\./)) {
-        patchLchmod(fs12);
+        patchLchmod(fs13);
       }
-      if (!fs12.lutimes) {
-        patchLutimes(fs12);
+      if (!fs13.lutimes) {
+        patchLutimes(fs13);
       }
-      fs12.chown = chownFix(fs12.chown);
-      fs12.fchown = chownFix(fs12.fchown);
-      fs12.lchown = chownFix(fs12.lchown);
-      fs12.chmod = chmodFix(fs12.chmod);
-      fs12.fchmod = chmodFix(fs12.fchmod);
-      fs12.lchmod = chmodFix(fs12.lchmod);
-      fs12.chownSync = chownFixSync(fs12.chownSync);
-      fs12.fchownSync = chownFixSync(fs12.fchownSync);
-      fs12.lchownSync = chownFixSync(fs12.lchownSync);
-      fs12.chmodSync = chmodFixSync(fs12.chmodSync);
-      fs12.fchmodSync = chmodFixSync(fs12.fchmodSync);
-      fs12.lchmodSync = chmodFixSync(fs12.lchmodSync);
-      fs12.stat = statFix(fs12.stat);
-      fs12.fstat = statFix(fs12.fstat);
-      fs12.lstat = statFix(fs12.lstat);
-      fs12.statSync = statFixSync(fs12.statSync);
-      fs12.fstatSync = statFixSync(fs12.fstatSync);
-      fs12.lstatSync = statFixSync(fs12.lstatSync);
-      if (fs12.chmod && !fs12.lchmod) {
-        fs12.lchmod = function(path13, mode, cb) {
+      fs13.chown = chownFix(fs13.chown);
+      fs13.fchown = chownFix(fs13.fchown);
+      fs13.lchown = chownFix(fs13.lchown);
+      fs13.chmod = chmodFix(fs13.chmod);
+      fs13.fchmod = chmodFix(fs13.fchmod);
+      fs13.lchmod = chmodFix(fs13.lchmod);
+      fs13.chownSync = chownFixSync(fs13.chownSync);
+      fs13.fchownSync = chownFixSync(fs13.fchownSync);
+      fs13.lchownSync = chownFixSync(fs13.lchownSync);
+      fs13.chmodSync = chmodFixSync(fs13.chmodSync);
+      fs13.fchmodSync = chmodFixSync(fs13.fchmodSync);
+      fs13.lchmodSync = chmodFixSync(fs13.lchmodSync);
+      fs13.stat = statFix(fs13.stat);
+      fs13.fstat = statFix(fs13.fstat);
+      fs13.lstat = statFix(fs13.lstat);
+      fs13.statSync = statFixSync(fs13.statSync);
+      fs13.fstatSync = statFixSync(fs13.fstatSync);
+      fs13.lstatSync = statFixSync(fs13.lstatSync);
+      if (fs13.chmod && !fs13.lchmod) {
+        fs13.lchmod = function(path14, mode, cb) {
           if (cb) process.nextTick(cb);
         };
-        fs12.lchmodSync = function() {
+        fs13.lchmodSync = function() {
         };
       }
-      if (fs12.chown && !fs12.lchown) {
-        fs12.lchown = function(path13, uid, gid, cb) {
+      if (fs13.chown && !fs13.lchown) {
+        fs13.lchown = function(path14, uid, gid, cb) {
           if (cb) process.nextTick(cb);
         };
-        fs12.lchownSync = function() {
+        fs13.lchownSync = function() {
         };
       }
       if (platform === "win32") {
-        fs12.rename = typeof fs12.rename !== "function" ? fs12.rename : (function(fs$rename) {
+        fs13.rename = typeof fs13.rename !== "function" ? fs13.rename : (function(fs$rename) {
           function rename2(from, to, cb) {
             var start = Date.now();
             var backoff = 0;
             fs$rename(from, to, function CB(er) {
               if (er && (er.code === "EACCES" || er.code === "EPERM" || er.code === "EBUSY") && Date.now() - start < 6e4) {
                 setTimeout(function() {
-                  fs12.stat(to, function(stater, st) {
+                  fs13.stat(to, function(stater, st) {
                     if (stater && stater.code === "ENOENT")
                       fs$rename(from, to, CB);
                     else
@@ -120,9 +120,9 @@ var require_polyfills = __commonJS({
           }
           if (Object.setPrototypeOf) Object.setPrototypeOf(rename2, fs$rename);
           return rename2;
-        })(fs12.rename);
+        })(fs13.rename);
       }
-      fs12.read = typeof fs12.read !== "function" ? fs12.read : (function(fs$read) {
+      fs13.read = typeof fs13.read !== "function" ? fs13.read : (function(fs$read) {
         function read(fd, buffer, offset, length, position, callback_) {
           var callback;
           if (callback_ && typeof callback_ === "function") {
@@ -130,22 +130,22 @@ var require_polyfills = __commonJS({
             callback = function(er, _, __) {
               if (er && er.code === "EAGAIN" && eagCounter < 10) {
                 eagCounter++;
-                return fs$read.call(fs12, fd, buffer, offset, length, position, callback);
+                return fs$read.call(fs13, fd, buffer, offset, length, position, callback);
               }
               callback_.apply(this, arguments);
             };
           }
-          return fs$read.call(fs12, fd, buffer, offset, length, position, callback);
+          return fs$read.call(fs13, fd, buffer, offset, length, position, callback);
         }
         if (Object.setPrototypeOf) Object.setPrototypeOf(read, fs$read);
         return read;
-      })(fs12.read);
-      fs12.readSync = typeof fs12.readSync !== "function" ? fs12.readSync : /* @__PURE__ */ (function(fs$readSync) {
+      })(fs13.read);
+      fs13.readSync = typeof fs13.readSync !== "function" ? fs13.readSync : /* @__PURE__ */ (function(fs$readSync) {
         return function(fd, buffer, offset, length, position) {
           var eagCounter = 0;
           while (true) {
             try {
-              return fs$readSync.call(fs12, fd, buffer, offset, length, position);
+              return fs$readSync.call(fs13, fd, buffer, offset, length, position);
             } catch (er) {
               if (er.code === "EAGAIN" && eagCounter < 10) {
                 eagCounter++;
@@ -155,11 +155,11 @@ var require_polyfills = __commonJS({
             }
           }
         };
-      })(fs12.readSync);
-      function patchLchmod(fs13) {
-        fs13.lchmod = function(path13, mode, callback) {
-          fs13.open(
-            path13,
+      })(fs13.readSync);
+      function patchLchmod(fs14) {
+        fs14.lchmod = function(path14, mode, callback) {
+          fs14.open(
+            path14,
             constants3.O_WRONLY | constants3.O_SYMLINK,
             mode,
             function(err, fd) {
@@ -167,80 +167,80 @@ var require_polyfills = __commonJS({
                 if (callback) callback(err);
                 return;
               }
-              fs13.fchmod(fd, mode, function(err2) {
-                fs13.close(fd, function(err22) {
+              fs14.fchmod(fd, mode, function(err2) {
+                fs14.close(fd, function(err22) {
                   if (callback) callback(err2 || err22);
                 });
               });
             }
           );
         };
-        fs13.lchmodSync = function(path13, mode) {
-          var fd = fs13.openSync(path13, constants3.O_WRONLY | constants3.O_SYMLINK, mode);
+        fs14.lchmodSync = function(path14, mode) {
+          var fd = fs14.openSync(path14, constants3.O_WRONLY | constants3.O_SYMLINK, mode);
           var threw = true;
           var ret;
           try {
-            ret = fs13.fchmodSync(fd, mode);
+            ret = fs14.fchmodSync(fd, mode);
             threw = false;
           } finally {
             if (threw) {
               try {
-                fs13.closeSync(fd);
+                fs14.closeSync(fd);
               } catch (er) {
               }
             } else {
-              fs13.closeSync(fd);
+              fs14.closeSync(fd);
             }
           }
           return ret;
         };
       }
-      function patchLutimes(fs13) {
-        if (constants3.hasOwnProperty("O_SYMLINK") && fs13.futimes) {
-          fs13.lutimes = function(path13, at, mt, cb) {
-            fs13.open(path13, constants3.O_SYMLINK, function(er, fd) {
+      function patchLutimes(fs14) {
+        if (constants3.hasOwnProperty("O_SYMLINK") && fs14.futimes) {
+          fs14.lutimes = function(path14, at, mt, cb) {
+            fs14.open(path14, constants3.O_SYMLINK, function(er, fd) {
               if (er) {
                 if (cb) cb(er);
                 return;
               }
-              fs13.futimes(fd, at, mt, function(er2) {
-                fs13.close(fd, function(er22) {
+              fs14.futimes(fd, at, mt, function(er2) {
+                fs14.close(fd, function(er22) {
                   if (cb) cb(er2 || er22);
                 });
               });
             });
           };
-          fs13.lutimesSync = function(path13, at, mt) {
-            var fd = fs13.openSync(path13, constants3.O_SYMLINK);
+          fs14.lutimesSync = function(path14, at, mt) {
+            var fd = fs14.openSync(path14, constants3.O_SYMLINK);
             var ret;
             var threw = true;
             try {
-              ret = fs13.futimesSync(fd, at, mt);
+              ret = fs14.futimesSync(fd, at, mt);
               threw = false;
             } finally {
               if (threw) {
                 try {
-                  fs13.closeSync(fd);
+                  fs14.closeSync(fd);
                 } catch (er) {
                 }
               } else {
-                fs13.closeSync(fd);
+                fs14.closeSync(fd);
               }
             }
             return ret;
           };
-        } else if (fs13.futimes) {
-          fs13.lutimes = function(_a, _b, _c, cb) {
+        } else if (fs14.futimes) {
+          fs14.lutimes = function(_a, _b, _c, cb) {
             if (cb) process.nextTick(cb);
           };
-          fs13.lutimesSync = function() {
+          fs14.lutimesSync = function() {
           };
         }
       }
       function chmodFix(orig) {
         if (!orig) return orig;
         return function(target, mode, cb) {
-          return orig.call(fs12, target, mode, function(er) {
+          return orig.call(fs13, target, mode, function(er) {
             if (chownErOk(er)) er = null;
             if (cb) cb.apply(this, arguments);
           });
@@ -250,7 +250,7 @@ var require_polyfills = __commonJS({
         if (!orig) return orig;
         return function(target, mode) {
           try {
-            return orig.call(fs12, target, mode);
+            return orig.call(fs13, target, mode);
           } catch (er) {
             if (!chownErOk(er)) throw er;
           }
@@ -259,7 +259,7 @@ var require_polyfills = __commonJS({
       function chownFix(orig) {
         if (!orig) return orig;
         return function(target, uid, gid, cb) {
-          return orig.call(fs12, target, uid, gid, function(er) {
+          return orig.call(fs13, target, uid, gid, function(er) {
             if (chownErOk(er)) er = null;
             if (cb) cb.apply(this, arguments);
           });
@@ -269,7 +269,7 @@ var require_polyfills = __commonJS({
         if (!orig) return orig;
         return function(target, uid, gid) {
           try {
-            return orig.call(fs12, target, uid, gid);
+            return orig.call(fs13, target, uid, gid);
           } catch (er) {
             if (!chownErOk(er)) throw er;
           }
@@ -289,13 +289,13 @@ var require_polyfills = __commonJS({
             }
             if (cb) cb.apply(this, arguments);
           }
-          return options ? orig.call(fs12, target, options, callback) : orig.call(fs12, target, callback);
+          return options ? orig.call(fs13, target, options, callback) : orig.call(fs13, target, callback);
         };
       }
       function statFixSync(orig) {
         if (!orig) return orig;
         return function(target, options) {
-          var stats = options ? orig.call(fs12, target, options) : orig.call(fs12, target);
+          var stats = options ? orig.call(fs13, target, options) : orig.call(fs13, target);
           if (stats) {
             if (stats.uid < 0) stats.uid += 4294967296;
             if (stats.gid < 0) stats.gid += 4294967296;
@@ -324,16 +324,16 @@ var require_legacy_streams = __commonJS({
   "node_modules/graceful-fs/legacy-streams.js"(exports, module) {
     var Stream = __require("stream").Stream;
     module.exports = legacy;
-    function legacy(fs12) {
+    function legacy(fs13) {
       return {
         ReadStream,
         WriteStream
       };
-      function ReadStream(path13, options) {
-        if (!(this instanceof ReadStream)) return new ReadStream(path13, options);
+      function ReadStream(path14, options) {
+        if (!(this instanceof ReadStream)) return new ReadStream(path14, options);
         Stream.call(this);
         var self = this;
-        this.path = path13;
+        this.path = path14;
         this.fd = null;
         this.readable = true;
         this.paused = false;
@@ -367,7 +367,7 @@ var require_legacy_streams = __commonJS({
           });
           return;
         }
-        fs12.open(this.path, this.flags, this.mode, function(err, fd) {
+        fs13.open(this.path, this.flags, this.mode, function(err, fd) {
           if (err) {
             self.emit("error", err);
             self.readable = false;
@@ -378,10 +378,10 @@ var require_legacy_streams = __commonJS({
           self._read();
         });
       }
-      function WriteStream(path13, options) {
-        if (!(this instanceof WriteStream)) return new WriteStream(path13, options);
+      function WriteStream(path14, options) {
+        if (!(this instanceof WriteStream)) return new WriteStream(path14, options);
         Stream.call(this);
-        this.path = path13;
+        this.path = path14;
         this.fd = null;
         this.writable = true;
         this.flags = "w";
@@ -406,7 +406,7 @@ var require_legacy_streams = __commonJS({
         this.busy = false;
         this._queue = [];
         if (this.fd === null) {
-          this._open = fs12.open;
+          this._open = fs13.open;
           this._queue.push([this._open, this.path, this.flags, this.mode, void 0]);
           this.flush();
         }
@@ -441,7 +441,7 @@ var require_clone = __commonJS({
 // node_modules/graceful-fs/graceful-fs.js
 var require_graceful_fs = __commonJS({
   "node_modules/graceful-fs/graceful-fs.js"(exports, module) {
-    var fs12 = __require("fs");
+    var fs13 = __require("fs");
     var polyfills = require_polyfills();
     var legacy = require_legacy_streams();
     var clone2 = require_clone();
@@ -473,12 +473,12 @@ var require_graceful_fs = __commonJS({
         m = "GFS4: " + m.split(/\n/).join("\nGFS4: ");
         console.error(m);
       };
-    if (!fs12[gracefulQueue]) {
+    if (!fs13[gracefulQueue]) {
       queue = global[gracefulQueue] || [];
-      publishQueue(fs12, queue);
-      fs12.close = (function(fs$close) {
+      publishQueue(fs13, queue);
+      fs13.close = (function(fs$close) {
         function close(fd, cb) {
-          return fs$close.call(fs12, fd, function(err) {
+          return fs$close.call(fs13, fd, function(err) {
             if (!err) {
               resetQueue();
             }
@@ -490,48 +490,48 @@ var require_graceful_fs = __commonJS({
           value: fs$close
         });
         return close;
-      })(fs12.close);
-      fs12.closeSync = (function(fs$closeSync) {
+      })(fs13.close);
+      fs13.closeSync = (function(fs$closeSync) {
         function closeSync2(fd) {
-          fs$closeSync.apply(fs12, arguments);
+          fs$closeSync.apply(fs13, arguments);
           resetQueue();
         }
         Object.defineProperty(closeSync2, previousSymbol, {
           value: fs$closeSync
         });
         return closeSync2;
-      })(fs12.closeSync);
+      })(fs13.closeSync);
       if (/\bgfs4\b/i.test(process.env.NODE_DEBUG || "")) {
         process.on("exit", function() {
-          debug(fs12[gracefulQueue]);
-          __require("assert").equal(fs12[gracefulQueue].length, 0);
+          debug(fs13[gracefulQueue]);
+          __require("assert").equal(fs13[gracefulQueue].length, 0);
         });
       }
     }
     var queue;
     if (!global[gracefulQueue]) {
-      publishQueue(global, fs12[gracefulQueue]);
+      publishQueue(global, fs13[gracefulQueue]);
     }
-    module.exports = patch(clone2(fs12));
-    if (process.env.TEST_GRACEFUL_FS_GLOBAL_PATCH && !fs12.__patched) {
-      module.exports = patch(fs12);
-      fs12.__patched = true;
+    module.exports = patch(clone2(fs13));
+    if (process.env.TEST_GRACEFUL_FS_GLOBAL_PATCH && !fs13.__patched) {
+      module.exports = patch(fs13);
+      fs13.__patched = true;
     }
-    function patch(fs13) {
-      polyfills(fs13);
-      fs13.gracefulify = patch;
-      fs13.createReadStream = createReadStream;
-      fs13.createWriteStream = createWriteStream;
-      var fs$readFile = fs13.readFile;
-      fs13.readFile = readFile2;
-      function readFile2(path13, options, cb) {
+    function patch(fs14) {
+      polyfills(fs14);
+      fs14.gracefulify = patch;
+      fs14.createReadStream = createReadStream;
+      fs14.createWriteStream = createWriteStream;
+      var fs$readFile = fs14.readFile;
+      fs14.readFile = readFile2;
+      function readFile2(path14, options, cb) {
         if (typeof options === "function")
           cb = options, options = null;
-        return go$readFile(path13, options, cb);
-        function go$readFile(path14, options2, cb2, startTime) {
-          return fs$readFile(path14, options2, function(err) {
+        return go$readFile(path14, options, cb);
+        function go$readFile(path15, options2, cb2, startTime) {
+          return fs$readFile(path15, options2, function(err) {
             if (err && (err.code === "EMFILE" || err.code === "ENFILE"))
-              enqueue([go$readFile, [path14, options2, cb2], err, startTime || Date.now(), Date.now()]);
+              enqueue([go$readFile, [path15, options2, cb2], err, startTime || Date.now(), Date.now()]);
             else {
               if (typeof cb2 === "function")
                 cb2.apply(this, arguments);
@@ -539,16 +539,16 @@ var require_graceful_fs = __commonJS({
           });
         }
       }
-      var fs$writeFile = fs13.writeFile;
-      fs13.writeFile = writeFile2;
-      function writeFile2(path13, data, options, cb) {
+      var fs$writeFile = fs14.writeFile;
+      fs14.writeFile = writeFile2;
+      function writeFile2(path14, data, options, cb) {
         if (typeof options === "function")
           cb = options, options = null;
-        return go$writeFile(path13, data, options, cb);
-        function go$writeFile(path14, data2, options2, cb2, startTime) {
-          return fs$writeFile(path14, data2, options2, function(err) {
+        return go$writeFile(path14, data, options, cb);
+        function go$writeFile(path15, data2, options2, cb2, startTime) {
+          return fs$writeFile(path15, data2, options2, function(err) {
             if (err && (err.code === "EMFILE" || err.code === "ENFILE"))
-              enqueue([go$writeFile, [path14, data2, options2, cb2], err, startTime || Date.now(), Date.now()]);
+              enqueue([go$writeFile, [path15, data2, options2, cb2], err, startTime || Date.now(), Date.now()]);
             else {
               if (typeof cb2 === "function")
                 cb2.apply(this, arguments);
@@ -556,17 +556,17 @@ var require_graceful_fs = __commonJS({
           });
         }
       }
-      var fs$appendFile = fs13.appendFile;
+      var fs$appendFile = fs14.appendFile;
       if (fs$appendFile)
-        fs13.appendFile = appendFile;
-      function appendFile(path13, data, options, cb) {
+        fs14.appendFile = appendFile;
+      function appendFile(path14, data, options, cb) {
         if (typeof options === "function")
           cb = options, options = null;
-        return go$appendFile(path13, data, options, cb);
-        function go$appendFile(path14, data2, options2, cb2, startTime) {
-          return fs$appendFile(path14, data2, options2, function(err) {
+        return go$appendFile(path14, data, options, cb);
+        function go$appendFile(path15, data2, options2, cb2, startTime) {
+          return fs$appendFile(path15, data2, options2, function(err) {
             if (err && (err.code === "EMFILE" || err.code === "ENFILE"))
-              enqueue([go$appendFile, [path14, data2, options2, cb2], err, startTime || Date.now(), Date.now()]);
+              enqueue([go$appendFile, [path15, data2, options2, cb2], err, startTime || Date.now(), Date.now()]);
             else {
               if (typeof cb2 === "function")
                 cb2.apply(this, arguments);
@@ -574,9 +574,9 @@ var require_graceful_fs = __commonJS({
           });
         }
       }
-      var fs$copyFile = fs13.copyFile;
+      var fs$copyFile = fs14.copyFile;
       if (fs$copyFile)
-        fs13.copyFile = copyFile;
+        fs14.copyFile = copyFile;
       function copyFile(src, dest, flags, cb) {
         if (typeof flags === "function") {
           cb = flags;
@@ -594,34 +594,34 @@ var require_graceful_fs = __commonJS({
           });
         }
       }
-      var fs$readdir = fs13.readdir;
-      fs13.readdir = readdir3;
+      var fs$readdir = fs14.readdir;
+      fs14.readdir = readdir3;
       var noReaddirOptionVersions = /^v[0-5]\./;
-      function readdir3(path13, options, cb) {
+      function readdir3(path14, options, cb) {
         if (typeof options === "function")
           cb = options, options = null;
-        var go$readdir = noReaddirOptionVersions.test(process.version) ? function go$readdir2(path14, options2, cb2, startTime) {
-          return fs$readdir(path14, fs$readdirCallback(
-            path14,
+        var go$readdir = noReaddirOptionVersions.test(process.version) ? function go$readdir2(path15, options2, cb2, startTime) {
+          return fs$readdir(path15, fs$readdirCallback(
+            path15,
             options2,
             cb2,
             startTime
           ));
-        } : function go$readdir2(path14, options2, cb2, startTime) {
-          return fs$readdir(path14, options2, fs$readdirCallback(
-            path14,
+        } : function go$readdir2(path15, options2, cb2, startTime) {
+          return fs$readdir(path15, options2, fs$readdirCallback(
+            path15,
             options2,
             cb2,
             startTime
           ));
         };
-        return go$readdir(path13, options, cb);
-        function fs$readdirCallback(path14, options2, cb2, startTime) {
+        return go$readdir(path14, options, cb);
+        function fs$readdirCallback(path15, options2, cb2, startTime) {
           return function(err, files) {
             if (err && (err.code === "EMFILE" || err.code === "ENFILE"))
               enqueue([
                 go$readdir,
-                [path14, options2, cb2],
+                [path15, options2, cb2],
                 err,
                 startTime || Date.now(),
                 Date.now()
@@ -636,21 +636,21 @@ var require_graceful_fs = __commonJS({
         }
       }
       if (process.version.substr(0, 4) === "v0.8") {
-        var legStreams = legacy(fs13);
+        var legStreams = legacy(fs14);
         ReadStream = legStreams.ReadStream;
         WriteStream = legStreams.WriteStream;
       }
-      var fs$ReadStream = fs13.ReadStream;
+      var fs$ReadStream = fs14.ReadStream;
       if (fs$ReadStream) {
         ReadStream.prototype = Object.create(fs$ReadStream.prototype);
         ReadStream.prototype.open = ReadStream$open;
       }
-      var fs$WriteStream = fs13.WriteStream;
+      var fs$WriteStream = fs14.WriteStream;
       if (fs$WriteStream) {
         WriteStream.prototype = Object.create(fs$WriteStream.prototype);
         WriteStream.prototype.open = WriteStream$open;
       }
-      Object.defineProperty(fs13, "ReadStream", {
+      Object.defineProperty(fs14, "ReadStream", {
         get: function() {
           return ReadStream;
         },
@@ -660,7 +660,7 @@ var require_graceful_fs = __commonJS({
         enumerable: true,
         configurable: true
       });
-      Object.defineProperty(fs13, "WriteStream", {
+      Object.defineProperty(fs14, "WriteStream", {
         get: function() {
           return WriteStream;
         },
@@ -671,7 +671,7 @@ var require_graceful_fs = __commonJS({
         configurable: true
       });
       var FileReadStream = ReadStream;
-      Object.defineProperty(fs13, "FileReadStream", {
+      Object.defineProperty(fs14, "FileReadStream", {
         get: function() {
           return FileReadStream;
         },
@@ -682,7 +682,7 @@ var require_graceful_fs = __commonJS({
         configurable: true
       });
       var FileWriteStream = WriteStream;
-      Object.defineProperty(fs13, "FileWriteStream", {
+      Object.defineProperty(fs14, "FileWriteStream", {
         get: function() {
           return FileWriteStream;
         },
@@ -692,7 +692,7 @@ var require_graceful_fs = __commonJS({
         enumerable: true,
         configurable: true
       });
-      function ReadStream(path13, options) {
+      function ReadStream(path14, options) {
         if (this instanceof ReadStream)
           return fs$ReadStream.apply(this, arguments), this;
         else
@@ -712,7 +712,7 @@ var require_graceful_fs = __commonJS({
           }
         });
       }
-      function WriteStream(path13, options) {
+      function WriteStream(path14, options) {
         if (this instanceof WriteStream)
           return fs$WriteStream.apply(this, arguments), this;
         else
@@ -730,22 +730,22 @@ var require_graceful_fs = __commonJS({
           }
         });
       }
-      function createReadStream(path13, options) {
-        return new fs13.ReadStream(path13, options);
+      function createReadStream(path14, options) {
+        return new fs14.ReadStream(path14, options);
       }
-      function createWriteStream(path13, options) {
-        return new fs13.WriteStream(path13, options);
+      function createWriteStream(path14, options) {
+        return new fs14.WriteStream(path14, options);
       }
-      var fs$open = fs13.open;
-      fs13.open = open2;
-      function open2(path13, flags, mode, cb) {
+      var fs$open = fs14.open;
+      fs14.open = open2;
+      function open2(path14, flags, mode, cb) {
         if (typeof mode === "function")
           cb = mode, mode = null;
-        return go$open(path13, flags, mode, cb);
-        function go$open(path14, flags2, mode2, cb2, startTime) {
-          return fs$open(path14, flags2, mode2, function(err, fd) {
+        return go$open(path14, flags, mode, cb);
+        function go$open(path15, flags2, mode2, cb2, startTime) {
+          return fs$open(path15, flags2, mode2, function(err, fd) {
             if (err && (err.code === "EMFILE" || err.code === "ENFILE"))
-              enqueue([go$open, [path14, flags2, mode2, cb2], err, startTime || Date.now(), Date.now()]);
+              enqueue([go$open, [path15, flags2, mode2, cb2], err, startTime || Date.now(), Date.now()]);
             else {
               if (typeof cb2 === "function")
                 cb2.apply(this, arguments);
@@ -753,20 +753,20 @@ var require_graceful_fs = __commonJS({
           });
         }
       }
-      return fs13;
+      return fs14;
     }
     function enqueue(elem) {
       debug("ENQUEUE", elem[0].name, elem[1]);
-      fs12[gracefulQueue].push(elem);
+      fs13[gracefulQueue].push(elem);
       retry();
     }
     var retryTimer;
     function resetQueue() {
       var now = Date.now();
-      for (var i = 0; i < fs12[gracefulQueue].length; ++i) {
-        if (fs12[gracefulQueue][i].length > 2) {
-          fs12[gracefulQueue][i][3] = now;
-          fs12[gracefulQueue][i][4] = now;
+      for (var i = 0; i < fs13[gracefulQueue].length; ++i) {
+        if (fs13[gracefulQueue][i].length > 2) {
+          fs13[gracefulQueue][i][3] = now;
+          fs13[gracefulQueue][i][4] = now;
         }
       }
       retry();
@@ -774,9 +774,9 @@ var require_graceful_fs = __commonJS({
     function retry() {
       clearTimeout(retryTimer);
       retryTimer = void 0;
-      if (fs12[gracefulQueue].length === 0)
+      if (fs13[gracefulQueue].length === 0)
         return;
-      var elem = fs12[gracefulQueue].shift();
+      var elem = fs13[gracefulQueue].shift();
       var fn = elem[0];
       var args = elem[1];
       var err = elem[2];
@@ -798,7 +798,7 @@ var require_graceful_fs = __commonJS({
           debug("RETRY", fn.name, args);
           fn.apply(null, args.concat([startTime]));
         } else {
-          fs12[gracefulQueue].push(elem);
+          fs13[gracefulQueue].push(elem);
         }
       }
       if (retryTimer === void 0) {
@@ -1233,10 +1233,10 @@ var require_mtime_precision = __commonJS({
   "node_modules/proper-lockfile/lib/mtime-precision.js"(exports, module) {
     "use strict";
     var cacheSymbol = Symbol();
-    function probe(file2, fs12, callback) {
-      const cachedPrecision = fs12[cacheSymbol];
+    function probe(file2, fs13, callback) {
+      const cachedPrecision = fs13[cacheSymbol];
       if (cachedPrecision) {
-        return fs12.stat(file2, (err, stat) => {
+        return fs13.stat(file2, (err, stat) => {
           if (err) {
             return callback(err);
           }
@@ -1244,16 +1244,16 @@ var require_mtime_precision = __commonJS({
         });
       }
       const mtime = new Date(Math.ceil(Date.now() / 1e3) * 1e3 + 5);
-      fs12.utimes(file2, mtime, mtime, (err) => {
+      fs13.utimes(file2, mtime, mtime, (err) => {
         if (err) {
           return callback(err);
         }
-        fs12.stat(file2, (err2, stat) => {
+        fs13.stat(file2, (err2, stat) => {
           if (err2) {
             return callback(err2);
           }
           const precision = stat.mtime.getTime() % 1e3 === 0 ? "s" : "ms";
-          Object.defineProperty(fs12, cacheSymbol, { value: precision });
+          Object.defineProperty(fs13, cacheSymbol, { value: precision });
           callback(null, stat.mtime, precision);
         });
       });
@@ -1274,18 +1274,18 @@ var require_mtime_precision = __commonJS({
 var require_lockfile = __commonJS({
   "node_modules/proper-lockfile/lib/lockfile.js"(exports, module) {
     "use strict";
-    var path13 = __require("path");
-    var fs12 = require_graceful_fs();
+    var path14 = __require("path");
+    var fs13 = require_graceful_fs();
     var retry = require_retry2();
     var onExit = require_signal_exit();
     var mtimePrecision = require_mtime_precision();
-    var locks6 = {};
+    var locks7 = {};
     function getLockFile(file2, options) {
       return options.lockfilePath || `${file2}.lock`;
     }
     function resolveCanonicalPath(file2, options, callback) {
       if (!options.realpath) {
-        return callback(null, path13.resolve(file2));
+        return callback(null, path14.resolve(file2));
       }
       options.fs.realpath(file2, callback);
     }
@@ -1339,7 +1339,7 @@ var require_lockfile = __commonJS({
       });
     }
     function updateLock(file2, options) {
-      const lock2 = locks6[file2];
+      const lock2 = locks7[file2];
       if (lock2.updateTimeout) {
         return;
       }
@@ -1395,8 +1395,8 @@ var require_lockfile = __commonJS({
       if (lock2.updateTimeout) {
         clearTimeout(lock2.updateTimeout);
       }
-      if (locks6[file2] === lock2) {
-        delete locks6[file2];
+      if (locks7[file2] === lock2) {
+        delete locks7[file2];
       }
       lock2.options.onCompromised(err);
     }
@@ -1406,7 +1406,7 @@ var require_lockfile = __commonJS({
         update: null,
         realpath: true,
         retries: 0,
-        fs: fs12,
+        fs: fs13,
         onCompromised: (err) => {
           throw err;
         },
@@ -1430,7 +1430,7 @@ var require_lockfile = __commonJS({
             if (err2) {
               return callback(operation.mainError());
             }
-            const lock2 = locks6[file3] = {
+            const lock2 = locks7[file3] = {
               lockfilePath: getLockFile(file3, options),
               mtime,
               mtimePrecision: mtimePrecision2,
@@ -1450,7 +1450,7 @@ var require_lockfile = __commonJS({
     }
     function unlock(file2, options, callback) {
       options = {
-        fs: fs12,
+        fs: fs13,
         realpath: true,
         ...options
       };
@@ -1458,13 +1458,13 @@ var require_lockfile = __commonJS({
         if (err) {
           return callback(err);
         }
-        const lock2 = locks6[file3];
+        const lock2 = locks7[file3];
         if (!lock2) {
           return callback(Object.assign(new Error("Lock is not acquired/owned by you"), { code: "ENOTACQUIRED" }));
         }
         lock2.updateTimeout && clearTimeout(lock2.updateTimeout);
         lock2.released = true;
-        delete locks6[file3];
+        delete locks7[file3];
         removeLock(file3, options, callback);
       });
     }
@@ -1472,7 +1472,7 @@ var require_lockfile = __commonJS({
       options = {
         stale: 1e4,
         realpath: true,
-        fs: fs12,
+        fs: fs13,
         ...options
       };
       options.stale = Math.max(options.stale || 0, 2e3);
@@ -1489,11 +1489,11 @@ var require_lockfile = __commonJS({
       });
     }
     function getLocks() {
-      return locks6;
+      return locks7;
     }
     onExit(() => {
-      for (const file2 in locks6) {
-        const options = locks6[file2].options;
+      for (const file2 in locks7) {
+        const options = locks7[file2].options;
         try {
           options.fs.rmdirSync(getLockFile(file2, options));
         } catch (e) {
@@ -1511,16 +1511,16 @@ var require_lockfile = __commonJS({
 var require_adapter = __commonJS({
   "node_modules/proper-lockfile/lib/adapter.js"(exports, module) {
     "use strict";
-    var fs12 = require_graceful_fs();
-    function createSyncFs(fs13) {
+    var fs13 = require_graceful_fs();
+    function createSyncFs(fs14) {
       const methods = ["mkdir", "realpath", "stat", "rmdir", "utimes"];
-      const newFs = { ...fs13 };
+      const newFs = { ...fs14 };
       methods.forEach((method) => {
         newFs[method] = (...args) => {
           const callback = args.pop();
           let ret;
           try {
-            ret = fs13[`${method}Sync`](...args);
+            ret = fs14[`${method}Sync`](...args);
           } catch (err) {
             return callback(err);
           }
@@ -1558,7 +1558,7 @@ var require_adapter = __commonJS({
     }
     function toSyncOptions(options) {
       options = { ...options };
-      options.fs = createSyncFs(options.fs || fs12);
+      options.fs = createSyncFs(options.fs || fs13);
       if (typeof options.retries === "number" && options.retries > 0 || options.retries && typeof options.retries.retries === "number" && options.retries.retries > 0) {
         throw Object.assign(new Error("Cannot use retries with the sync api"), { code: "ESYNC" });
       }
@@ -2004,9 +2004,9 @@ var require_permessage_deflate = __commonJS({
        * @public
        */
       decompress(data, fin, callback) {
-        zlibLimiter.add((done2) => {
+        zlibLimiter.add((done3) => {
           this._decompress(data, fin, (err, result) => {
-            done2();
+            done3();
             callback(err, result);
           });
         });
@@ -2020,9 +2020,9 @@ var require_permessage_deflate = __commonJS({
        * @public
        */
       compress(data, fin, callback) {
-        zlibLimiter.add((done2) => {
+        zlibLimiter.add((done3) => {
           this._compress(data, fin, (err, result) => {
-            done2();
+            done3();
             callback(err, result);
           });
         });
@@ -5353,6 +5353,11 @@ var require_websocket_server = __commonJS({
   }
 });
 
+// src/jobs/managed-batches.ts
+var import_proper_lockfile = __toESM(require_proper_lockfile(), 1);
+import fs3 from "node:fs";
+import path3 from "node:path";
+
 // src/scoped/engine/transport.ts
 import { createHash } from "node:crypto";
 function loopbackBase(input) {
@@ -5414,25 +5419,25 @@ function outputs(nodeId, data) {
   return out;
 }
 var HttpError = class extends Error {
-  constructor(httpStatus, path13, detail = "") {
-    super("ComfyUI HTTP " + httpStatus + " " + path13 + (detail ? ": " + detail : ""));
+  constructor(httpStatus, path14, detail = "") {
+    super("ComfyUI HTTP " + httpStatus + " " + path14 + (detail ? ": " + detail : ""));
     this.httpStatus = httpStatus;
-    this.path = path13;
+    this.path = path14;
   }
 };
 function safeError(value) {
   return String(value ?? "").replace(/[A-Za-z]:[\\/][^\s]+/g, "[path]").replace(/(?:bearer\s+|(?:api[_-]?key|token|secret|password)\s*[:=]\s*)[^\s,;}]+/gi, "[redacted]").replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 400);
 }
-async function fetchBytes(base, path13, init, cap, timeoutMs) {
-  if (!path13.startsWith("/") || path13.startsWith("//")) throw Error("Invalid Comfy route.");
-  const u = new URL(path13, base);
+async function fetchBytes(base, path14, init, cap, timeoutMs) {
+  if (!path14.startsWith("/") || path14.startsWith("//")) throw Error("Invalid Comfy route.");
+  const u = new URL(path14, base);
   if (u.origin !== base) throw Error("Nonlocal route.");
   const timeout = AbortSignal.timeout(timeoutMs);
   const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
   const res = await fetch(u, { ...init, redirect: "error", credentials: "omit", signal });
   if (!res.ok) {
     let msg = "";
-    if (res.status === 400 && path13 === "/prompt") {
+    if (res.status === 400 && path14 === "/prompt") {
       try {
         const b = await capped(res, 64 * 1024);
         const v = JSON.parse(b.toString("utf8"));
@@ -5444,7 +5449,7 @@ async function fetchBytes(base, path13, init, cap, timeoutMs) {
       await res.body?.cancel().catch(() => {
       });
     }
-    throw new HttpError(res.status, path13.split("?")[0], msg);
+    throw new HttpError(res.status, path14.split("?")[0], msg);
   }
   return {
     buffer: await capped(res, cap),
@@ -5476,13 +5481,13 @@ async function capped(res, cap) {
   }
   return Buffer.concat(chunks, n);
 }
-async function json(base, path13, init = {}, timeoutMs = 1e4, cap = 16 * 1024 * 1024) {
-  const { buffer } = await fetchBytes(base, path13, init, cap, timeoutMs);
+async function json(base, path14, init = {}, timeoutMs = 1e4, cap = 16 * 1024 * 1024) {
+  const { buffer } = await fetchBytes(base, path14, init, cap, timeoutMs);
   if (!buffer.length) return null;
   try {
     return JSON.parse(buffer.toString("utf8"));
   } catch {
-    throw Error("ComfyUI returned an invalid JSON response: " + path13.split("?")[0]);
+    throw Error("ComfyUI returned an invalid JSON response: " + path14.split("?")[0]);
   }
 }
 var postJson = (body) => ({
@@ -5784,14 +5789,359 @@ function guessMediaKind(filename) {
   return "unknown";
 }
 
+// src/shared/logger.ts
+var MAX_LOG_ENTRIES = 300;
+var PluginLogger = class {
+  entries = [];
+  debugEnabled = false;
+  stderrOutput = true;
+  setDebug(enabled) {
+    this.debugEnabled = enabled;
+  }
+  setStderrOutput(enabled) {
+    this.stderrOutput = enabled;
+  }
+  push(level, scope, message, data) {
+    if (level === "debug" && !this.debugEnabled) {
+      return;
+    }
+    const entry = {
+      ts: (/* @__PURE__ */ new Date()).toISOString(),
+      level,
+      scope,
+      message,
+      ...data !== void 0 ? { data } : {}
+    };
+    this.entries.push(entry);
+    if (this.entries.length > MAX_LOG_ENTRIES) {
+      this.entries.splice(0, this.entries.length - MAX_LOG_ENTRIES);
+    }
+    if (this.stderrOutput) {
+      const suffix = data !== void 0 ? ` ${safeStringify(data)}` : "";
+      process.stderr.write(`[${entry.ts}] [${level.toUpperCase()}] [${scope}] ${message}${suffix}
+`);
+    }
+  }
+  debug(scope, message, data) {
+    this.push("debug", scope, message, data);
+  }
+  info(scope, message, data) {
+    this.push("info", scope, message, data);
+  }
+  warn(scope, message, data) {
+    this.push("warn", scope, message, data);
+  }
+  error(scope, message, data) {
+    this.push("error", scope, message, data);
+  }
+  getEntries(limit = 100) {
+    if (limit <= 0) return [];
+    return this.entries.slice(-limit);
+  }
+  clear() {
+    this.entries = [];
+  }
+};
+function safeStringify(value) {
+  try {
+    if (value instanceof Error) {
+      return JSON.stringify({ name: value.name, message: value.message });
+    }
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+var logger = new PluginLogger();
+
+// src/jobs/managed-batches.ts
+var batchIdPattern = /^batch_[a-f0-9]{32}$/;
+var done = (status) => status === "completed" || status === "failed" || status === "canceled";
+var ManagedBatches = class {
+  constructor(store, jobs, client, ws) {
+    this.store = store;
+    this.jobs = jobs;
+    this.client = client;
+    this.ws = ws;
+    this.folder = path3.join(store.paths.dataDir, "managed-batches");
+  }
+  folder;
+  watcher;
+  timer;
+  running = false;
+  closed = false;
+  start() {
+    if (this.watcher || this.closed) return;
+    fs3.mkdirSync(this.folder, { recursive: true, mode: 448 });
+    this.watcher = fs3.watch(this.folder, { persistent: false }, (_event, file2) => {
+      if (!file2 || batchIdPattern.test(String(file2).replace(/\.json$/, ""))) this.kick(40);
+    });
+    this.watcher.on("error", (error) => logger.warn("batches", String(error)));
+    this.ws.on("open", this.wake);
+    this.jobs.on("job_updated", this.wake);
+    this.kick(0);
+  }
+  stop() {
+    this.closed = true;
+    this.watcher?.close();
+    clearTimeout(this.timer);
+    this.ws.off("open", this.wake);
+    this.jobs.off("job_updated", this.wake);
+  }
+  wake = () => this.kick(40);
+  kick(wait) {
+    if (this.closed) return;
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      this.timer = void 0;
+      void this.advance().catch((error) => logger.warn("batches", String(error)));
+    }, wait).unref();
+  }
+  file(id) {
+    if (!batchIdPattern.test(id)) throw Error("\u6279\u6B21 ID \u65E0\u6548\u3002");
+    return path3.join(this.folder, id + ".json");
+  }
+  read(id) {
+    const file2 = this.file(id);
+    try {
+      const stat = fs3.lstatSync(file2);
+      if (!stat.isFile() || stat.size > 8 * 1024 * 1024) throw Error("\u6279\u6B21\u8BA1\u5212\u4E0D\u53EF\u8BFB\u53D6\u3002");
+      const batch = JSON.parse(fs3.readFileSync(file2, "utf8"));
+      if (batch.id !== id || !Array.isArray(batch.entries) || batch.entries.length > 8) throw Error("\u6279\u6B21\u8BA1\u5212\u4E0D\u5B8C\u6574\u3002");
+      return batch;
+    } catch (error) {
+      if (error.code === "ENOENT") return;
+      throw error;
+    }
+  }
+  ids() {
+    if (!fs3.existsSync(this.folder)) return [];
+    return fs3.readdirSync(this.folder).filter((file2) => /^batch_[a-f0-9]{32}\.json$/.test(file2)).map((file2) => file2.slice(0, -5));
+  }
+  view(batch) {
+    const entries = batch.entries.map((entry) => {
+      const job = this.store.getJob(entry.jobId);
+      return {
+        jobId: entry.jobId,
+        status: job?.status || (entry.dispatchFailed ? "failed" : entry.claimedAt ? "unconfirmed" : batch.canceled ? "skipped" : "staged"),
+        problem: entry.problem,
+        params: Object.fromEntries(Object.entries(entry.plan.paramsUsed || {}).filter(([key]) => /seed/i.test(key)))
+      };
+    });
+    return {
+      id: batch.id,
+      name: batch.title,
+      createdAt: batch.createdAt,
+      paused: batch.paused,
+      canceled: batch.canceled,
+      waitingForDevice: this.client.getBaseUrl() !== batch.endpoint,
+      entries
+    };
+  }
+  list(scope) {
+    return this.ids().flatMap((id) => {
+      try {
+        const b = this.read(id);
+        return b?.scope === scope ? [b] : [];
+      } catch {
+        return [];
+      }
+    }).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 16).map((batch) => this.view(batch));
+  }
+  details(scope, id) {
+    return this.view(this.get(scope, id));
+  }
+  get(scope, id) {
+    const batch = this.read(id);
+    if (!batch || batch.scope !== scope) throw Error("\u5F53\u524D Studio \u4E2D\u627E\u4E0D\u5230\u8BE5\u6279\u6B21\u3002");
+    return batch;
+  }
+  async create(info) {
+    this.start();
+    if (!info.plans.length || info.plans.length > 8 || info.plans.some((plan) => !plan.reservedJobId || plan.studioScope !== info.scope || plan.endpoint !== info.endpoint)) {
+      throw Error("\u6279\u6B21\u8BA1\u5212\u4E0D\u5B8C\u6574\u3002");
+    }
+    const file2 = this.file(info.id);
+    const unlock = await import_proper_lockfile.default.lock(file2, { realpath: false, retries: { retries: 5, minTimeout: 40 } });
+    try {
+      const old = this.read(info.id);
+      if (old) {
+        if (old.scope !== info.scope) throw Error("\u5F53\u524D Studio \u4E2D\u627E\u4E0D\u5230\u8BE5\u6279\u6B21\u3002");
+        return this.view(old);
+      }
+      const batch = {
+        id: info.id,
+        scope: info.scope,
+        title: info.title,
+        endpoint: info.endpoint,
+        createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+        paused: !!info.paused,
+        canceled: false,
+        entries: info.plans.map((plan) => ({ jobId: plan.reservedJobId, plan }))
+      };
+      if (Buffer.byteLength(JSON.stringify(batch), "utf8") > 8 * 1024 * 1024) throw Error("\u6279\u6B21\u8BA1\u5212\u8D85\u8FC7 8 MiB\u3002");
+      atomicWriteJson(file2, batch);
+      this.wake();
+      return this.view(batch);
+    } finally {
+      await unlock();
+    }
+  }
+  async change(scope, id, mutate) {
+    const file2 = this.file(id);
+    const unlock = await import_proper_lockfile.default.lock(file2, { realpath: false, retries: { retries: 5, minTimeout: 40 } });
+    try {
+      const batch = this.get(scope, id);
+      if (mutate(batch)) atomicWriteJson(file2, batch);
+      return batch;
+    } finally {
+      await unlock();
+    }
+  }
+  async pause(scope, id, paused) {
+    const batch = await this.change(scope, id, (row) => {
+      if (row.canceled) throw Error("\u6B64\u6279\u6B21\u5DF2\u53D6\u6D88\u3002");
+      row.paused = paused;
+      return true;
+    });
+    this.wake();
+    return this.view(batch);
+  }
+  async cancel(scope, id) {
+    const batch = await this.change(scope, id, (row) => {
+      row.canceled = true;
+      return true;
+    });
+    this.store.syncIfModifiedExternally();
+    const results = [];
+    for (const entry of batch.entries) {
+      const j = this.store.getJob(entry.jobId);
+      if (!j || done(j.status)) continue;
+      if (j.pendingPromptAck) {
+        results.push({ jobId: j.id, status: "unconfirmed" });
+        continue;
+      }
+      try {
+        results.push({ jobId: j.id, status: (await this.jobs.cancelJob(j.id)).status });
+      } catch {
+        results.push({ jobId: j.id, status: "unconfirmed" });
+      }
+    }
+    return { batch: this.view(batch), results };
+  }
+  failedPlans(scope, id) {
+    const batch = this.get(scope, id);
+    const failed = batch.entries.filter((entry) => entry.dispatchFailed || this.store.getJob(entry.jobId)?.status === "failed");
+    if (!failed.length) throw Error("\u6B64\u6279\u6B21\u6CA1\u6709\u660E\u786E\u5931\u8D25\u7684\u4EFB\u52A1\u3002");
+    return { endpoint: batch.endpoint, title: batch.title, entries: failed };
+  }
+  async advance() {
+    if (this.closed || this.running || !this.ws.getStatus().connected) return;
+    this.running = true;
+    let active2 = false;
+    try {
+      this.store.syncIfModifiedExternally();
+      for (const id of this.ids()) {
+        if (this.closed) break;
+        const snapshot = this.read(id);
+        if (!snapshot || snapshot.paused || snapshot.canceled || snapshot.endpoint !== this.client.getBaseUrl()) continue;
+        if (!snapshot.entries.some((entry) => !entry.claimedAt)) continue;
+        active2 = true;
+        let plan;
+        await this.change(snapshot.scope, id, (batch) => {
+          if (batch.paused || batch.canceled || batch.endpoint !== this.client.getBaseUrl()) return false;
+          this.store.syncIfModifiedExternally();
+          if (batch.entries.some((entry) => entry.claimedAt && !entry.dispatchFailed && !done(this.store.getJob(entry.jobId)?.status))) return false;
+          const next = batch.entries.find((entry) => !entry.claimedAt);
+          if (!next) return false;
+          next.claimedAt = Date.now();
+          plan = next.plan;
+          return true;
+        });
+        if (!plan) continue;
+        try {
+          const job = await this.jobs.submitWorkflow(plan);
+          if (job.submissionStatus === "rejected") await this.pause(snapshot.scope, id, true);
+          else if (this.get(snapshot.scope, id).canceled && !job.pendingPromptAck && !done(job.status)) await this.jobs.cancelJob(job.id);
+        } catch (error) {
+          const issue = String(error).slice(0, 420);
+          await this.change(snapshot.scope, id, (row) => {
+            row.paused = true;
+            const attempted = row.entries.find((entry) => entry.jobId === plan.reservedJobId);
+            if (attempted) {
+              attempted.problem = issue;
+              this.store.syncIfModifiedExternally();
+              attempted.dispatchFailed = !this.store.getJob(attempted.jobId);
+            }
+            return true;
+          });
+        }
+      }
+    } finally {
+      this.running = false;
+      if (active2 && !this.timer) this.kick(3500);
+    }
+  }
+};
+
+// src/workflows/seed.ts
+var MAX_SEED = (1n << 64n) - 1n;
+var extendedJSON = JSON;
+function isSeedInput(name) {
+  return /^(?:seed|noise_seed|random_seed)$/.test(name);
+}
+function seedInteger(value) {
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value) || value < 0) return;
+    return BigInt(value);
+  }
+  if (typeof value !== "string" || !/^\d{1,20}$/.test(value)) return;
+  const seed = BigInt(value);
+  return seed <= MAX_SEED ? seed : void 0;
+}
+function validateSeed(value, min, max) {
+  const seed = seedInteger(value);
+  if (seed === void 0) return false;
+  return seed >= (seedInteger(min) ?? 0n) && seed <= (seedInteger(max) ?? MAX_SEED);
+}
+function parseWorkflowJson(text) {
+  const value = extendedJSON.parse(text.replace(/^\uFEFF/, ""), function(key, value2, context) {
+    if ((isSeedInput(key) || Array.isArray(this)) && typeof value2 === "number" && !Number.isSafeInteger(value2) && seedInteger(context?.source) !== void 0) {
+      return context.source;
+    }
+    return value2;
+  });
+  return value;
+}
+function wirePromptSeeds(graph, catalog) {
+  return Object.fromEntries(Object.entries(graph).map(([id, value]) => {
+    const node = value;
+    if (!node?.inputs || !node.class_type) return [id, value];
+    const info = catalog?.[node.class_type];
+    let inputs;
+    for (const [name, input] of Object.entries(node.inputs)) {
+      if (!isSeedInput(name) || Array.isArray(input)) continue;
+      const type = (info?.input?.required?.[name] || info?.input?.optional?.[name])?.[0];
+      if (type !== "INT" && (type !== void 0 || !/^(?:KSampler|RandomNoise|SamplerCustom)/.test(node.class_type))) continue;
+      const seed = seedInteger(input);
+      if (seed === void 0) throw Error(`Seed ${id}.${name} \u987B\u662F\u7CBE\u786E\u7684 64 \u4F4D\u65E0\u7B26\u53F7\u6574\u6570\u3002`);
+      if (typeof input === "string") {
+        inputs ??= { ...node.inputs };
+        inputs[name] = seed <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(seed) : extendedJSON.rawJSON(seed.toString());
+      }
+    }
+    return [id, inputs ? { ...node, inputs } : value];
+  }));
+}
+
 // src/comfyui/client.ts
 import { randomUUID } from "node:crypto";
-import path4 from "node:path";
+import path5 from "node:path";
 
 // src/comfyui/discovery.ts
-import fs3 from "node:fs";
+import fs4 from "node:fs";
 import os2 from "node:os";
-import path3 from "node:path";
+import path4 from "node:path";
 var LOOPBACK_HOSTS = /* @__PURE__ */ new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 var COMMON_PORTS = [8188, 8e3, 8189, 8190];
 function normalizeBaseUrl(rawUrl) {
@@ -5826,16 +6176,16 @@ function assertAllowedComfyUrl(rawUrl, allowRemote = false) {
 function getPortLockDirs() {
   const dirs = [];
   if (process.env.COMFY_PORT_LOCK_DIR) {
-    dirs.push(path3.resolve(process.env.COMFY_PORT_LOCK_DIR));
+    dirs.push(path4.resolve(process.env.COMFY_PORT_LOCK_DIR));
   }
   if (process.platform === "win32") {
-    const appData = process.env.APPDATA || path3.join(os2.homedir(), "AppData", "Roaming");
-    const localAppData = process.env.LOCALAPPDATA || path3.join(os2.homedir(), "AppData", "Local");
-    dirs.push(path3.join(appData, "Comfy Desktop", "port-locks"));
-    dirs.push(path3.join(localAppData, "Comfy Desktop", "port-locks"));
+    const appData = process.env.APPDATA || path4.join(os2.homedir(), "AppData", "Roaming");
+    const localAppData = process.env.LOCALAPPDATA || path4.join(os2.homedir(), "AppData", "Local");
+    dirs.push(path4.join(appData, "Comfy Desktop", "port-locks"));
+    dirs.push(path4.join(localAppData, "Comfy Desktop", "port-locks"));
   } else if (process.platform === "darwin") {
     dirs.push(
-      path3.join(
+      path4.join(
         os2.homedir(),
         "Library",
         "Application Support",
@@ -5844,8 +6194,8 @@ function getPortLockDirs() {
       )
     );
   } else {
-    const xdg = process.env.XDG_CONFIG_HOME || path3.join(os2.homedir(), ".config");
-    dirs.push(path3.join(xdg, "Comfy Desktop", "port-locks"));
+    const xdg = process.env.XDG_CONFIG_HOME || path4.join(os2.homedir(), ".config");
+    dirs.push(path4.join(xdg, "Comfy Desktop", "port-locks"));
   }
   return Array.from(new Set(dirs));
 }
@@ -5863,10 +6213,10 @@ function isPidAlive(pid) {
 function readPortLocks(lockDirs = getPortLockDirs()) {
   const results = [];
   for (const dir of lockDirs) {
-    if (!fs3.existsSync(dir)) continue;
+    if (!fs4.existsSync(dir)) continue;
     let entries = [];
     try {
-      entries = fs3.readdirSync(dir);
+      entries = fs4.readdirSync(dir);
     } catch {
       continue;
     }
@@ -5875,9 +6225,9 @@ function readPortLocks(lockDirs = getPortLockDirs()) {
       if (!match) continue;
       const port = Number(match[1]);
       if (!Number.isInteger(port) || port <= 0 || port > 65535) continue;
-      const filePath = path3.join(dir, file2);
+      const filePath = path4.join(dir, file2);
       try {
-        const raw = JSON.parse(fs3.readFileSync(filePath, "utf8"));
+        const raw = JSON.parse(fs4.readFileSync(filePath, "utf8"));
         const pid = typeof raw.pid === "number" ? raw.pid : void 0;
         if (pid !== void 0 && !isPidAlive(pid)) {
           continue;
@@ -6217,10 +6567,11 @@ var ComfyClient = class {
   async queuePrompt(prompt, options) {
     const promptId = options.promptId || randomUUID();
     const payload = {
-      prompt,
+      prompt: wirePromptSeeds(prompt, options.catalog),
       client_id: options.clientId,
       prompt_id: promptId
     };
+    if (options.outputNodes?.length) payload.partial_execution_targets = options.outputNodes;
     if (options.extraData) {
       payload.extra_data = options.extraData;
     }
@@ -6271,12 +6622,18 @@ var ComfyClient = class {
         1e4,
         false
       );
-      await r.body?.cancel();
+      let result;
+      const bytes = await readBounded(r, 64 * 1024);
+      try {
+        result = JSON.parse(bytes.toString("utf8"));
+      } catch {
+      }
       if (!r.ok)
         throw new ComfyClientError(
           `\u8BBE\u5907\u672A\u786E\u8BA4\u5355\u4EFB\u52A1\u53D6\u6D88\uFF08HTTP ${r.status}\uFF09\uFF1B\u672A\u8C03\u7528\u5168\u5C40\u4E2D\u65AD\u3002`,
           r.status
         );
+      if (result && typeof result === "object" && "cancelled" in result && result.cancelled === false) return { action: "not_found" };
       return { action: "interrupted_running" };
     }
     return { action: "not_found" };
@@ -6307,7 +6664,7 @@ var ComfyClient = class {
   }
   async uploadMedia(buffer, filename, options = {}) {
     const endpoint = this.baseUrl;
-    const cleanName = path4.basename(filename);
+    const cleanName = path5.basename(filename);
     if (/^agy-comfyui(?:[/\\]|$)/i.test(options.subfolder ?? ""))
       throw Error("\u8BE5\u8F93\u5165\u76EE\u5F55\u7531\u65E7\u7248\u9694\u79BB\u5DE5\u4F5C\u5BA4\u7BA1\u7406\u3002");
     if (!safePart(cleanName) || !safeSub(options.subfolder ?? ""))
@@ -6484,34 +6841,34 @@ var ComfyClient = class {
 };
 
 // src/scoped/service/classic-route.ts
-import { promises as fs4 } from "node:fs";
+import { promises as fs5 } from "node:fs";
 import { homedir as homedir2 } from "node:os";
-import path5 from "node:path";
-var import_proper_lockfile2 = __toESM(require_proper_lockfile(), 1);
+import path6 from "node:path";
+var import_proper_lockfile3 = __toESM(require_proper_lockfile(), 1);
 
 // src/scoped/service/operator.ts
 import { randomBytes as randomBytes2, createHash as createHash2 } from "node:crypto";
-var import_proper_lockfile = __toESM(require_proper_lockfile(), 1);
+var import_proper_lockfile2 = __toESM(require_proper_lockfile(), 1);
 var digest = (v) => createHash2("sha256").update(v).digest("hex");
 var validHostId = (s) => typeof s === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,179}$/.test(s);
 
 // src/scoped/service/classic-route.ts
-var file = () => path5.join(dataHome(), "operator", "shared-notification-route.json");
+var file = () => path6.join(dataHome(), "operator", "shared-notification-route.json");
 async function readRoute() {
   try {
-    const s = await fs4.lstat(file());
+    const s = await fs5.lstat(file());
     if (!s.isFile() || s.size > 4096) return null;
-    return JSON.parse(await fs4.readFile(file(), "utf8"));
+    return JSON.parse(await fs5.readFile(file(), "utf8"));
   } catch {
     return null;
   }
 }
 async function watcherProjectAllowed(id) {
-  const f = process.env.AGY_COMFY_HOST_CONFIG || path5.join(homedir2(), ".gemini", "config", "config.json");
+  const f = process.env.AGY_COMFY_HOST_CONFIG || path6.join(homedir2(), ".gemini", "config", "config.json");
   try {
-    const st = await fs4.stat(f);
+    const st = await fs5.stat(f);
     if (!st.isFile() || st.size > 2 * 1024 * 1024) return false;
-    const cfg = JSON.parse((await fs4.readFile(f, "utf8")).replace(/^\uFEFF/, ""));
+    const cfg = JSON.parse((await fs5.readFile(f, "utf8")).replace(/^\uFEFF/, ""));
     const entry = cfg?.sidecars?.["agy-comfyui/comfyui-watcher"];
     return entry?.enabled === true && entry.projectId === id;
   } catch {
@@ -6535,9 +6892,9 @@ async function captureNativeNoticePlan(mode, epoch, conversation, createdAt, sco
 }
 
 // src/merged/node-policy.ts
-var import_proper_lockfile3 = __toESM(require_proper_lockfile(), 1);
-import { promises as fs5 } from "node:fs";
-import path6 from "node:path";
+var import_proper_lockfile4 = __toESM(require_proper_lockfile(), 1);
+import { promises as fs6 } from "node:fs";
+import path7 from "node:path";
 
 // src/scoped/library/graph.ts
 var MAX_GRAPH_BYTES = 1024 * 1024;
@@ -6637,7 +6994,7 @@ function sourceValue(raw) {
     if (Buffer.byteLength(raw) > MAX_GRAPH_BYTES)
       throw Error("\u5DE5\u4F5C\u6D41 JSON \u8D85\u8FC7 1 MiB\u3002");
     try {
-      return JSON.parse(raw);
+      return parseWorkflowJson(raw);
     } catch {
       throw Error("\u4E0D\u80FD\u8BFB\u53D6\u5DE5\u4F5C\u6D41\uFF1AJSON \u683C\u5F0F\u65E0\u6548\u3002");
     }
@@ -6796,6 +7153,7 @@ function classify(cls, k, val, role) {
   const pc = own(pathClasses, cls) ? pathClasses[cls] : void 0;
   if (pc && own(pc, k) && typeof val === "string")
     return pc[k];
+  if (isSeedInput(k) && (typeof val === "number" || typeof val === "string") && (own(numericNodeKeys, cls) ? numericNodeKeys[cls].includes(k) : false)) return "seed";
   if (typeof val === "number" && ((own(numericNodeKeys, cls) ? numericNodeKeys[cls] : []).includes(k) || (cls.startsWith("Empty") || cls.startsWith("Wan")) && ["width", "height", "length", "batch_size"].includes(k))) {
     if (k === "seed" || k === "noise_seed")
       return "seed";
@@ -6826,7 +7184,7 @@ function parameters(g, info) {
       const sp = getSpec(fields[k]);
       const p = { key: id + "." + k, nodeId: id, input: k, label: labels[kind] + " \xB7 " + (n._meta?.title || n.class_type) + " #" + id + " / " + k, kind, type: typeof v, value: v };
       const bound = k.split(".").at(-1);
-      if (typeof v === "number" && own(specs, bound)) {
+      if (kind !== "seed" && typeof v === "number" && own(specs, bound)) {
         const [min, max, int] = specs[bound];
         p.min = Math.max(min, typeof sp.meta.min === "number" ? sp.meta.min : min);
         p.max = Math.min(max, typeof sp.meta.max === "number" ? sp.meta.max : max);
@@ -6856,6 +7214,7 @@ function compatible(output, input) {
   return out.some((s) => s === "*" || s === "COMFY_MATCHTYPE_V3" || inn.has(s)) || inn.has("*") || inn.has("COMFY_MATCHTYPE_V3");
 }
 function checkParam(p, v) {
+  if (p.kind === "seed") return seedInteger(v) === void 0 ? "Seed \u987B\u4E3A\u7CBE\u786E\u7684\u65E0\u7B26\u53F7 64 \u4F4D\u6574\u6570\u3002" : void 0;
   if (typeof v !== p.type)
     return "\u7C7B\u578B\u5FC5\u987B\u4E3A " + p.type + "\uFF08\u4E0D\u81EA\u52A8\u8F6C\u6362\uFF09\u3002";
   if (typeof v === "number" && (!Number.isFinite(v) || p.integer && !Number.isSafeInteger(v) || p.min !== void 0 && v < p.min || p.max !== void 0 && v > p.max))
@@ -7034,8 +7393,8 @@ function validateWorkflow(raw, info, options = {}) {
         add(loc + "\uFF1A\u6B64\u7248\u672C\u4E0D\u6267\u884C\u5BF9\u8C61\u3001\u5305\u88C5\u5217\u8868\u6216 null \u5E38\u91CF\uFF1B\u8BF7\u4F7F\u7528\u57FA\u7840\u8F93\u5165\u3002");
         continue;
       }
-      if (type === "INT" && !Number.isSafeInteger(v))
-        add(loc + "\uFF1A\u9700\u8981\u53EF\u7CBE\u786E\u8868\u793A\u7684\u6574\u6570\u3002");
+      if (type === "INT" && (isSeedInput(k) ? !validateSeed(v, meta.min, meta.max) : !Number.isSafeInteger(v)))
+        add(loc + "\uFF1A\u9700\u8981\u7CBE\u786E\u4E14\u7B26\u5408\u8282\u70B9\u8303\u56F4\u7684\u6574\u6570\u3002");
       if (type === "FLOAT" && (typeof v !== "number" || !Number.isFinite(v)))
         add(loc + "\uFF1A\u9700\u8981\u6709\u9650\u6570\u5B57\u3002");
       if (type === "STRING" && typeof v !== "string")
@@ -7092,15 +7451,15 @@ function validateWorkflow(raw, info, options = {}) {
 }
 
 // src/merged/node-policy.ts
-var policyFile = () => path6.join(dataHome(), "operator", "native-local-nodes-v1.json");
+var policyFile = () => path7.join(dataHome(), "operator", "native-local-nodes-v1.json");
 var validName = (v) => typeof v === "string" && v.trim() === v && /^[\p{L}\p{N}_][\p{L}\p{N}_ .:()/-]{0,159}$/u.test(v) && !["__proto__", "constructor", "prototype"].includes(v);
 async function readGrants() {
   const f = policyFile();
   try {
-    const st = await fs5.lstat(f);
-    if (!st.isFile() || st.size > 256 * 1024 || path6.relative(path6.resolve(f), await fs5.realpath(f)) !== "")
+    const st = await fs6.lstat(f);
+    if (!st.isFile() || st.size > 256 * 1024 || path7.relative(path7.resolve(f), await fs6.realpath(f)) !== "")
       throw Error("\u672C\u673A\u8282\u70B9\u6388\u6743\u6587\u4EF6\u4E0D\u53EF\u8BFB\u53D6\u3002");
-    const p = JSON.parse(await fs5.readFile(f, "utf8"));
+    const p = JSON.parse(await fs6.readFile(f, "utf8"));
     if (p?.version !== 1 || !record(p.endpoints) || Object.entries(p.endpoints).some(
       ([e, n]) => !isLoopbackUrl(e) || !Array.isArray(n) || n.length > 1024 || n.some((x) => !validName(x))
     ))
@@ -7170,75 +7529,8 @@ async function assertNativeNodePolicy(graph, objectInfo, endpoint, options = {})
 // src/jobs/job-manager.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
 import { EventEmitter } from "node:events";
-import fs6 from "node:fs";
-import path7 from "node:path";
-
-// src/shared/logger.ts
-var MAX_LOG_ENTRIES = 300;
-var PluginLogger = class {
-  entries = [];
-  debugEnabled = false;
-  stderrOutput = true;
-  setDebug(enabled) {
-    this.debugEnabled = enabled;
-  }
-  setStderrOutput(enabled) {
-    this.stderrOutput = enabled;
-  }
-  push(level, scope, message, data) {
-    if (level === "debug" && !this.debugEnabled) {
-      return;
-    }
-    const entry = {
-      ts: (/* @__PURE__ */ new Date()).toISOString(),
-      level,
-      scope,
-      message,
-      ...data !== void 0 ? { data } : {}
-    };
-    this.entries.push(entry);
-    if (this.entries.length > MAX_LOG_ENTRIES) {
-      this.entries.splice(0, this.entries.length - MAX_LOG_ENTRIES);
-    }
-    if (this.stderrOutput) {
-      const suffix = data !== void 0 ? ` ${safeStringify(data)}` : "";
-      process.stderr.write(`[${entry.ts}] [${level.toUpperCase()}] [${scope}] ${message}${suffix}
-`);
-    }
-  }
-  debug(scope, message, data) {
-    this.push("debug", scope, message, data);
-  }
-  info(scope, message, data) {
-    this.push("info", scope, message, data);
-  }
-  warn(scope, message, data) {
-    this.push("warn", scope, message, data);
-  }
-  error(scope, message, data) {
-    this.push("error", scope, message, data);
-  }
-  getEntries(limit = 100) {
-    if (limit <= 0) return [];
-    return this.entries.slice(-limit);
-  }
-  clear() {
-    this.entries = [];
-  }
-};
-function safeStringify(value) {
-  try {
-    if (value instanceof Error) {
-      return JSON.stringify({ name: value.name, message: value.message });
-    }
-    return JSON.stringify(value);
-  } catch {
-    return String(value);
-  }
-}
-var logger = new PluginLogger();
-
-// src/jobs/job-manager.ts
+import fs7 from "node:fs";
+import path8 from "node:path";
 var MAX_STEP_PREVIEW_BYTES = 1024 * 1024;
 var JobManager = class _JobManager extends EventEmitter {
   constructor(store, client, ws) {
@@ -7552,6 +7844,10 @@ var JobManager = class _JobManager extends EventEmitter {
       );
     });
     this.ws.on("status", ({ queueRemaining }) => {
+      if (this.store.listJobs().some((j) => j.origin === "external" && this.current(j) && !isTerminal(j.status))) {
+        void this.reconcileActiveJobs().catch(() => {
+        });
+      }
       if (queueRemaining === 0) {
         this.externalExecution = null;
       }
@@ -7727,7 +8023,7 @@ var JobManager = class _JobManager extends EventEmitter {
         updatedAt: (/* @__PURE__ */ new Date()).toISOString()
       };
       try {
-        const previewPath = path7.join(
+        const previewPath = path8.join(
           this.store.paths.previewsDir,
           `${job.id}${getExtensionForMime(mimeType)}`
         );
@@ -7771,6 +8067,7 @@ var JobManager = class _JobManager extends EventEmitter {
   }
   async submitWorkflow(opts) {
     const comfyUrl = this.client.getBaseUrl();
+    if (opts.endpoint && comfyUrl !== opts.endpoint) throw Error("\u8BF7\u5148\u8FDE\u63A5\u539F\u4EFB\u52A1\u6240\u7528\u7684 ComfyUI \u7AEF\u70B9\u3002");
     const catalog = await this.client.catalogForSubmit(opts.verifiedCatalog);
     await this.ws.ready();
     await assertNativeNodePolicy(opts.prompt, catalog, comfyUrl, {
@@ -7791,13 +8088,13 @@ var JobManager = class _JobManager extends EventEmitter {
     const totalNodes = Object.keys(opts.prompt).length;
     this.store.syncIfModifiedExternally();
     const submittedAt = (/* @__PURE__ */ new Date()).toISOString();
-    const noticePlan = await captureNativeNoticePlan(
+    const noticePlan = opts.noticePlan === void 0 ? await captureNativeNoticePlan(
       this.store.getSettings().notifyMode,
       this.store.getNotificationEpoch(),
       opts.conversationId,
       submittedAt,
       opts.studioScope
-    );
+    ) : opts.noticePlan;
     if (this.client.getBaseUrl() !== comfyUrl)
       throw new Error(
         "ComfyUI endpoint changed before submission; no prompt was sent."
@@ -7823,6 +8120,7 @@ var JobManager = class _JobManager extends EventEmitter {
       },
       paramsUsed: opts.paramsUsed,
       promptGraph: opts.prompt,
+      outputNodes: opts.outputNodes,
       outputs: [],
       createdAt: submittedAt,
       requeuedFromJobId: opts.requeuedFromJobId
@@ -7833,12 +8131,14 @@ var JobManager = class _JobManager extends EventEmitter {
       const res = await this.client.queuePrompt(opts.prompt, {
         clientId,
         promptId,
+        outputNodes: opts.outputNodes,
+        catalog,
         extraData: {
           agy_job_id: jobId,
           ...opts.conversationId ? { agy_conversation_id: opts.conversationId } : {}
         }
       });
-      const latest = this.store.acknowledgePrompt(job, res.prompt_id);
+      const latest = this.store.acknowledgePrompt(job, res.prompt_id, promptIssues(res.node_errors));
       if (!latest)
         throw Error("\u8BBE\u5907\u8FD4\u56DE\u7684\u4EFB\u52A1 ID \u65E0\u6CD5\u552F\u4E00\u5173\u8054\uFF1B\u8BF7\u6309\u63D2\u4EF6\u4EFB\u52A1 ID \u6838\u5B9E\u3002");
       this.replayEarly(latest);
@@ -7848,8 +8148,10 @@ var JobManager = class _JobManager extends EventEmitter {
       const live = this.store.getJob(job.id) || job;
       if (isTerminal(live.status) || !live.pendingPromptAck) return live;
       if ([400, 401, 403, 404, 405, 413, 415, 422].includes(err?.status)) {
-        this.finalizeError(live, { message: err.message });
-        throw err;
+        live.submissionStatus = "rejected";
+        live.submissionIssues = promptIssues(err?.body?.node_errors);
+        this.finalizeError(live, { message: String(err.message).slice(0, 1600) });
+        return this.store.getJob(job.id) || live;
       }
       if (live.status === "queued") {
         live.status = "unresolved";
@@ -7941,8 +8243,8 @@ var JobManager = class _JobManager extends EventEmitter {
         }, timeoutMs);
       }
       try {
-        watch = fs6.watch(this.store.paths.dataDir, (_event, file2) => {
-          if (file2 && String(file2) !== path7.basename(this.store.paths.storeFile))
+        watch = fs7.watch(this.store.paths.dataDir, (_event, file2) => {
+          if (file2 && String(file2) !== path8.basename(this.store.paths.storeFile))
             return;
           this.store.syncIfModifiedExternally();
           const updated = this.store.getJob(jobId);
@@ -7957,11 +8259,60 @@ var JobManager = class _JobManager extends EventEmitter {
       }, 150);
     });
   }
-  async cancelJob(jobId) {
+  async attachExternalJob(promptId, studioScope, name) {
+    if (!studioScope || !/^[A-Za-z0-9_-]{8,128}$/.test(promptId)) throw Error("\u9700\u8981\u5F53\u524D\u4F1A\u8BDD\u4EE5\u53CA\u6709\u6548\u7684 ComfyUI prompt_id\u3002");
+    const endpoint = this.client.getBaseUrl();
+    const assertEndpoint = () => {
+      if (this.client.getBaseUrl() !== endpoint) throw Error("ComfyUI \u8FDE\u63A5\u5DF2\u5207\u6362\uFF0C\u4EFB\u52A1\u672A\u767B\u8BB0\u3002");
+    };
+    this.store.syncIfModifiedExternally();
+    const known = this.store.getJobByPromptId(promptId, endpoint);
+    if (known) {
+      if (known.studioScope !== studioScope) throw Error("\u6B64 prompt_id \u5DF2\u5173\u8054\u5230\u5176\u4ED6\u4E0A\u4E0B\u6587\u3002");
+      await this.reconcileSingleJob(known.id);
+      return this.store.getJob(known.id) || known;
+    }
+    const queue = await this.client.getQueue();
+    const running = queue.queue_running?.find((row2) => row2[1] === promptId);
+    const pending = [...queue.queue_pending || []].sort((a, b) => Number(a[0]) - Number(b[0]));
+    const rank = pending.findIndex((row2) => row2[1] === promptId);
+    const history = running || rank >= 0 ? void 0 : (await this.client.getHistory(promptId))[promptId];
+    assertEndpoint();
+    if (!running && rank < 0 && !history) throw Error("\u5728\u5F53\u524D\u8BBE\u5907\u961F\u5217\u548C\u5386\u53F2\u4E2D\u627E\u4E0D\u5230\u6B64 prompt_id\u3002");
+    const row = running || pending[rank] || history?.prompt;
+    if (Array.isArray(row) && row[1] !== promptId) throw Error("\u8BBE\u5907\u672A\u80FD\u8BC1\u5B9E\u8BE5 prompt_id\u3002");
+    const meta = row?.[3];
+    const clientId = typeof meta?.client_id === "string" ? meta.client_id : "";
+    const status = running ? "running" : rank >= 0 ? "queued" : "unresolved";
+    const newJob = this.store.adoptExternalJob({
+      id: `job_${Date.now().toString(36)}_${randomUUID2().slice(0, 6)}`,
+      origin: "external",
+      comfyUrl: endpoint,
+      promptId,
+      clientId,
+      studioScope,
+      status,
+      mode: "async",
+      workflowName: name || "\u5916\u90E8 ComfyUI \u4EFB\u52A1",
+      outputs: [],
+      createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+      progress: {
+        percent: 0,
+        isDeterminate: false,
+        label: "\u5DF2\u5173\u8054\u5916\u90E8\u4EFB\u52A1",
+        queuePosition: rank >= 0 ? rank + 1 : void 0
+      }
+    });
+    this.emit("job_updated", newJob);
+    if (history) await this.reconcileSingleJob(newJob.id);
+    return this.store.getJob(newJob.id) || newJob;
+  }
+  async cancelJob(jobId, confirmExternal = false) {
     const job = this.store.getJob(jobId);
     if (!job) {
       throw new Error(`Job "${jobId}" not found.`);
     }
+    if (job.origin === "external" && !confirmExternal) throw Error("\u53D6\u6D88\u5916\u90E8\u4EFB\u52A1\u9700\u8981\u660E\u786E\u786E\u8BA4\u3002");
     if (isTerminal(job.status)) {
       return job;
     }
@@ -8019,7 +8370,9 @@ var JobManager = class _JobManager extends EventEmitter {
       studioScope: prev.studioScope ?? options.studioScope,
       reservedJobId: options.reservedJobId,
       paramsUsed: prev.paramsUsed,
-      requeuedFromJobId: prev.id
+      requeuedFromJobId: prev.id,
+      outputNodes: prev.outputNodes,
+      endpoint: prev.comfyUrl
     });
   }
   async reconcileActiveJobs(options = {}) {
@@ -8117,10 +8470,30 @@ var JobManager = class _JobManager extends EventEmitter {
     try {
       const history = await this.client.getHistory(job.promptId);
       const entry = history?.[job.promptId];
-      if (!entry) return;
+      if (!entry) {
+        if (job.origin === "external" && this.current(job)) {
+          const observed = { revision: job.revision ?? 0, promptId: job.promptId, comfyUrl: job.comfyUrl };
+          const queue = await this.client.getQueue();
+          if (!this.current(job)) return;
+          const running = queue.queue_running?.some((row2) => row2[1] === job.promptId);
+          const pending = [...queue.queue_pending || []].sort((a, b) => Number(a[0]) - Number(b[0]));
+          const rank = pending.findIndex((row2) => row2[1] === job.promptId);
+          if (running && job.status !== "running") {
+            this.persistAndNotify({
+              ...job,
+              status: "running",
+              startedAt: job.startedAt || (/* @__PURE__ */ new Date()).toISOString(),
+              progress: { ...job.progress, queuePosition: 0, label: "\u5916\u90E8\u4EFB\u52A1\u6B63\u5728\u8FD0\u884C" }
+            }, observed);
+          } else if (!running && rank >= 0 && (job.status !== "queued" || job.progress.queuePosition !== rank + 1)) {
+            this.persistAndNotify({ ...job, status: "queued", progress: { ...job.progress, queuePosition: rank + 1, label: "\u5916\u90E8\u4EFB\u52A1\u6392\u961F\u4E2D" } }, observed);
+          }
+        }
+        return;
+      }
       const row = entry.prompt;
       const meta = Array.isArray(row) ? row[3] : void 0;
-      if (Array.isArray(row) && row[1] && row[1] !== job.promptId || meta?.agy_job_id && meta.agy_job_id !== job.id || meta?.client_id && meta.client_id !== job.clientId)
+      if (Array.isArray(row) && row[1] && row[1] !== job.promptId || job.origin !== "external" && meta?.agy_job_id && meta.agy_job_id !== job.id || meta?.client_id && meta.client_id !== job.clientId)
         return;
       const statusStr = String(entry?.status?.status_str || "");
       if (!this.current(job)) return;
@@ -8181,10 +8554,10 @@ var JobManager = class _JobManager extends EventEmitter {
     const savedOutputs = [];
     const assets = [];
     const jobOutputDir = assertPathAuthorized(
-      path7.join(this.store.paths.outputsDir, job.id),
+      path8.join(this.store.paths.outputsDir, job.id),
       [this.store.paths.outputsDir]
     );
-    fs6.mkdirSync(jobOutputDir, { recursive: true });
+    fs7.mkdirSync(jobOutputDir, { recursive: true });
     const modelSummary = inferModelSummary(job.promptGraph);
     for (let idx = 0; idx < refs.length; idx += 1) {
       const ref = refs[idx];
@@ -8196,9 +8569,9 @@ var JobManager = class _JobManager extends EventEmitter {
         const fetched = await this.client.viewMedia(ref);
         mimeType = fetched.mimeType || mimeType;
         sizeBytes = fetched.buffer.length;
-        const safeName = path7.basename(ref.filename).replace(/[^\w.\-()]+/g, "_");
+        const safeName = path8.basename(ref.filename).replace(/[^\w.\-()]+/g, "_");
         const destName = refs.length > 1 ? `${String(idx + 1).padStart(2, "0")}_${safeName}` : safeName;
-        const dest = assertPathAuthorized(path7.join(jobOutputDir, destName), [
+        const dest = assertPathAuthorized(path8.join(jobOutputDir, destName), [
           jobOutputDir
         ]);
         atomicWriteFile(dest, fetched.buffer);
@@ -8309,6 +8682,19 @@ var JobManager = class _JobManager extends EventEmitter {
     }
   }
 };
+function promptIssues(value) {
+  if (!value || typeof value !== "object") return;
+  const issues = Object.entries(value).flatMap(([nodeId, entry]) => {
+    const errors = entry?.errors;
+    if (!Array.isArray(errors)) return [];
+    return errors.flatMap((error) => typeof error?.message === "string" ? [{
+      nodeId: nodeId.slice(0, 128),
+      code: typeof error.type === "string" ? error.type.slice(0, 100) : void 0,
+      message: String(error.message + (typeof error.details === "string" ? " \xB7 " + error.details : "")).slice(0, 450)
+    }] : []);
+  }).slice(0, 25);
+  return issues.length ? issues : void 0;
+}
 function isTerminal(status) {
   return status === "completed" || status === "failed" || status === "canceled";
 }
@@ -8369,7 +8755,7 @@ function inferModelSummary(promptGraph) {
     const inputs = node?.inputs || {};
     for (const key of ["ckpt_name", "unet_name", "diffusion_model"]) {
       if (typeof inputs[key] === "string" && inputs[key]) {
-        models.push(path7.basename(inputs[key]));
+        models.push(path8.basename(inputs[key]));
       }
     }
   }
@@ -8378,8 +8764,8 @@ function inferModelSummary(promptGraph) {
 
 // src/merged/receipts.ts
 import { createHash as createHash3, randomBytes as randomBytes3 } from "node:crypto";
-import { constants, promises as fs7 } from "node:fs";
-import path8 from "node:path";
+import { constants, promises as fs8 } from "node:fs";
+import path9 from "node:path";
 var MAX_CHUNK = 384 * 1024;
 var INLINE = 320 * 1024;
 var LIFETIME = 48 * 3600 * 1e3;
@@ -8406,15 +8792,15 @@ function identity(j) {
   return hex(JSON.stringify([j.id, j.promptId, j.createdAt, owner(j)]));
 }
 function location(store) {
-  return path8.join(
+  return path9.join(
     dataHome(),
     "operator",
     "native-receipts-v1",
-    hex(path8.resolve(store.paths.dataDir))
+    hex(path9.resolve(store.paths.dataDir))
   );
 }
 async function checkPrivateDir(dir) {
-  if (path8.resolve(await fs7.realpath(dir)) !== path8.resolve(dir))
+  if (path9.resolve(await fs8.realpath(dir)) !== path9.resolve(dir))
     throw Error("\u672C\u673A\u56DE\u6267\u76EE\u5F55\u5DF2\u79FB\u4F4D\u3002");
 }
 var nextSweep = /* @__PURE__ */ new Map();
@@ -8422,17 +8808,17 @@ async function reap(dir, now) {
   if ((nextSweep.get(dir) ?? 0) > now) return;
   nextSweep.set(dir, now + 36e5);
   if (nextSweep.size > 32) nextSweep.delete(nextSweep.keys().next().value);
-  const handle = await fs7.opendir(dir);
+  const handle = await fs8.opendir(dir);
   let inspected = 0;
   for await (const ent of handle) {
     if (++inspected > 1e3) break;
     if (!ent.isFile() || !/^r-[a-f0-9]{64}\.json$/.test(ent.name)) continue;
-    const file2 = path8.join(dir, ent.name), st = await fs7.lstat(file2);
+    const file2 = path9.join(dir, ent.name), st = await fs8.lstat(file2);
     if (!st.isFile() || st.size > 1024 || st.mtimeMs > now - LIFETIME) continue;
     try {
-      const r = JSON.parse(await fs7.readFile(file2, "utf8"));
+      const r = JSON.parse(await fs8.readFile(file2, "utf8"));
       if (r.v === 1 && idOK(r.id) && /^[a-f0-9]{64}$/.test(r.fingerprint) && Number.isSafeInteger(r.expiresAt) && r.expiresAt <= now)
-        await fs7.unlink(file2);
+        await fs8.unlink(file2);
     } catch {
     }
   }
@@ -8441,7 +8827,7 @@ async function issueNativeReceipt(store, jobId, scope) {
   const j = ownJob(store, jobId, scope);
   if (!terminal2(j)) throw Error("\u4EC5\u53EF\u4E3A\u5DF2\u786E\u8BA4\u7EC8\u6001\u7684\u4EFB\u52A1\u7B7E\u53D1\u56DE\u6267\u3002");
   const now = Date.now(), expiresAt = now + LIFETIME, dir = location(store), receipt = randomBytes3(24).toString("hex");
-  await fs7.mkdir(dir, { recursive: true, mode: 448 });
+  await fs8.mkdir(dir, { recursive: true, mode: 448 });
   await checkPrivateDir(dir);
   const record2 = {
     v: 1,
@@ -8450,8 +8836,8 @@ async function issueNativeReceipt(store, jobId, scope) {
     expiresAt
   };
   if (!store.retainForReceipt(j, expiresAt)) return denied();
-  await fs7.writeFile(
-    path8.join(dir, "r-" + hex(receipt) + ".json"),
+  await fs8.writeFile(
+    path9.join(dir, "r-" + hex(receipt) + ".json"),
     JSON.stringify(record2),
     { flag: "wx", mode: 384 }
   );
@@ -8464,11 +8850,11 @@ async function issueNativeReceipt(store, jobId, scope) {
 import { spawn as spawn2 } from "node:child_process";
 
 // src/scoped/service/broker.ts
-var import_proper_lockfile4 = __toESM(require_proper_lockfile(), 1);
+var import_proper_lockfile5 = __toESM(require_proper_lockfile(), 1);
 import http from "node:http";
 import { timingSafeEqual, randomBytes as randomBytes5 } from "node:crypto";
-import { promises as fs9 } from "node:fs";
-import path10 from "node:path";
+import { promises as fs10 } from "node:fs";
+import path11 from "node:path";
 
 // src/merged/projection.ts
 var date = (t) => typeof t === "number" && Number.isFinite(t) && t >= 0 && t <= 864e13 ? new Date(t).toISOString() : void 0;
@@ -8534,8 +8920,8 @@ var newestFirst = (a, b) => {
 };
 
 // src/scoped/service/runtime.ts
-import { promises as fs8 } from "node:fs";
-import path9 from "node:path";
+import { promises as fs9 } from "node:fs";
+import path10 from "node:path";
 
 // src/scoped/service/gate.ts
 var EndpointGate = class {
@@ -8616,20 +9002,20 @@ var validNotificationTag = (v) => typeof v === "string" && /^[A-Za-z0-9_.:-]{1,1
 
 // src/scoped/engine/store.ts
 var uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
-async function small(path13, limit) {
-  const s = await lstat(path13);
+async function small(path14, limit) {
+  const s = await lstat(path14);
   if (!s.isFile() || s.size > limit)
-    throw Error("Unsafe or oversized engine state: " + path13.split(/[\\/]/).at(-1));
-  return readFile(path13);
+    throw Error("Unsafe or oversized engine state: " + path14.split(/[\\/]/).at(-1));
+  return readFile(path14);
 }
-async function atom(path13, b) {
-  const tmp = path13 + "." + randomUUID3() + ".new";
+async function atom(path14, b) {
+  const tmp = path14 + "." + randomUUID3() + ".new";
   const h2 = await open(tmp, "wx", 384);
   try {
     await h2.writeFile(b);
     await h2.sync();
     await h2.close();
-    await rename(tmp, path13);
+    await rename(tmp, path14);
   } catch (e) {
     await h2.close().catch(() => {
     });
@@ -8730,8 +9116,8 @@ var Store = class _Store {
 
 // src/scoped/engine/index.ts
 var clone = (x) => structuredClone(x);
-var done = (s) => ["succeeded", "failed", "cancelled"].includes(s);
-var active = (s) => !done(s.job.status);
+var done2 = (s) => ["succeeded", "failed", "cancelled"].includes(s);
+var active = (s) => !done2(s.job.status);
 var delay = (ms) => new Promise((r) => setTimeout(r, ms));
 var idOk = (x) => typeof x === "string" && /^[a-zA-Z0-9._-]{1,160}$/.test(x) && x !== "." && x !== "..";
 var nodeOk = (x) => typeof x === "string" && /^[a-zA-Z0-9._:-]{1,240}$/.test(x) && ![".", "..", "__proto__", "prototype", "constructor"].includes(x);
@@ -8955,7 +9341,7 @@ var JobEngine = class _JobEngine extends EventEmitter2 {
     this.previewWriters.set(id, task);
   }
   setTerminal(s, status, message) {
-    if (done(s.job.status)) return;
+    if (done2(s.job.status)) return;
     s.job.status = status;
     s.job.finishedAt = Date.now();
     s.job.error = message;
@@ -9315,7 +9701,7 @@ var JobEngine = class _JobEngine extends EventEmitter2 {
           postJson({
             client_id: this.store.clientId,
             prompt_id: id,
-            prompt: s.graph,
+            prompt: wirePromptSeeds(s.graph),
             extra_data: { agy_comfyui_job_id: id }
           }),
           this.httpMs,
@@ -9335,7 +9721,7 @@ var JobEngine = class _JobEngine extends EventEmitter2 {
           s.job.error = "Submission acknowledgment unavailable; do not resubmit automatically. Reconnect to reconcile this job.";
         }
       }
-      if (!done(s.job.status)) this.changed(s, true);
+      if (!done2(s.job.status)) this.changed(s, true);
       await this.save(s);
       return clone(s.job);
     } finally {
@@ -9414,7 +9800,7 @@ var JobEngine = class _JobEngine extends EventEmitter2 {
   }
   event(type, d) {
     const s = this.byPrompt(d.prompt_id);
-    if (!s || done(s.job.status)) return;
+    if (!s || done2(s.job.status)) return;
     const j = s.job;
     const running = () => {
       j.status = "running";
@@ -9483,8 +9869,8 @@ var JobEngine = class _JobEngine extends EventEmitter2 {
     this.changed(s);
   }
   async history(s, enrich = false, timeoutMs = this.httpMs) {
-    if (!s.job.promptId || done(s.job.status) && !enrich || s.server !== this.base)
-      return done(s.job.status);
+    if (!s.job.promptId || done2(s.job.status) && !enrich || s.server !== this.base)
+      return done2(s.job.status);
     const pid = s.job.promptId;
     const result = await json(
       s.server,
@@ -9501,8 +9887,8 @@ var JobEngine = class _JobEngine extends EventEmitter2 {
     );
   }
   applyHistory(s, pid, h2, enrich = false) {
-    if (this.closed || this.base !== s.server || s.job.promptId !== pid || !isObj(h2) || done(s.job.status) && !enrich)
-      return done(s.job.status);
+    if (this.closed || this.base !== s.server || s.job.promptId !== pid || !isObj(h2) || done2(s.job.status) && !enrich)
+      return done2(s.job.status);
     if (Array.isArray(h2.prompt) && (h2.prompt[1] && h2.prompt[1] !== pid || !this.matchingMeta(s, h2.prompt[3])))
       return false;
     const count = s.job.outputs.length;
@@ -9513,7 +9899,7 @@ var JobEngine = class _JobEngine extends EventEmitter2 {
     const interrupt = msgs.find((m) => Array.isArray(m) && m[0] === "execution_interrupted");
     const issue = msgs.find((m) => Array.isArray(m) && m[0] === "execution_error");
     const success = st?.completed === true || st?.status_str === "success" || msgs.some((m) => Array.isArray(m) && m[0] === "execution_success");
-    if (done(s.job.status)) {
+    if (done2(s.job.status)) {
       if (enrich) {
         const changed = s.job.outputs.length > count;
         if (success && !s.historyComplete) {
@@ -9542,7 +9928,7 @@ var JobEngine = class _JobEngine extends EventEmitter2 {
     return true;
   }
   checkTerminal(s, hint) {
-    if (done(s.job.status) || this.closed) return;
+    if (done2(s.job.status) || this.closed) return;
     const prior = this.terminalChecks.get(s.job.id);
     if (prior) {
       if (hint) prior.hint = true;
@@ -9554,7 +9940,7 @@ var JobEngine = class _JobEngine extends EventEmitter2 {
       const deadline = Date.now() + 1500;
       for (const ms of [0, 70, 180, 420, 650]) {
         if (ms) await delay(Math.min(ms, Math.max(0, deadline - Date.now())));
-        if (this.closed || done(s.job.status)) return;
+        if (this.closed || done2(s.job.status)) return;
         const remain = deadline - Date.now();
         if (remain <= 0) break;
         try {
@@ -9562,7 +9948,7 @@ var JobEngine = class _JobEngine extends EventEmitter2 {
         } catch {
         }
       }
-      if (this.closed || done(s.job.status)) return;
+      if (this.closed || done2(s.job.status)) return;
       if (rec.hint)
         this.setTerminal(
           s,
@@ -9624,7 +10010,7 @@ var JobEngine = class _JobEngine extends EventEmitter2 {
                 if (!isObj(h2) || !Array.isArray(tuple) || tuple[1] !== pid || meta?.client_id !== this.store.clientId || typeof meta?.agy_comfyui_job_id !== "string")
                   return;
                 const s = uncertain.get(meta.agy_comfyui_job_id);
-                if (!s || s.acknowledged || done(s.job.status) || this.closed || this.base !== base || observed.get(s) !== (this.revisions.get(s) ?? 0) || !this.identify(s, pid))
+                if (!s || s.acknowledged || done2(s.job.status) || this.closed || this.base !== base || observed.get(s) !== (this.revisions.get(s) ?? 0) || !this.identify(s, pid))
                   return;
                 s.acknowledged = true;
                 uncertain.delete(s.job.id);
@@ -9642,7 +10028,7 @@ var JobEngine = class _JobEngine extends EventEmitter2 {
       }
       for (const s of group) {
         if (this.closed || base !== this.base) return;
-        if (done(s.job.status) || this.pendingHttp.has(s.job.id) || observed.get(s) !== (this.revisions.get(s) ?? 0) || this.terminalChecks.has(s.job.id))
+        if (done2(s.job.status) || this.pendingHttp.has(s.job.id) || observed.get(s) !== (this.revisions.get(s) ?? 0) || this.terminalChecks.has(s.job.id))
           continue;
         const ent = entries.find(
           ({ e }) => Array.isArray(e) && idOk(e[1]) && this.matchingMeta(s, e[3]) && (e[1] === s.job.promptId || e[3]?.agy_comfyui_job_id === s.job.id && e[3]?.client_id === this.store.clientId)
@@ -9661,7 +10047,7 @@ var JobEngine = class _JobEngine extends EventEmitter2 {
         } catch {
           continue;
         }
-        if (valid && !this.closed && !done(s.job.status) && observed.get(s) === (this.revisions.get(s) ?? 0) && !this.terminalChecks.has(s.job.id)) {
+        if (valid && !this.closed && !done2(s.job.status) && observed.get(s) === (this.revisions.get(s) ?? 0) && !this.terminalChecks.has(s.job.id)) {
           if (s.job.cancelRequested && s.queuedCancel && s.job.status !== "running") {
             this.setTerminal(s, "cancelled", "Job removed from queue.");
           } else {
@@ -9693,7 +10079,7 @@ var JobEngine = class _JobEngine extends EventEmitter2 {
   }
   async wait(scope, id, opts = {}) {
     const initial = this.get(scope, id);
-    if (done(initial.status) || initial.status === "unknown") return initial;
+    if (done2(initial.status) || initial.status === "unknown") return initial;
     this.enforceOpen();
     if (opts.signal?.aborted) throw Error("Wait aborted; generation was not cancelled.");
     const ms = opts.timeoutMs ?? 18e4;
@@ -9714,7 +10100,7 @@ var JobEngine = class _JobEngine extends EventEmitter2 {
           opts.onProgress?.(clone(j));
         } catch {
         }
-        if (done(j.status) || j.status === "unknown") finish(j);
+        if (done2(j.status) || j.status === "unknown") finish(j);
       };
       const abort = () => finish(void 0, Error("Wait aborted; generation was not cancelled."));
       const closed = () => finish(void 0, Error("Engine closed; wait ended."));
@@ -9727,7 +10113,7 @@ var JobEngine = class _JobEngine extends EventEmitter2 {
   }
   async cancel(scope, id) {
     const s = this.owned(scope, id);
-    if (done(s.job.status)) return clone(s.job);
+    if (done2(s.job.status)) return clone(s.job);
     if (!s.job.promptId || s.server !== this.base || this.pendingHttp.has(id))
       throw Error("Cannot cancel a job with unconfirmed server or identity.");
     const pid = s.job.promptId;
@@ -9756,7 +10142,7 @@ var JobEngine = class _JobEngine extends EventEmitter2 {
       );
       if (!isObj(res) || typeof res.cancelled !== "boolean")
         throw Error("ComfyUI did not confirm targeted cancellation.");
-      if (res.cancelled && !done(s.job.status)) {
+      if (res.cancelled && !done2(s.job.status)) {
         s.queuedCancel = wasPending && s.job.status !== "running";
         s.job.cancelRequested = true;
         this.changed(s, true);
@@ -9826,15 +10212,15 @@ var JobEngine = class _JobEngine extends EventEmitter2 {
     };
   }
   async readOutput(scope, id, ref) {
-    const { file: file2, base, path: path13 } = this.output(scope, id, ref);
-    const { buffer } = await fetchBytes(base, path13, {}, 64 * 1024 * 1024, Math.max(2e4, this.httpMs));
+    const { file: file2, base, path: path14 } = this.output(scope, id, ref);
+    const { buffer } = await fetchBytes(base, path14, {}, 64 * 1024 * 1024, Math.max(2e4, this.httpMs));
     return { bytes: buffer, mime: file2.mime, filename: file2.filename };
   }
   async readOutputRange(scope, id, ref, range) {
-    const { file: file2, base, path: path13 } = this.output(scope, id, ref), { start, end } = range;
+    const { file: file2, base, path: path14 } = this.output(scope, id, ref), { start, end } = range;
     if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || end - start + 1 > 4 * 1024 * 1024)
       throw Error("Invalid range; request at most 4 MiB.");
-    const res = await fetch(base + path13, {
+    const res = await fetch(base + path14, {
       headers: { range: "bytes=" + start + "-" + end },
       credentials: "omit",
       redirect: "error",
@@ -9951,10 +10337,10 @@ function referencePath(root, segments) {
   return exact;
 }
 function readText(root, segments, max) {
-  const path13 = referencePath(root, segments);
-  if (!lstatSync(path13).isFile())
+  const path14 = referencePath(root, segments);
+  if (!lstatSync(path14).isFile())
     throw Error("\u5DE5\u4F5C\u6D41\u5305\u53EA\u8BFB\u53D6\u666E\u901A\u6587\u4EF6\u3002");
-  const fd = openSync(path13, constants2.O_RDONLY | (constants2.O_NOFOLLOW ?? 0) | (constants2.O_NONBLOCK ?? 0));
+  const fd = openSync(path14, constants2.O_RDONLY | (constants2.O_NOFOLLOW ?? 0) | (constants2.O_NONBLOCK ?? 0));
   try {
     const st = fstatSync(fd);
     if (!st.isFile() || st.nlink > 1 || st.size > max)
@@ -10180,10 +10566,10 @@ function uriSafeRelative(sub, name) {
     (s) => s.includes("\0") || s.includes(":") || s.startsWith("/") || s.startsWith("\\") || s.split(/[\\/]/).some((c) => c === "..")
   ))
     fail("\u65E0\u6548\u7684\u5A92\u4F53\u8DEF\u5F84");
-  return path9.join(sub, name);
+  return path10.join(sub, name);
 }
 async function policyFor(dir) {
-  return json2(path9.join(dir, "operator.json"), {});
+  return json2(path10.join(dir, "operator.json"), {});
 }
 var h = (s) => createHash7("sha256").update(s).digest("hex");
 var Runtime = class {
@@ -10205,7 +10591,7 @@ var Runtime = class {
   async persist(s) {
     const data = JSON.stringify(s.state);
     s.saving = s.saving.catch(() => {
-    }).then(() => atomic(path9.join(s.dir, "state.json"), JSON.parse(data)));
+    }).then(() => atomic(path10.join(s.dir, "state.json"), JSON.parse(data)));
     await s.saving;
   }
   noticeSeq = 0;
@@ -10219,7 +10605,7 @@ var Runtime = class {
     }
   }
   dir(k) {
-    return path9.join(this.base, "studios", keyOf(k));
+    return path10.join(this.base, "studios", keyOf(k));
   }
   async open(k) {
     keyOf(k);
@@ -10227,18 +10613,18 @@ var Runtime = class {
     if (found) return found;
     const p = (async () => {
       const dir = this.dir(k);
-      const state = await json2(path9.join(dir, "state.json")).catch((e) => {
+      const state = await json2(path10.join(dir, "state.json")).catch((e) => {
         if (e.code === "ENOENT") fail("\u672A\u627E\u5230\u6B64\u5DE5\u4F5C\u5BA4\u3002\u8BF7\u4F7F\u7528\u6B63\u786E\u7684\u4F1A\u8BDD\u952E\u6216\u521B\u5EFA\u65B0\u5DE5\u4F5C\u5BA4\u3002");
         throw e;
       });
       const engine = await JobEngine.open({
-        dataDir: path9.join(dir, "engine"),
+        dataDir: path10.join(dir, "engine"),
         baseUrl: state.settings.baseUrl,
         projectId: k,
         requestTimeoutMs: state.settings.requestTimeoutMs
       });
       try {
-        const lib = await WorkflowLibrary.open(path9.join(dir, "workflows"));
+        const lib = await WorkflowLibrary.open(path10.join(dir, "workflows"));
         const s = {
           key: k,
           dir,
@@ -10297,11 +10683,11 @@ var Runtime = class {
   }
   async create() {
     const k = fresh(), dir = this.dir(k);
-    await fs8.mkdir(path9.dirname(dir), { recursive: true, mode: 448 });
-    const dirs = await fs8.readdir(path9.dirname(dir));
+    await fs9.mkdir(path10.dirname(dir), { recursive: true, mode: 448 });
+    const dirs = await fs9.readdir(path10.dirname(dir));
     if (dirs.length >= 256) fail("\u5DF2\u8FBE\u5230\u5DE5\u4F5C\u5BA4\u4E0A\u9650\u3002\u8BF7\u4F7F\u7528\u5DF2\u6709\u4F1A\u8BDD\u952E\uFF0C\u6216\u7531\u672C\u673A\u64CD\u4F5C\u4EBA\u5907\u4EFD\u5E76\u6E05\u7406\u65E7\u5DE5\u4F5C\u5BA4\u3002");
-    await fs8.mkdir(dir, { mode: 448 });
-    await atomic(path9.join(dir, "state.json"), {
+    await fs9.mkdir(dir, { mode: 448 });
+    await atomic(path10.join(dir, "state.json"), {
       settings: { ...defaults },
       hidden: [],
       armed: {},
@@ -10324,8 +10710,8 @@ var Runtime = class {
     try {
       const canonical = await authorizedDir(root, root);
       if (!selection) return canonical;
-      const rel = path9.relative(canonical, selection);
-      if (rel === ".." || rel.startsWith(".." + path9.sep) || path9.isAbsolute(rel)) return canonical;
+      const rel = path10.relative(canonical, selection);
+      if (rel === ".." || rel.startsWith(".." + path10.sep) || path10.isAbsolute(rel)) return canonical;
       return await authorizedDir(canonical, selection);
     } catch {
       return void 0;
@@ -10446,12 +10832,12 @@ var Runtime = class {
   async issue(s, id) {
     const j = s.engine.get(s.key, id);
     if (!terminal(j.status)) fail("\u53EA\u5BF9\u7EC8\u6001\u4EFB\u52A1\u7B7E\u53D1\u53EA\u8BFB\u56DE\u6267\u3002");
-    const dir = path9.join(this.base, "receipts");
-    await fs8.mkdir(dir, { recursive: true, mode: 448 });
+    const dir = path10.join(this.base, "receipts");
+    await fs9.mkdir(dir, { recursive: true, mode: 448 });
     this.receiptSecret ??= (async () => {
-      const f = path9.join(this.base, "receipt-key-v1");
+      const f = path10.join(this.base, "receipt-key-v1");
       try {
-        const key = await fs8.readFile(f);
+        const key = await fs9.readFile(f);
         if (key.length !== 32) fail("\u672C\u5730\u56DE\u6267\u5BC6\u94A5\u65E0\u6548\u3002");
         return key;
       } catch (e) {
@@ -10459,11 +10845,11 @@ var Runtime = class {
       }
       const data = randomBytes4(32), tmp = f + "." + fresh() + ".tmp";
       try {
-        await fs8.writeFile(tmp, data, { flag: "wx", mode: 384 });
-        await fs8.rename(tmp, f);
+        await fs9.writeFile(tmp, data, { flag: "wx", mode: 384 });
+        await fs9.rename(tmp, f);
         return data;
       } finally {
-        await fs8.rm(tmp, { force: true }).catch(() => {
+        await fs9.rm(tmp, { force: true }).catch(() => {
         });
       }
     })().catch((e) => {
@@ -10472,13 +10858,13 @@ var Runtime = class {
     });
     const secret = await this.receiptSecret;
     const now = Date.now(), day = Math.floor(now / 864e5), expiresAt = (day + 2) * 864e5, receipt = createHmac("sha256", secret).update(s.key + ":" + id + ":" + day).digest("hex").slice(0, 48);
-    await atomic(path9.join(dir, h(receipt) + ".json"), { key: s.key, id, expiresAt });
+    await atomic(path10.join(dir, h(receipt) + ".json"), { key: s.key, id, expiresAt });
     if (now - this.pruneAt > 36e5) {
       this.pruneAt = now;
-      for (const name of (await fs8.readdir(dir)).slice(0, 5e3)) {
+      for (const name of (await fs9.readdir(dir)).slice(0, 5e3)) {
         if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
-        const file2 = path9.join(dir, name);
-        if (now - (await fs8.stat(file2)).mtimeMs > 3 * 864e5) await fs8.rm(file2, { force: true });
+        const file2 = path10.join(dir, name);
+        if (now - (await fs9.stat(file2)).mtimeMs > 3 * 864e5) await fs9.rm(file2, { force: true });
       }
     }
     return { receipt, expiresAt };
@@ -10486,7 +10872,7 @@ var Runtime = class {
   async redemption(a) {
     if (typeof a.receipt !== "string" || !/^[a-f0-9]{48}$/.test(a.receipt)) fail("\u56DE\u6267\u65E0\u6548\u6216\u5DF2\u8FC7\u671F\u3002");
     const r = await json2(
-      path9.join(this.base, "receipts", h(a.receipt) + ".json"),
+      path10.join(this.base, "receipts", h(a.receipt) + ".json"),
       null
     );
     if (!r || r.expiresAt < Date.now()) fail("\u56DE\u6267\u65E0\u6548\u6216\u5DF2\u8FC7\u671F\u3002");
@@ -10520,7 +10906,7 @@ var Runtime = class {
     this.lastSidecar = Date.now();
     if (Date.now() - this.scanAt > 6e4) {
       this.scanAt = Date.now();
-      for (const k of await fs8.readdir(path9.join(this.base, "studios")).catch(() => [])) {
+      for (const k of await fs9.readdir(path10.join(this.base, "studios")).catch(() => [])) {
         if (KEY.test(k)) await this.open(k).catch(() => {
         });
       }
@@ -10952,14 +11338,14 @@ var Runtime = class {
         if (!root) fail("\u5DF2\u9009\u8F93\u51FA\u76EE\u5F55\u5DF2\u79FB\u52A8\u6216\u5931\u6548\uFF0C\u8BF7\u5728\u672C\u673A\u91CD\u65B0\u6388\u6743/\u9009\u62E9\u3002");
         const fromComfy = await authorizedDir(
           p.outputDirectory,
-          path9.join(p.outputDirectory, uriSafeRelative(o.subfolder, o.filename))
+          path10.join(p.outputDirectory, uriSafeRelative(o.subfolder, o.filename))
         );
         const dest = await authorizedDir(root, fromComfy);
-        if (!(await fs8.stat(dest)).isFile()) fail("\u8F93\u51FA\u6587\u4EF6\u4E0D\u5B58\u5728");
-        const dir = path9.dirname(dest);
+        if (!(await fs9.stat(dest)).isFile()) fail("\u8F93\u51FA\u6587\u4EF6\u4E0D\u5B58\u5728");
+        const dir = path10.dirname(dest);
         if (a.openDirectory) {
           if (process.platform !== "win32") fail("\u6253\u5F00\u672C\u5730\u8F93\u51FA\u76EE\u5F55\u4EC5\u9002\u7528\u4E8E Windows\u3002");
-          const explorer = path9.join(process.env.SystemRoot || "C:\\Windows", "explorer.exe");
+          const explorer = path10.join(process.env.SystemRoot || "C:\\Windows", "explorer.exe");
           const c = spawn(explorer, [dir], { shell: false, stdio: "ignore", windowsHide: true });
           await new Promise((ok, no) => {
             c.once("spawn", ok);
@@ -10989,7 +11375,7 @@ var Runtime = class {
             }
             if (!p[k]) fail("\u8BF7\u7528\u672C\u673A configure \u547D\u4EE4\u6388\u6743\u76EE\u5F55\u540E\u518D\u9009\u53D6\u5B50\u76EE\u5F55\u3002");
             const d = await authorizedDir(p[k], a[k]);
-            if (!(await fs8.stat(d)).isDirectory()) fail("\u8BE5\u8DEF\u5F84\u4E0D\u662F\u76EE\u5F55");
+            if (!(await fs9.stat(d)).isDirectory()) fail("\u8BE5\u8DEF\u5F84\u4E0D\u662F\u76EE\u5F55");
             cfg[k] = d;
           }
         }
@@ -11078,7 +11464,7 @@ var Broker = class {
   electing;
   closed = false;
   desc() {
-    return path10.join(this.base, "broker-v1.json");
+    return path11.join(this.base, "broker-v1.json");
   }
   async endpoint() {
     if (this.closed) fail("Broker closed");
@@ -11089,7 +11475,7 @@ var Broker = class {
     return this.electing;
   }
   async elect() {
-    await fs9.mkdir(this.base, { recursive: true, mode: 448 });
+    await fs10.mkdir(this.base, { recursive: true, mode: 448 });
     const end = Date.now() + 21e3;
     while (!this.closed && Date.now() < end) {
       const existing = await json2(this.desc(), null);
@@ -11109,10 +11495,10 @@ var Broker = class {
       }
       let unlock;
       try {
-        unlock = await import_proper_lockfile4.default.lock(this.base, {
+        unlock = await import_proper_lockfile5.default.lock(this.base, {
           stale: 1e4,
           update: 3e3,
-          lockfilePath: path10.join(this.base, "writer.lock"),
+          lockfilePath: path11.join(this.base, "writer.lock"),
           onCompromised: () => {
             this.closed = true;
             void this.stopOwner();
@@ -11258,7 +11644,7 @@ var Broker = class {
     }
     if (ep) {
       const current = await json2(this.desc(), null);
-      if (current?.token === ep.token) await fs9.rm(this.desc(), { force: true });
+      if (current?.token === ep.token) await fs10.rm(this.desc(), { force: true });
     }
     if (this.unlock) {
       await this.unlock().catch(() => {
@@ -11355,8 +11741,8 @@ async function runScopedWatcher(signal) {
 
 // src/sidecar/main.ts
 import { execFile } from "node:child_process";
-import fs11 from "node:fs";
-import path12 from "node:path";
+import fs12 from "node:fs";
+import path13 from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
@@ -11394,16 +11780,16 @@ var ComfyWsMonitor = class extends EventEmitter4 {
   async ready(timeoutMs = 5e3) {
     if (this.connected) return;
     await new Promise((resolve2, reject) => {
-      const done2 = () => {
+      const done3 = () => {
         clearTimeout(t);
-        this.off("open", done2);
+        this.off("open", done3);
         resolve2();
       };
       const t = setTimeout(() => {
-        this.off("open", done2);
+        this.off("open", done3);
         reject(new Error("WebSocket not ready; no workflow was submitted."));
       }, timeoutMs);
-      this.once("open", done2);
+      this.once("open", done3);
       this.start();
     });
   }
@@ -11796,11 +12182,11 @@ var ComfyWsMonitor = class extends EventEmitter4 {
 };
 
 // src/store/store.ts
-var import_proper_lockfile5 = __toESM(require_proper_lockfile(), 1);
-import fs10 from "node:fs";
+var import_proper_lockfile6 = __toESM(require_proper_lockfile(), 1);
+import fs11 from "node:fs";
 import { randomUUID as randomUUID8 } from "node:crypto";
 import { performance } from "node:perf_hooks";
-import path11 from "node:path";
+import path12 from "node:path";
 function createDefaultSettings(paths) {
   return {
     comfyUrl: process.env.COMFYUI_URL || "http://127.0.0.1:8188",
@@ -11829,7 +12215,7 @@ var PluginStore = class {
     let release;
     for (; ; ) {
       try {
-        release = import_proper_lockfile5.default.lockSync(this.paths.storeFile, {
+        release = import_proper_lockfile6.default.lockSync(this.paths.storeFile, {
           realpath: false,
           stale: 1e4
         });
@@ -11850,7 +12236,7 @@ var PluginStore = class {
     }
   }
   fileStamp() {
-    const st = fs10.statSync(this.paths.storeFile, { bigint: true });
+    const st = fs11.statSync(this.paths.storeFile, { bigint: true });
     return [st.ino, st.size, st.mtimeNs, st.ctimeNs].join(":");
   }
   constructor(dataDir = resolveDataDir()) {
@@ -11866,18 +12252,18 @@ var PluginStore = class {
       pendingWakeups: []
     };
     this.change(() => {
-      if (!fs10.existsSync(this.paths.storeFile)) this.save();
+      if (!fs11.existsSync(this.paths.storeFile)) this.save();
     });
   }
   load() {
     this.reload();
   }
   reload() {
-    if (!fs10.existsSync(this.paths.storeFile)) return;
+    if (!fs11.existsSync(this.paths.storeFile)) return;
     try {
       const stamp = this.fileStamp();
       const raw = JSON.parse(
-        fs10.readFileSync(this.paths.storeFile, "utf8")
+        fs11.readFileSync(this.paths.storeFile, "utf8")
       );
       if (!raw || raw.version !== 1 || !raw.settings || !raw.jobs || !raw.workflows || !raw.assets)
         throw new Error(
@@ -11914,7 +12300,7 @@ var PluginStore = class {
   }
   syncIfModifiedExternally() {
     try {
-      if (!fs10.existsSync(this.paths.storeFile)) return false;
+      if (!fs11.existsSync(this.paths.storeFile)) return false;
       if (this.fileStamp() !== this.stamp) {
         this.load();
         return true;
@@ -11965,7 +12351,7 @@ var PluginStore = class {
       ...this.state.settings.extraAllowedDirs
     ];
     return Array.from(
-      new Set(dirs.filter(Boolean).map((d) => path11.resolve(d)))
+      new Set(dirs.filter(Boolean).map((d) => path12.resolve(d)))
     );
   }
   // --- Workflows ---
@@ -11985,11 +12371,11 @@ var PluginStore = class {
   }
   resolveUniqueWorkflowId(desiredName) {
     const base = sanitizeSlug(desiredName, "workflow");
-    if (!this.state.workflows[base] && !fs10.existsSync(path11.join(this.paths.workflowsDir, `${base}.json`))) {
+    if (!this.state.workflows[base] && !fs11.existsSync(path12.join(this.paths.workflowsDir, `${base}.json`))) {
       return base;
     }
     let idx = 2;
-    while (this.state.workflows[`${base}-${idx}`] || fs10.existsSync(path11.join(this.paths.workflowsDir, `${base}-${idx}.json`))) {
+    while (this.state.workflows[`${base}-${idx}`] || fs11.existsSync(path12.join(this.paths.workflowsDir, `${base}-${idx}.json`))) {
       idx += 1;
     }
     return `${base}-${idx}`;
@@ -12003,7 +12389,7 @@ var PluginStore = class {
       const saved = { ...record2, id };
       this.state.workflows[id] = saved;
       atomicWriteJson(
-        path11.join(this.paths.workflowsDir, `${id}.json`),
+        path12.join(this.paths.workflowsDir, `${id}.json`),
         saved.rawWorkflow
       );
       this.save();
@@ -12015,9 +12401,9 @@ var PluginStore = class {
       if (!Object.hasOwn(this.state.workflows, id) || !/^[\p{L}\p{N}_-]{1,80}$/u.test(id))
         return false;
       delete this.state.workflows[id];
-      const wfFile = path11.join(this.paths.workflowsDir, `${id}.json`);
-      if (fs10.existsSync(wfFile)) {
-        fs10.rmSync(wfFile, { force: true });
+      const wfFile = path12.join(this.paths.workflowsDir, `${id}.json`);
+      if (fs11.existsSync(wfFile)) {
+        fs11.rmSync(wfFile, { force: true });
       }
       this.save();
       return true;
@@ -12048,7 +12434,7 @@ var PluginStore = class {
   }
   /** Adopt the prompt ID acknowledged by this request or proven by the original queue/history
    * marker + client id. Never steal another run's identity, including across two live writers. */
-  acknowledgePrompt(job, pid) {
+  acknowledgePrompt(job, pid, issues) {
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(pid)) return void 0;
     return this.change(() => {
       const current = this.state.jobs[job.id];
@@ -12056,8 +12442,17 @@ var PluginStore = class {
         (j) => j.id !== current.id && j.comfyUrl === current.comfyUrl && j.promptId === pid
       ))
         return void 0;
-      if (!current.pendingPromptAck && current.promptId === pid) return current;
+      if (!current.pendingPromptAck && current.promptId === pid) {
+        if (issues?.length && !current.submissionIssues?.length) {
+          current.submissionIssues = issues;
+          current.revision = (current.revision ?? 0) + 1;
+          this.save();
+        }
+        return current;
+      }
       current.promptId = pid;
+      current.submissionStatus = "accepted";
+      if (issues?.length) current.submissionIssues = issues;
       delete current.pendingPromptAck;
       delete current.pendingAckSearchStoppedAt;
       if (current.status === "unresolved" && !current.historySignalAt) {
@@ -12070,6 +12465,20 @@ var PluginStore = class {
       current.revision = (current.revision ?? 0) + 1;
       this.save();
       return current;
+    });
+  }
+  adoptExternalJob(job) {
+    return this.change(() => {
+      const existing = Object.values(this.state.jobs).find(
+        (row) => row.promptId === job.promptId && (!row.comfyUrl || row.comfyUrl === job.comfyUrl)
+      );
+      if (existing) {
+        if (!job.studioScope || existing.studioScope !== job.studioScope) throw Error("\u6B64 prompt_id \u5DF2\u5173\u8054\u5230\u5176\u4ED6\u4E0A\u4E0B\u6587\u3002");
+        return existing;
+      }
+      this.state.jobs[job.id] = { ...job, revision: 1 };
+      this.save();
+      return this.state.jobs[job.id];
     });
   }
   saveJob(job, observed) {
@@ -12175,11 +12584,11 @@ var PluginStore = class {
       const existing = this.state.assets[assetId];
       if (!existing) return false;
       if (options.deleteLocalFile && existing.localPath) {
-        if (isWithinDir(this.paths.outputsDir, existing.localPath) && fs10.existsSync(existing.localPath)) {
+        if (isWithinDir(this.paths.outputsDir, existing.localPath) && fs11.existsSync(existing.localPath)) {
           const allowed = assertPathAuthorized(existing.localPath, [
             this.paths.outputsDir
           ]);
-          fs10.rmSync(allowed, { force: true });
+          fs11.rmSync(allowed, { force: true });
         }
       }
       delete this.state.assets[assetId];
@@ -12268,6 +12677,7 @@ var ComfySidecarDaemon = class {
   client;
   ws;
   jobManager;
+  batches;
   agentApiBin;
   reconcileIntervalMs;
   pollTimer = null;
@@ -12293,6 +12703,7 @@ var ComfySidecarDaemon = class {
       maxReconnectDelayMs: settings.wsReconnectMaxDelayMs
     });
     this.jobManager = new JobManager(this.store, this.client, this.ws);
+    this.batches = new ManagedBatches(this.store, this.jobManager, this.client, this.ws);
     this.agentApiBin = options.agentApiBin || process.env.AGY_COMFYUI_AGENTAPI_BIN || "agentapi";
     this.reconcileIntervalMs = options.reconcileIntervalMs ?? 5e3;
     this.jobManager.on("job_completed", (job) => {
@@ -12335,7 +12746,7 @@ var ComfySidecarDaemon = class {
   }
   watchStore() {
     const changed = (_, name) => {
-      if (this.stopped || this.wakeTimer || name != null && String(name) !== path12.basename(this.store.paths.storeFile))
+      if (this.stopped || this.wakeTimer || name != null && String(name) !== path13.basename(this.store.paths.storeFile))
         return;
       this.wakeTimer = setTimeout(() => {
         this.wakeTimer = void 0;
@@ -12348,7 +12759,7 @@ var ComfySidecarDaemon = class {
       }, 30);
     };
     try {
-      const w = fs11.watch(this.store.paths.dataDir, changed);
+      const w = fs12.watch(this.store.paths.dataDir, changed);
       this.watcher = w;
       w.on("error", () => {
         w.close();
@@ -12381,6 +12792,7 @@ var ComfySidecarDaemon = class {
     this.store.syncIfModifiedExternally();
     this.applyCurrentEndpoint();
     this.ws.start();
+    this.batches.start();
     this.watchStore();
     await this.jobManager.reconcileActiveJobs({ includeUnresolved: true }).catch(() => {
     });
@@ -12437,6 +12849,7 @@ var ComfySidecarDaemon = class {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
+    this.batches.stop();
     this.ws.stop();
     this.writeHeartbeat(false);
     logger.info("sidecar", "agy-comfyui Sidecar stopped gracefully");
@@ -12517,7 +12930,7 @@ var ComfySidecarDaemon = class {
   writeHeartbeat(running = true) {
     try {
       const target = this.store.paths.sidecarStateFile;
-      fs11.mkdirSync(path12.dirname(target), { recursive: true });
+      fs12.mkdirSync(path13.dirname(target), { recursive: true });
       atomicWriteJson(target, {
         running,
         pid: process.pid,

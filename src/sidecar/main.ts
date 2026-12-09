@@ -1,3 +1,4 @@
+import { ManagedBatches } from "../jobs/managed-batches.js";
 import { issueNativeReceipt } from "../merged/receipts.js";
 import { runScopedWatcher } from "../scoped/service/watcher.js";
 import { captureNativeNoticePlan } from "../scoped/service/classic-route.js";
@@ -28,6 +29,7 @@ export class ComfySidecarDaemon {
   readonly client: ComfyClient;
   readonly ws: ComfyWsMonitor;
   readonly jobManager: JobManager;
+  private readonly batches: ManagedBatches;
   private readonly agentApiBin: string;
   private readonly reconcileIntervalMs: number;
   private pollTimer: NodeJS.Timeout | null = null;
@@ -54,6 +56,7 @@ export class ComfySidecarDaemon {
       maxReconnectDelayMs: settings.wsReconnectMaxDelayMs,
     });
     this.jobManager = new JobManager(this.store, this.client, this.ws);
+    this.batches = new ManagedBatches(this.store, this.jobManager, this.client, this.ws);
     this.agentApiBin = options.agentApiBin || process.env.AGY_COMFYUI_AGENTAPI_BIN || "agentapi";
     this.reconcileIntervalMs = options.reconcileIntervalMs ?? 5000;
 
@@ -159,6 +162,7 @@ export class ComfySidecarDaemon {
     this.store.syncIfModifiedExternally();
     this.applyCurrentEndpoint();
     this.ws.start();
+    this.batches.start();
     this.watchStore();
     await this.jobManager.reconcileActiveJobs({ includeUnresolved: true }).catch(() => {});
     if (run.signal.aborted) return;
@@ -223,6 +227,7 @@ export class ComfySidecarDaemon {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
+    this.batches.stop();
     this.ws.stop();
     this.writeHeartbeat(false);
     logger.info("sidecar", "agy-comfyui Sidecar stopped gracefully");

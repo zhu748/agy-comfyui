@@ -34,8 +34,14 @@ interface UiWorkflowSummary {
   loadArea: WorkflowRecord["loadArea"];
   skillFiles: string[];
   verified?: boolean;
+  outputNodes?: { id: string; title: string }[];
   updatedAt: string;
 }
+
+type BatchView = {
+  id: string; name: string; paused: boolean; canceled: boolean; waitingForDevice: boolean;
+  entries: { jobId: string; status: string; problem?: string; params?: Record<string, unknown> }[];
+};
 
 interface StudioStatePayload {
   revision?: string;
@@ -49,6 +55,7 @@ interface StudioStatePayload {
   settings: PluginSettings;
   jobs: (ComfyJob & {hasPreview?:boolean;previewRevision?:string|number;guarded?:boolean})[];
   workflows: UiWorkflowSummary[];
+  batches?: BatchView[];
   assets: AssetRecord[];
   logs: LogEntry[];
 }
@@ -98,6 +105,15 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [draftIdentity,setDraftIdentity]=useState('');
   const [paramDraft, setParamDraft] = useState<Record<string, unknown>>({});
   const [batchCount, setBatchCount] = useState<number>(1);
+  const [seedStrategy, setSeedStrategy] = useState<"" | "fixed" | "increment" | "random">("");
+  const [seedKey, setSeedKey] = useState("");
+  const [startPaused, setStartPaused] = useState(false);
+  const [outputNodes,setOutputNodes] = useState<string[]>([]);
+  const [availableOutputs,setAvailableOutputs] = useState<{id:string;title:string}[]>([]);
+  const [externalId,setExternalId] = useState("");
+  const [externalCancel,setExternalCancel] = useState("");
+  const [batchConfirm,setBatchConfirm] = useState("");
+  const batchKeys = useRef(new Map<string,string>());
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [importCategory,setImportCategory]=useState(''),[importTags,setImportTags]=useState(''),[importNotes,setImportNotes]=useState('');
   const applyAssetParams=useRef<{id:string;values:Record<string,unknown>}|null>(null);
@@ -260,11 +276,15 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   useEffect(()=>{
     if(!appRef.current || !(listedWf?.guarded||listedWf?.lazyDetails) || tab!=='workflows')return;
     const ac=new AbortController();
-    void callServerJson<UiWorkflowSummary>(appRef.current,'comfyui_get_workflow',{workflowId:listedWf.id},ac.signal)
+    void callServerJson<UiWorkflowSummary>(appRef.current,'comfyui_get_workflow',{workflowId:listedWf.id,...(!listedWf.guarded?{includeOutputNodes:true}:{})},ac.signal)
       .then(w=>{if(!ac.signal.aborted && w.id===listedWf.id)setFlowDetail({...listedWf,...w});})
       .catch(e=>{if(!ac.signal.aborted)setStatusBanner(String(e));});
     return()=>ac.abort();
   },[listedWf?.id,listedWf?.guarded,listedWf?.lazyDetails,tab]);
+
+  useEffect(() => {
+    setOutputNodes([]); setAvailableOutputs([]); setStartPaused(false); setSeedStrategy(""); setSeedKey("");
+  }, [listedWf?.id]);
 
   // The catalog can render a summary before the detail tool returns. A tab
   // transition must not expose inputs from the previous flow or accept a run
@@ -602,24 +622,66 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       const params:Record<string,unknown>={};
       for(const p of w.params){
         let val=paramDraft[p.key]??p.currentValue??p.defaultValue;
-        if(p.valueType==='number'||p.valueType==='integer'){
+        if(p.kind==='seed' && !w.guarded){
+          if(typeof val==='string' && !/^(?:[0-9]{1,20}|-1|random)$/.test(val))throw Error(p.labelZh+' 需要精确的十进制种子');
+        }else if(p.valueType==='number'||p.valueType==='integer'){
           if(typeof val!=='number' && (typeof val!=='string'||!val.trim())) throw Error(p.labelZh+' 需要有效数字');
           val=Number(val);const n=val as number;
           if(!Number.isFinite(n)||p.valueType==='integer'&&!Number.isSafeInteger(n)||p.min!==undefined&&n<p.min||p.max!==undefined&&n>p.max)throw Error(p.labelZh+' 数值无效');
         }
         if(!Object.is(val,p.currentValue??p.defaultValue))params[p.key]=val;
       }
-      const checked=await callServerJson<{validation:{valid:boolean;issues?:{message:string}[]}}>(app,'comfyui_ui_workflow_action',{action:'validate',workflowId:w.id,params});
+      const targets = !w.guarded && outputNodes.length ? {outputNodes} : {};
+      const managed = !w.guarded && (batchCount > 1 || startPaused);
+      const checked=await callServerJson<{validation:{valid:boolean;issues?:{message:string}[]}}>(app,'comfyui_ui_workflow_action',{action:'validate',workflowId:w.id,params,...targets});
       if(!checked.validation.valid)throw Error('工作流校验失败：'+(checked.validation.issues||[]).map(x=>x.message).join('；'));
       if(before!==editEpoch.current)throw Error('验证期间输入已修改；未提交，请确认当前参数。');
       invoked=true;retryKey.current.delete(w.id);attempt.current.set(w.id,key);
-      const r=await callServerJson<{job?:{id:string}}>(app,'comfyui_ui_workflow_action',{action:'run',workflowId:w.id,params,batchCount,idempotencyKey:key});
-      if(!r.job?.id)throw Error('没有收到可确认的任务 ID');
-      attempt.current.delete(w.id);setUncertain('');setTab('queue');setStatusBanner('已提交任务：'+r.job.id);await loadSnapshot();
+      const r=await callServerJson<{job?:{id:string;submissionStatus?:string;error?:{message:string}};batch?:BatchView;pendingConfirmation?:boolean}>(
+        app,'comfyui_ui_workflow_action',{action:'run',workflowId:w.id,params,batchCount,idempotencyKey:key,...targets,
+          ...(managed ? {managedBatch:true,startPaused,...(seedStrategy?{seedStrategy}:{}),...(seedKey?{seedKey}:{})} : {})});
+      if(!r.job?.id && !r.batch?.id)throw Error('没有收到可确认的任务或批次 ID');
+      attempt.current.delete(w.id);setUncertain('');setTab('queue');
+      setStatusBanner(r.batch ? '已创建本地批次。' : r.job?.submissionStatus==='rejected' ? 'ComfyUI 拒绝提交：'+(r.job.error?.message||r.job.id)
+        : r.pendingConfirmation || r.job?.submissionStatus==='unconfirmed' ? '提交待确认，按原任务 ID 核对。' : '已提交任务：'+r.job?.id);
+      await loadSnapshot();
     }catch(e){
       if(invoked){setUncertain(key);setStatusBanner('提交结果待确认，请按原提交键找回，不要重复生成。');}
       else setStatusBanner(e instanceof Error?e.message:String(e));
     }finally{runLock.current=false;setWorking(false);}
+  };
+  const chooseOutputs = async () => {
+    const app = appRef.current, flow = selectedWf, before = editEpoch.current;
+    if (!app || !flow || flow.guarded) return;
+    try {
+      const result = await callServerJson<UiWorkflowSummary>(app, "comfyui_get_workflow", {workflowId:flow.id,includeOutputNodes:true});
+      if (before !== editEpoch.current || result.id!==flow.id) return;
+      setAvailableOutputs(result.outputNodes || []);
+      if (!result.outputNodes?.length) setStatusBanner("当前设备没有返回已声明的输出节点。");
+    } catch(error) { setStatusBanner(String(error)); }
+  };
+  const manageBatch = async (action: "pause" | "resume" | "cancel" | "retry_failed", batchId: string) => {
+    const app = appRef.current;
+    if (!app) return;
+    const confirm = action === "cancel" || action === "retry_failed";
+    const key = confirm ? action + ":" + batchId : "";
+    if (confirm && batchConfirm !== key) { setBatchConfirm(key); return; }
+    const retryKey = action === "retry_failed" ? batchKeys.current.get(batchId) || crypto.randomUUID() : undefined;
+    if (retryKey) batchKeys.current.set(batchId, retryKey);
+    try {
+      await callServerJson(app, "comfyui_batch_control", {action,batchId,...(confirm?{confirm:true}:{}),...(retryKey?{idempotencyKey:retryKey}:{})});
+      setBatchConfirm(""); batchKeys.current.delete(batchId);
+      await loadSnapshot();
+    } catch(error) { setStatusBanner(String(error)); }
+  };
+  const attachExternal = async () => {
+    const app = appRef.current, promptId = externalId.trim();
+    if (!app || !promptId) return;
+    try {
+      const result=await callServerJson<{job:ComfyJob}>(app,"comfyui_attach_job",{promptId});
+      setExternalId(""); setDetailJob(result.job.id);
+      await loadSnapshot();
+    } catch(error) { setStatusBanner(String(error)); }
   };
   const saveSettings=async(confirmed=false)=>{
     const app=appRef.current;if(!app)return;
@@ -772,6 +834,29 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         {/* TAB 1: TASK QUEUE */}
         {tab === "queue" && (
           <>
+            <div class="row">
+              <input class="input" aria-label="ComfyUI prompt_id" placeholder="ComfyUI prompt_id" value={externalId}
+                onInput={e=>setExternalId(e.currentTarget.value)}/>
+              <button class="btn sm" disabled={!externalId.trim()} onClick={()=>void attachExternal()}>
+                {lang==="en"?"Attach existing job":"接管现有任务"}
+              </button>
+            </div>
+            {state?.batches?.map(batch=>{
+              const remaining=batch.entries.filter(entry=>entry.status==="staged").length;
+              const failures=batch.entries.filter(entry=>entry.status==="failed").length;
+              const active=batch.entries.some(entry=>["queued","running","unresolved","unconfirmed"].includes(entry.status));
+              return <div class="card" key={batch.id}>
+                <div class="row"><strong>{batch.name}</strong><span class="muted">
+                  {batch.canceled?"已停止":batch.paused?"已暂停":batch.waitingForDevice?"等待原设备":remaining||active?"进行中":"已结束"} · {remaining} 待提交 · {failures} 失败
+                </span></div>
+                <div class="row">
+                  {!batch.canceled&&remaining>0&&<button class="btn sm" onClick={()=>void manageBatch(batch.paused?"resume":"pause",batch.id)}>{batch.paused?"恢复提交":"暂停提交"}</button>}
+                  {(remaining>0||active)&&<button class="btn danger sm" onClick={()=>void manageBatch("cancel",batch.id)}>{batchConfirm==="cancel:"+batch.id?"确认取消批次":"取消批次"}</button>}
+                  {failures>0&&<button class="btn sm" onClick={()=>void manageBatch("retry_failed",batch.id)}>{batchConfirm==="retry_failed:"+batch.id?"确认重跑失败项":"重跑失败项"}</button>}
+                </div>
+                {batch.entries.some(entry=>entry.problem)&&<small>{batch.entries.find(entry=>entry.problem)?.problem}</small>}
+              </div>;
+            })}
             {state?.externalExecution && (
               <div class="card" style={{ borderColor: "var(--agy-accent)" }}>
                 <div class="row">
@@ -875,11 +960,14 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                       {job.status === "unresolved" &&
                         <button class="btn sm" onClick={() => void recheckResult(job.id)}>{t(lang, "recheckResult")}</button>}
                       {(job.status === "running" || job.status === "queued") && (
-                        <button class="btn danger sm" onClick={() => void runJobAction("cancel", { jobId: job.id })}>
-                          {t(lang, "cancel")}
+                        <button class="btn danger sm" onClick={() => {
+                          if (job.origin==="external" && externalCancel!==job.id) {setExternalCancel(job.id);return;}
+                          setExternalCancel(""); void runJobAction("cancel", { jobId: job.id, ...(job.origin==="external"?{confirm:true}:{}) });
+                        }}>
+                          {job.origin==="external" && externalCancel===job.id ? "确认取消外部任务" : t(lang, "cancel")}
                         </button>
                       )}
-                      {(job.status === "failed" || job.status === "canceled" || job.status === "completed") && (
+                      {job.origin!=="external" && (job.status === "failed" || job.status === "canceled" || job.status === "completed") && (
                         <RetryJob key={job.id} id={job.id} ledger={rerunLedger.current} app={appRef.current} lang={lang} onSuccess={()=>void loadSnapshot()}/>
                       )}
                       {job.status === "completed" && job.outputs?.[0]?.localPath && (
@@ -1076,7 +1164,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                             <input
                               class="input"
                               aria-label={p.labelZh}
-                              type={p.valueType==="integer"||p.valueType==="number"?"number":"text"}
+                              type={p.kind!=="seed" && (p.valueType==="integer"||p.valueType==="number")?"number":"text"}
+                              inputMode={p.kind==="seed"?"numeric":undefined}
                               min={p.min} max={p.max} step={p.step??(p.valueType==="integer"?1:"any")}
                               value={String(paramDraft[p.key] ?? "")}
                               onInput={(e) =>
@@ -1125,6 +1214,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                         <select
                           class="select"
                           style={{ width: "62px", padding: "3px 6px" }}
+                          aria-label={lang==="en"?"Batch count":"批次数量"}
                           value={String(batchCount)}
                           onChange={(e) => setBatchCount(Number((e.target as HTMLSelectElement).value) || 1)}
                         >
@@ -1139,6 +1229,27 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                       </div>
                     </div>
 
+                    {!selectedWf.guarded && <div class="card">
+                      <button class="btn sm" type="button" onClick={()=>void chooseOutputs()}>选择输出节点</button>
+                      {!!availableOutputs.length && <fieldset><legend>输出节点（留空运行全部）</legend>
+                        {availableOutputs.map(node=><label key={node.id}>
+                          <input type="checkbox" checked={outputNodes.includes(node.id)} onChange={e=>{
+                            const checked=e.currentTarget.checked;editEpoch.current++;
+                            setOutputNodes(value=>checked?[...value,node.id]:value.filter(id=>id!==node.id));
+                          }}/>{node.title} · {node.id}
+                        </label>)}</fieldset>}
+                      {batchCount>1&&<div class="row">
+                        <label><input type="checkbox" checked={startPaused} onChange={e=>{editEpoch.current++;setStartPaused(e.currentTarget.checked);}}/>先暂停提交</label>
+                        {!!selectedWf.params.some(p=>p.kind==="seed")&&<label>批量 Seed
+                          <select class="select" value={seedStrategy} onChange={e=>{editEpoch.current++;setSeedStrategy(e.currentTarget.value as typeof seedStrategy);}}>
+                            <option value="">自动</option><option value="fixed">固定</option><option value="increment">递增</option><option value="random">随机</option>
+                          </select></label>}
+                        {["random","increment"].includes(seedStrategy)&&selectedWf.params.filter(p=>p.kind==="seed").length>1&&<label>Seed 输入
+                          <select class="select" value={seedKey} onChange={e=>{editEpoch.current++;setSeedKey(e.currentTarget.value);}}>
+                            <option value="">选择节点</option>{selectedWf.params.filter(p=>p.kind==="seed").map(p=><option key={p.key} value={p.key}>{p.nodeTitle||p.nodeType} · {p.nodeId}</option>)}
+                          </select></label>}
+                      </div>}
+                    </div>}
                     {uncertain && <div class="card" role="status">提交键：<code>{uncertain}</code>
                       <button class="btn sm" onClick={async()=>{
                         try{const r=await callServerJson<any>(appRef.current!,'comfyui_find_submission',{idempotencyKey:uncertain});

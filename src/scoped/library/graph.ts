@@ -1,3 +1,4 @@
+import { isSeedInput, parseWorkflowJson, seedInteger, validateSeed } from "../../workflows/seed.js";
 /** Plain JSON API prompts, never executable files or Comfy frontend widget guesses. */
 export type Primitive = string | number | boolean;
 export type WorkflowGraph = Record<string, {
@@ -112,7 +113,7 @@ function sourceValue(raw: unknown): unknown {
         if (Buffer.byteLength(raw) > MAX_GRAPH_BYTES)
             throw Error('工作流 JSON 超过 1 MiB。');
         try {
-            return JSON.parse(raw);
+            return parseWorkflowJson(raw);
         }
         catch {
             throw Error('不能读取工作流：JSON 格式无效。');
@@ -271,6 +272,8 @@ function classify(cls: string, k: string, val: Primitive, role: Set<string> | un
     const pc = own(pathClasses, cls) ? pathClasses[cls] : undefined;
     if (pc && own(pc, k) && typeof val === 'string')
         return pc[k];
+    if (isSeedInput(k) && (typeof val === 'number' || typeof val === 'string') &&
+        (own(numericNodeKeys, cls) ? numericNodeKeys[cls]!.includes(k) : false)) return 'seed';
     if (typeof val === 'number' && ((own(numericNodeKeys, cls) ? numericNodeKeys[cls]! : []).includes(k) || ((cls.startsWith('Empty') || cls.startsWith('Wan')) && ['width', 'height', 'length', 'batch_size'].includes(k)))) {
         if (k === 'seed' || k === 'noise_seed')
             return 'seed';
@@ -301,7 +304,7 @@ function parameters(g: WorkflowGraph, info?: ObjectInfo): WorkflowParameter[] {
             const sp = getSpec(fields[k]);
             const p: WorkflowParameter = { key: id + '.' + k, nodeId: id, input: k, label: labels[kind] + ' · ' + (n._meta?.title || n.class_type) + ' #' + id + ' / ' + k, kind, type: typeof v as WorkflowParameter['type'], value: v };
             const bound = k.split('.').at(-1)!;
-            if (typeof v === 'number' && own(specs, bound)) {
+            if (kind !== 'seed' && typeof v === 'number' && own(specs, bound)) {
                 const [min, max, int] = specs[bound as keyof typeof specs];
                 p.min = Math.max(min, typeof sp.meta.min === 'number' ? sp.meta.min : min);
                 p.max = Math.min(max, typeof sp.meta.max === 'number' ? sp.meta.max : max);
@@ -336,6 +339,7 @@ function compatible(output: unknown, input: unknown): boolean {
     return out.some(s => s === '*' || s === 'COMFY_MATCHTYPE_V3' || inn.has(s)) || inn.has('*') || inn.has('COMFY_MATCHTYPE_V3');
 }
 function checkParam(p: WorkflowParameter, v: unknown): string | undefined {
+    if (p.kind === 'seed') return seedInteger(v) === undefined ? 'Seed 须为精确的无符号 64 位整数。' : undefined;
     if (typeof v !== p.type)
         return '类型必须为 ' + p.type + '（不自动转换）。';
     if (typeof v === 'number' && (!Number.isFinite(v) || (p.integer && !Number.isSafeInteger(v)) || (p.min !== undefined && v < p.min) || (p.max !== undefined && v > p.max)))
@@ -524,8 +528,8 @@ export function validateWorkflow(raw: unknown, info?: ObjectInfo, options: Valid
                 add(loc + '：此版本不执行对象、包装列表或 null 常量；请使用基础输入。');
                 continue;
             }
-            if (type === 'INT' && !Number.isSafeInteger(v))
-                add(loc + '：需要可精确表示的整数。');
+            if (type === 'INT' && (isSeedInput(k) ? !validateSeed(v, meta.min, meta.max) : !Number.isSafeInteger(v)))
+                add(loc + '：需要精确且符合节点范围的整数。');
             if (type === 'FLOAT' && (typeof v !== 'number' || !Number.isFinite(v)))
                 add(loc + '：需要有限数字。');
             if (type === 'STRING' && typeof v !== 'string')

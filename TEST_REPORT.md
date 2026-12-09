@@ -1,3 +1,13 @@
+# agy-comfyui 0.2.2 合入验收
+
+以 `zhu748/agy-comfyui` 的 `9137d60` 为基准，在 Linux 运行仓库的完整 `npm run verify`。165 项测试中 155 项通过、10 项按原测试条件跳过、0 项失败。官方 `agy 1.5.27` 严格校验通过。
+
+新增测试使用实际打包的 stdio MCP 入口、回环 ComfyUI 模拟服务和真实 Chromium 沙箱，覆盖外部任务接管与隔离、迟到的历史、64 位 Seed 实际 HTTP 请求体、选择输出、持久批次控制，以及拒绝提交后的任务 ID 和节点错误。原工作台的旧档恢复与结果浏览链路继续通过。一次原链路测试中，采样到 DOM 为 60 毫秒，完成到 DOM 为 53 毫秒。
+
+Windows GPU、本机 Antigravity App 及真实 Agent 唤醒仍需在目标设备验收。[合并记录](docs/CONTROL-MERGE.md)
+
+---
+
 # agy-comfyui 0.2.1 验收
 
 ## 本轮验证了什么

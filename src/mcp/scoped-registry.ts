@@ -30,9 +30,9 @@ const uuid=/^[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}$/i;
 const legacyJob=(id:unknown)=>typeof id==='string'&&uuid.test(id);
 const legacyFlow=(id:unknown)=>typeof id==='string'&&id.startsWith('wf_')&&uuid.test(id.slice(3));
 const has=(k:string):k is ToolName=>toolNames.includes(k as ToolName);
-const text=(value:Obj):CallToolResult=>{
+const text=(value:Obj,isError=false):CallToolResult=>{
   const json=JSON.stringify(value);
-  return {structuredContent:value,content:[{type:'text',text:json.length>20000?'完整结果见 structuredContent；使用具体的任务或工作流 ID 可缩小结果。':json}]};
+  return {...(isError?{isError:true}:{}),structuredContent:value,content:[{type:'text',text:json.length>20000?'完整结果见 structuredContent；使用具体的任务或工作流 ID 可缩小结果。':json}]};
 };
 function boundedStudio(snapshot:Obj){
   const cost=(o:unknown)=>Buffer.byteLength(JSON.stringify(JSON.stringify(o)));
@@ -109,7 +109,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     const scope=await contexts.resolve(e);
     const actionNeedsOwner=([
       'run_workflow','retry_job','create_receipt','find_submission','forget_asset','get_media','get_preview',
-      'output_path','cancel_job','wait_job','get_job','watch_job','upload_media',
+      'output_path','cancel_job','attach_job','batch_control','wait_job','get_job','watch_job','upload_media',
     ].includes(k) || (k==='ui_workflow_action'&&['run','quick_run','upload_media'].includes(raw.action)) ||
       (k==='ui_job_action'&&['retry','cancel','delete_asset','open_dir'].includes(raw.action)) ||
       (k==='ui_job_media') || (k==='get_outputs'&&!!raw.jobId));
@@ -147,6 +147,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
           (await broker.call('find_submission',{sessionKey:key,idempotencyKey:raw.idempotencyKey},e.signal)).found;
         if(foreign)throw Error('此幂等键在另一份已授权记录中已使用。请用 find_submission 查看原任务；未再提交。');
       }
+      if(targetPrivate && (raw.outputNodes || raw.managedBatch || raw.startPaused || raw.seedStrategy || raw.seedKey))throw Error('已恢复的旧流程请导入当前工作流库后再选择部分输出。');
       if(targetPrivate && appAction){
         const value=await guardedUiAction(k,raw,requiredKey(key),broker,e);
         if(!value)throw Error('此操作不适用于已恢复的旧资料；未修改或提交任何任务。');return value;
@@ -172,6 +173,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
         const r=await findSubmission(ctx.store.paths.dataDir,scope.contextId,raw.idempotencyKey);
         const old=key?await broker.call('find_submission',{sessionKey:key,idempotencyKey:raw.idempotencyKey},e.signal):undefined;
         if(r&&old?.found)return text({found:true,ambiguous:true,jobIds:[...r.jobIds,old.job.id],message:'两份已授权的历史记录曾使用同一键。请按具体任务 ID 查看，不会自动选择或再次生成。'});
+        if(r && ctx.batches){try {return text({found:true, batch:ctx.batches.details(scope.contextId,"batch_"+r.jobIds[0].slice(4)),jobIds:r.jobIds});}catch{/* not a managed batch */}}
         if(r){const jobs=r.jobIds.map(id=>ctx.store.getJob(id)).filter(visibleJob);return text({found:true,jobIds:r.jobIds,job:jobs[0]?summarizeJobForModel(jobs[0]):undefined,pendingConfirmation:jobs.length!==r.jobIds.length});}
         return old?.found?text({found:true,jobIds:[old.job.id],job:projectJob(old.job)}):text({found:false,jobIds:[]});
       }
@@ -190,14 +192,16 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
         if(reservation&&!reservation.fresh){ctx.store.syncIfModifiedExternally();const j=ctx.store.getJob(reservation.jobIds[0]);
           return text({ok:true,replayed:true,jobIds:reservation.jobIds,pendingConfirmation:!j,job:visibleJob(j)?summarizeJobForModel(j!):undefined});}
         const job=await ctx.jobManager.retryJob(source.id,contexts.trustedConversationId(e),{studioScope:scope.contextId,reservedJobId:reservation?.jobIds[0]});
-        return text({ok:true,job:summarizeJobForModel(job),jobIds:[job.id]});
+        return text({ok:job.submissionStatus!=='rejected',job:summarizeJobForModel(job),jobIds:[job.id]},job.submissionStatus==='rejected');
       }
       if(k==='get_outputs'&&legacyJob(raw.jobId))await broker.call('get_outputs',{sessionKey:requiredKey(key),jobId:raw.jobId},e.signal);
       if(['list_jobs','list_workflows','get_outputs','ui_state','snapshot'].includes(k))
         return merged(k,raw,e,key,scope.contextId);
       if(k==='ui_workflow_action'&&raw.action==='run'){
-        const r=await callback('run_workflow',keep({workflowId:raw.workflowId,params:raw.params,batchCount:raw.batchCount,idempotencyKey:raw.idempotencyKey,mode:'async'}),e);
-        if(r.isError)return r;const d=unpack(r);return text({...d,ok:true,jobs:d.jobs??(d.job?[d.job]:[])});
+        const r=await callback('run_workflow',keep({workflowId:raw.workflowId,params:raw.params,batchCount:raw.batchCount,outputNodes:raw.outputNodes,managedBatch:raw.managedBatch,startPaused:raw.startPaused,seedStrategy:raw.seedStrategy,seedKey:raw.seedKey,idempotencyKey:raw.idempotencyKey,mode:'async'}),e);
+        const d=unpack(r);
+        if(r.isError && d.job?.submissionStatus!=='rejected')return r;
+        return text({...d,ok:!r.isError,jobs:d.jobs??(d.job?[d.job]:[])});
       }
       // Ready-only projections of old records keep their original ID and trust policy.
       if(targetPrivate && has(k)){

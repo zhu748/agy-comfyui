@@ -1,3 +1,4 @@
+import { isSeedInput, seedInteger, seedValue } from "./seed.js";
 import { randomInt } from "node:crypto";
 import type { ParamKind, WorkflowLoadAreaSlot, WorkflowParamSpec } from "../shared/types.js";
 
@@ -340,6 +341,13 @@ export function extractWorkflowParams(apiPrompt: Record<string, any>): {
   return { params, loadArea };
 }
 
+function resolveSeed(value: unknown): number | string {
+  if (value === -1 || value === "-1" || value === "random") return generateRandomSeed();
+  const integer = seedInteger(value);
+  if (integer === undefined) throw Error("Seed 须为精确的无符号 64 位整数。整数较大时，请用十进制字符串。");
+  return seedValue(integer);
+}
+
 export function generateRandomSeed(): number {
   return randomInt(1, 2_147_483_647);
 }
@@ -376,8 +384,9 @@ export function applyWorkflowParams(
     const dotMatch = /^([^.]+)\.(.+)$/.exec(rawKey);
     if (dotMatch && prompt[dotMatch[1]]?.inputs) {
       const [, nId, inName] = dotMatch;
-      prompt[nId].inputs[inName] = rawVal;
-      resolvedParams[rawKey] = rawVal;
+      const value = isSeedInput(inName) ? resolveSeed(rawVal) : rawVal;
+      prompt[nId].inputs[inName] = value;
+      resolvedParams[rawKey] = value;
       continue;
     }
 
@@ -396,8 +405,8 @@ export function applyWorkflowParams(
     }
 
     let nextVal: unknown = rawVal;
-    if (spec.kind === "seed" && (rawVal === -1 || rawVal === "-1" || rawVal === "random")) {
-      nextVal = generateRandomSeed();
+    if (spec.kind === "seed") {
+      nextVal = resolveSeed(rawVal);
     } else if (spec.valueType === "integer") {
       const n = Number(rawVal);
       if (Number.isFinite(n)) nextVal = Math.round(n);
