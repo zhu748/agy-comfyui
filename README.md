@@ -1,64 +1,202 @@
-# ComfyUI Studio · agy-comfyui 0.0.1（正式版）
+# ComfyUI Studio · agy-comfyui (v0.0.1)
 
-用 Google Antigravity 驱动已安装的本机 ComfyUI Desktop。保留 GitHub 项目原来的**一个 ComfyUI Studio**、一套常用工具和一个任务队列。它主要监听 ComfyUI 的 WebSocket，不需要 Agent 写命令每 90 秒查一次。生成仍由你的模型和 GPU 完成。
+用于 Google Antigravity（App / IDE / CLI）及通用 MCP 客户端的本机 ComfyUI 集成插件。通过内置 MCP 服务、WebSocket 实时监听、后台托管任务与可视化 **ComfyUI Studio** 面板，让 AI 代理直接驱动你本机的 ComfyUI（Desktop / 本地版）完成生图、视频、音频生成与工作流调度。
 
-0.2.1 对之前两个交付版本重新做了行为审查：修复重试重复入队、历史结果找不全、同 ID 工作流误选、中文参考资料丢失和通知关后补发等问题。[逐项对照、取舍与证据](docs/PARITY-0.2.1.md)
+---
 
-## 正式版功能与任务控制
+## 核心功能
 
-- **检测与从 `main` 分支更新。** 可在 **Studio 设置 → 版本与更新 (main 分支)**、Antigravity 对话工具（`comfyui_check_update` / `comfyui_update_plugin({confirm:true})`）或本机 CLI（`node dist/scoped/configure.mjs --check-update` / `--update`）中，以 GitHub `main` 分支的 `plugin.json` 与最新提交为基准检测并更新插件，完成后重载 Antigravity 即可生效。
+### 1. 可视化工作台与对话任务卡
+- **统一 ComfyUI Studio 面板**：在 Antigravity 侧栏/全屏挂载单页面控制台，支持亮/暗双主题切换、多 GPU 与显存/内存实时监控、顶部实时队列与一键接管。
+- **对话内联任务卡**：在聊天回复中实时呈现当前任务的节点进度（如采样器步数与百分比）、状态变化与结果预览（支持图片灯箱、视频与音频播放、节点文本输出展示）。
+- **零命令行轮询**：通过持久 WebSocket 事件驱动实时进度与后台等待工具（`comfyui_wait_job`），无需代理写循环命令定时查询。
 
-- **接管已有任务。** 在任务队列填入当前 ComfyUI 设备的 `prompt_id`，或使用 `comfyui_attach_job`。Studio 归档该会话可访问的输出。取消外部任务需要明确确认，逐步进度和预览取决于原客户端的事件路由。
-- **精确 Seed 和选定输出。** 导入原始 Workflow JSON 或以十进制字符串传大 Seed。可在「选择输出节点」勾选需要的分支，或先使用 `comfyui_get_workflow({workflowId, includeOutputNodes:true})` 查询可用输出，再传 `outputNodes`。
-- **托管批次与参数扫描。** 在同一工作台选多项生成时，可固定、递增或随机 Seed（含 `seedKey: "__ALL__"` 同步全部采样器），支持 `paramOverrides` 多组参数扫描、`front: true` 优先插队，以及跳过单条待执行项（`comfyui_batch_control({ action: "skip_entry", ... })`）。暂停作用于仍在 Studio 中的待提交项，取消会停掉余项并按 ID 请求取消已提交项。Agent 可给 `comfyui_run_workflow` 传 `managedBatch:true`，用 `comfyui_batch_control` 暂停、恢复、跳过、确认取消或按条/按批重跑失败项。
-- **实时队列、工作流双向维护与节点拓扑。** 可通过 `comfyui_get_queue` 或面板顶部队列区查看 running/pending 并一键接管（`attach`）；`comfyui_get_workflow` 支持 `liveChoices: true` 与 `includeTopology: true`；支持用 `comfyui_update_workflow`、`comfyui_delete_workflow` 或 `comfyui_control({ action: "save_userdata_workflow", confirm: true })` 编辑、删除及将工作流推回 ComfyUI `userdata`（含子图展开、`forceInput` 与多槽 Bypass 解析）。
-- **显存/历史清理与自定义节点授权。** `comfyui_control` 新增 `free_memory_only` 与 `clear_history`（需 `confirm: true`）；`comfyui_system_info` 可附带日志、Embeddings、扩展及完整队列详情；`comfyui_validate_workflow` 对已安装未信任自定义节点返回结构化 `untrustedNodes`，由本机操作人通过 `node dist/scoped/configure.mjs --list-device-nodes` / `--trust-device-node <Class...>` 显式授权。
-- **明确提交结果。** 已接受、已拒绝和待确认分别返回。失败记录带原任务 ID 和节点问题，同时采集运行中逐节点进度、文本节点输出与视频/音频媒体。核对时使用 `comfyui_get_job({jobId,reconcile:true})` 或按原幂等键查找。
+### 2. 工作流智能转换、验证与双向同步
+- **多格式导入与子图展开**：支持 ComfyUI UI 画布 JSON（v0.4 / v1 对象连线、`definitions.subgraphs` 嵌套子图、`Reroute`、`Set/Get`、`PrimitiveNode`、V3 DynamicCombo）与 API JSON 导入，并保留原始画布以供复用。
+- **智能参数与提示词识别**：自动提取正/负向提示词、采样参数、Load Area 图像槽位，支持 `nodeId.inputName` 节点直覆，可查询节点拓扑（`includeTopology`）与目标 ComfyUI 的实时模型/采样器选项（`liveChoices`）。
+- **ComfyUI `userdata` 同步**：支持拉取 Desktop `userdata` 工作流目录，或将编辑后的工作流推回本机 ComfyUI，同时支持工作流专属 Skill 笔记与预设 ZIP 导入导出。
+- **执行前校验与节点授权**：提交前自动校验缺失节点、缺失模型与未连接槽位；遇到未信任的自定义节点时结构化阻断，并交由本机操作人显式授权。
 
-[合并记录与兼容范围](docs/CONTROL-MERGE.md)
+### 3. 精细任务控制、托管批次与参数扫描
+- **精准 Seed 与输出分支控制**：支持 64 位精确大 Seed（推荐传十进制字符串）、多采样器统一随机/联动（`seedKey: "__ALL__"`），以及勾选特定输出节点（`outputNodes`）。
+- **托管批次与扫参**：单次或批量运行支持固定、递增、随机 Seed 与多组参数覆盖（`paramOverrides`）；支持优先插队（`front: true`）、接管 ComfyUI 外部已有任务（`comfyui_attach_job`）、暂停待提交队列、跳过单条待执行项、恢复运行与单独/整批重跑失败项。
+- **显存与队列管理**：提供设备级显存释放（`free_memory_only` / `free_vram` / `unload_models`）、历史清理、队列清空、中断当前任务与重连 WebSocket（破坏性操作需 `confirm: true`）。
 
-## Windows 安装（不改 ComfyUI）
+### 4. 可靠性、流式媒体归档与安全边界
+- **幂等防重发与断线恢复**：支持稳定 `idempotencyKey` 防重提交；超时或状态不明时可通过 `comfyui_find_submission` 或 `comfyui_get_job({ jobId, reconcile: true })` 核对原任务，不盲目重跑。
+- **流式归档与离线读取**：媒体结果按流式写入独占临时文件并校验字节（单文件上限 256 MiB，单作业归档上限 768 MiB），断线或重启后端后仍可按任务/资产 ID 分块读取已归档输出。
+- **回环访问与局部权限隔离**：默认仅允许连接 `127.0.0.1` / `localhost` 本机 ComfyUI（自动发现桌面版 `port-locks` 端口或 `8188`）；本机模型/工作流/输出目录与自定义节点均需操作人在本机 CLI 显式授权，默认不开启常驻后台 Sidecar。
 
-**从旧测试版迁移：** 正式版从 `0.0.1` 编号。SemVer 会把 `0.2.x` 判为更高版本，内置更新器不会自动覆盖。请先备份数据并按原安装包的受管卸载步骤卸载，再用 `0.0.1` 安装包安装；不要覆盖已有插件目录。
+### 5. `main` 分支检测更新与一键更新
+- 支持在 **Studio 设置 → 版本与更新 (main 分支)**、Antigravity 工具（`comfyui_check_update` / `comfyui_update_plugin`）或本机 CLI（`node dist/scoped/configure.mjs --check-update` / `--update`）直接对比 GitHub `main` 分支检测更新，并按安装模式安全执行 `git` 快进、原子目录替换或受管备份重装。
 
-1. 安装或确认已有 Node.js **22.15 或以上**和可用的官方 `agy` CLI。下载本次 **安装 ZIP** 到本机，核对发布方提供的 SHA-256，解压到新的空目录；不要覆盖旧插件。
-2. 在解压目录打开 PowerShell：
-   ```powershell
-   .\Install.ps1 -CheckOnly
-   .\Install.ps1
-   ```
-   预编译 `dist/` 已包含在内，不用 npm，也不安装 Python、CUDA、模型或系统服务。默认不安装可持续驻留的 Sidecar。脚本使用官方插件管理命令，不替你修改全局配置。运行策略阻止本地脚本时，请遵守组织策略并检查脚本来源。
-3. 重新载入插件/MCP。先启动 ComfyUI Desktop，让 Agent “打开 ComfyUI Studio，连接本机 ComfyUI”。优先尝试动态端口发现，或明确提供 Desktop 显示的回环地址；不要把局域网或公网服务当作本机。
-4. 已有同名安装？先备份，不要覆盖、不要用两个同名版本并行访问旧工作室。见[升级、授权、回退和卸载](docs/host/WINDOWS.md)。
+---
 
-可直接在**此整合版本源码**目录运行 `agy plugin validate . --strict` 或按相同方式安装；仓库保留零构建发布形式。建议从 [GitHub Releases](https://github.com/zhu748/agy-comfyui/releases) 下载对应版本的安装 ZIP。
+## 环境要求
 
-## 日常用法：只打开 ComfyUI Studio
+- **Node.js**：`>= 22.15.0`
+- **本机 ComfyUI**：已安装并启动本机 ComfyUI / ComfyUI Desktop（默认 `http://127.0.0.1:8188` 或自动读取桌面端端口锁）
+- **宿主客户端**：Google Antigravity（App / IDE / `agy` CLI）或任意支持标准 stdio MCP 的客户端
 
-让 Agent 调用 `comfyui_open_panel`，或者从 Antigravity 左侧/侧栏打开 **同一个** Studio；对话里的小任务卡也是这个 Studio 的一个任务，不是另一套工作台。原有 GPU/显存、外部队列、Desktop 工作流同步、编辑器 JSON 转换、预设 ZIP、可写 Skill、Load Area 和批量生成继续使用原来的按钮与 `comfyui_*` 工具。
+> 仓库已包含预编译运行产物（`dist/`），安装插件无需重新运行 `npm install` 或构建，也不会改动你本机的 Python、CUDA 或模型目录。
 
-1. **选择工作流。** 在「工作流」页选择现有图、同步 Desktop 工作流或导入文件。可从 [本地色卡](examples/01-local-smoke.api.json) 开始，不用下载模型。其他[本地示例](examples/README.zh-CN.md)覆盖已有 checkpoint、图片变体和视频/音频通路自检。
-2. **运行一次。** 短任务同步运行；长任务异步提交，按 ID 等待或查看面板。节点例：`KSampler 18/28 · 64%` 指**这个采样阶段**，不是整图进度。Agent 不应反复执行终端命令。给重要提交传稳定的 `idempotencyKey`；答复不明时用 `comfyui_find_submission` 查原单，不要重复生成。
-3. **拿结果。** 同一「任务」和「资产」页显示属于当前访问范围的结果。普通 MCP 客户端没有界面也能使用同一工具。设备级清队列/中断影响整台 ComfyUI（包括其他客户端），要和取消某一个任务区分。
-4. **只有已用过早期独立交付包才需恢复**：在 Studio 设置中明确关联自己的旧工作室键，或使用 `comfyui_restore_legacy`。随后旧工作流、任务和资产都出现在**原来的列表**，直接按原 ID 使用；不需要复制工作流、手动切换模式或再开一个页面。不会扫描其他旧工作室。若宿主连接重建，可能需要重新关联。请勿分享旧键或把它当普通任务 ID。
+---
 
-正常监听和一次后台等待不等于自动向原对话写消息。Sidecar 和通知需要本机明确授权，默认不启动新对话；真实 Windows 宿主收件、模型续接和 GPU 出图仍须本机验收。
+## 安装指南
 
-### 通用 MCP 客户端与无宿主会话标识
+### 方式一：让 Antigravity (`agy`) 自己安装（推荐）
 
-普通 stdio 客户端使用 `node "<插件绝对路径>/dist/mcp-server.mjs"` 即可；不要给非 Antigravity 宿主手动设置 `AGY_COMFYUI_NATIVE_HOST=1`。通用客户端默认按自己的 MCP 连接隔离；需要跨重启找回私有任务时，请按[界面与作用域说明](docs/MERGED-UI.md)保存自己的恢复凭据。原生宿主若漏传会话/视图标识，插件不会在以后找不回任务的情况下静默提交。旧工作室恢复键和当前视图的恢复码不是同一种凭据。
+打开 Antigravity（Desktop App / IDE / `agy` CLI），把仓库地址和下面这段指令发给它即可自动完成克隆、校验与安装：
 
-## 开发、复验与文档
+```text
+请从 https://github.com/zhu748/agy-comfyui 克隆最新版本（0.0.1）并帮我安装为 Antigravity 插件：
+1. 检查本机 Node.js 版本（需 >= 22.15.0）；
+2. 根据环境自动完成插件校验与安装（有 agy CLI 时运行受管安装 scripts/windows/manage.mjs install 或 agy plugin install，否则安装到 Antigravity 插件目录 ~/.gemini/config/plugins/agy-comfyui）；
+3. 安装完成后提醒我重载插件，并连接本机 ComfyUI（可用 examples/01-local-smoke.api.json 验证连通性）。
+```
+
+**供 Antigravity / AI Agent 自动执行的标准步骤：**
+1. **检查运行环境**：确认 `node -v` 达到 `22.15.0` 以上，并检查是否存在 `agy`（`agy --version` / Windows `agy.exe --version`）。
+2. **获取仓库文件**：执行 `git clone https://github.com/zhu748/agy-comfyui.git`（或解压发布包 `agy-comfyui-0.0.1.zip`）。
+3. **执行校验并安装**：
+   - 若环境已配置官方 `agy` CLI（推荐）：在仓库根目录运行
+     ```bash
+     node scripts/windows/manage.mjs install
+     ```
+     （如需启用后台 Sidecar 唤醒定义，可追加 `--with-sidecar`；若仅先做校验检查，可先跑 `node scripts/windows/manage.mjs validate`）。
+     也可以直接使用官方 CLI：`agy plugin validate --strict . && agy plugin install .`。
+   - 若为无 CLI 的独立 IDE / 桌面宿主：确认目标插件目录不存在同名冲突后，将仓库完整复制到全局目录 `~/.gemini/config/plugins/agy-comfyui`（或项目级 `.agents/plugins/agy-comfyui`）。
+4. **重载并验收**：提示用户重载 Antigravity（或新开会话），随后调用 `comfyui_connect`、`comfyui_open_panel` 及导入 `examples/01-local-smoke.api.json` 验证闭环。
+
+---
+
+### 方式二：手动安装
+
+#### A. Windows PowerShell 受管安装（推荐 Windows 用户）
+
+从 [GitHub Releases](https://github.com/zhu748/agy-comfyui/releases) 下载 `agy-comfyui-0.0.1.zip` 并解压到空目录（或直接克隆本仓库），在根目录打开 PowerShell：
+
+```powershell
+# 1. 预先检查环境并校验插件清单与预编译产物（不写入配置）
+.\Install.ps1 -CheckOnly
+
+# 2. 正式安装到当前 Antigravity 配置（不安装 Sidecar，不修改 ComfyUI）
+.\Install.ps1
+
+# 可选：若需要持久化 Sidecar 监听与跨对话完成通知定义
+.\Install.ps1 -WithSidecar
+
+# 可选：核对当前受管安装版本与文件完整性
+.\Install.ps1 -InspectInstalled
+```
+
+卸载受管安装（仅删除未修改的插件文件，保留你的工作流与生成数据）：
+
+```powershell
+.\Uninstall.ps1 -CheckOnly
+.\Uninstall.ps1
+```
+
+更多 Windows 路径说明、多开/目录权限与排障细节见 [Windows 安装与本机验收指南](docs/host/WINDOWS.md)。
+
+#### B. macOS / Linux / Git 克隆直接安装（Antigravity CLI）
+
+```bash
+git clone https://github.com/zhu748/agy-comfyui.git
+cd agy-comfyui
+
+# 官方严格校验 + 安装
+agy plugin validate --strict .
+agy plugin install .
+```
+
+#### C. 通用 MCP 客户端接入（stdio）
+
+如果不使用 Antigravity 插件机制，可在任意支持 MCP stdio 的客户端配置直接指向 `dist/mcp-server.mjs`（请勿在非 Antigravity 宿主设置 `AGY_COMFYUI_NATIVE_HOST=1`）：
+
+```json
+{
+  "mcpServers": {
+    "comfyui": {
+      "command": "node",
+      "args": ["/绝对路径/agy-comfyui/dist/mcp-server.mjs"]
+    }
+  }
+}
+```
+
+---
+
+## 快速上手
+
+1. **启动本机 ComfyUI**：打开 ComfyUI Desktop 或本地 `main.py` 服务。
+2. **连接与打开面板**：在 Antigravity 中直接说“**打开 ComfyUI Studio，连接本机 ComfyUI**”（或调用 `comfyui_open_panel` / `comfyui_connect`）。
+3. **运行内置冒烟工作流**：仓库 [examples/](examples/README.zh-CN.md) 提供了 5 个即用示例：
+   - `01-local-smoke.api.json`：无模型色卡出图，几秒内验证连通性与资产归档
+   - `02-local-checkpoint.api.json`：标准单 Checkpoint 文生图
+   - `03-local-variation.api.json`：基于输入图的图生图局部微调
+   - `04-local-video-check.api.json`：无模型 VP9 WebM 视频输出通路自检
+   - `05-local-audio-check.api.json`：无模型 FLAC 音频输出通路自检
+
+---
+
+## 常用本机管理命令（`configure.mjs`）
+
+在插件目录终端运行，可按需配置受限的本机权限或检查更新（无需重启代码构建）：
+
+```bash
+# 1. 检测与更新插件到 GitHub main 最新版本
+node dist/scoped/configure.mjs --check-update
+node dist/scoped/configure.mjs --update
+
+# 2. 查看并显式信任本机自定义节点（避免未知自定义节点被拦截）
+node dist/scoped/configure.mjs --list-device-nodes --device-url http://127.0.0.1:8188
+node dist/scoped/configure.mjs --trust-device-node MyCustomNode --device-url http://127.0.0.1:8188
+
+# 3. 按需授权本机模型 / 工作流 / 输出目录（传 --revoke-*-dir 可撤销）
+node dist/scoped/configure.mjs \
+  --models-dir "D:\ComfyUI\models" \
+  --workflows-dir "D:\ComfyUI\user\default\workflows" \
+  --output-dir "D:\ComfyUI\output"
+
+# 4. 绑定当前对话或新对话接收后台完成通知（需配合 Sidecar）
+node dist/scoped/configure.mjs --bind-current
+node dist/scoped/configure.mjs --disable-notifications
+```
+
+---
+
+## 常用 MCP 工具速览（共 45 个）
+
+完整清单与入口说明见 [docs/MCP-INVENTORY.json](docs/MCP-INVENTORY.json)。
+
+| 类别 | 核心工具 |
+| --- | --- |
+| 连接与设备 | `comfyui_connect`、`comfyui_system_info`、`comfyui_list_models`、`comfyui_list_nodes`、`comfyui_get_queue`、`comfyui_control` |
+| 工作流与校验 | `comfyui_list_workflows`、`comfyui_get_workflow`、`comfyui_import_workflow`、`comfyui_update_workflow`、`comfyui_delete_workflow`、`comfyui_validate_workflow`、`comfyui_workflow_skill` |
+| 运行与任务管理 | `comfyui_run_workflow`、`comfyui_wait_job`、`comfyui_watch_job`、`comfyui_batch_control`、`comfyui_attach_job`、`comfyui_cancel_job`、`comfyui_retry_job`、`comfyui_get_job`、`comfyui_list_jobs`、`comfyui_find_submission` |
+| 媒体与面板 | `comfyui_upload_media`、`comfyui_get_outputs`、`comfyui_get_media`、`comfyui_get_preview`、`comfyui_output_path`、`comfyui_open_panel` |
+| 设置与更新 | `comfyui_get_settings`、`comfyui_update_settings`、`comfyui_check_update`、`comfyui_update_plugin`、`comfyui_bind_chat` |
+
+---
+
+## 开发与构建验证
 
 ```bash
 npm ci
-npm run typecheck
-npm test
-npm run package
+npm run typecheck    # TypeScript 类型检查
+npm test             # 编译产物并运行自动化测试
+npm run validate     # 插件目录与清单结构校验
+npm run package      # 生成 release/agy-comfyui-0.0.1.zip 与源码包及 SHA256SUMS.txt
+npm run verify       # 依次执行 typecheck + test + package
 ```
 
-生成 `release/agy-comfyui-<版本>.zip` 和 `release/agy-comfyui-<版本>-source.zip`（版本取自 `plugin.json`，包根含 `plugin.json` 与 SHA256SUMS.txt）。源码包包含对应可直接启动的产物和 CI。正式验证设置 `AGY_REQUIRE_CLI=1` 并提供 `agy`，否则本地脚本会说明只做了结构检查。安装脚本、安全升级与卸载：[Windows](docs/host/WINDOWS.md)。
+浏览器 UI 自动化测试可通过环境变量 `AGY_CHROMIUM` 指定本地 Chromium/Chrome 可执行文件路径后执行。
 
-- [三方功能对照与迁移决定](docs/INTEGRATION.md) · [统一工具名与权限边界](docs/INTEGRATED-TOOLS.md) · [面板与权限](docs/MERGED-UI.md) · [实际发布入口清单](docs/MCP-INVENTORY.json)
-- [本次源码审查、修复和未测项](docs/AUDIT.md) · [架构](ARCHITECTURE.md) · [宿主能力与协议来源](RESEARCH.md) · [测试、指标与未测项](TEST_REPORT.md)
-- [MIT](LICENSE) · [仓库原有归属](NOTICE) · [实际依赖许可证全文](THIRD_PARTY_NOTICES.md)
+---
+
+## 相关文档与协议
+
+- [Windows 安装、授权与验收说明](docs/host/WINDOWS.md) · [Studio 面板与交互说明](docs/MERGED-UI.md) · [示例工作流指南](examples/README.zh-CN.md)
+- [MCP 工具与入口清单](docs/MCP-INVENTORY.json) · [变更记录](CHANGELOG.md)
+- [MIT 许可证](LICENSE) · [仓库归属说明](NOTICE) · [第三方依赖许可证](THIRD_PARTY_NOTICES.md)
