@@ -1428,7 +1428,7 @@ var PluginStore = class {
         pendingWakeups: Array.isArray(raw.pendingWakeups) ? raw.pendingWakeups : []
       };
       for (let j of Object.values(this.state.jobs))
-        j.comfyUrl ??= this.state.settings.comfyUrl.replace(/\/+$/, ""), j.status === "queued" && j.pendingPromptAck === void 0 && j.progress?.label === "\u63D0\u4EA4\u56DE\u6267\u4E0D\u786E\u5B9A\uFF0C\u8BF7\u6309\u672C\u4EFB\u52A1 ID \u6062\u590D\uFF0C\u52FF\u91CD\u590D\u63D0\u4EA4" && (j.pendingPromptAck = !0, j.status = "unresolved");
+        j.comfyUrl == null && (j.comfyUrl = this.state.settings.comfyUrl.replace(/\/+$/, ""), j.comfyEndpointInferred = !0), j.status === "queued" && j.pendingPromptAck === void 0 && j.progress?.label === "\u63D0\u4EA4\u56DE\u6267\u4E0D\u786E\u5B9A\uFF0C\u8BF7\u6309\u672C\u4EFB\u52A1 ID \u6062\u590D\uFF0C\u52FF\u91CD\u590D\u63D0\u4EA4" && (j.pendingPromptAck = !0, j.status = "unresolved");
       this.stamp = stamp, logger.setDebug(this.state.settings.debugLogging);
     } catch (err2) {
       throw new Error(

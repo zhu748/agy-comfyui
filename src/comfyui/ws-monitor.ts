@@ -17,6 +17,7 @@ const MAX_BINARY_TEXT_READ_BYTES = TEXT_OUTPUT_LIMITS.maxUnits * 3 + 4;
 
 export interface ComfyWsEventMap {
   open: [];
+  initial_open: [];
   close: [{ code?: number; reason?: string }];
   reconnected: [];
   error: [Error];
@@ -373,6 +374,8 @@ export class ComfyWsMonitor extends EventEmitter {
       this.emit("open");
       if (wasReconnect) {
         this.emit("reconnected");
+      } else {
+        this.emit("initial_open");
       }
     });
 

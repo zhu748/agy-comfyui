@@ -151,6 +151,7 @@ export interface ComfyJob {
   revision?: number; // monotonic v1-compatible revision for event/recovery arbitration
   id: string; // stable internal agy-comfyui job ID
   comfyUrl?: string; // Comfy instance pinned when this job was submitted
+  comfyEndpointInferred?: true; // legacy recovery default, not proof for a queue row binding
   promptId: string; // UUID pre-assigned for ComfyUI /prompt & WS correlation
   clientId: string; // WebSocket clientId active at submission
   conversationId?: string; // _meta["antigravity.google/root_conversation_id"]

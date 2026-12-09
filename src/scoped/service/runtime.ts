@@ -3,7 +3,7 @@ import { newestFirst } from '../../mcp/catalog-page.js';
 import { formatJobTextView, parseJobTextView } from '../../shared/job-text-view.js';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { loopbackBase } from '../engine/transport.js';
+import { HttpError, loopbackBase } from '../engine/transport.js';
 import { readOperator, type Operator } from './operator.js';
 import { EndpointGate } from './gate.js';
 import { EventEmitter } from 'node:events';
@@ -413,7 +413,7 @@ export class Runtime {
     return { total, rows, revision: s.rev };
   }
   private async prepare(s: Session, workflowId: string, overrides: Obj, signal?: AbortSignal) {
-    await this.live(s);
+    this.pinnedHttp(s);
     signal?.throwIfAborted();
     const w = s.lib.executionSource(workflowId),
       info: Obj = {};
@@ -426,7 +426,7 @@ export class Runtime {
             if (part?.[k]) info[k] = part[k];
           } catch (e) {
             signal?.throwIfAborted();
-            if (!/404|not found|unknown/i.test((e as Error).message)) throw e;
+            if (!(e instanceof HttpError) || e.httpStatus !== 404) throw e;
           }
         }),
       );
@@ -469,6 +469,13 @@ export class Runtime {
     const c = s.engine.connection();
     if (!c.connected || c.baseUrl !== s.state.settings.baseUrl)
       await s.engine.connect(s.state.settings.baseUrl);
+  }
+  private pinnedHttp(s: Session) {
+    // Read-only metadata uses only the already authorized HTTP address.
+    // Never open a WS or implicitly follow a replacement studio/device to
+    // diagnose an unavailable progress connection.
+    if (s.engine.connection().baseUrl !== safeURL(s.state.settings.baseUrl))
+      fail('旧工作室的设备端点未对齐；请显式重新连接原设备。');
   }
   private async issue(s: Session, id: string) {
     if (!terminal(s.engine.status(s.key, id))) fail('只对终态任务签发只读回执。');
@@ -786,12 +793,12 @@ export class Runtime {
         };
       }
       case 'system_info': {
-        await this.live(s);
+        this.pinnedHttp(s);
         return { system: await s.engine.systemInfo(), connection: s.engine.connection() };
       }
       case 'list_nodes': {
-        await this.live(s);
-        const n = await s.engine.listNodes(a.className);
+        this.pinnedHttp(s);
+        const n = await s.engine.listNodes(a.className, signal);
         if (a.className) return { nodes: n };
         const names = Object.keys(n || {})
           .filter((n) => !a.query || n.toLowerCase().includes(a.query.toLowerCase()))
@@ -800,7 +807,7 @@ export class Runtime {
         return { nodes: names.slice(offset, offset + (a.limit || 100)), total: names.length, offset };
       }
       case 'list_models': {
-        await this.live(s);
+        this.pinnedHttp(s);
         const rows = await s.engine.listModels(a.folder),
           offset = a.offset || 0;
         return { models: rows.slice(offset, offset + (a.limit || 100)), offset, total: rows.length };
@@ -835,9 +842,13 @@ export class Runtime {
         if (method === 'run_workflow') {
           const prior = this.replay(s, a.idempotencyKey, a.workflowId, overrides);
           if (prior) return { job: this.job(s, prior) };
+          await this.live(s);
         }
         const { w, p, graph, v, effective } = await this.prepare(s, a.workflowId, overrides, signal);
-        if (method === 'validate_workflow') return { ...v };
+        if (method === 'validate_workflow') return s.engine.connection().connected ? { ...v } : {
+          ...v,
+          warnings: [...v.warnings, '只检查了固定设备的 HTTP 节点清单；WebSocket 未连接，不代表可以提交任务。'],
+        };
         if (!v.valid || !v.liveValidated) fail('工作流验证失败：' + v.errors.slice(0, 8).join('；'));
         const tag = this.grant(s, p);
         const job = await s.engine.run({
@@ -940,13 +951,14 @@ export class Runtime {
         return { job: this.job(s, job), timedOut: !terminal(job.status) && Date.now() >= deadline };
       }
       case 'cancel_job':
-        return { job: this.job(s, await s.engine.cancel(s.key, a.jobId)) };
+        return { job: this.job(s, await s.engine.cancel(s.key, a.jobId, signal)) };
       case 'retry_job': {
         const old = s.engine.get(s.key, a.jobId);
         if (!['failed', 'cancelled'].includes(old.status) || !old.workflowId)
           fail('仅对已失败或取消的工作流重试；成功任务请明确发起一次新的 run。');
         const prior = this.replay(s, a.idempotencyKey, old.workflowId, old.params ?? {});
         if (prior) return { job: this.job(s, prior) };
+        await this.live(s);
         const { p, v, graph, effective } = await this.prepare(s, old.workflowId, old.params || {}, signal);
         if (!v.valid || !v.liveValidated)
           fail('当前本机策略或节点目录未通过重新验证：' + v.errors.slice(0, 5).join('；'));

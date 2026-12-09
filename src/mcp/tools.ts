@@ -17,6 +17,8 @@ import { listDirectoryModels,nativeUploadPath,readNativeUpload,readWorkflowFile 
 import { nativeOutputPath } from "../merged/receipts.js";
 import { waitForStudioChange } from '../merged/ui-events.js';
 import { studioWorkflowRow } from "./studio-workflow-summary.js";
+import { queueAttachPromptId, queueAttachReceipts } from "./queue-attach-receipt.js";
+import { readLocalNodeCandidates } from "./node-catalog-snapshot.js";
 import { callScope,visibleAsset,visibleJob } from "./call-scope.js";
 import { checkNativeNodePolicy } from "../merged/node-policy.js";
 import { findSubmission, replaySubmission, reserveSubmission } from "../merged/submissions.js";
@@ -25,7 +27,7 @@ import { assertAllowedComfyUrl, selectBestComfyEndpoint } from "../comfyui/disco
 import type { ComfyWsMonitor } from "../comfyui/ws-monitor.js";
 import { assertPathAuthorized, guessMimeType } from "../config/paths.js";
 import type { JobManager } from "../jobs/job-manager.js";
-import { isTerminal } from "../jobs/job-manager.js";
+import { ExternalAttachSelectionError, isTerminal } from "../jobs/job-manager.js";
 import { logger } from "../shared/logger.js";
 import { formatJobTextView } from "../shared/job-text-view.js";
 import { jobTextViewSchema } from "./job-text-schema.js";
@@ -33,6 +35,7 @@ import type { ComfyJob, PluginSettings, WorkflowRecord } from "../shared/types.j
 import type { PluginStore } from "../store/store.js";
 import { alignInstalledModelOptions, gatherAnalyzeContext, validateWorkflow } from "../workflows/analyze.js";
 import { findApiConnectedComponents } from "../workflows/graph.js";
+import { isConnectionInputName, isConnectionNodeId, workflowConnectionView, WORKFLOW_CONNECTION_LIMITS } from "../workflows/connection-view.js";
 import { workflowParameterPage, workflowEditorParameterPage, workflowEditorValue, workflowEditorChoices, WORKFLOW_PARAMETER_PAGE_LIMITS as pageLimits } from "../workflows/parameter-page.js";
 import {
   applyWorkflowParams,
@@ -80,6 +83,15 @@ const variantCountSchema = z.number().int().min(1).max(8).optional();
 const variantOverridesSchema = z.array(z.record(z.string(), z.unknown())).min(1).max(8).optional();
 const workflowRevisionSchema = z.iso.datetime({ precision: 3 }).optional()
   .describe("Native saved workflows only: exact canonical workflowId and its updatedAt value from get_workflow or executionPlan. A mismatch never starts new generation.");
+
+const workflowConnectionSchema=z.strictObject({
+  targetNodeId:z.string().refine(isConnectionNodeId).describe("Exact target node ID in the saved API graph."),
+  inputName:z.string().refine(isConnectionInputName).optional().describe("Exact declared target input; omit it to list the target's ports."),
+  offset:z.number().int().min(0).max(1000000).optional(),
+  limit:z.number().int().min(1).max(WORKFLOW_CONNECTION_LIMITS.page).optional(),
+  expectedRevision:z.string().regex(/^[a-f0-9]{64}$/).optional().describe("Required for subsequent pages; use the returned connectionView.revision."),
+  live:z.boolean().optional().describe("Use the current device's node catalogue for type evidence (default true). False never queries the device."),
+});
 
 const editorOffsetSchema=z.number().int().min(0).max(1000000).optional();
 const editorKeySchema=z.string().min(1).max(256);
@@ -651,6 +663,7 @@ function registerAppTool<TInput extends z.ZodType>(
 
 export function registerComfyTools(server: Pick<McpServer,"registerTool"|"registerResource">, ctx: ToolRuntimeContext): void {
   const epoch = ctx.endpointEpoch ?? { value: 0 };
+  const attachReceipts = queueAttachReceipts();
   // Process-local, opaque catalogue epochs; the client cannot derive or reuse
   // them as identifiers for a device, workflow value or another server run.
   const editorRevisionKey=randomBytes(32);
@@ -749,8 +762,8 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     }
     return checked;
   }
-  async function validateNativeWorkflow(args: VariantInput & {workflowId?:string;workflowJson?:string|Record<string,unknown>;checkRemoteServer?:boolean;includePlan?:boolean;expectedWorkflowUpdatedAt?:string}, signal:AbortSignal) {
-    const {workflowId,workflowJson,outputNodes,checkRemoteServer=true,includePlan,expectedWorkflowUpdatedAt}=args;
+  async function validateNativeWorkflow(args: VariantInput & {workflowId?:string;workflowJson?:string|Record<string,unknown>;checkRemoteServer?:boolean;includePlan?:boolean;expectedWorkflowUpdatedAt?:string;includeNodeCandidates?:boolean}, signal:AbortSignal) {
+    const {workflowId,workflowJson,outputNodes,checkRemoteServer=true,includePlan,expectedWorkflowUpdatedAt,includeNodeCandidates}=args;
     ctx.store.syncIfModifiedExternally();
     let saved:WorkflowRecord|undefined;
     if(expectedWorkflowUpdatedAt!==undefined) {
@@ -778,6 +791,19 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     const specs=saved?.params??extractWorkflowParams(base).params;
     const prepared=prepareWorkflowVariants(base,specs,args,catalog);
     const rows=await checkVariants(prepared.rows,note,checkRemoteServer,signal);
+    let nodeCandidates:unknown;
+    if(includeNodeCandidates){
+      const inspected=rows.filter(row=>row.validation?.liveValidated===true);
+      const checkedMissing=[...new Set(inspected.flatMap(row=>row.validation!.missingNodes))];
+      const missing=catalog?checkedMissing.filter(type=>!Object.hasOwn(catalog,type)):[];
+      if(!catalog)nodeCandidates={state:'not_checked',reason:'live_catalog_required'};
+      else if(!inspected.length)nodeCandidates={state:'not_checked',reason:'workflow_not_checked'};
+      else if(missing.length)nodeCandidates=await readLocalNodeCandidates(note.url,missing,signal);
+      else if(!checkedMissing.length&&inspected.length===rows.length)nodeCandidates={state:'not_needed',reason:'no_missing_nodes_in_checked_graph'};
+      else nodeCandidates={state:'not_checked',reason:'workflow_not_checked'};
+      signal.throwIfAborted();
+      checkCurrent(note.serial);
+    }
     if(expectedWorkflowUpdatedAt!==undefined){
       try { assertWorkflowRevision(ctx.store,expectedWorkflowUpdatedAt,saved!.id); }
       catch(error) { if(error instanceof WorkflowRevisionError)return error.detail;throw error; }
@@ -822,7 +848,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         ...(row.effective?{parameterEffects:effects(row)}:{}),
       }))}}:{}),
     }}:{};
-    return {valid,staticValid,liveValidated,issues:issueList,...plan,
+    return {valid,staticValid,liveValidated,issues:issueList,...plan,...(nodeCandidates!==undefined?{nodeCandidates}:{}),
       ...(firstEffective?{format,nodeCount:Object.keys(firstEffective).length}:{}),
       ...(outputNodes?{outputSelectionValidated,...(firstEffective?{staticValidationScope:catalog?'selected_graph':'full_graph_only'}:{})}:{}),
       ...(firstCheck?{missingNodes:firstCheck.missingNodes,missingModels:firstCheck.missingModels,
@@ -1073,25 +1099,58 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Inspect ComfyUI Queue & Recent History",
       description:
-        "Inspect live ComfyUI Desktop queue (running & pending prompt IDs) and optional recent execution history with owned Studio job mapping (sanitized; never leaks external prompts).",
+        "Inspect live ComfyUI Desktop queue and optional recent history with sanitized owned-job mapping. To attach an unfamiliar row use its attachReceipt together with the exact promptId, so the selection stays pinned to the displayed device.",
       inputSchema: z.strictObject({
         includeHistory: z.boolean().optional().default(true),
         historyLimit: z.number().int().min(1).max(50).optional().default(12),
       }),
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    async ({ includeHistory, historyLimit }) => {
-      ctx.store.syncIfModifiedExternally();
-      const serial=epoch.value,endpoint=ctx.client.getBaseUrl();
-      const visibleJobs = ctx.store.listJobs().filter(j=>visibleJob(j)&&(!j.comfyUrl||j.comfyUrl===endpoint));
-      const byPromptId = new Map(visibleJobs.map((j) => [j.promptId, j]));
+    async ({ includeHistory, historyLimit }, extra) => {
+      const serial=epoch.value,endpoint=ctx.client.getBaseUrl(),connection=ctx.client.getEndpointSignal();
+      const assertSnapshot=()=>{
+        extra.signal.throwIfAborted();
+        if(connection.aborted || ctx.client.getBaseUrl()!==endpoint)throw Error("连接已切换；请重新读取原设备队列。");
+        checkCurrent(serial);
+      };
+      assertSnapshot();
       const queue = await ctx.client.getQueue();
-      checkCurrent(serial);
+      assertSnapshot();
+      let history: [string, any][] | undefined;
+      let historyUnavailable = false;
+      if (includeHistory) {
+        const hist = await ctx.client.getHistory(undefined,historyLimit).catch(() => {
+          historyUnavailable=true;return {};
+        });
+        assertSnapshot();
+        history=Object.entries(hist).slice(-historyLimit).reverse();
+      }
+      ctx.store.syncIfModifiedExternally();
+      const jobs=ctx.store.listJobs(),scope=callScope();
+      const visibleJobs = jobs.filter(j=>visibleJob(j)&&j.comfyUrl===endpoint&&!j.comfyEndpointInferred);
+      const byPromptId = new Map(visibleJobs.map((j) => [j.promptId, j]));
+      // An unknown local endpoint is not ownership proof for any device row.
+      // Do not publish a local link or offer a bound attach for ambiguous
+      // existing records. Other unrelated device rows remain usable.
+      const occupied = new Set(jobs.filter(j=>!j.comfyUrl||j.comfyUrl===endpoint||j.comfyEndpointInferred).map(j=>j.promptId));
+      const attachment=(promptId:string)=>{
+        if(!scope || ("ownerAvailable" in scope && scope.ownerAvailable===false) ||
+            !queueAttachPromptId.test(promptId) || occupied.has(promptId))return {};
+        return {attachReceipt:attachReceipts.issue({endpoint,serial,connection,scope:scope.contextId,promptId})};
+      };
+      const ownedFor=(pid:string,row:unknown)=>{
+        const job=byPromptId.get(pid);
+        if(!job || Array.isArray(row) && row[1]!==pid)return undefined;
+        const meta=Array.isArray(row)?row[3]:undefined;
+        if(meta?.agy_job_id && job.origin!=="external" && meta.agy_job_id!==job.id)return undefined;
+        if(meta?.client_id && job.clientId && meta.client_id!==job.clientId)return undefined;
+        return job;
+      };
 
       const mapItem = (row: unknown[]) => {
         const pid = String(row?.[1] ?? "");
         const promptObj = row?.[2] && typeof row[2] === "object" ? (row[2] as Record<string, any>) : {};
-        const owned = pid ? byPromptId.get(pid) : undefined;
+        const owned = pid ? ownedFor(pid,row) : undefined;
         const classTypes = [...new Set(
           Object.values(promptObj)
             .map((n: any) => (n && typeof n.class_type === "string" ? n.class_type : ""))
@@ -1102,7 +1161,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           promptId: pid,
           nodeCount: Object.keys(promptObj).length,
           classTypes,
-          ...(owned ? { knownJobId: owned.id, workflowName: owned.workflowName, status: owned.status } : {}),
+          ...(owned ? { knownJobId: owned.id, workflowName: owned.workflowName, status: owned.status } : attachment(pid)),
         };
       };
 
@@ -1113,16 +1172,8 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         .slice(0, 100)
         .map(mapItem);
 
-      let recentHistory: Array<Record<string, unknown>> | undefined;
-      let historyUnavailable = false;
-      if (includeHistory) {
-        const hist = await ctx.client.getHistory(undefined,historyLimit).catch(() => {
-          historyUnavailable=true;return {};
-        });
-        checkCurrent(serial);
-        const entries = Object.entries(hist || {}).slice(-historyLimit).reverse();
-        recentHistory = entries.map(([pid, entry]: [string, any]) => {
-          const owned = byPromptId.get(pid);
+      const recentHistory = history?.map(([pid, entry]) => {
+          const owned = ownedFor(pid,entry?.prompt);
           const outputsCount = entry?.outputs && typeof entry.outputs === "object"
             ? Object.values<any>(entry.outputs).reduce((acc, o) =>
                 acc + (Array.isArray(o?.images) ? o.images.length : 0) + (Array.isArray(o?.gifs) ? o.gifs.length : 0) + (Array.isArray(o?.audio) ? o.audio.length : 0) + (Array.isArray(o?.videos) ? o.videos.length : 0),
@@ -1133,10 +1184,10 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
             statusStr: entry?.status?.status_str,
             completed: entry?.status?.completed,
             outputsCount,
-            ...(owned ? { knownJobId: owned.id, workflowName: owned.workflowName, status: owned.status } : {}),
+            ...(owned ? { knownJobId: owned.id, workflowName: owned.workflowName, status: owned.status }
+              : Array.isArray(entry?.prompt) && entry.prompt[1] !== pid ? {} : attachment(pid)),
           };
-        });
-      }
+      });
 
       return jsonTextResult({
         url: endpoint,
@@ -1331,13 +1382,15 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Get Workflow Details & Parameters",
       description:
-        "Inspect a saved workflow. Use parameterView for a compact searchable page of exact parameter keys and optional enumerated choices, without prompts, defaults or a graph; omit it for full workflow details.",
+        "Inspect a saved workflow. Use parameterView for compact parameter keys and optional choices, or connectionView for a value-free page of one target node's ports and compatible existing source slots. Neither view returns prompts or a graph. Connection evidence never authorizes execution or changes wiring.",
       inputSchema: z.strictObject({
         workflowId: z.string().describe("Workflow ID or exact name"),
         includePromptGraph: z.boolean().optional().default(false),
         includeOutputNodes: z.boolean().optional(),
         includeTopology: z.boolean().optional().default(false),
         liveChoices: z.boolean().optional().default(true),
+        expectedWorkflowUpdatedAt:workflowRevisionSchema,
+        connectionView:workflowConnectionSchema.optional().describe("Native exact saved-workflow ID only; not combinable with parameterView, full graph, topology or output-node listing."),
         parameterView: z.strictObject({
           search: z.string().max(pageLimits.searchLength).optional(),
           offset: z.number().int().min(0).max(1000000).optional(),
@@ -1348,8 +1401,68 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         }).optional().describe("Compact native parameter lookup; not combinable with a full graph, topology or output-node response."),
       }),
     },
-    async ({ workflowId, includePromptGraph, includeOutputNodes, includeTopology, liveChoices, parameterView }) => {
+    async ({ workflowId, includePromptGraph, includeOutputNodes, includeTopology, liveChoices, parameterView, connectionView, expectedWorkflowUpdatedAt }, extra) => {
       ctx.store.syncIfModifiedExternally();
+      if(connectionView!==undefined || expectedWorkflowUpdatedAt!==undefined){
+        const fail=(code:string,error:string,details:Record<string,unknown>={})=>jsonTextResult({code,error,...details},[],true);
+        if(!connectionView || parameterView || includePromptGraph || includeTopology || includeOutputNodes)
+          return fail('WORKFLOW_CONNECTION_OPTION_CONFLICT','版本条件必须与 connectionView 一起使用；连线视图不能与参数页、完整图、拓扑或输出清单混用。');
+        if((connectionView.offset??0)>0&&!connectionView.expectedRevision)
+          return fail('WORKFLOW_CONNECTION_REVISION_REQUIRED','读取后续连线页须带上之前返回的 connectionView.revision。');
+        try {
+          extra.signal.throwIfAborted();
+          const saved=expectedWorkflowUpdatedAt!==undefined
+            ? pinnedWorkflow(ctx.store,expectedWorkflowUpdatedAt,workflowId,false,false)
+            : ctx.store.getWorkflow(workflowId);
+          if(!saved || saved.id!==workflowId)
+            return fail('WORKFLOW_CONNECTION_REQUIRES_SAVED_ID','请从工作流列表选取精确的原生工作流 ID。');
+          if(typeof saved.updatedAt!=='string'||!workflowRevisionSchema.safeParse(saved.updatedAt).success)
+            return fail('WORKFLOW_REVISION_UNAVAILABLE','无法读取此保存工作流的版本；未返回可能失效的连线。');
+          const serial=epoch.value,endpoint=ctx.client.getBaseUrl();
+          const wantCatalog=connectionView.live??liveChoices;
+          const targetExists=Object.hasOwn(saved.apiPrompt,connectionView.targetNodeId);
+          const targetOnly=connectionView.inputName===undefined;
+          const targetClass:unknown=targetExists?saved.apiPrompt[connectionView.targetNodeId]?.class_type:undefined;
+          // The saved graph is untrusted. Only simple class identifiers can
+          // originate an exact device route; unusual names keep static evidence.
+          const exact=typeof targetClass==='string'&&targetClass.length<=160&&
+            /^[A-Za-z0-9_]/.test(targetClass)&&!(/[^A-Za-z0-9_-]/.test(targetClass))?targetClass:undefined;
+          // Port inspection needs only the exact target's declaration. For
+          // sources, one bounded device reply covers all existing graph nodes.
+          const rawInfo=wantCatalog&&targetExists&&(!targetOnly||exact!==undefined)
+            ? await ctx.client.getObjectInfo(targetOnly?exact:undefined).catch(()=>undefined):undefined;
+          extra.signal.throwIfAborted();
+          if(serial!==epoch.value||ctx.client.getBaseUrl()!==endpoint)
+            return fail('WORKFLOW_CONNECTION_DEVICE_CHANGED','读取连线期间设备已切换，请从第一页重新读取。');
+          assertWorkflowRevision(ctx.store,saved.updatedAt,saved.id);
+          const exactDefinition=rawInfo&&exact&&Object.hasOwn(rawInfo,exact)?rawInfo[exact]:undefined;
+          const catalogue=targetOnly
+            ? exact&&exactDefinition&&typeof exactDefinition==='object'&&!Array.isArray(exactDefinition)?Object.fromEntries([[exact,exactDefinition]]):undefined
+            : catalogFrom({objectInfo:rawInfo});
+          const catalogState=!wantCatalog||!targetExists?'not_requested':catalogue?'available':'unavailable';
+          const catalogScope=catalogue?targetOnly?'target_class':'device_catalog':'none';
+          // A continuation is specific to one saved revision and device lifetime,
+          // but the cursor does not reveal internal endpoint addresses or paths.
+          const revisionScope=createHmac('sha256',editorRevisionKey)
+            .update(JSON.stringify(['workflow-connections',saved.id,saved.updatedAt,serial,endpoint,wantCatalog])).digest('hex');
+          const view=workflowConnectionView(saved.apiPrompt,catalogue,{...connectionView,revisionScope});
+          if(!view.ok){
+            const error=view.code==='TARGET_NOT_FOUND'?'保存图中没有此精确目标节点。':
+              view.code==='INVALID_TARGET'?'没有可核实的指定目标输入；请先读取目标节点的输入。':
+              view.code==='STALE_REVISION'?'工作流或设备目录证据已变化；请从偏移量 0 重新读取。':'保存图不能可靠核对；未返回猜测的连线建议。';
+            const code=view.code==='STALE_REVISION'?'WORKFLOW_CONNECTION_REVISION_MISMATCH':'WORKFLOW_CONNECTION_'+view.code;
+            return fail(code,error,{id:saved.id,updatedAt:saved.updatedAt,catalogState,catalogScope});
+          }
+          const {ok:_ok,...body}=view;
+          const candidateCoverage=view.kind!=='sources'?undefined:!catalogue||view.graphState!=='analyzed'||view.target?.declaration!=='concrete'
+            ?'not_checked':view.incomplete||view.unclassifiedSources||view.unclassifiedSlots?'partial':'checked_supported_sockets';
+          return jsonTextResult({id:saved.id,updatedAt:saved.updatedAt,catalogState,
+            connectionView:{...body,catalogState,catalogScope,...(candidateCoverage?{candidateCoverage}:{}),authorizesExecution:false}});
+        } catch(error) {
+          if(error instanceof WorkflowRevisionError)return jsonTextResult(error.detail,[],true);
+          throw error;
+        }
+      }
       const wf = ctx.store.getWorkflow(workflowId);
       if (!wf) {
         return jsonTextResult({ error: `Workflow "${workflowId}" not found.` }, [], true);
@@ -1487,6 +1600,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         expectedWorkflowUpdatedAt:workflowRevisionSchema,
         checkRemoteServer: z.boolean().optional().default(true),
         includePlan: z.boolean().optional().describe("Native workflows only. Return a bounded read-only execution summary without input values."),
+        includeNodeCandidates:z.boolean().optional().describe("Opt-in candidate hints for exact missing node classes, from a locally provisioned Manager snapshot. Never install, fetch a database, or grant trust."),
         params:z.record(z.string(),z.union([z.string(),z.number(),z.boolean()])).optional(),
         outputNodes: outputNodesSchema,
         batchCount:variantCountSchema.describe("Requested run count (1–8); a provided paramOverrides array determines the count instead."),
@@ -2141,17 +2255,36 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     "comfyui_attach_job",
     {
       title: "Attach Existing ComfyUI Job",
-      description: "Attach one existing prompt_id from the current ComfyUI to this Studio. Only status and generated outputs are imported.",
+      description: "Attach one existing prompt_id from the current ComfyUI to this Studio. For a queue/history selection, pass the row's attachReceipt to refuse a changed device. Manual exact prompt IDs can omit it.",
       inputSchema: z.strictObject({
-        promptId: z.string().regex(/^[A-Za-z0-9_-]{8,128}$/), name: z.string().trim().min(1).max(120).optional(),
+        promptId: z.string().regex(queueAttachPromptId), name: z.string().trim().min(1).max(120).optional(),
+        attachReceipt: z.string().max(96).optional(),
       }),
       annotations: { openWorldHint: false },
     },
-    async ({ promptId, name }) => {
+    async ({ promptId, name, attachReceipt }, extra) => {
       const scope = callScope();
-      if (!scope) throw Error("当前调用没有 Studio 所属上下文。");
-      const job = await ctx.jobManager.attachExternalJob(promptId, scope.contextId, name);
-      return jsonTextResult({ job: summarizeJobForModel(job) });
+      if (!scope || ("ownerAvailable" in scope && scope.ownerAvailable===false)) throw Error("当前调用没有 Studio 所属上下文。");
+      extra.signal.throwIfAborted();
+      const stale=()=>jsonTextResult({code:"QUEUE_ATTACH_RECEIPT_STALE",attached:false,
+        error:"设备任务快照已失效；请回原设备重新读取队列后再关联。"},[],true);
+      const endpoint=ctx.client.getBaseUrl(),serial=epoch.value,connection=ctx.client.getEndpointSignal();
+      const stillSelected=()=>!connection.aborted && serial===epoch.value && ctx.client.getBaseUrl()===endpoint;
+      if(attachReceipt!==undefined && !attachReceipts.verify({endpoint,serial,connection,scope:scope.contextId,promptId},attachReceipt))
+        return stale();
+      try {
+        const job = await ctx.jobManager.attachExternalJob(promptId, scope.contextId, name,
+          {signal:extra.signal,...(attachReceipt!==undefined?{stillSelected}:{})});
+        if(attachReceipt!==undefined && !stillSelected())throw new ExternalAttachSelectionError(job.id);
+        return jsonTextResult({ job: summarizeJobForModel(job) });
+      } catch(error) {
+        if(error instanceof ExternalAttachSelectionError) {
+          if(error.associatedJobId)return jsonTextResult({code:"QUEUE_ATTACH_READBACK_CHANGED",attached:true,
+            jobId:error.associatedJobId,error:error.message},[],true);
+          if(attachReceipt!==undefined)return stale();
+        }
+        throw error;
+      }
     },
   );
 
@@ -2737,6 +2870,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         ...batchRunFields,
         paramOverrides: variantOverridesSchema,
         includePlan: z.boolean().optional(),
+        includeNodeCandidates:z.boolean().optional(),
         expectedWorkflowUpdatedAt:workflowRevisionSchema,
         editorView:editorViewSchema.optional().describe("Read one bounded revision-pinned Studio editor projection. Only used with read_editor."),
         idempotencyKey:z.string().trim().min(1).max(128).optional(),
@@ -2832,6 +2966,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           workflowId:args.workflowId,workflowJson:args.jsonText,params:args.params,
           outputNodes:args.outputNodes,batchCount:args.batchCount,paramOverrides:args.paramOverrides,
           seedStrategy:args.seedStrategy,seedKey:args.seedKey,includePlan:args.includePlan,expectedWorkflowUpdatedAt:args.expectedWorkflowUpdatedAt,
+          includeNodeCandidates:args.includeNodeCandidates,
         },extra.signal);
         if ('error' in validation) return jsonTextResult(validation,[],true);
         return jsonTextResult({ok:true,validation});

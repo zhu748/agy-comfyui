@@ -23,6 +23,7 @@ import { controlReadback, controlReceipt, type OperatorAction } from "./operator
 import { workflowRevision, workflowRevisionRefusal } from "./workflow-revision.js";
 import { useWorkflowEditor, type EditorParameter } from "./workflow-editor.js";
 import { JobTextPreviews } from "./job-text-output.js";
+import { DeviceQueueDrawer, isQueueAttachReceipt, useDeviceQueuePeek, type QueueAttachSelection } from "./device-queue.js";
 import { LiveFrame, readBlob } from "./media.js";
 import { JobDetails,RetryJob,type RetryLedger } from "./job-tools.js";
 import {
@@ -203,6 +204,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [showCode,setShowCode]=useState(false),[restoreEntry,setRestoreEntry]=useState(false),restoreInput=useRef<HTMLInputElement>(null);
 
   const [tab, setTab] = useState<TabKey>("queue");
+  const visibleTab=useRef({tab,revision:0});
+  if(visibleTab.current.tab!==tab)visibleTab.current={tab,revision:visibleTab.current.revision+1};
   const languageTouched = useRef(false);
   const [lang, setLang] = useState<UiLanguage>("zh-CN");
   const liveLang = useRef(lang);
@@ -245,7 +248,6 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [outputNodes,setOutputNodes] = useState<string[]>([]);
   const [clearOutputsConfirm,setClearOutputsConfirm]=useState(false);
   const [availableOutputs,setAvailableOutputs] = useState<{id:string;title:string}[]>([]);
-  const [queuePeek, setQueuePeek] = useState<{ running: any[]; pending: any[]; history?: any[] } | null>(null);
   const [wfTopology, setWfTopology] = useState<{ wfId: string; nodes: any[] } | null>(null);
   const [liveChoicesState, setLiveChoicesState] = useState<{ wfId: string; params: WorkflowParamSpec[] } | null>(null);
   const [advOverrides, setAdvOverrides] = useState<Record<string, unknown>>({});
@@ -254,6 +256,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [wfConfirmDelete, setWfConfirmDelete] = useState<string | null>(null);
   const [wfConfirmPush, setWfConfirmPush] = useState<string | null>(null);
   const [externalId,setExternalId] = useState("");
+  const [attachBusy,setAttachBusy]=useState(false),attachLock=useRef(false);
   const [externalCancel,setExternalCancel] = useState("");
   const [batchConfirm,setBatchConfirm] = useState("");
   const batchKeys = useRef(new Map<string,string>());
@@ -365,6 +368,10 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   };
 
   const appRef = useRef<ReturnType<typeof createStudioApp> | null>(null);
+  const queuePeek=useDeviceQueuePeek({
+    app:appRef.current,endpoint:state?.settings?.comfyUrl,scope:JSON.stringify([scopeEpoch.current,!!state?.linkedLegacy]),
+    visible:tab==="queue",
+  });
 
   const resetWatch=useRef<(restart:boolean)=>void>(()=>{});
   const snapshotFlight = useRef<Promise<void> | null>(null);
@@ -473,6 +480,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     };
     const close = () => {
       closed = true; ready = false; epoch++; watch?.abort(); window.clearTimeout(timer);
+      queuePeek.close();
       appRef.current = null;resetWatch.current=()=>{};
       document.removeEventListener('visibilitychange', refresh);
       window.removeEventListener('pagehide', close);
@@ -1289,19 +1297,59 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       await loadSnapshot();
     } catch (error) { setStatusBanner(String(error)); }
   };
-  const attachPromptId = async (promptId: string) => {
+  const attachPromptId = async (source: {mode:"manual";promptId:string} | ({mode:"snapshot"} & QueueAttachSelection)) => {
+    const {promptId}=source;
     const app = appRef.current;
-    if (!app || !promptId) return;
+    if (!app || !promptId || attachLock.current ||
+      source.mode==="snapshot" && (!source.current() || !isQueueAttachReceipt(source.attachReceipt))) return;
+    const scope=scopeEpoch.current,endpoint=telemetry.current?.settings?.comfyUrl,legacy=telemetry.current?.linkedLegacy;
+    const navigation=visibleTab.current.revision;
+    const sameView=()=>appRef.current===app && visibleTab.current.revision===navigation && scope===scopeEpoch.current &&
+      legacy===telemetry.current?.linkedLegacy;
+    const fresh=()=>sameView() && endpoint===telemetry.current?.settings?.comfyUrl &&
+      (source.mode==="manual" || source.current());
+    attachLock.current=true;setAttachBusy(true);
     try {
-      const result=await callServerJson<{job:ComfyJob}>(app,"comfyui_attach_job",{promptId});
-      setExternalId(""); setDetailJob(result.job.id);
+      // These action paths never substitute for each other. A refusal or a
+      // missing acknowledgement cannot authorize an unbound manual attach.
+      const args=source.mode==="snapshot" ? {promptId,attachReceipt:source.attachReceipt} : {promptId};
+      const result=await callServerJson<{job:ComfyJob}>(app,"comfyui_attach_job",args);
+      if(!fresh())return;
+      if(typeof result.job?.id!=="string" || !result.job.id ||
+        (source.mode==="snapshot" || result.job.promptId!==undefined) && result.job.promptId!==promptId)
+        throw Error("返回任务与所选任务不符。");
+      if(source.mode==="manual")setExternalId(value=>value.trim()===promptId?"":value);
+      setDetailJob(result.job.id);
       await loadSnapshot();
-    } catch(error) { setStatusBanner(String(error)); }
+    } catch(error) {
+      const data=error instanceof ServerToolError && error.data && typeof error.data==="object"
+        ? error.data as Record<string,unknown> : undefined;
+      if(source.mode==="snapshot" && sameView() && data?.code==="QUEUE_ATTACH_READBACK_CHANGED" &&
+        data.attached===true && typeof data.jobId==="string" && /^[A-Za-z0-9_-]{1,128}$/.test(data.jobId)){
+        // The owned association is already written. Only its own drawer may
+        // be retired; don't open details through a possibly different device.
+        source.invalidate();
+        setStatusBanner(lang==="en"
+          ? `Job ${data.jobId} is already attached on the original device. Readback was interrupted by a device change. Return to the original device and check this job; do not attach it again.`
+          : `已在原设备关联任务 ${data.jobId}。设备切换中断了回读；请回到原设备核对这条任务，不要再次接管。`);
+        return;
+      }
+      if(!fresh())return;
+      if(source.mode==="manual"){setStatusBanner(String(error));return;}
+      source.invalidate();
+      const stale=data?.code==="QUEUE_ATTACH_RECEIPT_STALE";
+      setStatusBanner(stale ? (lang==="en"
+        ?"The device receipt expired or does not match this device or view. Refresh the snapshot. No fallback attach was sent."
+        :"设备回执已过期，或与当前设备／视图不符。请刷新设备快照；未改用手动接管。")
+        : (lang==="en"
+          ?"Could not verify the snapshot attach. Check the original device and job. No fallback attach was sent."
+          :"未能核实快照接管结果。请核对原设备与任务；未改用手动接管。"));
+    } finally {attachLock.current=false;setAttachBusy(false);}
   };
   const attachExternal = async () => {
     const promptId = externalId.trim();
     if (!promptId) return;
-    await attachPromptId(promptId);
+    await attachPromptId({mode:"manual",promptId});
   };
   const saveSettings=async(confirmed=false)=>{
     const app=appRef.current;if(!app)return;
@@ -1410,8 +1458,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                   deviceBusy.current = true;
                   setDeviceAction(null);
                   try {
+                    queuePeek.invalidate();
                     await runJobAction(action, { confirm: true });
-                    if (action === "clear_history") setQueuePeek(null);
                   } finally {
                     deviceBusy.current = false;
                   }
@@ -1637,32 +1685,15 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                   value={externalId}
                   onInput={(e) => setExternalId(e.currentTarget.value)}
                 />
-                <button class="btn sm" disabled={!externalId.trim()} onClick={() => void attachExternal()}>
+                <button class="btn sm" disabled={!externalId.trim() || attachBusy} onClick={() => void attachExternal()}>
                   {lang === "en" ? "Attach existing job" : "接管现有任务"}
                 </button>
               </div>
               <div class="toolbar-group">
                 <button
-                  class={`btn sm ${queuePeek ? "primary" : ""}`}
-                  onClick={() => {
-                    if (queuePeek) {
-                      setQueuePeek(null);
-                      return;
-                    }
-                    void callServerJson<{ running: any[]; pending: any[]; history?: any[] }>(
-                      appRef.current!,
-                      "comfyui_get_queue",
-                      { includeHistory: true, historyLimit: 12 },
-                    )
-                      .then((r) =>
-                        setQueuePeek({
-                          running: r.running || [],
-                          pending: r.pending || [],
-                          history: r.history,
-                        }),
-                      )
-                      .catch((e) => setStatusBanner(String(e)));
-                  }}
+                  class={`btn sm ${queuePeek.open ? "primary" : ""}`}
+                  aria-expanded={queuePeek.open}
+                  onClick={queuePeek.open ? queuePeek.close : queuePeek.read}
                 >
                   <IconList size={12} />
                   {t(lang, "peekQueue")}
@@ -1674,75 +1705,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
               </div>
             </div>
 
-            {queuePeek && (
-              <div class="peek-drawer">
-                <div class="row" style={{ marginBottom: "6px" }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-                    <strong>{t(lang, "peekQueue")}</strong>
-                    <span class="pill running">Running {queuePeek.running.length}</span>
-                    <span class="pill queued">Pending {queuePeek.pending.length}</span>
-                  </div>
-                  <button class="btn ghost sm icon-only" onClick={() => setQueuePeek(null)}>
-                    ✕
-                  </button>
-                </div>
-                {queuePeek.running.length === 0 && queuePeek.pending.length === 0 ? (
-                  <div class="muted" style={{ padding: "6px 2px", fontSize: "12px" }}>
-                    {lang === "en" ? "Device queue is currently idle." : "当前设备队列空闲。"}
-                  </div>
-                ) : (
-                  [
-                    ...queuePeek.running.map((x) => ({ ...x, _q: "running" })),
-                    ...queuePeek.pending.map((x) => ({ ...x, _q: "pending" })),
-                  ].map((item: any) => (
-                    <div key={item.promptId} class="peek-item">
-                      <div style={{ display: "flex", alignItems: "center", gap: "7px", minWidth: 0 }}>
-                        <span class={`pill ${item._q === "running" ? "running" : "queued"}`}>
-                          {item._q}
-                        </span>
-                        <span class="mono" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                          #{item.queueNumber} · {item.promptId.slice(0, 14)} ({item.nodeCount} 节点)
-                        </span>
-                      </div>
-                      {item.knownJobId ? (
-                        <button class="btn sm" onClick={() => setDetailJob(item.knownJobId)}>
-                          {item.workflowName || item.knownJobId}
-                        </button>
-                      ) : (
-                        <button
-                          class="btn primary sm"
-                          onClick={() => {
-                            setExternalId(item.promptId);
-                            void attachPromptId(item.promptId);
-                          }}
-                        >
-                          {lang === "en" ? "Attach" : "接管"}
-                        </button>
-                      )}
-                    </div>
-                  ))
-                )}
-                {queuePeek.history && queuePeek.history.length > 0 && (
-                  <details style={{ marginTop: "8px", fontSize: "11.5px" }}>
-                    <summary class="muted" style={{ cursor: "pointer" }}>
-                      最近历史 ({queuePeek.history.length})
-                    </summary>
-                    {queuePeek.history.map((h: any) => (
-                      <div key={h.promptId} class="peek-item">
-                        <span class="mono">
-                          {h.promptId.slice(0, 14)} · {h.statusStr || "?"} ({h.outputsCount} 输出)
-                        </span>
-                        {!h.knownJobId && (
-                          <button class="btn sm" onClick={() => void attachPromptId(h.promptId)}>
-                            {lang === "en" ? "Import" : "导入结果"}
-                          </button>
-                        )}
-                      </div>
-                    ))}
-                  </details>
-                )}
-              </div>
-            )}
+            <DeviceQueueDrawer peek={queuePeek} lang={lang} onJob={setDetailJob} attachBusy={attachBusy}
+              onAttach={selection=>void attachPromptId({mode:"snapshot",...selection})} />
 
             {state?.batches?.map((batch) => {
               const readback = batchReadback(batch, lang);

@@ -178,6 +178,14 @@ export interface WaitJobOptions {
   onProgress?: (job: ComfyJob) => void;
 }
 
+export class ExternalAttachSelectionError extends Error {
+  constructor(readonly associatedJobId?: string) {
+    super(associatedJobId ? "ComfyUI 连接已切换，已在原设备关联该任务；请回原设备核对。"
+      : "ComfyUI 连接已切换，任务未登记。");
+    this.name = "ExternalAttachSelectionError";
+  }
+}
+
 export interface QueueMutationReceipt {
   requestStatus: "not_sent" | "unconfirmed" | "acknowledged" | "rejected" | "not_needed";
   verificationStatus: "not_checked" | "confirmed" | "still_active" | "inconclusive" | "failed";
@@ -739,6 +747,23 @@ export class JobManager extends EventEmitter {
     };
     this.ws.on("stopped", stopRecoveries);
     this.ws.on("endpoint_changing", stopRecoveries);
+
+    this.ws.on("initial_open", () => {
+      const beforeOpen = this.activeReconcilePromise;
+      const epoch = this.identityEpoch;
+      const url = this.client.getBaseUrl();
+      const endpoint = this.client.getEndpointSignal?.();
+      // The process startup scan can run before the device is ready. A later
+      // first socket open is not a reconnect, so give persisted work a fresh
+      // read-only pass rather than joining the still-failing pre-open one.
+      void (async () => {
+        await beforeOpen?.catch(() => {});
+        if (endpoint?.aborted || epoch !== this.identityEpoch || this.client.getBaseUrl() !== url) return;
+        await this.reconcileActiveJobs({ includeUnresolved: true });
+      })().catch(error => {
+        logger.warn("job-manager", "Reconcile on initial connection failed: " + String(error));
+      });
+    });
 
     this.ws.on("reconnected", () => {
       const endpoint = this.client.getEndpointSignal?.();
@@ -1340,34 +1365,69 @@ export class JobManager extends EventEmitter {
     schedule(verifyUnresolved);
   }
 
-  async attachExternalJob(promptId: string, studioScope: string, name?: string): Promise<ComfyJob> {
+  async attachExternalJob(promptId: string, studioScope: string, name?: string, options: {
+    signal?: AbortSignal;
+    /** A receipt checks the original queue selection, in addition to the native endpoint lifetime. */
+    stillSelected?: () => boolean;
+  } = {}): Promise<ComfyJob> {
     if (!studioScope || !/^[A-Za-z0-9_-]{8,128}$/.test(promptId)) throw Error("需要当前会话以及有效的 ComfyUI prompt_id。");
     const endpoint = this.client.getBaseUrl();
     const connection = this.client.getEndpointSignal?.();
+    let associatedJobId: string | undefined;
     const assertEndpoint = () => {
-      if (connection?.aborted || this.client.getBaseUrl() !== endpoint) throw Error("ComfyUI 连接已切换，任务未登记。");
+      options.signal?.throwIfAborted();
+      if (connection?.aborted || this.client.getBaseUrl() !== endpoint || options.stillSelected?.() === false) {
+        if (associatedJobId) readOwned(associatedJobId);
+        throw new ExternalAttachSelectionError(associatedJobId);
+      }
     };
+    const readOnSelection = async <T>(read: () => Promise<T>): Promise<T> => {
+      assertEndpoint();
+      try {
+        return await read();
+      } finally {
+        // A failing or aborted device read can race a re-selection, too.
+        // Preserve an honest associated/not-associated receipt in that case.
+        assertEndpoint();
+      }
+    };
+    const readOwned = (id: string) => {
+      this.store.syncIfModifiedExternally();
+      const latest = this.store.getJob(id);
+      // Never return a stale proof after await, even if the local row changed
+      // out-of-process while the queue/history call was in progress.
+      if (!latest || latest.studioScope !== studioScope || latest.promptId !== promptId || latest.comfyUrl !== endpoint ||
+          (options.stillSelected && latest.comfyEndpointInferred))
+        throw Error("无法核对已关联任务的当前身份。");
+      return latest;
+    };
+    assertEndpoint();
     this.store.syncIfModifiedExternally();
     const known = this.store.getJobByPromptId(promptId, endpoint);
     if (known) {
       if (known.studioScope !== studioScope) throw Error("此 prompt_id 已关联到其他上下文。");
-      await this.reconcileSingleJob(known.id);
-      return this.store.getJob(known.id) || known;
+      if (options.stillSelected && known.comfyEndpointInferred)
+        throw Error("无法核对已关联任务的当前身份。");
+      associatedJobId = known.id;
+      await readOnSelection(() => this.reconcileSingleJob(known.id));
+      const latest = readOwned(known.id);
+      assertEndpoint();
+      return latest;
     }
 
-    const queue = await this.client.getQueue();
-    assertEndpoint();
+    const queue = await readOnSelection(() => this.client.getQueue());
     const running = queue.queue_running?.find(row => row[1] === promptId);
     const pending = pendingInExecutionOrder(queue);
     const rank = pending.findIndex(row => row[1] === promptId);
-    const history = running || rank >= 0 ? undefined : (await this.client.getHistory(promptId))[promptId];
-    assertEndpoint();
+    const response = running || rank >= 0 ? undefined : await readOnSelection(() => this.client.getHistory(promptId));
+    const history = response && Object.hasOwn(response, promptId) ? response[promptId] : undefined;
     if (!running && rank < 0 && !history) throw Error("在当前设备队列和历史中找不到此 prompt_id。");
     const row = running || pending[rank] || history?.prompt;
     if (Array.isArray(row) && row[1] !== promptId) throw Error("设备未能证实该 prompt_id。");
     const meta = row?.[3] as { client_id?: unknown } | undefined;
     const clientId = typeof meta?.client_id === "string" ? meta.client_id : "";
     const status = running ? "running" : rank >= 0 ? "queued" : "unresolved";
+    assertEndpoint();
     const newJob = this.store.adoptExternalJob({
       id: `job_${Date.now().toString(36)}_${randomUUID().slice(0, 6)}`,
       origin: "external", comfyUrl: endpoint, promptId, clientId, studioScope, status, mode: "async",
@@ -1375,9 +1435,16 @@ export class JobManager extends EventEmitter {
       progress: { percent: 0, isDeterminate: false, label: "已关联外部任务",
         queuePosition: rank >= 0 ? rank + 1 : undefined },
     });
+    associatedJobId = newJob.id;
+    readOwned(newJob.id);
     this.emit("job_updated", newJob);
-    if (history) await this.reconcileSingleJob(newJob.id);
-    return this.store.getJob(newJob.id) || newJob;
+    // The exact history has already been authorized and fetched. Do not ask
+    // for it again (especially not from a reselected device after association).
+    assertEndpoint();
+    if (history) await readOnSelection(() => this.reconcileHistoryEntry(newJob, history));
+    const latest = readOwned(newJob.id);
+    assertEndpoint();
+    return latest;
   }
 
   async cancelJob(jobId: string, confirmExternal = false): Promise<ComfyJob> {

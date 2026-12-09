@@ -137,9 +137,11 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     }
     if(k==='open_session')return callScoped(broker,'open_session',raw,e);
     if(explicit && (!has(k)||k==='read_completion'))throw Error('该操作不接受旧工作区密钥。');
-    const unsupportedLegacyRead = () => raw.expectedWorkflowUpdatedAt !== undefined || raw.parameterView !== undefined || raw.editorView !== undefined || (k==='ui_workflow_action' && raw.action==='read_editor');
+    function unsupportedLegacyRead(){return raw.expectedWorkflowUpdatedAt !== undefined || raw.parameterView !== undefined || raw.connectionView !== undefined || raw.editorView !== undefined || raw.includeNodeCandidates!==undefined || (k==='ui_workflow_action' && raw.action==='read_editor');}
     const legacyReadError = () => text({ code:'WORKFLOW_OPTION_UNSUPPORTED', submitted:false,
-      error:'旧工作室不支持原生模板版本条件或参数分页；未执行。请导入原生工作流库后再使用。' },true);
+      error:'旧工作室不支持此原生模板选项（版本、参数分页、连线视图或本机节点线索）；未执行。请导入原生工作流库后再使用。' },true);
+    if(k==='ui_workflow_action'&&raw.includeNodeCandidates!==undefined&&raw.action!=='validate')
+      return text({code:'WORKFLOW_OPTION_UNSUPPORTED',submitted:false,error:'本机节点线索只可和 validate 一起读取；未执行。'},true);
     if(k==='get_job' && raw.textView!==undefined && raw.reconcile===true)
       return text({code:'JOB_TEXT_READ_ONLY',error:'textView 仅读取已保存的本地文字；不能同时要求联网核对。'},true);
     if(explicit && has(k)){
@@ -219,7 +221,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       if(!h && typeof fid==='string' && overlap.has(fid))throw Error('该工作流 ID 在两个已授权的来源中都存在。请从当前工作流列表选择带 native: 或 legacy: 的精确 ID；未执行。');
       if(h){
         if(h.origin==='legacy')requiredKey(key);
-        const pinned = raw.expectedWorkflowUpdatedAt !== undefined && (k==='run_workflow'||k==='validate_workflow'||
+        const pinned = raw.expectedWorkflowUpdatedAt !== undefined && (k==='run_workflow'||k==='validate_workflow'||k==='get_workflow'&&raw.connectionView!==undefined||
           k==='ui_workflow_action' && (raw.action==='run'||raw.action==='validate'||raw.action==='read_editor'||raw.action==='update_params'));
         // A previously dispatched pinned request can be replayed even after the
         // template was removed. The exact native route owns replay vs stale errors.

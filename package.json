@@ -20,7 +20,7 @@
     "test": "npm run build && node scripts/test.mjs",
     "validate": "npm run build && node scripts/validate-plugin.mjs",
     "package": "npm run validate && node scripts/package.mjs",
-    "verify": "npm run typecheck && npm test && npm run package"
+    "verify": "npm run typecheck && npm test && npm run package && node scripts/verify/packages.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "2.0.4",

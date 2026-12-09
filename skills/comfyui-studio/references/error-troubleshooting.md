@@ -12,7 +12,7 @@
 ## 2. 缺失节点或缺失模型
 
 - 调用 `comfyui_validate_workflow` 查看 `missingNodes` 和 `missingModels`。
-- **安全约束**：禁止擅自修改用户 PyTorch/CUDA/Python 环境或自动下载大模型！请把缺失的节点包名或模型文件名明确告知用户，由用户自行安装或切换成 `comfyui_list_models` 中已有的本地模型。
+- 对原生工作流显式开启 `includeNodeCandidates:true`，可以从操作者预先放置的本机 Manager 快照寻找候选。说明哪些是设备确实缺少的**类名**，哪些只是本地快照中的**候选包**，哪些仍然未知。不能从没命中推断未安装、禁用或加载失败。不要把候选当作可执行证明，也不要自行安装、下载、重启、授权或修改用户 Python/CUDA 环境。
 
 ## 3. 显存不足 (CUDA Out of Memory)
 
@@ -24,4 +24,4 @@
 
 ## 5. 任务取消注意事项
 
-- 使用 `comfyui_cancel_job`：若任务仍在排队，仅从等待队列中精准移除该任务；若正在执行，发送带 `prompt_id` 的 `/interrupt`，不会误杀无关队列中的后续任务。
+- 使用 `comfyui_cancel_job` 撤销指定任务；运行中的任务只走设备提供的逐项取消接口。设备不支持时应拒绝，不能改用全局 `/interrupt`。若设备确认或回读不明确，读原任务的状态与历史，不再次发送取消，也不要报告已成功。

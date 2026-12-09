@@ -26,16 +26,23 @@ async function checked(file){
   return entries;
 }
 const install=await checked(base+'.zip'),source=await checked(base+'-source.zip');
-const dir=await fs.mkdtemp(path.join(tmpdir(),'agy-verify-package-'));
-try {
-  for(const [name,bytes] of Object.entries(install)){
-    if(name==='SHA256SUMS.txt')continue;
-    assert.ok(Object.hasOwn(source,name),name);
-    assert.deepEqual(Buffer.from(source[name]),Buffer.from(bytes),name);
-    const file=path.join(dir,name);
-    await fs.mkdir(path.dirname(file),{recursive:true});
-    await fs.writeFile(file,bytes,{flag:'wx',mode:0o600});
-  }
-  await verifyRuntime(dir,version);
-  console.log('Verified checksums, runtime/source parity, and isolated extracted-package MCP handshake:',version);
-}finally{await fs.rm(dir,{recursive:true,force:true});}
+for(const [name,bytes] of Object.entries(install)){
+  if(name==='SHA256SUMS.txt')continue;
+  assert.ok(Object.hasOwn(source,name),name);
+  assert.deepEqual(Buffer.from(source[name]),Buffer.from(bytes),name);
+}
+// A source-only package.json or adjacent source file can change Node resolution.
+// Identical dist/* bytes are not proof the entrypoint starts in both layouts.
+for(const [kind,entries] of [['install',install],['source',source]]){
+  const dir=await fs.mkdtemp(path.join(tmpdir(),'agy-verify-'+kind+'-'));
+  try {
+    for(const [name,bytes] of Object.entries(entries)){
+      const file=path.join(dir,name);
+      await fs.mkdir(path.dirname(file),{recursive:true});
+      await fs.writeFile(file,bytes,{flag:'wx',mode:0o600});
+    }
+    await verifyRuntime(dir,version);
+    console.log('Verified isolated extracted '+kind+' ZIP MCP handshake:',version);
+  }finally{await fs.rm(dir,{recursive:true,force:true,maxRetries:3,retryDelay:80});}
+}
+console.log('Verified both ZIP checksums and shared runtime file parity:',version);

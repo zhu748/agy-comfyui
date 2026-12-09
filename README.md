@@ -192,6 +192,22 @@ node dist/scoped/configure.mjs --disable-notifications
 
 ---
 
+## 查看保存图怎么接线（只读）
+
+要知道某个输入现在接在哪里，不必把整图和提示词交给 AI。用精确的原生模板 ID 调 `comfyui_get_workflow({workflowId:"my-workflow",connectionView:{targetNodeId:"12"}})` 看目标的输入名和当前连线，再把 `inputName:"images"` 加入 `connectionView`，列出这张图中类型可核对的来源节点与输出槽。把结果中的 `revision` 作为后续页的 `expectedRevision`，与 `nextOffset` 一同传入。`candidateCoverage:"partial"` 表示仍有无法判断的来源；不显示自定义类或动态插口，并不意味着它们实际上不能相连。此工具不会改线或执行。
+
+## 查缺失节点来自哪个包（可选，只读）
+
+在原生保存模板或 API 工作流的 `comfyui_validate_workflow` 参数中加 `"includeNodeCandidates": true`。插件先以当前设备的 `/object_info` 确认缺少的类，再用**操作人预先放置的本机快照**做精确匹配。不请求 Manager 接口或在线注册表，不扫描磁盘，也不安装、授权、启停节点。没放快照仍可正常验证；旧工作室或离线验证不会返回伪造候选。
+
+如需该能力，在本机私有数据目录 `AGY_COMFY_HOME`（Windows 默认 `%LOCALAPPDATA%/agy-comfyui`；Linux 默认 `$XDG_DATA_HOME/agy-comfyui` 或 `~/.local/share/agy-comfyui`）中准备 `operator/manager-node-maps/<端点哈希>.json`。哈希是**完整规范端点** UTF-8 字节的 SHA‑256 小写十六进制，不含结尾斜杠。例如 `http://127.0.0.1:8188` 对应 `449a6c5602aa434d1962a64249fdf0a0d1ec967d8b58076a192946dac7ef140d.json`；`localhost` 是另一个端点。仅支持明确匹配的回环端点。保存为普通 UTF‑8 JSON 文件，最多 4 MiB，不使用符号链接。
+
+```json
+{"version":1,"endpoint":"http://127.0.0.1:8188","mapping":{"example-pack":[["ExampleNode"],{}]}}
+```
+
+示例不是实际归属。将 `mapping` 替换为你已经审核的本机 Manager `extension-node-map.json` 的 JSON 对象；可另加 UTC ISO 格式的 `capturedAt`（如 `2026-01-02T03:04:05.000Z`），只表示操作者记录的采样时间。候选 ID 或仓库所有者/名称仅供核对，不是链接、安装建议或运行许可；没命中不能证明类不存在，目录也不能说明节点包已禁用、导入失败或已安装。映射格式参见 [ComfyUI-Manager 的本地数据库说明](https://github.com/Comfy-Org/ComfyUI-Manager/blob/main/node_db/README.md)。
+
 ## 开发与构建验证
 
 ```bash
@@ -200,7 +216,7 @@ npm run typecheck    # TypeScript 类型检查
 npm test             # 编译产物并运行自动化测试
 npm run validate     # 插件目录与清单结构校验
 npm run package      # 生成 release/agy-comfyui-0.0.1.zip 与源码包及 SHA256SUMS.txt
-npm run verify       # 依次执行 typecheck + test + package
+npm run verify       # 类型检查、测试、打包；分别解开安装包与源码包，核对哈希及 MCP 握手
 ```
 
 浏览器 UI 自动化测试可通过环境变量 `AGY_CHROMIUM` 指定本地 Chromium/Chrome 可执行文件路径后执行。

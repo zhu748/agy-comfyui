@@ -8529,6 +8529,13 @@ var ArchiveStage = class {
 function pendingInExecutionOrder(queue) {
   return [...queue.queue_pending ?? []].sort((a, b) => Number(a[0]) - Number(b[0]));
 }
+var ExternalAttachSelectionError = class extends Error {
+  constructor(associatedJobId) {
+    super(associatedJobId ? "ComfyUI \u8FDE\u63A5\u5DF2\u5207\u6362\uFF0C\u5DF2\u5728\u539F\u8BBE\u5907\u5173\u8054\u8BE5\u4EFB\u52A1\uFF1B\u8BF7\u56DE\u539F\u8BBE\u5907\u6838\u5BF9\u3002" : "ComfyUI \u8FDE\u63A5\u5DF2\u5207\u6362\uFF0C\u4EFB\u52A1\u672A\u767B\u8BB0\u3002");
+    this.associatedJobId = associatedJobId;
+    this.name = "ExternalAttachSelectionError";
+  }
+};
 var observation = (job) => ({
   revision: job.revision ?? 0,
   promptId: job.promptId,
@@ -8976,6 +8983,20 @@ var JobManager = class _JobManager extends EventEmitter2 {
     };
     this.ws.on("stopped", stopRecoveries);
     this.ws.on("endpoint_changing", stopRecoveries);
+    this.ws.on("initial_open", () => {
+      const beforeOpen = this.activeReconcilePromise;
+      const epoch = this.identityEpoch;
+      const url = this.client.getBaseUrl();
+      const endpoint = this.client.getEndpointSignal?.();
+      void (async () => {
+        await beforeOpen?.catch(() => {
+        });
+        if (endpoint?.aborted || epoch !== this.identityEpoch || this.client.getBaseUrl() !== url) return;
+        await this.reconcileActiveJobs({ includeUnresolved: true });
+      })().catch((error) => {
+        logger.warn("job-manager", "Reconcile on initial connection failed: " + String(error));
+      });
+    });
     this.ws.on("reconnected", () => {
       const endpoint = this.client.getEndpointSignal?.();
       void this.ws.refreshRunningIds(async () => {
@@ -9475,33 +9496,59 @@ var JobManager = class _JobManager extends EventEmitter2 {
     };
     schedule(verifyUnresolved);
   }
-  async attachExternalJob(promptId, studioScope, name) {
+  async attachExternalJob(promptId, studioScope, name, options = {}) {
     if (!studioScope || !/^[A-Za-z0-9_-]{8,128}$/.test(promptId)) throw Error("\u9700\u8981\u5F53\u524D\u4F1A\u8BDD\u4EE5\u53CA\u6709\u6548\u7684 ComfyUI prompt_id\u3002");
     const endpoint = this.client.getBaseUrl();
     const connection = this.client.getEndpointSignal?.();
+    let associatedJobId;
     const assertEndpoint = () => {
-      if (connection?.aborted || this.client.getBaseUrl() !== endpoint) throw Error("ComfyUI \u8FDE\u63A5\u5DF2\u5207\u6362\uFF0C\u4EFB\u52A1\u672A\u767B\u8BB0\u3002");
+      options.signal?.throwIfAborted();
+      if (connection?.aborted || this.client.getBaseUrl() !== endpoint || options.stillSelected?.() === false) {
+        if (associatedJobId) readOwned(associatedJobId);
+        throw new ExternalAttachSelectionError(associatedJobId);
+      }
     };
+    const readOnSelection = async (read) => {
+      assertEndpoint();
+      try {
+        return await read();
+      } finally {
+        assertEndpoint();
+      }
+    };
+    const readOwned = (id) => {
+      this.store.syncIfModifiedExternally();
+      const latest2 = this.store.getJob(id);
+      if (!latest2 || latest2.studioScope !== studioScope || latest2.promptId !== promptId || latest2.comfyUrl !== endpoint || options.stillSelected && latest2.comfyEndpointInferred)
+        throw Error("\u65E0\u6CD5\u6838\u5BF9\u5DF2\u5173\u8054\u4EFB\u52A1\u7684\u5F53\u524D\u8EAB\u4EFD\u3002");
+      return latest2;
+    };
+    assertEndpoint();
     this.store.syncIfModifiedExternally();
     const known = this.store.getJobByPromptId(promptId, endpoint);
     if (known) {
       if (known.studioScope !== studioScope) throw Error("\u6B64 prompt_id \u5DF2\u5173\u8054\u5230\u5176\u4ED6\u4E0A\u4E0B\u6587\u3002");
-      await this.reconcileSingleJob(known.id);
-      return this.store.getJob(known.id) || known;
+      if (options.stillSelected && known.comfyEndpointInferred)
+        throw Error("\u65E0\u6CD5\u6838\u5BF9\u5DF2\u5173\u8054\u4EFB\u52A1\u7684\u5F53\u524D\u8EAB\u4EFD\u3002");
+      associatedJobId = known.id;
+      await readOnSelection(() => this.reconcileSingleJob(known.id));
+      const latest2 = readOwned(known.id);
+      assertEndpoint();
+      return latest2;
     }
-    const queue = await this.client.getQueue();
-    assertEndpoint();
+    const queue = await readOnSelection(() => this.client.getQueue());
     const running = queue.queue_running?.find((row2) => row2[1] === promptId);
     const pending = pendingInExecutionOrder(queue);
     const rank = pending.findIndex((row2) => row2[1] === promptId);
-    const history = running || rank >= 0 ? void 0 : (await this.client.getHistory(promptId))[promptId];
-    assertEndpoint();
+    const response = running || rank >= 0 ? void 0 : await readOnSelection(() => this.client.getHistory(promptId));
+    const history = response && Object.hasOwn(response, promptId) ? response[promptId] : void 0;
     if (!running && rank < 0 && !history) throw Error("\u5728\u5F53\u524D\u8BBE\u5907\u961F\u5217\u548C\u5386\u53F2\u4E2D\u627E\u4E0D\u5230\u6B64 prompt_id\u3002");
     const row = running || pending[rank] || history?.prompt;
     if (Array.isArray(row) && row[1] !== promptId) throw Error("\u8BBE\u5907\u672A\u80FD\u8BC1\u5B9E\u8BE5 prompt_id\u3002");
     const meta = row?.[3];
     const clientId = typeof meta?.client_id === "string" ? meta.client_id : "";
     const status = running ? "running" : rank >= 0 ? "queued" : "unresolved";
+    assertEndpoint();
     const newJob = this.store.adoptExternalJob({
       id: `job_${Date.now().toString(36)}_${randomUUID2().slice(0, 6)}`,
       origin: "external",
@@ -9522,9 +9569,14 @@ var JobManager = class _JobManager extends EventEmitter2 {
         queuePosition: rank >= 0 ? rank + 1 : void 0
       }
     });
+    associatedJobId = newJob.id;
+    readOwned(newJob.id);
     this.emit("job_updated", newJob);
-    if (history) await this.reconcileSingleJob(newJob.id);
-    return this.store.getJob(newJob.id) || newJob;
+    assertEndpoint();
+    if (history) await readOnSelection(() => this.reconcileHistoryEntry(newJob, history));
+    const latest = readOwned(newJob.id);
+    assertEndpoint();
+    return latest;
   }
   async cancelJob(jobId, confirmExternal = false) {
     const result = await this.cancelJobResult(jobId, confirmExternal);
@@ -10993,12 +11045,13 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     return this.catalogJobs(scope).sort((a, b) => b.createdAt - a.createdAt).map((j) => this.get(scope, j.id));
   }
   connection() {
+    const connected = this.socket?.readyState === wrapper_default.OPEN;
     return {
       baseUrl: this.base,
-      ws: this.socket?.readyState === wrapper_default.OPEN ? "connected" : this.opening ? "connecting" : "disconnected",
-      connected: this.socket?.readyState === wrapper_default.OPEN,
+      ws: connected ? "connected" : this.opening ? "connecting" : "disconnected",
+      connected,
       clientId: this.store.clientId,
-      queueRemaining: this.queueRemaining,
+      queueRemaining: connected ? this.queueRemaining : void 0,
       lastEventAt: this.lastEventAt,
       lastError: this.lastError
     };
@@ -11168,6 +11221,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
         reject(Error("Comfy WebSocket closed."));
         if (this.socket !== sock) return;
         this.socket = void 0;
+        this.queueRemaining = void 0;
         clearInterval(this.pulse);
         this.pulse = void 0;
         if (!this.closed) {
@@ -11924,13 +11978,14 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
       f(this.get(scope, id));
     });
   }
-  async cancel(scope, id) {
+  async cancel(scope, id, signal) {
     const s = this.owned(scope, id);
+    signal?.throwIfAborted();
     if (done(s.job.status)) return clone(s.job);
     this.enforceOpen();
     const running = this.cancelFlights.get(id);
     if (running) return clone(await running);
-    const cancel = this.cancelOnce(s);
+    const cancel = this.cancelOnce(s, signal);
     this.cancelFlights.set(id, cancel);
     try {
       return await cancel;
@@ -11938,12 +11993,13 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
       this.cancelFlights.delete(id);
     }
   }
-  async cancelOnce(s) {
+  async cancelOnce(s, signal) {
     const id = s.job.id;
     if (!s.job.promptId || s.server !== this.base || this.pendingHttp.has(id))
       throw Error("Cannot cancel a job with unconfirmed server or identity.");
     const pid = s.job.promptId;
-    const checkIdentity = () => {
+    const checkPreDispatch = () => {
+      signal?.throwIfAborted();
       if (this.closed || s.server !== this.base || s.job.promptId !== pid)
         throw Error("Job identity changed before cancellation.");
     };
@@ -11951,15 +12007,17 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     const mentions = (x) => Array.isArray(x) && x[1] === pid;
     const mine = (x) => mentions(x) && this.matchingMeta(s, x[3]) && (x[3]?.client_id === this.store.clientId || x[3]?.agy_comfyui_job_id === s.job.id);
     const liveState = async () => {
-      const queue = await json(s.server, "/queue", {}, this.httpMs, 24 * 1024 * 1024);
+      checkPreDispatch();
+      const queue = await json(s.server, "/queue", { signal }, this.httpMs, 24 * 1024 * 1024);
       if (done(s.job.status)) return "terminal";
-      checkIdentity();
+      checkPreDispatch();
       if (!Array.isArray(queue?.queue_running) || !Array.isArray(queue?.queue_pending))
         throw Error("Cannot verify live queue ownership. No cancellation was sent.");
       const running = queue.queue_running.filter(mentions), pending = queue.queue_pending.filter(mentions);
       const live = [...running, ...pending];
       if (!live.length) {
-        if (await this.history(s)) return "terminal";
+        if (await this.history(s, false, this.httpMs, signal)) return "terminal";
+        checkPreDispatch();
         throw Error("No live queue entry confirms this job identity. No cancellation was sent.");
       }
       if (live.length !== 1 || !mine(live[0]))
@@ -11968,7 +12026,13 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     };
     const before = await liveState();
     if (before === "terminal" || done(s.job.status)) return clone(s.job);
-    checkIdentity();
+    checkPreDispatch();
+    const unconfirmed = async () => {
+      await this.recover({ target: s });
+      if (done(s.job.status)) return clone(s.job);
+      throw Error("ComfyUI did not confirm cancellation. Check the job status; no cancellation was retried.");
+    };
+    const possiblyDispatched = (e) => !(e instanceof HttpError) || e.httpStatus >= 500 || e.httpStatus === 408;
     let declined = false;
     try {
       const res = await json(
@@ -11986,12 +12050,18 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
         this.changed(s, true);
       }
     } catch (e) {
+      if (possiblyDispatched(e)) return unconfirmed();
       if (!(e instanceof HttpError) || ![404, 405].includes(e.httpStatus)) throw e;
       const fallback = await liveState();
       if (fallback === "terminal" || done(s.job.status)) return clone(s.job);
-      checkIdentity();
+      checkPreDispatch();
       if (fallback === "queued") {
-        await json(s.server, "/queue", postJson({ delete: [pid] }), this.httpMs);
+        try {
+          await json(s.server, "/queue", postJson({ delete: [pid] }), this.httpMs);
+        } catch (e2) {
+          if (possiblyDispatched(e2)) return unconfirmed();
+          throw e2;
+        }
         if (!done(s.job.status)) {
           queuedOnly = true;
           s.queuedCancel = s.job.status !== "running";
@@ -12726,7 +12796,7 @@ var Runtime = class {
     return { total, rows, revision: s.rev };
   }
   async prepare(s, workflowId, overrides, signal) {
-    await this.live(s);
+    this.pinnedHttp(s);
     signal?.throwIfAborted();
     const w = s.lib.executionSource(workflowId), info = {};
     const keys = [...new Set(Object.values(w.graph).map((n) => n.class_type))];
@@ -12738,7 +12808,7 @@ var Runtime = class {
             if (part?.[k]) info[k] = part[k];
           } catch (e) {
             signal?.throwIfAborted();
-            if (!/404|not found|unknown/i.test(e.message)) throw e;
+            if (!(e instanceof HttpError) || e.httpStatus !== 404) throw e;
           }
         })
       );
@@ -12776,6 +12846,10 @@ var Runtime = class {
     const c = s.engine.connection();
     if (!c.connected || c.baseUrl !== s.state.settings.baseUrl)
       await s.engine.connect(s.state.settings.baseUrl);
+  }
+  pinnedHttp(s) {
+    if (s.engine.connection().baseUrl !== safeURL(s.state.settings.baseUrl))
+      fail("\u65E7\u5DE5\u4F5C\u5BA4\u7684\u8BBE\u5907\u7AEF\u70B9\u672A\u5BF9\u9F50\uFF1B\u8BF7\u663E\u5F0F\u91CD\u65B0\u8FDE\u63A5\u539F\u8BBE\u5907\u3002");
   }
   async issue(s, id) {
     if (!terminal(s.engine.status(s.key, id))) fail("\u53EA\u5BF9\u7EC8\u6001\u4EFB\u52A1\u7B7E\u53D1\u53EA\u8BFB\u56DE\u6267\u3002");
@@ -13063,19 +13137,19 @@ var Runtime = class {
         };
       }
       case "system_info": {
-        await this.live(s);
+        this.pinnedHttp(s);
         return { system: await s.engine.systemInfo(), connection: s.engine.connection() };
       }
       case "list_nodes": {
-        await this.live(s);
-        const n = await s.engine.listNodes(a.className);
+        this.pinnedHttp(s);
+        const n = await s.engine.listNodes(a.className, signal);
         if (a.className) return { nodes: n };
         const names = Object.keys(n || {}).filter((n2) => !a.query || n2.toLowerCase().includes(a.query.toLowerCase())).sort();
         const offset = a.offset || 0;
         return { nodes: names.slice(offset, offset + (a.limit || 100)), total: names.length, offset };
       }
       case "list_models": {
-        await this.live(s);
+        this.pinnedHttp(s);
         const rows = await s.engine.listModels(a.folder), offset = a.offset || 0;
         return { models: rows.slice(offset, offset + (a.limit || 100)), offset, total: rows.length };
       }
@@ -13107,9 +13181,13 @@ var Runtime = class {
         if (method === "run_workflow") {
           const prior = this.replay(s, a.idempotencyKey, a.workflowId, overrides);
           if (prior) return { job: this.job(s, prior) };
+          await this.live(s);
         }
         const { w, p, graph, v, effective } = await this.prepare(s, a.workflowId, overrides, signal);
-        if (method === "validate_workflow") return { ...v };
+        if (method === "validate_workflow") return s.engine.connection().connected ? { ...v } : {
+          ...v,
+          warnings: [...v.warnings, "\u53EA\u68C0\u67E5\u4E86\u56FA\u5B9A\u8BBE\u5907\u7684 HTTP \u8282\u70B9\u6E05\u5355\uFF1BWebSocket \u672A\u8FDE\u63A5\uFF0C\u4E0D\u4EE3\u8868\u53EF\u4EE5\u63D0\u4EA4\u4EFB\u52A1\u3002"]
+        };
         if (!v.valid || !v.liveValidated) fail("\u5DE5\u4F5C\u6D41\u9A8C\u8BC1\u5931\u8D25\uFF1A" + v.errors.slice(0, 8).join("\uFF1B"));
         const tag = this.grant(s, p);
         const job = await s.engine.run({
@@ -13209,13 +13287,14 @@ var Runtime = class {
         return { job: this.job(s, job), timedOut: !terminal(job.status) && Date.now() >= deadline };
       }
       case "cancel_job":
-        return { job: this.job(s, await s.engine.cancel(s.key, a.jobId)) };
+        return { job: this.job(s, await s.engine.cancel(s.key, a.jobId, signal)) };
       case "retry_job": {
         const old = s.engine.get(s.key, a.jobId);
         if (!["failed", "cancelled"].includes(old.status) || !old.workflowId)
           fail("\u4EC5\u5BF9\u5DF2\u5931\u8D25\u6216\u53D6\u6D88\u7684\u5DE5\u4F5C\u6D41\u91CD\u8BD5\uFF1B\u6210\u529F\u4EFB\u52A1\u8BF7\u660E\u786E\u53D1\u8D77\u4E00\u6B21\u65B0\u7684 run\u3002");
         const prior = this.replay(s, a.idempotencyKey, old.workflowId, old.params ?? {});
         if (prior) return { job: this.job(s, prior) };
+        await this.live(s);
         const { p, v, graph, effective } = await this.prepare(s, old.workflowId, old.params || {}, signal);
         if (!v.valid || !v.liveValidated)
           fail("\u5F53\u524D\u672C\u673A\u7B56\u7565\u6216\u8282\u70B9\u76EE\u5F55\u672A\u901A\u8FC7\u91CD\u65B0\u9A8C\u8BC1\uFF1A" + v.errors.slice(0, 5).join("\uFF1B"));
@@ -14028,6 +14107,8 @@ var ComfyWsMonitor = class extends EventEmitter5 {
       this.emit("open");
       if (wasReconnect) {
         this.emit("reconnected");
+      } else {
+        this.emit("initial_open");
       }
     });
     sock.on("pong", () => {
@@ -14424,7 +14505,10 @@ var PluginStore = class {
         pendingWakeups: Array.isArray(raw.pendingWakeups) ? raw.pendingWakeups : []
       };
       for (const j of Object.values(this.state.jobs)) {
-        j.comfyUrl ??= this.state.settings.comfyUrl.replace(/\/+$/, "");
+        if (j.comfyUrl == null) {
+          j.comfyUrl = this.state.settings.comfyUrl.replace(/\/+$/, "");
+          j.comfyEndpointInferred = true;
+        }
         if (j.status === "queued" && j.pendingPromptAck === void 0 && j.progress?.label === "\u63D0\u4EA4\u56DE\u6267\u4E0D\u786E\u5B9A\uFF0C\u8BF7\u6309\u672C\u4EFB\u52A1 ID \u6062\u590D\uFF0C\u52FF\u91CD\u590D\u63D0\u4EA4") {
           j.pendingPromptAck = true;
           j.status = "unresolved";

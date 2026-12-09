@@ -287,17 +287,18 @@ export class JobEngine extends EventEmitter {
       .map((j) => this.get(scope, j.id));
   }
   connection(): Connection {
+    const connected = this.socket?.readyState === WebSocket.OPEN;
     return {
       baseUrl: this.base,
       ws:
-        this.socket?.readyState === WebSocket.OPEN
+        connected
           ? 'connected'
           : this.opening
             ? 'connecting'
             : 'disconnected',
-      connected: this.socket?.readyState === WebSocket.OPEN,
+      connected,
       clientId: this.store.clientId,
-      queueRemaining: this.queueRemaining,
+      queueRemaining: connected ? this.queueRemaining : undefined,
       lastEventAt: this.lastEventAt,
       lastError: this.lastError,
     };
@@ -471,6 +472,7 @@ export class JobEngine extends EventEmitter {
         reject(Error('Comfy WebSocket closed.'));
         if (this.socket !== sock) return;
         this.socket = undefined;
+        this.queueRemaining = undefined;
         clearInterval(this.pulse);
         this.pulse = undefined;
         if (!this.closed) {
@@ -1375,13 +1377,14 @@ export class JobEngine extends EventEmitter {
       f(this.get(scope, id));
     });
   }
-  async cancel(scope: string, id: string): Promise<Job> {
+  async cancel(scope: string, id: string, signal?: AbortSignal): Promise<Job> {
     const s = this.owned(scope, id);
+    signal?.throwIfAborted();
     if (done(s.job.status)) return clone(s.job);
     this.enforceOpen();
     const running = this.cancelFlights.get(id);
     if (running) return clone(await running);
-    const cancel = this.cancelOnce(s);
+    const cancel = this.cancelOnce(s, signal);
     this.cancelFlights.set(id, cancel);
     try {
       return await cancel;
@@ -1389,12 +1392,13 @@ export class JobEngine extends EventEmitter {
       this.cancelFlights.delete(id);
     }
   }
-  private async cancelOnce(s: IndexedStoredJob): Promise<Job> {
+  private async cancelOnce(s: IndexedStoredJob, signal?: AbortSignal): Promise<Job> {
     const id = s.job.id;
     if (!s.job.promptId || s.server !== this.base || this.pendingHttp.has(id))
       throw Error('Cannot cancel a job with unconfirmed server or identity.');
     const pid = s.job.promptId;
-    const checkIdentity = () => {
+    const checkPreDispatch = () => {
+      signal?.throwIfAborted();
       if (this.closed || s.server !== this.base || s.job.promptId !== pid)
         throw Error('Job identity changed before cancellation.');
     };
@@ -1407,15 +1411,17 @@ export class JobEngine extends EventEmitter {
     const liveState = async () => {
       // A durable local record is not enough to authorize a current ComfyUI
       // queue mutation. Recheck ownership on both the initial and fallback path.
-      const queue = await json(s.server, '/queue', {}, this.httpMs, 24 * 1024 * 1024);
+      checkPreDispatch();
+      const queue = await json(s.server, '/queue', { signal }, this.httpMs, 24 * 1024 * 1024);
       if (done(s.job.status)) return 'terminal';
-      checkIdentity();
+      checkPreDispatch();
       if (!Array.isArray(queue?.queue_running) || !Array.isArray(queue?.queue_pending))
         throw Error('Cannot verify live queue ownership. No cancellation was sent.');
       const running = queue.queue_running.filter(mentions), pending = queue.queue_pending.filter(mentions);
       const live = [...running, ...pending];
       if (!live.length) {
-        if (await this.history(s)) return 'terminal';
+        if (await this.history(s, false, this.httpMs, signal)) return 'terminal';
+        checkPreDispatch();
         throw Error('No live queue entry confirms this job identity. No cancellation was sent.');
       }
       if (live.length !== 1 || !mine(live[0]))
@@ -1424,9 +1430,19 @@ export class JobEngine extends EventEmitter {
     };
     const before = await liveState();
     if (before === 'terminal' || done(s.job.status)) return clone(s.job);
-    checkIdentity();
+    checkPreDispatch();
+    const unconfirmed = async () => {
+      // A timeout, broken reply, or server-side failure is not evidence that
+      // the mutation did not reach ComfyUI. Read back once, never repeat it.
+      await this.recover({ target: s });
+      if (done(s.job.status)) return clone(s.job);
+      throw Error('ComfyUI did not confirm cancellation. Check the job status; no cancellation was retried.');
+    };
+    const possiblyDispatched = (e: unknown) => !(e instanceof HttpError) || e.httpStatus >= 500 || e.httpStatus === 408;
     let declined = false;
     try {
+      // Do not pass the caller's signal to a dispatched mutation. The
+      // coordinator must still reconcile what the server actually accepted.
       const res = await json(
         s.server,
         '/api/jobs/' + encodeURIComponent(pid) + '/cancel',
@@ -1442,12 +1458,18 @@ export class JobEngine extends EventEmitter {
         this.changed(s, true);
       }
     } catch (e) {
+      if (possiblyDispatched(e)) return unconfirmed();
       if (!(e instanceof HttpError) || ![404, 405].includes(e.httpStatus)) throw e;
       const fallback = await liveState();
       if (fallback === 'terminal' || done(s.job.status)) return clone(s.job);
-      checkIdentity();
+      checkPreDispatch();
       if (fallback === 'queued') {
-        await json(s.server, '/queue', postJson({ delete: [pid] }), this.httpMs);
+        try {
+          await json(s.server, '/queue', postJson({ delete: [pid] }), this.httpMs);
+        } catch (e) {
+          if (possiblyDispatched(e)) return unconfirmed();
+          throw e;
+        }
         if (!done(s.job.status)) {
           queuedOnly = true;
           s.queuedCancel = s.job.status !== 'running';

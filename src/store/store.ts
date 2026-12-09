@@ -152,8 +152,12 @@ export class PluginStore {
           : [],
       };
       for (const j of Object.values(this.state.jobs)) {
-        // Historical entries predate endpoint affinity; associate with the saved endpoint once.
-        j.comfyUrl ??= this.state.settings.comfyUrl.replace(/\/+$/, "");
+        // Historical entries can still be recovered using the saved endpoint,
+        // but that default is not proof that a current queue row is theirs.
+        if (j.comfyUrl == null) {
+          j.comfyUrl = this.state.settings.comfyUrl.replace(/\/+$/, "");
+          j.comfyEndpointInferred = true;
+        }
         // 0.2.0 recorded a lost HTTP acknowledgement as queued with a distinctive
         // label. Never reinterpret other historical queued work as unacknowledged.
         if (

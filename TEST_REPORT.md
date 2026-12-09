@@ -135,3 +135,21 @@ agy plugin validate release/agy-comfyui-0.2.0.zip --strict --json
 - **保留与完整性。** `tests/text-output-core-r9.test.mjs`、`tests/jobs-text-r9.test.mjs` 覆盖长文本、UTF‑16 代理对、20 节点上限、已淘汰/未知、旧记录、实时与历史冲突。相同文本的重复观察不破坏读游标；真实变化会使旧版本失效。无法明确分配给两个活动任务的文字不落入任一任务。
 - **旧工作室、故障和关闭。** `tests/scoped/review/r9-text-output.test.mjs` 验证断线恢复、显式和关联读取、校验原请求归属、归档未知、回执不能读正文。首次全库验收暴露重启测试清理顺序问题：删除临时工作区前必须等待恢复引擎停止。产品端现在让并发关闭共享同一持久化等待；终态文字写失败也释放内存。故障回归和关停用例均实际执行，不以增加超时时间替代。
 - **UI 与包体。** `tests/ui-text-r9.test.mjs` 在 Chromium 检查精确分页、冲突、界面预览和留存范围区别、旧记录、Unicode 和纯文本渲染；仅进度卡片不读正文。验包时发现为内部只读入口引入完整 schema 库会让 Sidecar 达 1,344,117 字节。拆开公开协议 schema 与内部小型校验后，最终产物是 **589,272 字节**，未捆绑 Zod；与公开输入的校验一致性另有专项测试。第八轮独立快照为 564,393 字节。
+
+## 第十轮：缺失依赖与连接恢复
+
+在 `0f3243d` 上独立验收。Node 24.22.3 + Chromium 158.0.8127.0 全库 **429 项：419 通过、0 失败、10 条件跳过**；最低 Node 22.15.0 的新增非浏览器专项 **13/13**。命令：`npm run typecheck`、`npm run build`、指定 `AGY_CHROMIUM` 的 `node scripts/test.mjs`、`npm run package`、`node scripts/verify/packages.mjs`。本轮验包改为检查两包哈希、运行文件内容一致后，再在**两个不同目录**分别从安装包、源码包启动、读取 MCP 工具及两个 UI 资源。旧记录中“双包独立握手”的表述过强；历史脚本的直接证据是一次安装包启动及两包运行文件字节相等。
+
+- **缺失类证据**：`tests/mcp-node-candidates-r10.test.mjs`、`tests/workflow-node-dependencies-r10.test.mjs` 经真实 stdio、回环设备及本地测试快照，覆盖精确匹配/核心/未知、恶劣元数据过滤、超限、端点混用、离线与旧作用域。不会请求 Manager；不增加上传或任务，不把候选当成授权。
+- **原生恢复**：`tests/jobs-startup-r10.test.mjs` 在基线上复现设备首次上线后旧任务未核对。修复后真实 stdio + HTTP/WS 依次观测到启动失败的队列 GET、上线后的队列 GET、指定任务历史 GET；空闲时为零，没有 POST，无需 AI 主动等待或重试。
+- **旧作用域和 Studio**：`tests/scoped/review/r10-cancel-boundary.test.mjs` 通过真实 Broker 验证首次/回退前断开不派发，已派发后的失败或断连只读核对，不报伪取消。`tests/ui-device-queue-r10.test.mjs` 用 Chromium 覆盖有限列表、不可用历史、切换设备再切回、关窗/换页、迟到接管和不具名设备。
+- **外部限制**：未在真实 Windows Antigravity、GPU、自定义 Python 节点或真实 Manager 上运行；10 项旧发行包、官方 CLI 和外部安装条件测试保持条件跳过。没有将上游文档对照或协议替身记成设备实测。
+
+## 第十一轮：接线证据和队列接管
+
+双轮基线为 `0f3243d`。最终 Node 24.22.3 + Chromium 158.0.8127.0 全库 **446 项：436 通过、0 失败、10 条件跳过**；最低 Node 22.15.0 未启用 Chromium，另次全库 **446 项：391 通过、0 失败、55 条件跳过**。类型检查、构建、插件结构、两种 ZIP 的逐项 SHA/共用运行文件一致性、各自隔离解包的真实 MCP 握手均通过。命令沿用上轮，最终源码与运行包均不含依赖目录或测试用户数据。
+
+- **工作流/MCP**：`tests/workflow-connection-view-r11.test.mjs`、`tests/mcp-connections-r11.test.mjs` 验证输入目录、精确来源槽、环/下游排除、类型未知、过期翻页、并发外部编辑、设备切换和旧范围拒绝。合成模板的完整详情 709,575 UTF‑8 字节，端口页 912 字节；目标端口的一次精确类 GET 与候选的一次目录 GET 分别核对，未上传、未提交。
+- **设备队列/持久化**：`tests/jobs-queue-attach-r11.test.mjs` 经真实 stdio 和两个回环设备验证相同任务编号、A→B→A、交叉会话/服务重启、缺少归属、归档时切换。过期回执不读取另一个设备，不自动关联；已经关联则只回原范围任务 ID，不能报成未关联。已取得的指定历史不再重复读取。
+- **Studio/兼容设备**：`tests/ui-device-queue-r10.test.mjs` 实际 Chromium 覆盖点击回执行为、主动手输流程、已关联但回读失败、迟到界面响应。`tests/scoped/review/r11-http-readiness.test.mjs` 覆盖重新打开的工作室：HTTP 查询与验证时零 WS 握手/零生成，WS 未连时不提交；恢复后用户显式运行才产生一次 POST。
+- **真实环境未验证项**：未把协议设备当真实 GPU、第三方节点实现或 Manager 安装；未在 Windows Antigravity、官方 agy CLI 和历史正式安装包上验收。新连线候选不等于自动修线/授权；旧记录如已将推断端点写死且无来源标记，不可凭今天的数据追溯原始设备。
