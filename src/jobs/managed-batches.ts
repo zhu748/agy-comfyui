@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import locks from "proper-lockfile";
@@ -11,14 +12,42 @@ import type { ComfyWsMonitor } from "../comfyui/ws-monitor.js";
 const batchIdPattern = /^batch_[a-f0-9]{32}$/;
 const done = (status?: string) => status === "completed" || status === "failed" || status === "canceled";
 
-type Entry = { jobId: string; plan: SubmitJobOptions; claimedAt?: number; dispatchFailed?: boolean; problem?: string };
+type Entry = {
+  jobId: string;
+  plan: SubmitJobOptions;
+  claimedAt?: number;
+  skipped?: boolean;
+  dispatchFailed?: boolean;
+  problem?: string;
+};
 type Batch = {
   id: string; scope: string; title: string; endpoint: string; createdAt: string;
   paused: boolean; canceled: boolean; entries: Entry[];
 };
 
+function summarizeEntryParams(params?: Record<string, unknown>) {
+  if (!params) return {};
+  const out: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(params)) {
+    if (Object.keys(out).length >= 6) break;
+    if (!["string", "number", "boolean"].includes(typeof val)) continue;
+    if (/seed|steps|cfg|denoise|width|height|sampler|scheduler|strength|guidance|positive|prompt/i.test(key)) {
+      out[key] = typeof val === "string" ? val.slice(0, 80) : val;
+    }
+  }
+  if (Object.keys(out).length === 0) {
+    for (const [key, val] of Object.entries(params)) {
+      if (Object.keys(out).length >= 4) break;
+      if (["string", "number", "boolean"].includes(typeof val)) {
+        out[key] = typeof val === "string" ? val.slice(0, 80) : val;
+      }
+    }
+  }
+  return out;
+}
+
 /** Stores admission plans independently of high-frequency job/preview snapshots. */
-export class ManagedBatches {
+export class ManagedBatches extends EventEmitter {
   private readonly folder: string;
   private watcher?: fs.FSWatcher;
   private timer?: NodeJS.Timeout;
@@ -26,6 +55,7 @@ export class ManagedBatches {
   private closed = false;
 
   constructor(private store: PluginStore, private jobs: JobManager, private client: ComfyClient, private ws: ComfyWsMonitor) {
+    super();
     this.folder = path.join(store.paths.dataDir, "managed-batches");
   }
 
@@ -33,7 +63,10 @@ export class ManagedBatches {
     if (this.watcher || this.closed) return;
     fs.mkdirSync(this.folder, { recursive: true, mode: 0o700 });
     this.watcher = fs.watch(this.folder, { persistent: false }, (_event, file) => {
-      if (!file || batchIdPattern.test(String(file).replace(/\.json$/, ""))) this.kick(40);
+      if (!file || batchIdPattern.test(String(file).replace(/\.json$/, ""))) {
+        this.emit("changed");
+        this.kick(40);
+      }
     });
     this.watcher.on("error", error => logger.warn("batches", String(error)));
     this.ws.on("open", this.wake);
@@ -85,10 +118,17 @@ export class ManagedBatches {
   }
 
   private view(batch: Batch) {
-    const entries = batch.entries.map(entry => {
+    const entries = batch.entries.map((entry, index) => {
       const job = this.store.getJob(entry.jobId);
-      return { jobId: entry.jobId, status: job?.status || (entry.dispatchFailed ? "failed" : entry.claimedAt ? "unconfirmed" : batch.canceled ? "skipped" : "staged"),
-        problem: entry.problem, params: Object.fromEntries(Object.entries(entry.plan.paramsUsed || {}).filter(([key]) => /seed/i.test(key))) };
+      const status = job?.status || (entry.skipped ? "skipped" : entry.dispatchFailed ? "failed" : entry.claimedAt ? "unconfirmed" : batch.canceled ? "skipped" : "staged");
+      return {
+        index,
+        jobId: entry.jobId,
+        status,
+        skipped: !!entry.skipped,
+        problem: entry.problem,
+        params: summarizeEntryParams(entry.plan.paramsUsed),
+      };
     });
     return { id: batch.id, name: batch.title, createdAt: batch.createdAt, paused: batch.paused, canceled: batch.canceled,
       waitingForDevice: this.client.getBaseUrl() !== batch.endpoint, entries };
@@ -131,6 +171,7 @@ export class ManagedBatches {
       };
       if (Buffer.byteLength(JSON.stringify(batch), "utf8") > 8 * 1024 * 1024) throw Error("批次计划超过 8 MiB。");
       atomicWriteJson(file, batch);
+      this.emit("changed");
       this.wake();
       return this.view(batch);
     } finally { await unlock(); }
@@ -141,7 +182,10 @@ export class ManagedBatches {
     const unlock = await locks.lock(file, { realpath: false, retries: { retries: 5, minTimeout: 40 } });
     try {
       const batch = this.get(scope, id);
-      if (mutate(batch)) atomicWriteJson(file, batch);
+      if (mutate(batch)) {
+        atomicWriteJson(file, batch);
+        this.emit("changed");
+      }
       return batch;
     } finally { await unlock(); }
   }
@@ -156,6 +200,20 @@ export class ManagedBatches {
     return this.view(batch);
   }
 
+  async skipEntry(scope: string, id: string, jobId: string) {
+    const batch = await this.change(scope, id, row => {
+      if (row.canceled) throw Error("此批次已取消。");
+      const entry = row.entries.find(e => e.jobId === jobId);
+      if (!entry) throw Error("找不到指定批次项。");
+      if (entry.skipped) return false;
+      if (entry.claimedAt) throw Error("该批次项已提交到设备，请改用取消任务。");
+      entry.skipped = true;
+      return true;
+    });
+    this.wake();
+    return this.view(batch);
+  }
+
   async cancel(scope: string, id: string) {
     const batch = await this.change(scope, id, row => {
       row.canceled = true;
@@ -164,6 +222,7 @@ export class ManagedBatches {
     this.store.syncIfModifiedExternally();
     const results = [];
     for (const entry of batch.entries) {
+      if (entry.skipped && !entry.claimedAt) continue;
       const j = this.store.getJob(entry.jobId);
       if (!j || done(j.status)) continue;
       if (j.pendingPromptAck) {
@@ -176,10 +235,13 @@ export class ManagedBatches {
     return { batch: this.view(batch), results };
   }
 
-  failedPlans(scope: string, id: string) {
+  failedPlans(scope: string, id: string, jobId?: string) {
     const batch = this.get(scope, id);
-    const failed = batch.entries.filter(entry => entry.dispatchFailed || this.store.getJob(entry.jobId)?.status === "failed");
-    if (!failed.length) throw Error("此批次没有明确失败的任务。");
+    const failed = batch.entries.filter(entry =>
+      (!jobId || entry.jobId === jobId) &&
+      (entry.dispatchFailed || this.store.getJob(entry.jobId)?.status === "failed"),
+    );
+    if (!failed.length) throw Error(jobId ? "指定的批次项未处于明确的失败状态。" : "此批次没有明确失败的任务。");
     return { endpoint: batch.endpoint, title: batch.title, entries: failed };
   }
 
@@ -193,14 +255,14 @@ export class ManagedBatches {
         if (this.closed) break;
         const snapshot = this.read(id);
         if (!snapshot || snapshot.paused || snapshot.canceled || snapshot.endpoint !== this.client.getBaseUrl()) continue;
-        if (!snapshot.entries.some(entry => !entry.claimedAt)) continue;
+        if (!snapshot.entries.some(entry => !entry.claimedAt && !entry.skipped)) continue;
         active = true;
         let plan: SubmitJobOptions | undefined;
         await this.change(snapshot.scope, id, batch => {
           if (batch.paused || batch.canceled || batch.endpoint !== this.client.getBaseUrl()) return false;
           this.store.syncIfModifiedExternally();
           if (batch.entries.some(entry => entry.claimedAt && !entry.dispatchFailed && !done(this.store.getJob(entry.jobId)?.status))) return false;
-          const next = batch.entries.find(entry => !entry.claimedAt);
+          const next = batch.entries.find(entry => !entry.claimedAt && !entry.skipped);
           if (!next) return false;
           next.claimedAt = Date.now();
           plan = next.plan;

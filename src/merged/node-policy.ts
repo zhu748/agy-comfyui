@@ -49,14 +49,42 @@ async function readGrants(): Promise<Grants> {
     throw e;
   }
 }
+export interface UntrustedNodeDetail {
+  classType: string;
+  pythonModule?: string;
+  nodeIds: string[];
+}
+
+export type NativeNodePolicyResult = ValidationResult & {
+  untrustedNodes?: UntrustedNodeDetail[];
+};
+
+export async function listNativeNodeGrants(endpoint = "http://127.0.0.1:8188") {
+  const base = assertAllowedComfyUrl(endpoint, false);
+  const p = await readGrants();
+  return { endpoint: base, trustedNodes: p.endpoints[base] ?? [] };
+}
+
 /** Accessible only via a local operator/CLI, NOT through any MCP tool. */
 export async function setNativeNodeTrust(
   className: string,
   trusted: boolean,
   endpoint = "http://127.0.0.1:8188",
 ) {
-  if (!validName(className))
-    throw Error("需要精确、有效的节点类名，不能使用通配符。");
+  const res = await setNativeNodeTrusts([className], trusted, endpoint);
+  return { endpoint: res.endpoint, className, trusted };
+}
+
+export async function setNativeNodeTrusts(
+  classNames: string[],
+  trusted: boolean,
+  endpoint = "http://127.0.0.1:8188",
+) {
+  if (!classNames.length) throw Error("请提供至少一个精确的节点类名。");
+  for (const className of classNames) {
+    if (!validName(className))
+      throw Error("需要精确、有效的节点类名，不能使用通配符。");
+  }
   const base = assertAllowedComfyUrl(endpoint, false),
     f = policyFile(),
     dir = path.dirname(f);
@@ -71,17 +99,20 @@ export async function setNativeNodeTrust(
   try {
     const p = await readGrants(),
       list = new Set(p.endpoints[base] ?? []);
-    if (trusted) list.add(className);
-    else list.delete(className);
+    for (const className of classNames) {
+      if (trusted) list.add(className);
+      else list.delete(className);
+    }
     if (list.size > 1024) throw Error("设备节点授权数量超限。");
     if (list.size) p.endpoints[base] = [...list].sort();
     else delete p.endpoints[base];
     await atomic(f, p);
-    return { endpoint: base, className, trusted };
+    return { endpoint: base, classNames: [...new Set(classNames)], trusted };
   } finally {
     await unlock();
   }
 }
+
 export async function checkNativeNodePolicy(
   graph: unknown,
   objectInfo: unknown,
@@ -89,8 +120,8 @@ export async function checkNativeNodePolicy(
   options: {
     mediaInputs?: ReadonlyArray<{ relativePath: string; mime: string }>;
   } = {},
-): Promise<ValidationResult> {
-  const bad = (errors: string[]): ValidationResult => ({
+): Promise<NativeNodePolicyResult> {
+  const bad = (errors: string[]): NativeNodePolicyResult => ({
     valid: false,
     liveValidated: false,
     errors,
@@ -119,13 +150,14 @@ export async function checkNativeNodePolicy(
     v === true ||
     v === 1 ||
     (typeof v === "string" && v.toLowerCase() === "true");
-  const custom: string[] = [];
-  for (const n of Object.values(graph)) {
+  const untrustedMap = new Map<string, UntrustedNodeDetail>();
+  for (const [nodeId, n] of Object.entries(graph)) {
     if (!record(n) || typeof n.class_type !== "string") continue;
     const cls = n.class_type,
       def = Object.hasOwn(objectInfo, cls) ? objectInfo[cls] : undefined;
     if (!record(def)) continue;
-    const module = String(def.python_module ?? "")
+    const rawModule = typeof def.python_module === "string" ? def.python_module : undefined;
+    const module = String(rawModule ?? "")
       .toLowerCase()
       .replaceAll("\\", "/")
       .replaceAll("/", ".");
@@ -145,18 +177,32 @@ export async function checkNativeNodePolicy(
       (!LOCAL_NODE_CLASSES.has(cls) ||
         /(?:^|\.)custom_nodes(?:\.|$)/.test(module)) &&
       !grants.includes(cls)
-    )
-      custom.push(cls);
+    ) {
+      const existing = untrustedMap.get(cls);
+      if (existing) {
+        if (!existing.nodeIds.includes(nodeId)) existing.nodeIds.push(nodeId);
+      } else {
+        untrustedMap.set(cls, {
+          classType: cls,
+          ...(rawModule ? { pythonModule: rawModule } : {}),
+          nodeIds: [nodeId],
+        });
+      }
+    }
   }
-  if (custom.length)
+  const untrustedNodes = [...untrustedMap.values()];
+  if (untrustedNodes.length)
     result.errors.unshift(
       "自定义节点未在此设备获得本机操作人授权：" +
-        [...new Set(custom)].slice(0, 4).join(", ") +
+        untrustedNodes.map((u) => u.classType).slice(0, 6).join(", ") +
         "。审核其 Python 实现后，在本机运行 configure.mjs --trust-device-node <精确类名> --device-url <当前地址>；不能通过 MCP 授权。",
     );
   result.errors = result.errors.slice(0, 40);
   result.valid = result.liveValidated && result.errors.length === 0;
-  return result;
+  return {
+    ...result,
+    ...(untrustedNodes.length ? { untrustedNodes } : {}),
+  };
 }
 export async function assertNativeNodePolicy(
   graph: unknown,

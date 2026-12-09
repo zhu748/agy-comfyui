@@ -18,32 +18,33 @@ description: 使用 agy-comfyui 插件操作本地 Windows ComfyUI Desktop 生�
 ## 标准工作流（按需加载）
 
 1. **检查连接、硬件状态与本地资源**
-   - 首次调用时运行 `comfyui_connect`（自动识别 Windows `%APPDATA%\Comfy Desktop\port-locks` 动态端口或 `8188`）并启动持久 WebSocket 监听。
-   - 若显存紧张、队列阻塞或需从 ComfyUI Desktop 一键拉取已有工作流，直接调用 `comfyui_control`（支持 `free_vram` / `unload_models` / `clear_pending_queue` / `interrupt_current` / `reconnect_ws` / `sync_userdata_workflows`）。
-   - 按需使用 `comfyui_list_models(type, search)` 与 `comfyui_list_nodes(search)` 定向查询模型或节点，不要一次性把全部 `/object_info` 塞入上下文。
+   - 首次调用时运行 `comfyui_connect`（自动识别 Windows `%APPDATA%\Comfy Desktop\port-locks` 动态端口或 `8188`）并启动持久 `ws` WebSocket 心跳监听。
+   - 需检测插件更新或升级到 GitHub `main` 分支最新版时，调用 `comfyui_check_update`；确认更新后调用 `comfyui_update_plugin({ confirm: true })`（或在 Studio 设置页「版本与更新」点击检测与更新）。
+   - 若显存紧张、队列阻塞或需要双向同步工作流，调用 `comfyui_get_queue` 检查正在运行/排队任务，或调用 `comfyui_control`（支持 `free_memory_only` / `free_vram` / `unload_models` / `clear_pending_queue` / `clear_history` / `interrupt_current` / `reconnect_ws` / `sync_userdata_workflows` / `save_userdata_workflow`；破坏性操作须传 `confirm: true`）。
+   - 按需使用 `comfyui_list_models(type, search)`、`comfyui_list_nodes(search)` 与 `comfyui_system_info({ includeLogs, includeEmbeddings, includeExtensions, includeQueueDetails })` 定向查询，不要一次性把全部 `/object_info` 塞入上下文。
 
-2. **选择、导入与验证工作流**
-   - 先调用 `comfyui_list_workflows` 查找已注册工作流；若尚无记录，可调用 `comfyui_control({ action: "sync_userdata_workflows" })` 同步 ComfyUI Desktop 工作流，或用 `comfyui_import_workflow` 导入本地 `.json` / ComfyUI `userdata` 文件。
-   - 选定工作流后，调用 `comfyui_get_workflow` 查看自动提取的参数 Key（`positive_prompt`、`negative_prompt`、`seed`、`steps`、`width`、`height`）及 Load Area 媒体槽位（`image_1`、`video_1`、`audio_1`）。
-   - 读取专属技能经验请调用 `comfyui_workflow_skill(action="read", workflowId=...)`；验证节点和模型兼容性请调用 `comfyui_validate_workflow`。
+2. **选择、导入、修改与验证工作流**
+   - 先调用 `comfyui_list_workflows` 查找已注册工作流（含同步自 ComfyUI `userdata` 子目录的图）；支持 `comfyui_import_workflow`（含 `definitions.subgraphs` 展开）、`comfyui_update_workflow`、`comfyui_delete_workflow({ workflowId, confirm: true })` 与 `save_userdata_workflow` 推回 ComfyUI。
+   - 选定工作流后，调用 `comfyui_get_workflow({ workflowId, liveChoices: true, includeTopology: true })` 查看基础参数、`nodeId.inputName` 节点直覆路径、实时模型列表与节点连线拓扑。
+   - 读取专属技能经验请调用 `comfyui_workflow_skill(action="read", workflowId=...)`；验证节点、模型及 `CLIPVision` 槽位请调用 `comfyui_validate_workflow`。若返回 `untrustedNodes`，不得在 MCP 侧自授权限，应指引用户使用本机 CLI `node dist/scoped/configure.mjs --list-device-nodes` / `--trust-device-node ...` 核准。
 
-3. **选择运行模式（同步 vs 异步 vs 批量）**
-   - **快速单张图片**：调用 `comfyui_run_workflow({ workflowId, params, mode: "sync" })`。WebSocket 在完成瞬间即时返回输出路径与预览图。
-   - **批量多图变体**：传 `batchCount: 2..8`，自动为每张分配安全随机种子并排入 ComfyUI 队列。
+3. **选择运行模式（同步 vs 异步 vs 批量/插队/扫参）**
+   - **快速单张图片**：调用 `comfyui_run_workflow({ workflowId, params, mode: "sync", front })`。WebSocket 在完成瞬间即时返回图像/视频/音频输出与节点文本输出（`textOutputs`）。紧急任务可设 `front: true` 排入队列前端。
+   - **批量与参数扫描**：传 `batchCount: 2..8` 或 `paramOverrides: [...]` 逐项覆盖多组参数；多采样器工作流可传 `seedKey: "__ALL__"` 统一协调所有采样种子。
    - **耗时任务（Wan/Hunyuan 视频、高分辨率精绘）**：
      1. 调用 `comfyui_run_workflow({ workflowId, params, mode: "async" })`，立即获得 `jobId`。
-     2. 接着调用 `comfyui_wait_job({ jobId })` —— 该工具配置了 `background: "always"`，Antigravity 会将其转为后台任务托管；根据宿主配置后台等待；工具完成时返回结果，不用模型轮询。宿主是否恢复对话要以实际客户端为准。
-   - 引导用户点击 Antigravity 左侧栏 **Plugins > ComfyUI Studio**（或调用 `comfyui_open_panel()`）即可随时打开全屏/侧边栏实时面板。
+     2. 接着调用 `comfyui_wait_job({ jobId })` —— 该工具配置了 `background: "always"`，Antigravity 会将其转为后台任务托管；等待期间可通过 `nodeStates` 查看各节点实时状态，无需模型轮询。
+   - 引导用户点击 Antigravity 左侧栏 **Plugins > ComfyUI Studio**（或调用 `comfyui_open_panel()`）随时打开全屏/侧边栏实时面板。
 
 4. **输入媒体上传与结果排查**
-   - 直接在 `comfyui_run_workflow` 的 `loadArea` 传入受信任路径，或先调用 `comfyui_upload_media`。
-   - 完成后调用 `comfyui_get_outputs(jobId)` 展示结果并说明工作流、耗时与参数。
+   - 直接在 `comfyui_run_workflow` 的 `loadArea` 传入受信任路径，或先调用 `comfyui_upload_media`（上传回执已持久化，跨重启仍可在受限模式复核）。
+   - 完成后调用 `comfyui_get_outputs(jobId)` 展示图片、视频、音频及节点文本结果，并说明工作流、耗时与参数。
    - 遇到参数选型、缺失节点/模型、显存不足等问题，请参阅：
      - [工作流选型与参数规范](references/workflow-patterns.md)
      - [常见错误排查手册](references/error-troubleshooting.md)
 
 ## 任务控制
 
-- 用户已通过 HTTP 提交时，使用可信的 `prompt_id` 和 `comfyui_attach_job`，然后复用 Studio 任务 ID。取消外部任务须明确确认原设备与目标 ID。
-- 大 Seed 用十进制字符串传递。有多个输出时，先查询 `includeOutputNodes:true`，再选择 `outputNodes`。
-- 可暂停批次使用 `managedBatch:true` 和稳定的 `idempotencyKey`。暂停、继续或重跑明确失败项使用 `comfyui_batch_control`。保留正在核对的任务 ID。
+- 用户已通过 `comfyui_get_queue` 或外部 HTTP 提交时，使用可信的 `prompt_id` 和 `comfyui_attach_job`，然后复用 Studio 任务 ID。取消外部任务须明确确认原设备与目标 ID。
+- 大 Seed 用十进制字符串传递，多采样器联动使用 `seedKey: "__ALL__"`。有多个输出时，先查询 `includeOutputNodes:true`，再选择 `outputNodes`。
+- 可暂停批次使用 `managedBatch:true` 和稳定的 `idempotencyKey`。暂停、恢复、跳过单条待执行项（`action: "skip_entry", jobId`）、确认取消或重跑单个/全部失败项（`action: "retry_failed", jobId?, confirm: true`）使用 `comfyui_batch_control`。保留正在核对的任务 ID。

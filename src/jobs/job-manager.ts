@@ -40,6 +40,7 @@ export interface SubmitJobOptions {
   paramsUsed?: Record<string, unknown>;
   requeuedFromJobId?: string;
   outputNodes?: string[];
+  front?: boolean;
   endpoint?: string;
   noticePlan?: NativeNoticePlan | null;
 }
@@ -452,14 +453,25 @@ export class JobManager extends EventEmitter {
     this.ws.on("endpoint_changing", stopRecoveries);
 
     this.ws.on("reconnected", () => {
-      void this.reconcileActiveJobs({ includeUnresolved: true }).catch(
-        (err) => {
-          logger.warn(
-            "job-manager",
-            `Reconcile on reconnect failed: ${err?.message || err}`,
+      void this.client
+        .getQueue()
+        .then((q) => {
+          const running = (q.queue_running || [])
+            .map((row) => String(row?.[1] || ""))
+            .filter(Boolean);
+          this.ws.syncRunningIds(running);
+        })
+        .catch(() => {})
+        .finally(() => {
+          void this.reconcileActiveJobs({ includeUnresolved: true }).catch(
+            (err) => {
+              logger.warn(
+                "job-manager",
+                `Reconcile on reconnect failed: ${err?.message || err}`,
+              );
+            },
           );
-        },
-      );
+        });
     });
 
     this.ws.on("status", ({ queueRemaining }) => {
@@ -670,6 +682,22 @@ export class JobManager extends EventEmitter {
           `Incremental executed output on job ${job.id}: ${refs.length} files`,
         );
       }
+      const rawText = (output as any)?.text;
+      if (Array.isArray(rawText)) {
+        const joined = rawText.map((x) => String(x ?? "")).filter(Boolean).join("\n");
+        if (joined) {
+          this.appendTextOutput(job, nodeId, joined);
+        }
+      } else if (typeof rawText === "string" && rawText.trim()) {
+        this.appendTextOutput(job, nodeId, rawText);
+      }
+    });
+
+    this.ws.on("text_output", ({ promptId, nodeId, text }) => {
+      if (!promptId || !text) return;
+      const job = this.find(promptId);
+      if (!job || isTerminal(job.status)) return;
+      this.appendTextOutput(job, nodeId, text);
     });
 
     this.ws.on("preview", ({ promptId, nodeId, mimeType, data }) => {
@@ -816,6 +844,7 @@ export class JobManager extends EventEmitter {
         clientId,
         promptId,
         outputNodes: opts.outputNodes,
+        front: opts.front,
         catalog,
         extraData: {
           agy_job_id: jobId,
@@ -1052,8 +1081,8 @@ export class JobManager extends EventEmitter {
     }
 
     logger.info("job-manager", `Canceled job ${job.id} (${res.action})`);
-    this.finalizeCanceled(job, `Canceled (${res.action})`);
-    return job;
+    this.finalizeCanceled(live, `Canceled (${res.action})`);
+    return this.store.getJob(live.id) || live;
   }
 
   async retryJob(
@@ -1346,61 +1375,91 @@ export class JobManager extends EventEmitter {
     fs.mkdirSync(jobOutputDir, { recursive: true });
 
     const modelSummary = inferModelSummary(job.promptGraph);
+    const results: Array<{ mediaItem: JobOutputMedia; assetRecord: AssetRecord } | null> =
+      new Array(refs.length).fill(null);
+    const now = new Date().toISOString();
 
-    for (let idx = 0; idx < refs.length; idx += 1) {
-      const ref = refs[idx];
-      let localPath: string | undefined;
-      let mimeType = guessMimeType(ref.filename);
-      let sizeBytes: number | undefined;
+    let nextIdx = 0;
+    const workerCount = Math.min(4, Math.max(1, refs.length));
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        for (;;) {
+          const idx = nextIdx++;
+          if (idx >= refs.length) break;
+          const ref = refs[idx];
+          let localPath: string | undefined;
+          let mimeType = guessMimeType(ref.filename);
+          let sizeBytes: number | undefined;
 
-      try {
-        if (!this.current(job)) return;
-        const fetched = await this.client.viewMedia(ref);
-        mimeType = fetched.mimeType || mimeType;
-        sizeBytes = fetched.buffer.length;
-        const safeName = path
-          .basename(ref.filename)
-          .replace(/[^\w.\-()]+/g, "_");
-        const destName =
-          refs.length > 1
-            ? `${String(idx + 1).padStart(2, "0")}_${safeName}`
-            : safeName;
-        const dest = assertPathAuthorized(path.join(jobOutputDir, destName), [
-          jobOutputDir,
-        ]);
-        atomicWriteFile(dest, fetched.buffer);
-        localPath = dest;
-      } catch (err: any) {
-        logger.warn(
-          "job-manager",
-          `Could not download media ${ref.filename}: ${err?.message || err}`,
-        );
+          try {
+            if (!this.current(job)) return;
+            const fetched = await this.client.viewMedia(ref);
+            mimeType = fetched.mimeType || mimeType;
+            sizeBytes = fetched.buffer.length;
+            const safeName = path
+              .basename(ref.filename)
+              .replace(/[^\w.\-()]+/g, "_");
+            const destName =
+              refs.length > 1
+                ? `${String(idx + 1).padStart(2, "0")}_${safeName}`
+                : safeName;
+            const dest = assertPathAuthorized(path.join(jobOutputDir, destName), [
+              jobOutputDir,
+            ]);
+            atomicWriteFile(dest, fetched.buffer);
+            localPath = dest;
+          } catch (err: any) {
+            logger.warn(
+              "job-manager",
+              `Could not download media ${ref.filename}: ${err?.message || err}`,
+            );
+          }
+
+          const mediaItem: JobOutputMedia = {
+            ...ref,
+            id: `asset_${job.id}_${idx + 1}`,
+            kind: ref.kind || guessMediaKind(ref.filename),
+            mimeType,
+            sizeBytes,
+            localPath,
+            createdAt: now,
+          };
+
+          const assetRecord: AssetRecord = {
+            ...mediaItem,
+            studioScope: job.studioScope,
+            jobId: job.id,
+            promptId: job.promptId,
+            workflowId: job.workflowId,
+            workflowName: job.workflowName,
+            paramsSummary: job.paramsUsed,
+            modelSummary,
+            conversationId: job.conversationId,
+          };
+          results[idx] = { mediaItem, assetRecord };
+        }
+      }),
+    );
+
+    if (!this.current(job)) return;
+    for (const item of results) {
+      if (!item) continue;
+      savedOutputs.push(item.mediaItem);
+      assets.push(item.assetRecord);
+    }
+
+    if (entry?.outputs && typeof entry.outputs === "object") {
+      for (const [nodeId, outObj] of Object.entries<any>(entry.outputs)) {
+        const rawText = outObj?.text;
+        const textVal = Array.isArray(rawText)
+          ? rawText.map((x) => String(x ?? "")).filter(Boolean).join("\n")
+          : typeof rawText === "string"
+            ? rawText
+            : "";
+        if (textVal.trim()) {
+          this.appendTextOutput(job, nodeId, textVal, false);
+        }
       }
-
-      const now = new Date().toISOString();
-      const mediaItem: JobOutputMedia = {
-        ...ref,
-        id: `asset_${job.id}_${idx + 1}`,
-        kind: ref.kind || guessMediaKind(ref.filename),
-        mimeType,
-        sizeBytes,
-        localPath,
-        createdAt: now,
-      };
-      savedOutputs.push(mediaItem);
-
-      const assetRecord: AssetRecord = {
-        ...mediaItem,
-        studioScope: job.studioScope,
-        jobId: job.id,
-        promptId: job.promptId,
-        workflowId: job.workflowId,
-        workflowName: job.workflowName,
-        paramsSummary: job.paramsUsed,
-        modelSummary,
-        conversationId: job.conversationId,
-      };
-      assets.push(assetRecord);
     }
 
     const completedAt = new Date().toISOString();
@@ -1421,6 +1480,34 @@ export class JobManager extends EventEmitter {
 
     this.commitTerminal(job, "job_completed", assets);
     this.store.pruneOldJobs(120);
+  }
+
+  private appendTextOutput(
+    job: ComfyJob,
+    nodeId: string,
+    rawText: string,
+    notify = true,
+  ): void {
+    const trimmed = String(rawText ?? "").slice(0, 8192);
+    if (!trimmed) return;
+    const nodeMeta = job.promptGraph?.[nodeId];
+    const nodeTitle =
+      (typeof nodeMeta?._meta?.title === "string" && nodeMeta._meta.title) ||
+      (nodeMeta?.class_type ? String(nodeMeta.class_type) : undefined);
+    const updatedAt = new Date().toISOString();
+    const list = [...(job.textOutputs || [])];
+    const existingIdx = list.findIndex((t) => t.nodeId === nodeId);
+    const entry = { nodeId, ...(nodeTitle ? { nodeTitle } : {}), text: trimmed, updatedAt };
+    if (existingIdx >= 0) {
+      list[existingIdx] = entry;
+    } else if (list.length < 20) {
+      list.push(entry);
+    } else {
+      list.shift();
+      list.push(entry);
+    }
+    job.textOutputs = list;
+    if (notify) this.persistAndNotify(job);
   }
 
   private finalizeError(job: ComfyJob, error: ComfyJob["error"]): void {

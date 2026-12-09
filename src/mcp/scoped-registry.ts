@@ -3,6 +3,7 @@ import { decodeWorkflowHandle,intersectWorkflowIds,qualifyWorkflowReply } from '
 // is projected in-place only after possession of a valid capability is proven.
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
 import { assertPathAuthorized } from '../config/paths.js';
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -147,12 +148,13 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
           (await broker.call('find_submission',{sessionKey:key,idempotencyKey:raw.idempotencyKey},e.signal)).found;
         if(foreign)throw Error('此幂等键在另一份已授权记录中已使用。请用 find_submission 查看原任务；未再提交。');
       }
-      if(targetPrivate && (raw.outputNodes || raw.managedBatch || raw.startPaused || raw.seedStrategy || raw.seedKey))throw Error('已恢复的旧流程请导入当前工作流库后再选择部分输出。');
+      if(targetPrivate && (raw.outputNodes || raw.managedBatch || raw.startPaused || raw.seedStrategy || raw.seedKey || raw.front || raw.paramOverrides))throw Error('已恢复的旧流程请导入当前工作流库后再使用增强运行选项。');
+      if(targetPrivate && ['update_workflow','delete_workflow'].includes(k))throw Error('已恢复的旧流程为只读资料，请先导入当前工作流库后再修改或删除。');
       if(targetPrivate && appAction){
         const value=await guardedUiAction(k,raw,requiredKey(key),broker,e);
         if(!value)throw Error('此操作不适用于已恢复的旧资料；未修改或提交任何任务。');return value;
       }
-      if(raw.jobId && !legacyJob(raw.jobId))visibleNativeJob(raw.jobId);
+      if(raw.jobId && k!=='batch_control' && !legacyJob(raw.jobId))visibleNativeJob(raw.jobId);
       if(raw.assetId&&!parseAsset(raw.assetId)){const a=ctx.store.getAsset(raw.assetId);if(!a)throw Error('资产不存在');const job=ctx.store.getJob(a.jobId);
         if(job)visibleNativeJob(job.id);else if(a.studioScope&&a.studioScope!==scope.contextId)throw Error('当前上下文没有此归档记录');}
       if(k==='read_completion'){
@@ -198,7 +200,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       if(['list_jobs','list_workflows','get_outputs','ui_state','snapshot'].includes(k))
         return merged(k,raw,e,key,scope.contextId);
       if(k==='ui_workflow_action'&&raw.action==='run'){
-        const r=await callback('run_workflow',keep({workflowId:raw.workflowId,params:raw.params,batchCount:raw.batchCount,outputNodes:raw.outputNodes,managedBatch:raw.managedBatch,startPaused:raw.startPaused,seedStrategy:raw.seedStrategy,seedKey:raw.seedKey,idempotencyKey:raw.idempotencyKey,mode:'async'}),e);
+        const r=await callback('run_workflow',keep({workflowId:raw.workflowId,params:raw.params,paramOverrides:raw.paramOverrides,batchCount:raw.batchCount,front:raw.front,outputNodes:raw.outputNodes,managedBatch:raw.managedBatch,startPaused:raw.startPaused,seedStrategy:raw.seedStrategy,seedKey:raw.seedKey,idempotencyKey:raw.idempotencyKey,mode:'async'}),e);
         const d=unpack(r);
         if(r.isError && d.job?.submissionStatus!=='rejected')return r;
         return text({...d,ok:!r.isError,jobs:d.jobs??(d.job?[d.job]:[])});
@@ -241,7 +243,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
           if(st.isFile()&&st.size<32768){const state=JSON.parse(await fs.promises.readFile(path,'utf8')),ts=Date.parse(state.updatedAt),age=Date.now()-ts;
             if(Number.isFinite(ts))sidecar={state:state.running===false?'stopped':age>=0&&age<30000?'recent-heartbeat':'stale-heartbeat',lastHeartbeat:new Date(ts).toISOString()};}
         }catch{/* Stopped/never-enabled is a diagnostic, not evidence of failure. */}
-        return text({version:VERSION,settings:ctx.store.getSettings(),connection:ctx.ws.getStatus(),sidecar,linkedLegacy:!!key});
+        return text({version:VERSION,isTestBuild:VERSION.includes('-'),updateChannel:'main',settings:ctx.store.getSettings(),connection:ctx.ws.getStatus(),sidecar,linkedLegacy:!!key});
       }
       if(k==='debug_log'){
         const rows=ctx.store.listJobs().filter(visibleJob).slice(0,80).map(j=>({jobId:j.id,status:j.status,at:j.completedAt??j.startedAt??j.createdAt}));
@@ -273,20 +275,34 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     const {afterRevision,watchMs,...rest}=a;
     const app=k==='ui_state'||k==='snapshot', nativeName=app?'ui_state':k;
     const isJobs=k==='list_jobs',isFlows=k==='list_workflows',isOutputs=k==='get_outputs';
-    const nativeArgs=app?keep({jobLimit:rest.jobLimit,assetLimit:rest.assetLimit,includePreviews:false}):
+    const nativeArgs=app?keep({jobLimit:1,assetLimit:1,includePreviews:false}):
       isFlows?keep({category:a.category,search:a.search??a.query,tag:a.tag,includeComfyUserData:a.includeComfyUserData}):
       isJobs?keep({status:a.status,currentConversationOnly:a.currentConversationOnly,limit:a.limit}):isOutputs?keep({jobId:a.jobId,kind:a.kind,search:a.search,limit:a.limit,includeImageBlocks:a.includeImage??a.includeImageBlocks}):rest;
     const guardSnapshot=()=>key?broker.call('snapshot',{sessionKey:key},e.signal):Promise.resolve(undefined);
+    const batchesDir=path.join(ctx.store.paths.dataDir,'managed-batches');
     let old=app?await guardSnapshot():undefined;
-    function nativeStamp(){try{const s=fs.statSync(ctx.store.paths.storeFile,{bigint:true});return [s.ino,s.mtimeNs,s.size].join(':');}catch{return '';}}
+    function nativeStamp(){
+      let batchStamp='';
+      try{
+        if(fs.existsSync(batchesDir)){
+          batchStamp=fs.readdirSync(batchesDir).map(f=>{
+            const st=fs.statSync(path.join(batchesDir,f),{bigint:true});
+            return `${f}:${st.mtimeNs}:${st.size}`;
+          }).join(',');
+        }
+      }catch{}
+      try{const s=fs.statSync(ctx.store.paths.storeFile,{bigint:true});return [s.ino,s.mtimeNs,s.size,batchStamp].join(':');}catch{return batchStamp;}
+    }
     const hash=(prev:Obj|undefined)=>createHash('sha256').update([instance,scopeId,!!key,nativeStamp(),JSON.stringify(ctx.ws.getStatus()),prev?.serverInstanceId,prev?.revision].join('|')).digest('hex');
     if (app&&afterRevision&&watchMs&&afterRevision===hash(old)){
       const before=old;
       await waitForStudioChange({previousRevision:afterRevision,watchMs,signal:e.signal,
         readRevision:async()=>hash(old),onNativeChange:wake=>{
-          const watcher=fs.watch(ctx.store.paths.dataDir,{persistent:false},(_event,file)=>{if(!file||String(file)==='store.json')wake();});
-          const events=['open','close','status'];events.forEach(n=>ctx.ws.on(n,wake));ctx.jobManager.on('job_updated',wake);
-          return ()=>{watcher.close();ctx.jobManager.off('job_updated',wake);events.forEach(n=>ctx.ws.off(n,wake));};
+          const watcher=fs.watch(ctx.store.paths.dataDir,{persistent:false},(_event,file)=>{if(!file||String(file)==='store.json'||String(file)==='managed-batches')wake();});
+          let batchWatcher: fs.FSWatcher | undefined;
+          try{if(fs.existsSync(batchesDir))batchWatcher=fs.watch(batchesDir,{persistent:false},()=>wake());}catch{}
+          const events=['open','close','status'];events.forEach(n=>ctx.ws.on(n,wake));ctx.jobManager.on('job_updated',wake);ctx.batches?.on('changed',wake);
+          return ()=>{watcher.close();batchWatcher?.close();ctx.batches?.off('changed',wake);ctx.jobManager.off('job_updated',wake);events.forEach(n=>ctx.ws.off(n,wake));};
         }, watchGuarded:key?async(signal)=>{old=await broker.call('watch_job',{sessionKey:key,after:before?.revision,serverInstanceId:before?.serverInstanceId,timeoutMs:watchMs},signal);}:undefined});
       old=await guardSnapshot();
     }

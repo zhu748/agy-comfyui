@@ -21,9 +21,40 @@ const MODEL_INPUT_TO_FOLDER: Record<string, string[]> = {
   clip_name: ["text_encoders", "clip"],
   clip_name1: ["text_encoders", "clip"],
   clip_name2: ["text_encoders", "clip"],
+  clip_name3: ["text_encoders", "clip"],
   control_net_name: ["controlnet"],
   model_name: ["upscale_models", "sams", "facerestore_models"],
+  style_model_name: ["style_models"],
+  gligen_name: ["gligen"],
 };
+
+const CLASS_INPUT_TO_FOLDER: Record<string, Record<string, string[]>> = {
+  CLIPVisionLoader: { clip_name: ["clip_vision"] },
+  UpscaleModelLoader: { model_name: ["upscale_models"] },
+  ControlNetLoader: { control_net_name: ["controlnet"] },
+  DiffControlNetLoader: { control_net_name: ["controlnet"] },
+  StyleModelLoader: { style_model_name: ["style_models"] },
+  GLIGENLoader: { gligen_name: ["gligen"] },
+};
+
+const DEFAULT_MODEL_FOLDERS = [
+  "checkpoints",
+  "loras",
+  "vae",
+  "diffusion_models",
+  "unet",
+  "text_encoders",
+  "clip",
+  "clip_vision",
+  "controlnet",
+  "upscale_models",
+  "style_models",
+  "gligen",
+];
+
+function getModelFoldersForInput(classType: string, inputName: string): string[] | undefined {
+  return CLASS_INPUT_TO_FOLDER[classType]?.[inputName] || MODEL_INPUT_TO_FOLDER[inputName];
+}
 
 export interface AnalyzeContext {
   objectInfo?: Record<string, any>;
@@ -32,7 +63,7 @@ export interface AnalyzeContext {
 
 export async function gatherAnalyzeContext(
   client?: ComfyClient,
-  neededFolders: string[] = ["checkpoints", "loras", "vae", "diffusion_models", "text_encoders"],
+  neededFolders?: string[],
 ): Promise<AnalyzeContext> {
   if (!client) return {};
   const ctx: AnalyzeContext = {};
@@ -41,9 +72,24 @@ export async function gatherAnalyzeContext(
   } catch {
     // offline or endpoint unavailable
   }
+  let targetFolders = neededFolders;
+  if (!targetFolders) {
+    let availableTypes: string[] = [];
+    try {
+      availableTypes = await client.getModelTypes();
+    } catch {
+      // fallback to default folders when /models is unavailable
+    }
+    if (availableTypes.length > 0) {
+      const availableSet = new Set(availableTypes);
+      targetFolders = DEFAULT_MODEL_FOLDERS.filter((f) => availableSet.has(f));
+    } else {
+      targetFolders = ["checkpoints", "loras", "vae", "diffusion_models", "text_encoders", "clip_vision", "controlnet", "upscale_models"];
+    }
+  }
   const modelsByFolder: Record<string, string[]> = {};
   await Promise.all(
-    neededFolders.map(async (folder) => {
+    targetFolders.map(async (folder) => {
       try {
         modelsByFolder[folder] = await client.getModels(folder);
       } catch {
@@ -120,9 +166,9 @@ export function validateWorkflow(
       }
 
       // Check local model file existence when live model lists are available
-      if (typeof value === "string" && value.trim() && MODEL_INPUT_TO_FOLDER[inputName] && ctx.modelsByFolder) {
-        const folders = MODEL_INPUT_TO_FOLDER[inputName];
-        const availableLists = folders
+      const modelFolders = getModelFoldersForInput(classType, inputName);
+      if (typeof value === "string" && value.trim() && modelFolders && ctx.modelsByFolder) {
+        const availableLists = modelFolders
           .map((f) => ctx.modelsByFolder?.[f])
           .filter((arr): arr is string[] => Array.isArray(arr));
         if (availableLists.length > 0) {
@@ -135,7 +181,7 @@ export function validateWorkflow(
               nodeId,
               inputName,
               value,
-              modelType: folders[0],
+              modelType: modelFolders[0],
             });
             issues.push({
               severity: "error",
@@ -143,7 +189,7 @@ export function validateWorkflow(
               nodeId,
               nodeType: classType,
               inputName,
-              message: `Model "${value}" for ${classType}.${inputName} not found in ComfyUI (${folders.join("/")}).`,
+              message: `Model "${value}" for ${classType}.${inputName} not found in ComfyUI (${modelFolders.join("/")}).`,
             });
           }
         }

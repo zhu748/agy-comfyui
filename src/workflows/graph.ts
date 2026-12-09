@@ -29,10 +29,23 @@ export interface UiNode {
   properties?: Record<string, unknown>;
 }
 
+export interface UiSubgraphDefinition {
+  id: string;
+  name?: string;
+  inputs?: Array<{ id?: string; name?: string; type?: string; linkIds?: number[] }>;
+  outputs?: Array<{ id?: string; name?: string; type?: string; linkIds?: number[] }>;
+  nodes?: UiNode[];
+  links?: Array<
+    | [number, number | string, number, number | string, number, string]
+    | { id: number; origin_id: number | string; origin_slot: number; target_id: number | string; target_slot: number; type?: string }
+  >;
+}
+
 export interface UiWorkflowGraph {
   nodes: UiNode[];
   links: Array<[number, number | string, number, number | string, number, string]>;
   groups?: unknown[];
+  definitions?: { subgraphs?: UiSubgraphDefinition[] };
   extra?: Record<string, unknown>;
 }
 
@@ -142,11 +155,31 @@ export function resolveUiOrigin(
   // Skip disabled/muted nodes
   if (originNode.mode === 2) return null;
 
-  // Bypassed node passes first matching type input straight through
+  // Bypassed node passes matching output type (and ordinal slot index) straight through
   if (originNode.mode === 4) {
-    const passIn =
-      originNode.inputs?.find((i) => i.link !== null) || originNode.inputs?.[link.originSlot];
-    if (passIn && passIn.link !== null) {
+    const outSlot = Number(link.originSlot ?? 0);
+    const outSocket = originNode.outputs?.[outSlot];
+    const expectedType =
+      outSocket?.type || (link.type && link.type !== "*" ? link.type : undefined);
+    const inputs = originNode.inputs || [];
+    let passIn: (typeof inputs)[number] | undefined;
+
+    if (expectedType) {
+      const sameTypeOutIdx = (originNode.outputs || [])
+        .slice(0, outSlot)
+        .filter((o) => String(o?.type) === String(expectedType)).length;
+      const sameTypeLinkedIns = inputs.filter(
+        (i) => i.link !== null && i.link !== undefined && String(i.type) === String(expectedType),
+      );
+      passIn = sameTypeLinkedIns[sameTypeOutIdx] || sameTypeLinkedIns[0];
+    }
+    if (!passIn && inputs[outSlot]?.link !== null && inputs[outSlot]?.link !== undefined) {
+      passIn = inputs[outSlot];
+    }
+    if (!passIn) {
+      passIn = inputs.find((i) => i.link !== null && i.link !== undefined);
+    }
+    if (passIn && passIn.link !== null && passIn.link !== undefined) {
       return resolveUiOrigin(passIn.link, nodeMap, linkMap, setNodeMap, visited);
     }
     return null;

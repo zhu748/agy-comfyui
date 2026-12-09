@@ -1,24 +1,27 @@
 {
   "server": {
     "name": "agy-comfyui",
-    "version": "0.2.1"
+    "version": "0.2.3-beta.1"
   },
-  "normalToolCount": 40,
+  "normalToolCount": 45,
   "tools": [
     "comfyui_attach_job",
     "comfyui_batch_control",
     "comfyui_bind_chat",
     "comfyui_cancel_job",
+    "comfyui_check_update",
     "comfyui_connect",
     "comfyui_control",
     "comfyui_create_receipt",
     "comfyui_debug_log",
+    "comfyui_delete_workflow",
     "comfyui_find_submission",
     "comfyui_forget_asset",
     "comfyui_get_job",
     "comfyui_get_media",
     "comfyui_get_outputs",
     "comfyui_get_preview",
+    "comfyui_get_queue",
     "comfyui_get_settings",
     "comfyui_get_workflow",
     "comfyui_import_workflow",
@@ -39,7 +42,9 @@
     "comfyui_ui_settings_action",
     "comfyui_ui_state",
     "comfyui_ui_workflow_action",
+    "comfyui_update_plugin",
     "comfyui_update_settings",
+    "comfyui_update_workflow",
     "comfyui_upload_media",
     "comfyui_validate_workflow",
     "comfyui_wait_job",
@@ -50,14 +55,14 @@
     {
       "uri": "ui://agy-comfyui/studio.html",
       "mime": "text/html;profile=mcp-app",
-      "bytes": 664519,
-      "sha256": "07265f483b23fe10db242faf09e6b61289935b6d89ec6c1867090a36b9bc56df"
+      "bytes": 717028,
+      "sha256": "9845069fb195365d02d66c87dab03f1e21ea9e19cec10f527d6ae2cd3d7f3328"
     },
     {
       "uri": "ui://agy-comfyui/inline-card.html",
       "mime": "text/html;profile=mcp-app",
-      "bytes": 609760,
-      "sha256": "003db58c65343e19b5add5e19374527f13279eb9de1ff137509a53817679ecd9"
+      "bytes": 635264,
+      "sha256": "443c7426286eeac1aa0e24f00cc1f584fbe07564c768c256a6f9b4d4d0d08711"
     }
   ],
   "entrypoints": [

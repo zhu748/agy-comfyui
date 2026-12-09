@@ -18,6 +18,34 @@ import { formatBytesGb, formatDuration, t } from "./i18n.js";
 import { callServerJson, connectStudioApp, createStudioApp, revealViewCode, resumeViewCode } from "./rpc.js";
 import { LiveFrame, readBlob } from "./media.js";
 import { JobDetails,RetryJob,type RetryLedger } from "./job-tools.js";
+import {
+  IconStudio,
+  IconQueue,
+  IconWorkflow,
+  IconAssets,
+  IconSettings,
+  IconPlay,
+  IconStop,
+  IconRefresh,
+  IconSpark,
+  IconMemory,
+  IconTrash,
+  IconUpload,
+  IconDownload,
+  IconFolder,
+  IconCopy,
+  IconCheck,
+  IconAlert,
+  IconInfo,
+  IconTopology,
+  IconDice,
+  IconSun,
+  IconMoon,
+  IconVideo,
+  IconAudio,
+  IconSend,
+  IconList,
+} from "./icons.js";
 import "./styles.css";
 
 interface UiWorkflowSummary {
@@ -40,8 +68,53 @@ interface UiWorkflowSummary {
 
 type BatchView = {
   id: string; name: string; paused: boolean; canceled: boolean; waitingForDevice: boolean;
-  entries: { jobId: string; status: string; problem?: string; params?: Record<string, unknown> }[];
+  entries: { index?: number; jobId: string; status: string; skipped?: boolean; problem?: string; params?: Record<string, unknown> }[];
 };
+
+interface PluginInfoView {
+  version: string;
+  isTestBuild: boolean;
+  channel: string;
+  installMode?: "git" | "managed" | "bundle";
+  localCommitSha?: string;
+  lastCheckedAt?: string;
+  lastUpdatedAt?: string;
+}
+
+interface UpdateCheckView {
+  repository: string;
+  branch: string;
+  installMode: "git" | "managed" | "bundle";
+  currentVersion: string;
+  isTestBuild: boolean;
+  localCommitSha?: string;
+  remoteVersion: string;
+  remoteIsTestBuild: boolean;
+  remoteCommitSha?: string;
+  remoteCommitMessage?: string;
+  remoteCommitDate?: string;
+  remoteCommitUrl?: string;
+  updateAvailable: boolean;
+  updateReason: "version_newer" | "commit_ahead" | "up_to_date" | "local_ahead";
+  checkedAt: string;
+  commitCheckNote?: string;
+  manualCommands?: string[];
+}
+
+interface UpdateApplyView {
+  ok: boolean;
+  updated: boolean;
+  alreadyUpToDate?: boolean;
+  stagedForManualInstall?: boolean;
+  stagedDir?: string;
+  method: string;
+  requiresReload: boolean;
+  previousVersion: string;
+  newVersion: string;
+  newSha?: string;
+  message: string;
+  manualCommands?: string[];
+}
 
 interface StudioStatePayload {
   revision?: string;
@@ -52,6 +125,7 @@ interface StudioStatePayload {
   ws: WsStatusSnapshot;
   systemStats?: ComfySystemStats | null;
   externalExecution?: ExternalExecutionSnapshot | null;
+  pluginInfo?: PluginInfoView;
   settings: PluginSettings;
   jobs: (ComfyJob & {hasPreview?:boolean;previewRevision?:string|number;guarded?:boolean})[];
   workflows: UiWorkflowSummary[];
@@ -77,12 +151,37 @@ function toFileUri(localPath: string): string {
   return norm.startsWith("/") ? `file://${encoded}` : `file:///${encoded}`;
 }
 
+function bannerTone(msg: string): "success" | "warn" | "danger" | "info" {
+  if (/失败|错误|拒绝|中断|无效|不存在|不能|未通过|无法|未能|error|failed/i.test(msg)) return "danger";
+  if (/发现问题|修改|暂停|未取得|没有找到|请先|请输入|不会|未自动|warning/i.test(msg)) return "warn";
+  if (/通过|已提交|已保存|已更新|已删除|已复制|已刷新|已同步|已移除|已解除|已关联|已恢复|已核对|refreshed|saved|synced/i.test(msg)) return "success";
+  return "info";
+}
+
+function randomSeedString(): string {
+  const buf = new Uint32Array(2);
+  crypto.getRandomValues(buf);
+  const val = (BigInt(buf[0] & 0x001fffff) << 32n) | BigInt(buf[1]);
+  return (val > 0n ? val : 1n).toString();
+}
+
+function isWideParam(p: WorkflowParamSpec): boolean {
+  if (p.kind === "positive_prompt" || p.kind === "negative_prompt") return true;
+  if (p.kind === "image" || p.kind === "video" || p.kind === "audio") return true;
+  if (p.choices && p.choices.length > 0 && !["sampler", "scheduler"].includes(p.kind)) return true;
+  if (p.valueType === "string" && p.kind !== "seed") return true;
+  return false;
+}
+
 function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;onResume:()=>void}) {
   const [showCode,setShowCode]=useState(false),[restoreEntry,setRestoreEntry]=useState(false),restoreInput=useRef<HTMLInputElement>(null);
 
   const [tab, setTab] = useState<TabKey>("queue");
   const languageTouched = useRef(false);
   const [lang, setLang] = useState<UiLanguage>("zh-CN");
+  const [theme, setTheme] = useState<"light" | "dark">(() =>
+    document.documentElement.dataset.theme === "dark" ? "dark" : "light",
+  );
   const [state, setState] = useState<StudioStatePayload | null>(null);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [detailJob,setDetailJob]=useState<string|null>(null),[copyFallback,setCopyFallback]=useState(''),[assetAttach,setAssetAttach]=useState(false);
@@ -108,8 +207,17 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [seedStrategy, setSeedStrategy] = useState<"" | "fixed" | "increment" | "random">("");
   const [seedKey, setSeedKey] = useState("");
   const [startPaused, setStartPaused] = useState(false);
+  const [frontPriority, setFrontPriority] = useState(false);
   const [outputNodes,setOutputNodes] = useState<string[]>([]);
   const [availableOutputs,setAvailableOutputs] = useState<{id:string;title:string}[]>([]);
+  const [queuePeek, setQueuePeek] = useState<{ running: any[]; pending: any[]; history?: any[] } | null>(null);
+  const [wfTopology, setWfTopology] = useState<{ wfId: string; nodes: any[] } | null>(null);
+  const [liveChoicesState, setLiveChoicesState] = useState<{ wfId: string; params: WorkflowParamSpec[] } | null>(null);
+  const [advOverrides, setAdvOverrides] = useState<Record<string, unknown>>({});
+  const [advKey, setAdvKey] = useState("");
+  const [advVal, setAdvVal] = useState("");
+  const [wfConfirmDelete, setWfConfirmDelete] = useState<string | null>(null);
+  const [wfConfirmPush, setWfConfirmPush] = useState<string | null>(null);
   const [externalId,setExternalId] = useState("");
   const [externalCancel,setExternalCancel] = useState("");
   const [batchConfirm,setBatchConfirm] = useState("");
@@ -137,7 +245,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [thumbUrls, setThumbUrls] = useState<Record<string, string>>({});
   const [lightboxAsset, setLightboxAsset] = useState<AssetRecord | null>(null);
   const [lightboxDataUrl, setLightboxDataUrl] = useState<string | null>(null);
-  type DeviceAction = 'clear_pending_queue' | 'interrupt_current';
+  type DeviceAction = 'clear_pending_queue' | 'interrupt_current' | 'clear_history';
   const [deviceAction, setDeviceAction] = useState<DeviceAction | null>(null);
   const deviceDialog = useRef<HTMLDialogElement>(null);
   const deviceBusy = useRef(false);
@@ -155,6 +263,62 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [migrationBusy, setMigrationBusy] = useState(false);
   const [notifyApproval,setNotifyApproval]=useState(false);
   const [settingsDraft, setSettingsDraft] = useState<Partial<PluginSettings>>({});
+
+  // Main-branch update check & apply
+  const [updateCheck, setUpdateCheck] = useState<UpdateCheckView | null>(null);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateApplying, setUpdateApplying] = useState(false);
+  const [updateConfirm, setUpdateConfirm] = useState(false);
+  const [updateApplied, setUpdateApplied] = useState<UpdateApplyView | null>(null);
+
+  const handleCheckUpdate = async () => {
+    const app = appRef.current;
+    if (!app || updateChecking || updateApplying) return;
+    setUpdateChecking(true);
+    setUpdateConfirm(false);
+    try {
+      const res = await callServerJson<UpdateCheckView>(app, "comfyui_ui_settings_action", {
+        action: "check_update",
+      });
+      setUpdateCheck(res);
+      setUpdateApplied(null);
+      if (res.updateAvailable) {
+        setStatusBanner(
+          `${t(lang, "updateAvailable")}: ${res.remoteVersion}${res.remoteCommitSha ? ` (${res.remoteCommitSha.slice(0, 7)})` : ""}`,
+        );
+      } else {
+        setStatusBanner(
+          res.updateReason === "local_ahead"
+            ? `${t(lang, "updateLocalAhead")}: ${res.currentVersion} > ${res.remoteVersion}`
+            : `${t(lang, "updateUpToDate")} (${res.currentVersion})`,
+        );
+      }
+    } catch (e) {
+      setStatusBanner(e instanceof Error ? e.message : String(e));
+    } finally {
+      setUpdateChecking(false);
+    }
+  };
+
+  const handleApplyUpdate = async () => {
+    const app = appRef.current;
+    if (!app || updateApplying || updateChecking) return;
+    setUpdateApplying(true);
+    setUpdateConfirm(false);
+    try {
+      const res = await callServerJson<UpdateApplyView>(app, "comfyui_ui_settings_action", {
+        action: "apply_update",
+        confirm: true,
+      });
+      setUpdateApplied(res);
+      setStatusBanner(res.message);
+      await loadSnapshot();
+    } catch (e) {
+      setStatusBanner(e instanceof Error ? e.message : String(e));
+    } finally {
+      setUpdateApplying(false);
+    }
+  };
 
   const appRef = useRef<ReturnType<typeof createStudioApp> | null>(null);
 
@@ -284,6 +448,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
 
   useEffect(() => {
     setOutputNodes([]); setAvailableOutputs([]); setStartPaused(false); setSeedStrategy(""); setSeedKey("");
+    setFrontPriority(false); setWfTopology(null); setLiveChoicesState(null); setAdvOverrides({}); setAdvKey(""); setAdvVal(""); setWfConfirmDelete(null); setWfConfirmPush(null);
   }, [listedWf?.id]);
 
   // The catalog can render a summary before the detail tool returns. A tab
@@ -371,10 +536,12 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       | "cancel"
       | "retry"
       | "clear_pending_queue"
+      | "clear_history"
       | "interrupt_current"
       | "delete_asset"
       | "open_dir"
       | "free_memory"
+      | "free_memory_only"
       | "clear_logs",
     extraArgs: Record<string, unknown> = {},
   ) => {
@@ -537,7 +704,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     const fresh=()=>op===uploadEpoch.current && uploading.current.get(paramKey)===token;
     setUploadBlocks(prev=>({...prev,[paramKey]:'正在上传…'}));editEpoch.current++;
     try {
-      if(!file.size||file.size>2*1024*1024)throw Error("文件为空或超过 2 MiB。");
+      if(!file.size||file.size>24*1024*1024)throw Error("文件为空或超过 24 MiB。");
       const bytes = new Uint8Array(await file.arrayBuffer());
       const res = await callServerJson<{ comfyRef: string }>(
         appRef.current,
@@ -631,6 +798,9 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         }
         if(!Object.is(val,p.currentValue??p.defaultValue))params[p.key]=val;
       }
+      if(!w.guarded && Object.keys(advOverrides).length>0){
+        Object.assign(params, advOverrides);
+      }
       const targets = !w.guarded && outputNodes.length ? {outputNodes} : {};
       const managed = !w.guarded && (batchCount > 1 || startPaused);
       const checked=await callServerJson<{validation:{valid:boolean;issues?:{message:string}[]}}>(app,'comfyui_ui_workflow_action',{action:'validate',workflowId:w.id,params,...targets});
@@ -639,6 +809,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       invoked=true;retryKey.current.delete(w.id);attempt.current.set(w.id,key);
       const r=await callServerJson<{job?:{id:string;submissionStatus?:string;error?:{message:string}};batch?:BatchView;pendingConfirmation?:boolean}>(
         app,'comfyui_ui_workflow_action',{action:'run',workflowId:w.id,params,batchCount,idempotencyKey:key,...targets,
+          ...(frontPriority && !w.guarded ? { front: true } : {}),
           ...(managed ? {managedBatch:true,startPaused,...(seedStrategy?{seedStrategy}:{}),...(seedKey?{seedKey}:{})} : {})});
       if(!r.job?.id && !r.batch?.id)throw Error('没有收到可确认的任务或批次 ID');
       attempt.current.delete(w.id);setUncertain('');setTab('queue');
@@ -674,14 +845,27 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       await loadSnapshot();
     } catch(error) { setStatusBanner(String(error)); }
   };
-  const attachExternal = async () => {
-    const app = appRef.current, promptId = externalId.trim();
+  const skipBatchEntry = async (batchId: string, jobId: string) => {
+    const app = appRef.current;
+    if (!app) return;
+    try {
+      await callServerJson(app, "comfyui_batch_control", { action: "skip_entry", batchId, jobId });
+      await loadSnapshot();
+    } catch (error) { setStatusBanner(String(error)); }
+  };
+  const attachPromptId = async (promptId: string) => {
+    const app = appRef.current;
     if (!app || !promptId) return;
     try {
       const result=await callServerJson<{job:ComfyJob}>(app,"comfyui_attach_job",{promptId});
       setExternalId(""); setDetailJob(result.job.id);
       await loadSnapshot();
     } catch(error) { setStatusBanner(String(error)); }
+  };
+  const attachExternal = async () => {
+    const promptId = externalId.trim();
+    if (!promptId) return;
+    await attachPromptId(promptId);
   };
   const saveSettings=async(confirmed=false)=>{
     const app=appRef.current;if(!app)return;
@@ -697,176 +881,566 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     ...settingsDraft,
   };
 
-  // GPU telemetry calculation
-  const primaryGpu = state?.systemStats?.devices?.[0];
-  const vramTotal = primaryGpu?.vram_total || 0;
-  const vramFree = primaryGpu?.vram_free || 0;
-  const vramUsed = Math.max(0, vramTotal - vramFree);
-  const vramPct = vramTotal > 0 ? Math.min(100, Math.round((vramUsed / vramTotal) * 100)) : 0;
+  // Multi-GPU & RAM telemetry calculation
+  const devices = state?.systemStats?.devices || [];
+  const primaryGpu = devices[0];
+  const ramTotal = state?.systemStats?.system?.ram_total || 0;
+  const ramFree = state?.systemStats?.system?.ram_free || 0;
+  const ramUsed = Math.max(0, ramTotal - ramFree);
+  const ramPct = ramTotal > 0 ? Math.min(100, Math.round((ramUsed / ramTotal) * 100)) : 0;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (lightboxAsset) closeLightbox();
+      else if (importModalOpen) setImportModalOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [lightboxAsset, importModalOpen]);
+
+  useEffect(() => {
+    const mo = new MutationObserver(() => {
+      setTheme(document.documentElement.dataset.theme === "dark" ? "dark" : "light");
+    });
+    mo.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    return () => mo.disconnect();
+  }, []);
+
+  const toggleTheme = () => {
+    const next = theme === "dark" ? "light" : "dark";
+    document.documentElement.dataset.theme = next;
+    setTheme(next);
+  };
+
+  const activeJobCount =
+    state?.jobs.filter((j) => j.status === "running" || j.status === "queued").length || 0;
+  const tone = statusBanner ? bannerTone(statusBanner) : "info";
+  const activeParams =
+    selectedWf && liveChoicesState?.wfId === selectedWf.id
+      ? liveChoicesState.params
+      : selectedWf?.params || [];
 
   return (
     <div class="studio-shell">
-      <dialog ref={deviceDialog} class="device-dialog" aria-labelledby="device-action-title" onCancel={() => setDeviceAction(null)}>
-        {deviceAction && <>
-          <h2 id="device-action-title">{t(lang, deviceAction === 'clear_pending_queue' ? 'confirmClear' : 'confirmInterrupt')}</h2>
-          <p>{t(lang, deviceAction === 'clear_pending_queue' ? 'clearRisk' : 'interruptRisk')}</p>
-          <div class="row">
-            <button class="btn" autoFocus onClick={() => setDeviceAction(null)}>{t(lang, 'goBack')}</button>
-            <button class="btn danger" onClick={async () => {
-              if (deviceBusy.current || !deviceAction) return;
-              const action = deviceAction;
-              deviceBusy.current = true;
-              setDeviceAction(null);
-              try { await runJobAction(action, {confirm: true}); }
-              finally { deviceBusy.current = false; }
-            }}>{t(lang, deviceAction === 'clear_pending_queue' ? 'doClear' : 'doInterrupt')}</button>
-          </div>
-        </>}
+      <dialog
+        ref={deviceDialog}
+        class="device-dialog"
+        aria-labelledby="device-action-title"
+        onCancel={() => setDeviceAction(null)}
+      >
+        {deviceAction && (
+          <>
+            <h2 id="device-action-title">
+              {t(
+                lang,
+                deviceAction === "clear_pending_queue"
+                  ? "confirmClear"
+                  : deviceAction === "clear_history"
+                    ? "confirmClearHistory"
+                    : "confirmInterrupt",
+              )}
+            </h2>
+            <p>
+              {t(
+                lang,
+                deviceAction === "clear_pending_queue"
+                  ? "clearRisk"
+                  : deviceAction === "clear_history"
+                    ? "clearHistoryRisk"
+                    : "interruptRisk",
+              )}
+            </p>
+            <div class="row" style={{ justifyContent: "flex-end" }}>
+              <button class="btn" autoFocus onClick={() => setDeviceAction(null)}>
+                {t(lang, "goBack")}
+              </button>
+              <button
+                class="btn danger"
+                onClick={async () => {
+                  if (deviceBusy.current || !deviceAction) return;
+                  const action = deviceAction;
+                  deviceBusy.current = true;
+                  setDeviceAction(null);
+                  try {
+                    await runJobAction(action, { confirm: true });
+                    if (action === "clear_history") setQueuePeek(null);
+                  } finally {
+                    deviceBusy.current = false;
+                  }
+                }}
+              >
+                {t(
+                  lang,
+                  deviceAction === "clear_pending_queue"
+                    ? "doClear"
+                    : deviceAction === "clear_history"
+                      ? "doClearHistory"
+                      : "doInterrupt",
+                )}
+              </button>
+            </div>
+          </>
+        )}
       </dialog>
-      <header class="topbar">
-        <div class="brand">
-          <span>{t(lang, "appTitle")}</span>
-          <span class="pill" style={{ background: "var(--agy-surface-alt)" }}>
-            <span class={`dot ${wsConnected ? "ok" : state?.ws.reconnecting ? "warn" : "off"}`} />
-            {wsConnected
-              ? t(lang, "connected")
-              : state?.ws.reconnecting
-                ? t(lang, "reconnecting")
-                : t(lang, "disconnected")}
-          </span>
-          {state?.ws.queueRemaining ? (
-            <span class="pill queued">队列: {state.ws.queueRemaining}</span>
-          ) : null}
-        </div>
-        <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
-          <button
-            class="btn sm"
-            onClick={() =>
-              void callServerJson(appRef.current!, "comfyui_ui_settings_action", {
-                action: "auto_detect",
-              }).then(loadSnapshot)
-            }
-          >
-            {t(lang, "autoDetect")}
-          </button>
-          <button class="btn sm" onClick={() => void runJobAction("free_memory")}>
-            {t(lang, "freeVram")}
-          </button>
-          <button class="btn danger sm" onClick={() => setDeviceAction("interrupt_current")}>
-            {t(lang, "interruptNow")}
-          </button>
-          <button class="btn sm" onClick={() => setDeviceAction("clear_pending_queue")}>
-            {t(lang, "clearQueue")}
-          </button>
-          <button
-            class="btn sm"
-            onClick={() => { languageTouched.current = true; setLang(lang === "zh-CN" ? "en" : "zh-CN"); }}
-          >
-            {lang === "zh-CN" ? "EN" : "中文"}
-          </button>
-        </div>
-      </header>
 
-      {/* Live Hardware Telemetry Strip */}
-      <div class="telemetry-bar">
-        <div style={{ display: "flex", alignItems: "center", gap: "12px", flexWrap: "wrap" }}>
-          {primaryGpu ? (
-            <>
-              <span style={{ fontWeight: 600 }}>{primaryGpu.name}</span>
+      {/* Unified Sticky Studio Chrome */}
+      <div class="studio-chrome">
+        <header class="topbar">
+          <div class="brand">
+            <span class="brand-mark">
+              <IconStudio size={15} />
+            </span>
+            <h1 class="brand-title">{t(lang, "appTitle")}</h1>
+            {(state?.pluginInfo?.isTestBuild ?? version.includes("-")) && (
+              <span class="pill queued" style={{ fontSize: "10.5px", padding: "2px 7px" }}>
+                {t(lang, "testBuildBadge")}
+              </span>
+            )}
+            <span class="conn-pill">
+              <span class={`dot ${wsConnected ? "ok" : state?.ws.reconnecting ? "warn" : "off"}`} />
+              {wsConnected
+                ? t(lang, "connected")
+                : state?.ws.reconnecting
+                  ? t(lang, "reconnecting")
+                  : t(lang, "disconnected")}
+            </span>
+            {state?.ws.queueRemaining ? (
+              <span class="pill queued">队列: {state.ws.queueRemaining}</span>
+            ) : null}
+          </div>
+
+          <div class="topbar-controls">
+            <div class="toolbar-group">
+              <button
+                class="btn sm"
+                onClick={() =>
+                  void callServerJson(appRef.current!, "comfyui_ui_settings_action", {
+                    action: "auto_detect",
+                  }).then(loadSnapshot)
+                }
+              >
+                <IconRefresh size={12} />
+                {t(lang, "autoDetect")}
+              </button>
+              <button class="btn sm" onClick={() => void runJobAction("free_memory_only")}>
+                <IconSpark size={12} />
+                {t(lang, "freeCacheOnly")}
+              </button>
+              <button class="btn sm" onClick={() => void runJobAction("free_memory")}>
+                <IconMemory size={12} />
+                {t(lang, "freeVram")}
+              </button>
+            </div>
+
+            <span class="toolbar-sep" aria-hidden="true" />
+
+            <div class="toolbar-group">
+              <button class="btn sm" onClick={() => setDeviceAction("clear_pending_queue")}>
+                <IconTrash size={12} />
+                {t(lang, "clearQueue")}
+              </button>
+              <button class="btn danger sm" onClick={() => setDeviceAction("interrupt_current")}>
+                <IconStop size={11} />
+                {t(lang, "interruptNow")}
+              </button>
+            </div>
+
+            <span class="toolbar-sep" aria-hidden="true" />
+
+            <div class="toolbar-group">
+              <button
+                type="button"
+                class="btn ghost sm icon-only"
+                aria-label={
+                  theme === "dark"
+                    ? lang === "en"
+                      ? "Switch to light theme"
+                      : "切换到浅色主题"
+                    : lang === "en"
+                      ? "Switch to dark theme"
+                      : "切换到深色主题"
+                }
+                title={theme === "dark" ? "Light" : "Dark"}
+                onClick={toggleTheme}
+              >
+                {theme === "dark" ? <IconSun size={14} /> : <IconMoon size={14} />}
+              </button>
+              <button
+                class="btn sm"
+                onClick={() => {
+                  languageTouched.current = true;
+                  setLang(lang === "zh-CN" ? "en" : "zh-CN");
+                }}
+              >
+                {lang === "zh-CN" ? "EN" : "中文"}
+              </button>
+            </div>
+          </div>
+        </header>
+
+        {/* Live Hardware Telemetry Strip */}
+        <div class="telemetry-bar">
+          <div class="telemetry-left">
+            {primaryGpu ? (
+              devices.map((gpu, idx) => {
+                const gTotal = gpu.vram_total || 0;
+                const gFree = gpu.vram_free || 0;
+                const gUsed = Math.max(0, gTotal - gFree);
+                const gPct = gTotal > 0 ? Math.min(100, Math.round((gUsed / gTotal) * 100)) : 0;
+                return (
+                  <span key={idx} class="gpu-chip">
+                    <span class="gpu-name">
+                      {devices.length > 1 ? `[GPU${gpu.index ?? idx}] ` : ""}
+                      {gpu.name}
+                    </span>
+                    <span class="vram-meter">
+                      <span class="muted">VRAM</span>
+                      <span class="vram-track">
+                        <span class={`vram-fill ${gPct >= 85 ? "high" : ""}`} style={{ width: `${gPct}%` }} />
+                      </span>
+                      <span class="mono">
+                        {formatBytesGb(gUsed)} / {formatBytesGb(gTotal)} ({gPct}%)
+                      </span>
+                    </span>
+                  </span>
+                );
+              })
+            ) : (
+              <span class="muted">
+                {wsConnected
+                  ? "已连接本地 ComfyUI"
+                  : `等待连接 ${state?.settings.comfyUrl || "http://127.0.0.1:8188"}`}
+              </span>
+            )}
+            {ramTotal > 0 && (
               <span class="vram-meter">
-                <span class="muted">VRAM</span>
-                <span class="vram-track">
-                  <span
-                    class={`vram-fill ${vramPct >= 85 ? "high" : ""}`}
-                    style={{ width: `${vramPct}%` }}
-                  />
+                <span class="muted">RAM</span>
+                <span class="vram-track" style={{ width: "52px" }}>
+                  <span class={`vram-fill ${ramPct >= 88 ? "high" : ""}`} style={{ width: `${ramPct}%` }} />
                 </span>
-                <span class="mono">
-                  {formatBytesGb(vramUsed)} / {formatBytesGb(vramTotal)} ({vramPct}%)
+                <span class="mono muted" style={{ fontSize: "11px" }}>
+                  {formatBytesGb(ramUsed)}/{formatBytesGb(ramTotal)}
                 </span>
               </span>
-            </>
-          ) : (
-            <span class="muted">
-              {wsConnected ? "已连接本地 ComfyUI" : `等待连接 ${state?.settings.comfyUrl || "http://127.0.0.1:8188"}`}
-            </span>
-          )}
-          {state?.systemStats?.system?.comfyui_version && (
-            <span class="muted mono">ComfyUI {state.systemStats.system.comfyui_version}</span>
-          )}
+            )}
+            {state?.systemStats?.system?.comfyui_version && (
+              <span class="muted mono" style={{ fontSize: "11px" }}>
+                ComfyUI {state.systemStats.system.comfyui_version}
+              </span>
+            )}
+          </div>
+          {state?.settings.comfyUrl && <span class="endpoint-tag">{state.settings.comfyUrl}</span>}
         </div>
-        <span class="muted mono" style={{ fontSize: "11px" }}>
-          {state?.settings.comfyUrl}
-        </span>
+
+        <nav class="tabs" aria-label="Studio Navigation">
+          {(
+            [
+              ["queue", t(lang, "tabQueue"), activeJobCount, <IconQueue size={14} />],
+              ["workflows", t(lang, "tabWorkflows"), state?.workflows.length || 0, <IconWorkflow size={14} />],
+              ["assets", t(lang, "tabAssets"), state?.assets.length || 0, <IconAssets size={14} />],
+              ["settings", t(lang, "tabSettings"), 0, <IconSettings size={14} />],
+            ] as const
+          ).map(([k, label, count, icon]) => (
+            <button
+              key={k}
+              class={`tab-btn ${tab === k ? "active" : ""}`}
+              onClick={() => setTab(k)}
+            >
+              {icon}
+              {label}
+              {count > 0 ? ` (${count})` : ""}
+            </button>
+          ))}
+        </nav>
       </div>
 
-      <nav class="tabs">
-        {(
-          [
-            ["queue", t(lang, "tabQueue"), state?.jobs.filter((j) => j.status === "running" || j.status === "queued").length || 0],
-            ["workflows", t(lang, "tabWorkflows"), state?.workflows.length || 0],
-            ["assets", t(lang, "tabAssets"), state?.assets.length || 0],
-            ["settings", t(lang, "tabSettings"), 0],
-          ] as Array<[TabKey, string, number]>
-        ).map(([k, label, count]) => (
-          <button
-            key={k}
-            class={`tab-btn ${tab === k ? "active" : ""}`}
-            onClick={() => setTab(k)}
-          >
-            {label}
-            {count > 0 ? ` (${count})` : ""}
-          </button>
-        ))}
-      </nav>
-
       {statusBanner && (
-        <div class="main-area" style={{ paddingBottom: 0 }}>
-          <div class="card row" style={{ borderColor: "var(--agy-warn)" }}>
-            <span>{statusBanner}</span>
-            <button class="btn sm" onClick={() => setStatusBanner(null)}>✕</button>
+        <div class="banner-wrap">
+          <div class={`status-banner ${tone}`} role="status">
+            <div class="status-banner-body">
+              {tone === "success" ? (
+                <IconCheck size={14} />
+              ) : tone === "danger" || tone === "warn" ? (
+                <IconAlert size={14} />
+              ) : (
+                <IconInfo size={14} />
+              )}
+              <span>{statusBanner}</span>
+            </div>
+            <button class="btn ghost sm icon-only" aria-label="Close" onClick={() => setStatusBanner(null)}>
+              ✕
+            </button>
           </div>
         </div>
       )}
 
       <main class="main-area">
-        {state?.truncated && Object.values(state.truncated).some(n=>n>0) && <small role="status">当前为有界预览；完整历史或模板可用列表工具分页查询。</small>}
+        {state?.truncated && Object.values(state.truncated).some((n) => n > 0) && (
+          <small class="muted" role="status">
+            当前为有界预览；完整历史或模板可用列表工具分页查询。
+          </small>
+        )}
+
         {/* TAB 1: TASK QUEUE */}
         {tab === "queue" && (
           <>
-            <div class="row">
-              <input class="input" aria-label="ComfyUI prompt_id" placeholder="ComfyUI prompt_id" value={externalId}
-                onInput={e=>setExternalId(e.currentTarget.value)}/>
-              <button class="btn sm" disabled={!externalId.trim()} onClick={()=>void attachExternal()}>
-                {lang==="en"?"Attach existing job":"接管现有任务"}
-              </button>
+            <div class="command-bar">
+              <div class="attach-group">
+                <input
+                  class="input"
+                  aria-label="ComfyUI prompt_id"
+                  placeholder="ComfyUI prompt_id"
+                  value={externalId}
+                  onInput={(e) => setExternalId(e.currentTarget.value)}
+                />
+                <button class="btn sm" disabled={!externalId.trim()} onClick={() => void attachExternal()}>
+                  {lang === "en" ? "Attach existing job" : "接管现有任务"}
+                </button>
+              </div>
+              <div class="toolbar-group">
+                <button
+                  class={`btn sm ${queuePeek ? "primary" : ""}`}
+                  onClick={() => {
+                    if (queuePeek) {
+                      setQueuePeek(null);
+                      return;
+                    }
+                    void callServerJson<{ running: any[]; pending: any[]; history?: any[] }>(
+                      appRef.current!,
+                      "comfyui_get_queue",
+                      { includeHistory: true, historyLimit: 12 },
+                    )
+                      .then((r) =>
+                        setQueuePeek({
+                          running: r.running || [],
+                          pending: r.pending || [],
+                          history: r.history,
+                        }),
+                      )
+                      .catch((e) => setStatusBanner(String(e)));
+                  }}
+                >
+                  <IconList size={12} />
+                  {t(lang, "peekQueue")}
+                </button>
+                <button class="btn sm" onClick={() => setDeviceAction("clear_history")}>
+                  <IconTrash size={12} />
+                  {t(lang, "clearHistory")}
+                </button>
+              </div>
             </div>
-            {state?.batches?.map(batch=>{
-              const remaining=batch.entries.filter(entry=>entry.status==="staged").length;
-              const failures=batch.entries.filter(entry=>entry.status==="failed").length;
-              const active=batch.entries.some(entry=>["queued","running","unresolved","unconfirmed"].includes(entry.status));
-              return <div class="card" key={batch.id}>
-                <div class="row"><strong>{batch.name}</strong><span class="muted">
-                  {batch.canceled?"已停止":batch.paused?"已暂停":batch.waitingForDevice?"等待原设备":remaining||active?"进行中":"已结束"} · {remaining} 待提交 · {failures} 失败
-                </span></div>
-                <div class="row">
-                  {!batch.canceled&&remaining>0&&<button class="btn sm" onClick={()=>void manageBatch(batch.paused?"resume":"pause",batch.id)}>{batch.paused?"恢复提交":"暂停提交"}</button>}
-                  {(remaining>0||active)&&<button class="btn danger sm" onClick={()=>void manageBatch("cancel",batch.id)}>{batchConfirm==="cancel:"+batch.id?"确认取消批次":"取消批次"}</button>}
-                  {failures>0&&<button class="btn sm" onClick={()=>void manageBatch("retry_failed",batch.id)}>{batchConfirm==="retry_failed:"+batch.id?"确认重跑失败项":"重跑失败项"}</button>}
+
+            {queuePeek && (
+              <div class="peek-drawer">
+                <div class="row" style={{ marginBottom: "6px" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                    <strong>{t(lang, "peekQueue")}</strong>
+                    <span class="pill running">Running {queuePeek.running.length}</span>
+                    <span class="pill queued">Pending {queuePeek.pending.length}</span>
+                  </div>
+                  <button class="btn ghost sm icon-only" onClick={() => setQueuePeek(null)}>
+                    ✕
+                  </button>
                 </div>
-                {batch.entries.some(entry=>entry.problem)&&<small>{batch.entries.find(entry=>entry.problem)?.problem}</small>}
-              </div>;
+                {queuePeek.running.length === 0 && queuePeek.pending.length === 0 ? (
+                  <div class="muted" style={{ padding: "6px 2px", fontSize: "12px" }}>
+                    {lang === "en" ? "Device queue is currently idle." : "当前设备队列空闲。"}
+                  </div>
+                ) : (
+                  [
+                    ...queuePeek.running.map((x) => ({ ...x, _q: "running" })),
+                    ...queuePeek.pending.map((x) => ({ ...x, _q: "pending" })),
+                  ].map((item: any) => (
+                    <div key={item.promptId} class="peek-item">
+                      <div style={{ display: "flex", alignItems: "center", gap: "7px", minWidth: 0 }}>
+                        <span class={`pill ${item._q === "running" ? "running" : "queued"}`}>
+                          {item._q}
+                        </span>
+                        <span class="mono" style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                          #{item.queueNumber} · {item.promptId.slice(0, 14)} ({item.nodeCount} 节点)
+                        </span>
+                      </div>
+                      {item.knownJobId ? (
+                        <button class="btn sm" onClick={() => setDetailJob(item.knownJobId)}>
+                          {item.workflowName || item.knownJobId}
+                        </button>
+                      ) : (
+                        <button
+                          class="btn primary sm"
+                          onClick={() => {
+                            setExternalId(item.promptId);
+                            void attachPromptId(item.promptId);
+                          }}
+                        >
+                          {lang === "en" ? "Attach" : "接管"}
+                        </button>
+                      )}
+                    </div>
+                  ))
+                )}
+                {queuePeek.history && queuePeek.history.length > 0 && (
+                  <details style={{ marginTop: "8px", fontSize: "11.5px" }}>
+                    <summary class="muted" style={{ cursor: "pointer" }}>
+                      最近历史 ({queuePeek.history.length})
+                    </summary>
+                    {queuePeek.history.map((h: any) => (
+                      <div key={h.promptId} class="peek-item">
+                        <span class="mono">
+                          {h.promptId.slice(0, 14)} · {h.statusStr || "?"} ({h.outputsCount} 输出)
+                        </span>
+                        {!h.knownJobId && (
+                          <button class="btn sm" onClick={() => void attachPromptId(h.promptId)}>
+                            {lang === "en" ? "Import" : "导入结果"}
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </details>
+                )}
+              </div>
+            )}
+
+            {state?.batches?.map((batch) => {
+              const total = Math.max(1, batch.entries.length);
+              const done = batch.entries.filter((e) => e.status === "completed").length;
+              const remaining = batch.entries.filter((e) => e.status === "staged").length;
+              const failures = batch.entries.filter((e) => e.status === "failed").length;
+              const skipped = batch.entries.filter((e) => e.status === "skipped").length;
+              const runningCount = batch.entries.filter((e) =>
+                ["queued", "running", "unresolved", "unconfirmed"].includes(e.status),
+              ).length;
+              const active = runningCount > 0;
+              return (
+                <div class="card batch-card" key={batch.id}>
+                  <div class="row">
+                    <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                      <strong>{batch.name}</strong>
+                      <span
+                        class={`pill ${
+                          batch.canceled
+                            ? "canceled"
+                            : batch.paused
+                              ? "queued"
+                              : remaining || active
+                                ? "running"
+                                : failures
+                                  ? "failed"
+                                  : "completed"
+                        }`}
+                      >
+                        {batch.canceled
+                          ? "已停止"
+                          : batch.paused
+                            ? "已暂停"
+                            : batch.waitingForDevice
+                              ? "等待原设备"
+                              : remaining || active
+                                ? "进行中"
+                                : "已结束"}
+                      </span>
+                      <span class="muted mono" style={{ fontSize: "11px" }}>
+                        {remaining} 待提交 · {done} 完成 · {failures} 失败
+                      </span>
+                    </div>
+                    <div class="toolbar-group">
+                      {!batch.canceled && remaining > 0 && (
+                        <button
+                          class="btn sm"
+                          onClick={() => void manageBatch(batch.paused ? "resume" : "pause", batch.id)}
+                        >
+                          {batch.paused ? "恢复提交" : "暂停提交"}
+                        </button>
+                      )}
+                      {(remaining > 0 || active) && (
+                        <button
+                          class="btn danger sm"
+                          onClick={() => void manageBatch("cancel", batch.id)}
+                        >
+                          {batchConfirm === "cancel:" + batch.id ? "确认取消批次" : "取消批次"}
+                        </button>
+                      )}
+                      {failures > 0 && (
+                        <button
+                          class="btn sm"
+                          onClick={() => void manageBatch("retry_failed", batch.id)}
+                        >
+                          {batchConfirm === "retry_failed:" + batch.id ? "确认重跑失败项" : "重跑失败项"}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div class="batch-bar" aria-hidden="true">
+                    {done > 0 && (
+                      <span class="batch-seg completed" style={{ width: `${(done / total) * 100}%` }} />
+                    )}
+                    {runningCount > 0 && (
+                      <span class="batch-seg active" style={{ width: `${(runningCount / total) * 100}%` }} />
+                    )}
+                    {failures > 0 && (
+                      <span class="batch-seg failed" style={{ width: `${(failures / total) * 100}%` }} />
+                    )}
+                    {skipped > 0 && (
+                      <span class="batch-seg skipped" style={{ width: `${(skipped / total) * 100}%` }} />
+                    )}
+                  </div>
+                  {batch.entries.some((e) => e.jobId) && (
+                    <div class="batch-entries">
+                      {batch.entries.map((entry, idx) => {
+                        const pillCls =
+                          entry.status === "completed"
+                            ? "completed"
+                            : entry.status === "running"
+                              ? "running"
+                              : entry.status === "failed"
+                                ? "failed"
+                                : entry.status === "staged" || entry.status === "queued"
+                                  ? "queued"
+                                  : "canceled";
+                        return (
+                          <div key={entry.jobId || idx} class="batch-entry-row">
+                            <div style={{ display: "flex", alignItems: "center", gap: "7px", minWidth: 0, flex: 1 }}>
+                              <span class="mono muted">#{(entry.index ?? idx) + 1}</span>
+                              <span class={`pill ${pillCls}`}>{entry.status}</span>
+                              <span class="mono" style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                {entry.params && Object.keys(entry.params).length > 0
+                                  ? Object.entries(entry.params)
+                                      .map(([k, v]) => `${k}=${v}`)
+                                      .join(", ")
+                                  : ""}
+                              </span>
+                            </div>
+                            {entry.jobId && entry.status === "staged" && !batch.canceled && (
+                              <button
+                                class="btn sm"
+                                onClick={() => void skipBatchEntry(batch.id, entry.jobId)}
+                              >
+                                {lang === "en" ? "Skip" : "跳过"}
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {batch.entries.some((entry) => entry.problem) && (
+                    <div class="error-callout" style={{ marginTop: "6px", fontSize: "11.5px" }}>
+                      {batch.entries.find((entry) => entry.problem)?.problem}
+                    </div>
+                  )}
+                </div>
+              );
             })}
+
             {state?.externalExecution && (
-              <div class="card" style={{ borderColor: "var(--agy-accent)" }}>
+              <div class="card external-exec-card">
                 <div class="row">
-                  <div>
+                  <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
                     <strong>ComfyUI Desktop 外部任务运行中</strong>
-                    <span class="muted mono" style={{ marginLeft: "8px", fontSize: "11px" }}>
-                      {state.externalExecution.promptId.slice(0, 12)}
-                    </span>
+                    <span class="endpoint-tag">{state.externalExecution.promptId.slice(0, 12)}</span>
                   </div>
                   <button class="btn danger sm" onClick={() => setDeviceAction("interrupt_current")}>
+                    <IconStop size={11} />
                     {t(lang, "interruptNow")}
                   </button>
                 </div>
@@ -880,119 +1454,251 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
               </div>
             )}
 
-            <div class="row">
-              <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
-                {(["all", "running", "queued", "completed", "failed", "canceled", "unresolved"] as const).map((f) => (
-                  <button
-                    key={f}
-                    class={`btn sm ${jobFilter === f ? "primary" : ""}`}
-                    onClick={() => {setJobOffset(0);setJobFilter(f);}}
-                  >
-                    {t(lang, f)}
-                  </button>
-                ))}
+            <div class="filter-bar">
+              <div class="segmented" role="group" aria-label="Job status filter">
+                {(["all", "running", "queued", "completed", "failed", "canceled", "unresolved"] as const).map(
+                  (f) => (
+                    <button
+                      key={f}
+                      class={`btn sm ${jobFilter === f ? "primary" : ""}`}
+                      onClick={() => {
+                        setJobOffset(0);
+                        setJobFilter(f);
+                      }}
+                    >
+                      {t(lang, f)}
+                    </button>
+                  ),
+                )}
               </div>
+              {((state?.jobTotal ?? 0) > jobWindow.current || jobOffset > 0) && (
+                <nav class="pager" aria-label="任务历史翻页" style={{ margin: 0 }}>
+                  <button
+                    class="btn sm"
+                    disabled={!jobOffset}
+                    onClick={() => setJobOffset(Math.max(0, jobOffset - jobWindow.current))}
+                  >
+                    上一页任务
+                  </button>
+                  <small class="mono muted">
+                    {jobOffset + 1}–{Math.min(jobOffset + jobWindow.current, state?.jobTotal ?? 0)} /{" "}
+                    {state?.jobTotal}
+                  </small>
+                  <button
+                    class="btn sm"
+                    disabled={jobOffset + jobWindow.current >= (state?.jobTotal ?? 0)}
+                    onClick={() => setJobOffset(jobOffset + jobWindow.current)}
+                  >
+                    下一页任务
+                  </button>
+                </nav>
+              )}
             </div>
 
-            {((state?.jobTotal??0)>jobWindow.current || jobOffset>0) && <nav class="pager" aria-label="任务历史翻页">
-              <button class="btn sm" disabled={!jobOffset} onClick={()=>setJobOffset(Math.max(0,jobOffset-jobWindow.current))}>上一页任务</button>
-              <small>{jobOffset+1}–{Math.min(jobOffset+jobWindow.current,state?.jobTotal??0)} / {state?.jobTotal}</small>
-              <button class="btn sm" disabled={jobOffset+jobWindow.current>=(state?.jobTotal??0)} onClick={()=>setJobOffset(jobOffset+jobWindow.current)}>下一页任务</button>
-            </nav>}
             {filteredJobs.length === 0 ? (
-              <div class="card muted">{t(lang, "noJobs")}</div>
+              <div class="card empty-state">
+                <span class="empty-state-icon">
+                  <IconQueue size={20} />
+                </span>
+                <p>{t(lang, "noJobs")}</p>
+                {jobFilter === "all" && (
+                  <button class="btn primary sm" onClick={() => setTab("workflows")}>
+                    <IconWorkflow size={13} />
+                    {lang === "en" ? "Browse templates" : "浏览可用工作流"}
+                  </button>
+                )}
+              </div>
             ) : (
               <div class="jobs-grid">
                 {filteredJobs.map((job) => (
-                  <div class="card" key={job.id}>
-                    <div class="row">
-                      <div>
-                        <strong>{job.workflowName}</strong>
-                        <span class="muted mono" style={{ marginLeft: "8px", fontSize: "11px" }}>
+                  <article class="card job-card" key={job.id}>
+                    <div class="job-card-head">
+                      <div class="job-card-titles">
+                        <div class="job-card-name">{job.workflowName}</div>
+                        <span class="job-card-id" title={job.id}>
                           {job.id}
                         </span>
                       </div>
                       <span class={`pill ${job.status}`}>{t(lang, job.status)}</span>
                     </div>
 
-                    {job.status !== "unresolved" && <div class="progress-track">
-                      <div
-                        class={`progress-fill ${
-                          job.status === "completed"
-                            ? "done"
-                            : !job.progress.isDeterminate && job.status === "running"
-                              ? "indeterminate"
-                              : ""
-                        }`}
-                        style={{
-                          width: `${job.status === "completed" ? 100 : (job.progress.percent ?? 0)}%`,
-                        }}
-                      />
-                    </div>}
+                    {job.status !== "unresolved" && (
+                      <div class="progress-track">
+                        <div
+                          class={`progress-fill ${
+                            job.status === "completed"
+                              ? "done"
+                              : !job.progress.isDeterminate && job.status === "running"
+                                ? "indeterminate"
+                                : ""
+                          }`}
+                          style={{
+                            width: `${job.status === "completed" ? 100 : (job.progress.percent ?? 0)}%`,
+                          }}
+                        />
+                      </div>
+                    )}
 
-                    <div class="row">
+                    <div class="job-metrics">
                       <span class="muted">
                         {job.status === "queued" && job.progress.queuePosition
                           ? `${t(lang, "waitingGpu")} (#${job.progress.queuePosition})`
                           : job.progress.label}
                       </span>
-                      <span class="mono muted" style={{ fontSize: "11px" }}>
-                        {job.status !== "unresolved" && job.progress.percent !== null ? `${job.progress.percent}%` : ""}
+                      <span class="mono muted" style={{ fontSize: "11px", flexShrink: 0 }}>
+                        {job.progress.totalNodes && job.progress.executedNodeCount !== undefined ? (
+                          <span>
+                            {job.progress.executedNodeCount}/{job.progress.totalNodes} 节点
+                            {job.status !== "unresolved" && job.progress.percent !== null ? " · " : ""}
+                          </span>
+                        ) : null}
+                        {job.status !== "unresolved" && job.progress.percent !== null ? (
+                          <span>{job.progress.percent}%</span>
+                        ) : null}
                         {job.durationMs ? ` · ${t(lang, "elapsed")} ${formatDuration(job.durationMs)}` : ""}
                       </span>
                     </div>
 
-                    {job.status==="running" && (job.hasPreview || job.preview?.dataUrl) &&
-                      <LiveFrame app={appRef.current} jobId={job.id} marker={job.previewRevision ?? job.preview?.updatedAt} embedded={job.preview?.dataUrl}/>}
+                    {job.status === "running" && (job.hasPreview || job.preview?.dataUrl) && (
+                      <LiveFrame
+                        app={appRef.current}
+                        jobId={job.id}
+                        marker={job.previewRevision ?? job.preview?.updatedAt}
+                        embedded={job.preview?.dataUrl}
+                      />
+                    )}
 
-                    {job.status === "running" && !!job.progress.maxSteps && <small class="muted">
-                      {job.progress.currentNodeType || job.progress.currentNodeTitle || job.progress.currentNodeId} · {job.progress.step}/{job.progress.maxSteps} Steps（当前节点）
-                    </small>}
+                    {job.status === "running" && !!job.progress.maxSteps && (
+                      <small class="muted" style={{ marginTop: "5px", fontSize: "11.5px" }}>
+                        {job.progress.currentNodeType ||
+                          job.progress.currentNodeTitle ||
+                          job.progress.currentNodeId}{" "}
+                        · {job.progress.step}/{job.progress.maxSteps} Steps（当前节点）
+                      </small>
+                    )}
+
+                    {job.textOutputs && job.textOutputs.length > 0 && (
+                      <div class="text-output-box">
+                        {job.textOutputs.slice(0, 3).map((txt) => (
+                          <div
+                            key={txt.nodeId}
+                            class="row"
+                            style={{ alignItems: "flex-start", gap: "6px", marginBottom: "3px" }}
+                          >
+                            <div style={{ whiteSpace: "pre-wrap", flex: 1, minWidth: 0 }}>
+                              <strong>{txt.nodeTitle || `#${txt.nodeId}`}:</strong>{" "}
+                              {txt.text.slice(0, 240)}
+                            </div>
+                            <button
+                              type="button"
+                              class="btn ghost sm icon-only"
+                              title={t(lang, "copyPath")}
+                              onClick={() => {
+                                void navigator.clipboard
+                                  ?.writeText(txt.text)
+                                  .then(() => setStatusBanner("已复制文本节点输出。"))
+                                  .catch(() => {});
+                              }}
+                            >
+                              <IconCopy size={11} />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
                     {job.error && (
-                      <div style={{ marginTop: "6px", color: "var(--agy-danger)", fontSize: "12px" }}>
+                      <div class="error-callout">
                         {job.error.nodeType ? `[${job.error.nodeType}] ` : ""}
                         {job.error.message}
                       </div>
                     )}
 
-                    <div class="row" style={{ marginTop: "10px", justifyContent: "flex-end" }}>
-                      <button class="btn sm" onClick={()=>setDetailJob(job.id)}>{lang==='en'?'Job details':'任务详情'}</button>
-                      {job.status === "unresolved" &&
-                        <button class="btn sm" onClick={() => void recheckResult(job.id)}>{t(lang, "recheckResult")}</button>}
-                      {(job.status === "running" || job.status === "queued") && (
-                        <button class="btn danger sm" onClick={() => {
-                          if (job.origin==="external" && externalCancel!==job.id) {setExternalCancel(job.id);return;}
-                          setExternalCancel(""); void runJobAction("cancel", { jobId: job.id, ...(job.origin==="external"?{confirm:true}:{}) });
-                        }}>
-                          {job.origin==="external" && externalCancel===job.id ? "确认取消外部任务" : t(lang, "cancel")}
+                    <div class="job-card-footer">
+                      <button class="btn sm" onClick={() => setDetailJob(job.id)}>
+                        {lang === "en" ? "Job details" : "任务详情"}
+                      </button>
+                      {job.status === "unresolved" && (
+                        <button class="btn sm" onClick={() => void recheckResult(job.id)}>
+                          {t(lang, "recheckResult")}
                         </button>
                       )}
-                      {job.origin!=="external" && (job.status === "failed" || job.status === "canceled" || job.status === "completed") && (
-                        <RetryJob key={job.id} id={job.id} ledger={rerunLedger.current} app={appRef.current} lang={lang} onSuccess={()=>void loadSnapshot()}/>
+                      {(job.status === "running" || job.status === "queued") && (
+                        <button
+                          class="btn danger sm"
+                          onClick={() => {
+                            if (job.origin === "external" && externalCancel !== job.id) {
+                              setExternalCancel(job.id);
+                              return;
+                            }
+                            setExternalCancel("");
+                            void runJobAction("cancel", {
+                              jobId: job.id,
+                              ...(job.origin === "external" ? { confirm: true } : {}),
+                            });
+                          }}
+                        >
+                          {job.origin === "external" && externalCancel === job.id
+                            ? "确认取消外部任务"
+                            : t(lang, "cancel")}
+                        </button>
                       )}
+                      {job.origin !== "external" &&
+                        (job.status === "failed" ||
+                          job.status === "canceled" ||
+                          job.status === "completed") && (
+                          <RetryJob
+                            key={job.id}
+                            id={job.id}
+                            ledger={rerunLedger.current}
+                            app={appRef.current}
+                            lang={lang}
+                            onSuccess={() => void loadSnapshot()}
+                          />
+                        )}
                       {job.status === "completed" && job.outputs?.[0]?.localPath && (
                         <button
                           class="btn sm"
-                          onClick={() => void handleOpenFileInAntigravity(job.outputs[0].localPath,job.outputs[0].id)}
+                          onClick={() =>
+                            void handleOpenFileInAntigravity(job.outputs[0].localPath, job.outputs[0].id)
+                          }
                         >
                           {t(lang, "openInSidePane")}
                         </button>
                       )}
-                      {job.status==="completed" && supportsCurrentChatMessage && appRef.current?.getHostCapabilities()?.message?.image && job.outputs.some(o=>o.kind==='image') &&
-                        (attachJob===job.id ? <div role="group" aria-label="确认将图片发送到当前对话">
-                          <button class="btn sm" onClick={()=>setAttachJob(null)}>返回，不发送</button>
-                          <button class="btn sm" onClick={()=>void handleSendJobToAgent(job,false,true)}>确认附图发送</button>
-                        </div> : <button class="btn sm" onClick={()=>setAttachJob(job.id)}>将图片附到当前对话…</button>)}
+                      {job.status === "completed" &&
+                        supportsCurrentChatMessage &&
+                        appRef.current?.getHostCapabilities()?.message?.image &&
+                        job.outputs.some((o) => o.kind === "image") &&
+                        (attachJob === job.id ? (
+                          <div
+                            role="group"
+                            aria-label="确认将图片发送到当前对话"
+                            style={{ display: "inline-flex", gap: "4px" }}
+                          >
+                            <button class="btn sm" onClick={() => setAttachJob(null)}>
+                              返回，不发送
+                            </button>
+                            <button
+                              class="btn primary sm"
+                              onClick={() => void handleSendJobToAgent(job, false, true)}
+                            >
+                              确认附图发送
+                            </button>
+                          </div>
+                        ) : (
+                          <button class="btn sm" onClick={() => setAttachJob(job.id)}>
+                            将图片附到当前对话…
+                          </button>
+                        ))}
                       {job.status === "completed" && job.outputs.length > 0 && (
-                        <button
-                          class="btn primary sm"
-                          onClick={() => void handleSendJobToAgent(job)}
-                        >
+                        <button class="btn primary sm" onClick={() => void handleSendJobToAgent(job)}>
+                          <IconSend size={11} />
                           {supportsCurrentChatMessage ? t(lang, "sendToChat") : t(lang, "startNewChat")}
                         </button>
                       )}
                     </div>
-                  </div>
+                  </article>
                 ))}
               </div>
             )}
@@ -1002,8 +1708,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         {/* TAB 2: WORKFLOWS */}
         {tab === "workflows" && (
           <>
-            <div class="row">
-              <div style={{ display: "flex", gap: "6px", flex: 1, minWidth: "220px" }}>
+            <div class="command-bar">
+              <div style={{ display: "flex", gap: "6px", flex: "1 1 240px", minWidth: "200px" }}>
                 <input
                   class="input"
                   placeholder="搜索工作流或标签..."
@@ -1012,7 +1718,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                 />
                 <select
                   class="select"
-                  style={{ width: "130px" }}
+                  style={{ width: "126px", flexShrink: 0 }}
                   value={wfCategory}
                   onChange={(e) => setWfCategory((e.target as HTMLSelectElement).value)}
                 >
@@ -1023,14 +1729,17 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                   <option value="audio">audio</option>
                 </select>
               </div>
-              <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+              <div class="toolbar-group" style={{ flexWrap: "wrap" }}>
                 <button class="btn primary sm" onClick={() => void handleSyncFromComfy()}>
+                  <IconRefresh size={12} />
                   {t(lang, "syncComfyWf")}
                 </button>
                 <button class="btn sm" onClick={() => setImportModalOpen(true)}>
+                  <IconUpload size={12} />
                   {t(lang, "importJson")}
                 </button>
                 <label class="btn sm" style={{ cursor: "pointer" }}>
+                  <IconFolder size={12} />
                   {t(lang, "importZip")}
                   <input
                     type="file"
@@ -1043,38 +1752,65 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
             </div>
 
             {filteredWorkflows.length === 0 ? (
-              <div class="card muted">{t(lang, "noWorkflows")}</div>
+              <div class="card empty-state">
+                <span class="empty-state-icon">
+                  <IconWorkflow size={20} />
+                </span>
+                <p>{t(lang, "noWorkflows")}</p>
+              </div>
             ) : (
-              <div class="grid-2">
-                <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+              <div class="wf-layout">
+                <aside class="wf-sidebar" aria-label="Workflow list">
                   {filteredWorkflows.map((wf) => (
                     <div
                       key={wf.id}
-                      class="card"
-                      style={{
-                        cursor: "pointer",
-                        borderColor:
-                          selectedWf?.id === wf.id ? "var(--agy-accent)" : "var(--agy-border)",
-                      }}
+                      class={`wf-item ${selectedWf?.id === wf.id ? "selected" : ""}`}
                       onClick={() => setSelectedWfId(wf.id)}
                     >
-                      <div class="row">
-                        <strong>{wf.name}</strong>
+                      <div class="row" style={{ alignItems: "flex-start" }}>
+                        <strong style={{ fontSize: "13px", lineHeight: 1.3 }}>{wf.name}</strong>
                         <span class="pill">{wf.sourceFormat.toUpperCase()}</span>
                       </div>
-                      <div class="muted" style={{ marginTop: "4px" }}>
-                        {wf.category} · {wf.nodeCount} 节点 · {wf.params.length} 参数
-                        {wf.verified ? " · 已验证" : ""}
+                      <div class="wf-item-meta">
+                        <span>{wf.category}</span>
+                        <span>·</span>
+                        <span class="mono">{wf.nodeCount} 节点</span>
+                        <span>·</span>
+                        <span class="mono">{wf.params.length} 参数</span>
+                        {wf.verified && (
+                          <span style={{ color: "var(--agy-success)", display: "inline-flex", alignItems: "center", gap: "2px" }}>
+                            · <IconCheck size={11} /> 已验证
+                          </span>
+                        )}
                       </div>
+                      {wf.tags && wf.tags.length > 0 && (
+                        <div class="wf-tags">
+                          {wf.tags.slice(0, 3).map((tag) => (
+                            <span key={tag} class="tag-chip">
+                              {tag}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   ))}
-                </div>
+                </aside>
 
                 {selectedWf && (
-                  <div class="card">
-                    <div class="row">
-                      <strong>{selectedWf.name}</strong>
-                      <div style={{ display: "flex", gap: "6px" }}>
+                  <section class="card wf-editor">
+                    <div class="wf-editor-head">
+                      <div style={{ minWidth: 0, flex: "1 1 200px" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                          <span class="wf-editor-title">{selectedWf.name}</span>
+                          <span class="pill">{selectedWf.category}</span>
+                          <span class="mono muted" style={{ fontSize: "11px" }}>
+                            {selectedWf.nodeCount} 节点
+                          </span>
+                        </div>
+                        {selectedWf.description && <p class="wf-desc">{selectedWf.description}</p>}
+                      </div>
+
+                      <div class="toolbar-group" style={{ flexWrap: "wrap" }}>
                         <button
                           class="btn sm"
                           onClick={() =>
@@ -1090,205 +1826,740 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                             )
                           }
                         >
+                          <IconCheck size={12} />
                           {t(lang, "validate")}
                         </button>
+                        {!selectedWf.guarded && (
+                          <button
+                            class="btn sm"
+                            onClick={() =>
+                              void callServerJson<UiWorkflowSummary>(
+                                appRef.current!,
+                                "comfyui_get_workflow",
+                                {
+                                  workflowId: selectedWf.id,
+                                  liveChoices: true,
+                                },
+                              )
+                                .then((res) => {
+                                  setLiveChoicesState({ wfId: selectedWf.id, params: res.params || [] });
+                                  setStatusBanner(
+                                    lang === "en"
+                                      ? "Refreshed live model & sampler choices."
+                                      : "已从当前 ComfyUI 刷新模型与采样器选项。",
+                                  );
+                                })
+                                .catch((e) => setStatusBanner(String(e)))
+                            }
+                          >
+                            <IconRefresh size={12} />
+                            {t(lang, "refreshChoices")}
+                          </button>
+                        )}
+                        <button
+                          class={`btn sm ${wfTopology?.wfId === selectedWf.id ? "primary" : ""}`}
+                          onClick={() => {
+                            if (wfTopology && wfTopology.wfId === selectedWf.id) {
+                              setWfTopology(null);
+                              return;
+                            }
+                            void callServerJson<{ topology?: any[] }>(
+                              appRef.current!,
+                              "comfyui_get_workflow",
+                              {
+                                workflowId: selectedWf.id,
+                                includeTopology: true,
+                                liveChoices: false,
+                              },
+                            )
+                              .then((res) =>
+                                setWfTopology({ wfId: selectedWf.id, nodes: res.topology || [] }),
+                              )
+                              .catch((e) => setStatusBanner(String(e)));
+                          }}
+                        >
+                          <IconTopology size={12} />
+                          {t(lang, "topology")}
+                        </button>
                         <button class="btn sm" onClick={() => void handleExportZip(selectedWf.id)}>
+                          <IconDownload size={12} />
                           {t(lang, "exportZip")}
                         </button>
+                        {!selectedWf.guarded &&
+                          (wfConfirmPush === selectedWf.id ? (
+                            <span style={{ display: "inline-flex", gap: "4px" }}>
+                              <button class="btn sm" onClick={() => setWfConfirmPush(null)}>
+                                {t(lang, "goBack")}
+                              </button>
+                              <button
+                                class="btn primary sm"
+                                onClick={() => {
+                                  const wid = selectedWf.id;
+                                  setWfConfirmPush(null);
+                                  void callServerJson<{ savedPath?: string }>(
+                                    appRef.current!,
+                                    "comfyui_ui_workflow_action",
+                                    {
+                                      action: "save_comfy_userdata",
+                                      workflowId: wid,
+                                      confirm: true,
+                                    },
+                                  )
+                                    .then((r) =>
+                                      setStatusBanner(`已保存到 ComfyUI Desktop (${r.savedPath})`),
+                                    )
+                                    .catch((e) => setStatusBanner(String(e)));
+                                }}
+                              >
+                                {lang === "en" ? "Confirm Push" : "确认推送"}
+                              </button>
+                            </span>
+                          ) : (
+                            <button class="btn sm" onClick={() => setWfConfirmPush(selectedWf.id)}>
+                              <IconUpload size={12} />
+                              {t(lang, "saveToDesktop")}
+                            </button>
+                          ))}
+                        {!selectedWf.guarded &&
+                          (wfConfirmDelete === selectedWf.id ? (
+                            <span style={{ display: "inline-flex", gap: "4px" }}>
+                              <button class="btn sm" onClick={() => setWfConfirmDelete(null)}>
+                                {t(lang, "goBack")}
+                              </button>
+                              <button
+                                class="btn danger sm"
+                                onClick={() => {
+                                  const wid = selectedWf.id;
+                                  setWfConfirmDelete(null);
+                                  void callServerJson(appRef.current!, "comfyui_ui_workflow_action", {
+                                    action: "delete",
+                                    workflowId: wid,
+                                    confirm: true,
+                                  })
+                                    .then(async () => {
+                                      setSelectedWfId(null);
+                                      setStatusBanner("工作流已删除");
+                                      await loadSnapshot();
+                                    })
+                                    .catch((e) => setStatusBanner(String(e)));
+                                }}
+                              >
+                                {t(lang, "confirmDelete")}
+                              </button>
+                            </span>
+                          ) : (
+                            <button class="btn danger sm" onClick={() => setWfConfirmDelete(selectedWf.id)}>
+                              <IconTrash size={12} />
+                              {t(lang, "delete")}
+                            </button>
+                          ))}
                       </div>
                     </div>
-                    <p class="muted">{selectedWf.description}</p>
-                    <div style={{ fontWeight: 600, margin: "8px 0 6px" }}>{t(lang, "paramsTitle")}</div>
-                    <div onInput={()=>{editEpoch.current++;}} onChange={()=>{editEpoch.current++;}}>
-                    {selectedWf.params.length>256 && <p class="muted">仅展示前 256 项可编辑参数，未显示项保留原值。</p>}
-                    {!formReady && <p role="status">{lang==='en'?'Loading workflow parameters…':'正在加载工作流参数…'}</p>}
-                    {formReady && selectedWf.params.slice(0,256).map((p) => {
-                      const isMedia = p.kind === "image" || p.kind === "video" || p.kind === "audio";
-                      return (
-                        <div key={p.key} style={{ marginBottom: "8px" }}>
-                          <div class="row" style={{ marginBottom: "2px" }}>
-                            <label class="muted">
-                              {p.labelZh} <span class="mono">({p.key})</span>
-                            </label>
-                            {uploadBlocks[p.key] && <span role="status">{uploadBlocks[p.key]} <button class="btn sm" onClick={()=>{
-                              uploading.current.delete(p.key); editEpoch.current++;setUploadBlocks(prev=>{const n={...prev};delete n[p.key];return n;});setParamDraft(prev=>({...prev,[p.key]:p.currentValue??p.defaultValue}));
-                            }}>恢复原输入</button></span>}
-                            {isMedia && (
-                              <label class="btn sm" style={{ cursor: "pointer" }}>
-                                {t(lang, "uploadMedia")}
-                                <input
-                                  type="file"
-                                  accept={
-                                    p.kind === "image"
-                                      ? "image/*"
-                                      : p.kind === "video"
-                                        ? "video/*"
-                                        : "audio/*"
-                                  }
-                                  style={{ display: "none" }}
-                                  onChange={(e) => void handleMediaParamUpload(p.key, e)}
-                                />
-                              </label>
+
+                    {wfTopology && wfTopology.wfId === selectedWf.id && (
+                      <div class="topology-box">
+                        <div class="row" style={{ marginBottom: "6px" }}>
+                          <strong style={{ fontSize: "12px" }}>
+                            {t(lang, "topology")} ({wfTopology.nodes.length})
+                          </strong>
+                          <button class="btn ghost sm icon-only" onClick={() => setWfTopology(null)}>
+                            ✕
+                          </button>
+                        </div>
+                        {wfTopology.nodes.map((n: any) => (
+                          <div key={n.id} class="topo-node">
+                            <span class="topo-id">#{n.id}</span>
+                            <strong>{n.classType}</strong>
+                            {n.title && <span class="muted">({n.title})</span>}
+                            {Object.entries(n.inputs || {}).map(([k, v]: [string, any]) =>
+                              v?.type === "link" ? (
+                                <span key={k} class="topo-link">
+                                  {k}←#{v.fromNodeId}:{v.fromSlot}
+                                </span>
+                              ) : (
+                                <span key={k} class="topo-scalar">
+                                  {k}={JSON.stringify(v?.value)}
+                                </span>
+                              ),
                             )}
                           </div>
-                          {p.choices && p.choices.length > 0 ? (
+                        ))}
+                      </div>
+                    )}
+
+                    <div class="section-heading">
+                      <span>{t(lang, "paramsTitle")}</span>
+                      <span class="mono" style={{ fontWeight: 500 }}>
+                        {activeParams.length}
+                      </span>
+                    </div>
+
+                    <div
+                      onInput={() => {
+                        editEpoch.current++;
+                      }}
+                      onChange={() => {
+                        editEpoch.current++;
+                      }}
+                    >
+                      {selectedWf.params.length > 256 && (
+                        <p class="muted">仅展示前 256 项可编辑参数，未显示项保留原值。</p>
+                      )}
+                      {!formReady && (
+                        <p class="muted" role="status">
+                          {lang === "en" ? "Loading workflow parameters…" : "正在加载工作流参数…"}
+                        </p>
+                      )}
+                      {formReady && (
+                        <div class="param-grid">
+                          {activeParams.slice(0, 256).map((p) => {
+                            const isMedia =
+                              p.kind === "image" || p.kind === "video" || p.kind === "audio";
+                            const wide = isWideParam(p) || activeParams.length <= 2;
+                            return (
+                              <div key={p.key} class={`param-field ${wide ? "span-2" : ""}`}>
+                                <div class="param-label-row">
+                                  <label class="param-label">
+                                    {p.labelZh} <span class="param-key">({p.key})</span>
+                                  </label>
+                                  {uploadBlocks[p.key] && (
+                                    <span role="status" class="muted" style={{ fontSize: "11px" }}>
+                                      {uploadBlocks[p.key]}{" "}
+                                      <button
+                                        class="btn sm"
+                                        onClick={() => {
+                                          uploading.current.delete(p.key);
+                                          editEpoch.current++;
+                                          setUploadBlocks((prev) => {
+                                            const n = { ...prev };
+                                            delete n[p.key];
+                                            return n;
+                                          });
+                                          setParamDraft((prev) => ({
+                                            ...prev,
+                                            [p.key]: p.currentValue ?? p.defaultValue,
+                                          }));
+                                        }}
+                                      >
+                                        恢复原输入
+                                      </button>
+                                    </span>
+                                  )}
+                                  {isMedia && (
+                                    <label class="btn sm" style={{ cursor: "pointer" }}>
+                                      <IconUpload size={11} />
+                                      {t(lang, "uploadMedia")}
+                                      <input
+                                        type="file"
+                                        accept={
+                                          p.kind === "image"
+                                            ? "image/*"
+                                            : p.kind === "video"
+                                              ? "video/*"
+                                              : "audio/*"
+                                        }
+                                        style={{ display: "none" }}
+                                        onChange={(e) => void handleMediaParamUpload(p.key, e)}
+                                      />
+                                    </label>
+                                  )}
+                                </div>
+
+                                {p.choices && p.choices.length > 0 ? (
+                                  <select
+                                    class="select"
+                                    aria-label={p.labelZh}
+                                    value={String(paramDraft[p.key] ?? "")}
+                                    onChange={(e) =>
+                                      setParamDraft((d) => ({
+                                        ...d,
+                                        [p.key]: (e.target as HTMLSelectElement).value,
+                                      }))
+                                    }
+                                  >
+                                    {isMedia &&
+                                      typeof paramDraft[p.key] === "string" &&
+                                      !p.choices.includes(String(paramDraft[p.key])) && (
+                                        <option value={String(paramDraft[p.key])}>
+                                          {String(paramDraft[p.key])}
+                                        </option>
+                                      )}
+                                    {p.choices.map((c) => (
+                                      <option key={c} value={c}>
+                                        {c}
+                                      </option>
+                                    ))}
+                                  </select>
+                                ) : p.valueType === "boolean" ? (
+                                  <label class="bool-toggle">
+                                    <input
+                                      type="checkbox"
+                                      aria-label={p.labelZh}
+                                      checked={paramDraft[p.key] === true}
+                                      onChange={(e) => {
+                                        const v = e.currentTarget.checked;
+                                        setParamDraft((d) => ({ ...d, [p.key]: v }));
+                                      }}
+                                    />
+                                    <span>{paramDraft[p.key] === true ? "true" : "false"}</span>
+                                  </label>
+                                ) : p.kind === "positive_prompt" || p.kind === "negative_prompt" ? (
+                                  <textarea
+                                    class="textarea"
+                                    aria-label={p.labelZh}
+                                    value={String(paramDraft[p.key] ?? "")}
+                                    onInput={(e) =>
+                                      setParamDraft((d) => ({
+                                        ...d,
+                                        [p.key]: (e.target as HTMLTextAreaElement).value,
+                                      }))
+                                    }
+                                  />
+                                ) : p.kind === "seed" ? (
+                                  <div class="seed-input-row">
+                                    <input
+                                      class="input"
+                                      aria-label={p.labelZh}
+                                      type="text"
+                                      inputMode="numeric"
+                                      value={String(paramDraft[p.key] ?? "")}
+                                      onInput={(e) =>
+                                        setParamDraft((d) => ({
+                                          ...d,
+                                          [p.key]: (e.target as HTMLInputElement).value,
+                                        }))
+                                      }
+                                    />
+                                    <button
+                                      type="button"
+                                      class="btn sm icon-only"
+                                      title={lang === "en" ? "Random seed" : "随机种子"}
+                                      aria-label={lang === "en" ? "Randomize seed" : "生成随机种子"}
+                                      onClick={() => {
+                                        editEpoch.current++;
+                                        setParamDraft((d) => ({
+                                          ...d,
+                                          [p.key]: randomSeedString(),
+                                        }));
+                                      }}
+                                    >
+                                      <IconDice size={14} />
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <input
+                                    class="input"
+                                    aria-label={p.labelZh}
+                                    type={
+                                      p.valueType === "integer" || p.valueType === "number"
+                                        ? "number"
+                                        : "text"
+                                    }
+                                    min={p.min}
+                                    max={p.max}
+                                    step={p.step ?? (p.valueType === "integer" ? 1 : "any")}
+                                    value={String(paramDraft[p.key] ?? "")}
+                                    onInput={(e) =>
+                                      setParamDraft((d) => ({
+                                        ...d,
+                                        [p.key]: (e.target as HTMLInputElement).value,
+                                      }))
+                                    }
+                                  />
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+
+                    {!selectedWf.guarded && (
+                      <details class="panel-section" style={{ fontSize: "12px" }}>
+                        <summary class="muted" style={{ cursor: "pointer", fontWeight: 550 }}>
+                          {lang === "en"
+                            ? "Advanced node input overrides (<nodeId>.<inputName>)"
+                            : "高级节点标量直改 (<nodeId>.<inputName>)"}
+                        </summary>
+                        <div class="row" style={{ marginTop: "8px" }}>
+                          <input
+                            class="input mono"
+                            style={{ flex: "1 1 150px" }}
+                            placeholder="例如 3.cfg 或 5.denoise"
+                            value={advKey}
+                            onInput={(e) => setAdvKey(e.currentTarget.value)}
+                          />
+                          <input
+                            class="input mono"
+                            style={{ flex: "1 1 150px" }}
+                            placeholder="标量值 (数字/文本/true/false)"
+                            value={advVal}
+                            onInput={(e) => setAdvVal(e.currentTarget.value)}
+                          />
+                          <button
+                            type="button"
+                            class="btn sm"
+                            onClick={() => {
+                              const k = advKey.trim();
+                              if (!/^[^.]+\..+$/.test(k)) {
+                                setStatusBanner("请输入 <nodeId>.<inputName> 格式");
+                                return;
+                              }
+                              let parsed: unknown = advVal;
+                              if (advVal === "true") parsed = true;
+                              else if (advVal === "false") parsed = false;
+                              else if (advVal.trim() !== "" && Number.isFinite(Number(advVal))) {
+                                parsed = Number(advVal);
+                              }
+                              editEpoch.current++;
+                              setAdvOverrides((prev) => ({ ...prev, [k]: parsed }));
+                              setAdvKey("");
+                              setAdvVal("");
+                            }}
+                          >
+                            {lang === "en" ? "Add" : "添加"}
+                          </button>
+                        </div>
+                        {Object.keys(advOverrides).length > 0 && (
+                          <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", marginTop: "8px" }}>
+                            {Object.entries(advOverrides).map(([k, v]) => (
+                              <span key={k} class="pill mono">
+                                {k}={String(v)}{" "}
+                                <button
+                                  type="button"
+                                  class="btn ghost sm icon-only"
+                                  style={{ padding: "0 3px" }}
+                                  onClick={() => {
+                                    editEpoch.current++;
+                                    setAdvOverrides((prev) => {
+                                      const n = { ...prev };
+                                      delete n[k];
+                                      return n;
+                                    });
+                                  }}
+                                >
+                                  ✕
+                                </button>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </details>
+                    )}
+
+                    {!selectedWf.guarded && (
+                      <div class="panel-section">
+                        <div class="row">
+                          <button class="btn sm" type="button" onClick={() => void chooseOutputs()}>
+                            选择输出节点
+                          </button>
+                          <label class="check-chip">
+                            <input
+                              type="checkbox"
+                              checked={frontPriority}
+                              onChange={(e) => {
+                                editEpoch.current++;
+                                setFrontPriority(e.currentTarget.checked);
+                              }}
+                            />
+                            {t(lang, "frontQueue")}
+                          </label>
+                        </div>
+                        {!!availableOutputs.length && (
+                          <fieldset class="options-fieldset">
+                            <legend>输出节点（留空运行全部）</legend>
+                            {availableOutputs.map((node) => (
+                              <label key={node.id} class="check-chip">
+                                <input
+                                  type="checkbox"
+                                  checked={outputNodes.includes(node.id)}
+                                  onChange={(e) => {
+                                    const checked = e.currentTarget.checked;
+                                    editEpoch.current++;
+                                    setOutputNodes((value) =>
+                                      checked
+                                        ? [...value, node.id]
+                                        : value.filter((id) => id !== node.id),
+                                    );
+                                  }}
+                                />
+                                {node.title} · {node.id}
+                              </label>
+                            ))}
+                          </fieldset>
+                        )}
+                        {batchCount > 1 && (
+                          <div class="batch-controls-grid">
+                            <label class="check-chip">
+                              <input
+                                type="checkbox"
+                                checked={startPaused}
+                                onChange={(e) => {
+                                  editEpoch.current++;
+                                  setStartPaused(e.currentTarget.checked);
+                                }}
+                              />
+                              先暂停提交
+                            </label>
+                            {!!selectedWf.params.some((p) => p.kind === "seed") && (
+                              <label class="inline-select-label">
+                                批量 Seed
+                                <select
+                                  class="select"
+                                  value={seedStrategy}
+                                  onChange={(e) => {
+                                    editEpoch.current++;
+                                    setSeedStrategy(e.currentTarget.value as typeof seedStrategy);
+                                  }}
+                                >
+                                  <option value="">自动</option>
+                                  <option value="fixed">固定</option>
+                                  <option value="increment">递增</option>
+                                  <option value="random">随机</option>
+                                </select>
+                              </label>
+                            )}
+                            {["random", "increment"].includes(seedStrategy) &&
+                              selectedWf.params.filter((p) => p.kind === "seed").length > 1 && (
+                                <label class="inline-select-label">
+                                  Seed 输入
+                                  <select
+                                    class="select"
+                                    value={seedKey}
+                                    onChange={(e) => {
+                                      editEpoch.current++;
+                                      setSeedKey(e.currentTarget.value);
+                                    }}
+                                  >
+                                    <option value="">选择节点</option>
+                                    <option value="__ALL__">
+                                      {lang === "en" ? "All samplers" : "全部 Seed (同步)"}
+                                    </option>
+                                    {selectedWf.params
+                                      .filter((p) => p.kind === "seed")
+                                      .map((p) => (
+                                        <option key={p.key} value={p.key}>
+                                          {p.nodeTitle || p.nodeType} · {p.nodeId}
+                                        </option>
+                                      ))}
+                                  </select>
+                                </label>
+                              )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {uncertain && (
+                      <div class="panel-section" role="status">
+                        <div class="row">
+                          <span class="mono" style={{ fontSize: "11.5px" }}>
+                            提交键：<code>{uncertain}</code>
+                          </span>
+                          <div class="toolbar-group">
+                            <button
+                              class="btn sm"
+                              onClick={async () => {
+                                try {
+                                  const r = await callServerJson<any>(
+                                    appRef.current!,
+                                    "comfyui_find_submission",
+                                    { idempotencyKey: uncertain },
+                                  );
+                                  if (r.found && (r.job?.id || r.jobIds?.length)) {
+                                    attempt.current.delete(selectedWf.id);
+                                    setUncertain("");
+                                    setTab("queue");
+                                    await loadSnapshot();
+                                  } else if (r.found === false) {
+                                    setCheckedAbsent(uncertain);
+                                    setStatusBanner(
+                                      "没有找到登记记录；这不代表 ComfyUI 未接收，先核对原队列。",
+                                    );
+                                  }
+                                } catch (e) {
+                                  setStatusBanner(String(e));
+                                }
+                              }}
+                            >
+                              按原提交键找回
+                            </button>
+                            {checkedAbsent === uncertain && (
+                              <button
+                                class="btn sm"
+                                onClick={() => {
+                                  if (attempt.current.get(selectedWf.id) !== uncertain) return;
+                                  attempt.current.delete(selectedWf.id);
+                                  retryKey.current.set(selectedWf.id, uncertain);
+                                  setCheckedAbsent("");
+                                  setUncertain("");
+                                  setStatusBanner(
+                                    "未自动提交。再次点击运行将复用原键；如参数变更被拒绝，请核对原记录。",
+                                  );
+                                }}
+                              >
+                                我已核实未提交，允许使用原键重试
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {skillOpen && (
+                      <div class="panel-section">
+                        <div class="row" style={{ marginBottom: "8px" }}>
+                          <label class="inline-select-label">
+                            按需读取 Skill 文件
                             <select
                               class="select"
-                              value={String(paramDraft[p.key] ?? "")}
-                              onChange={(e) =>
-                                setParamDraft((d) => ({
-                                  ...d,
-                                  [p.key]: (e.target as HTMLSelectElement).value,
-                                }))
-                              }
+                              value={skillPath}
+                              onChange={async (e) => {
+                                const rel = e.currentTarget.value;
+                                const wid = selectedWf.id;
+                                const seq = ++skillRead.current;
+                                setSkillPath(rel);
+                                setSkillLoaded(false);
+                                setSkillContent("");
+                                try {
+                                  const r = await callServerJson<{ content: string }>(
+                                    appRef.current!,
+                                    "comfyui_ui_workflow_action",
+                                    { action: "read_skill", workflowId: wid, relPath: rel },
+                                  );
+                                  if (seq === skillRead.current) {
+                                    setSkillContent(r.content || "");
+                                    setSkillLoaded(true);
+                                  }
+                                } catch (err) {
+                                  setStatusBanner(String(err));
+                                }
+                              }}
                             >
-                              {isMedia && typeof paramDraft[p.key]==='string' && !p.choices.includes(String(paramDraft[p.key])) &&
-                                <option value={String(paramDraft[p.key])}>{String(paramDraft[p.key])}</option>}
-                              {p.choices.map((c) => (
-                                <option key={c} value={c}>{c}</option>
+                              {[...new Set(["SKILL.md", ...selectedWf.skillFiles])].map((x) => (
+                                <option key={x} value={x}>
+                                  {x}
+                                </option>
                               ))}
                             </select>
-                          ) : p.valueType==="boolean" ? <input type="checkbox" aria-label={p.labelZh} checked={paramDraft[p.key]===true} onChange={e=>{const v=e.currentTarget.checked;setParamDraft(d=>({...d,[p.key]:v}));}}/>
-                          : p.kind === "positive_prompt" || p.kind === "negative_prompt" ? (
-                            <textarea
-                              class="textarea"
-                              value={String(paramDraft[p.key] ?? "")}
-                              onInput={(e) =>
-                                setParamDraft((d) => ({
-                                  ...d,
-                                  [p.key]: (e.target as HTMLTextAreaElement).value,
-                                }))
-                              }
-                            />
-                          ) : (
-                            <input
-                              class="input"
-                              aria-label={p.labelZh}
-                              type={p.kind!=="seed" && (p.valueType==="integer"||p.valueType==="number")?"number":"text"}
-                              inputMode={p.kind==="seed"?"numeric":undefined}
-                              min={p.min} max={p.max} step={p.step??(p.valueType==="integer"?1:"any")}
-                              value={String(paramDraft[p.key] ?? "")}
-                              onInput={(e) =>
-                                setParamDraft((d) => ({
-                                  ...d,
-                                  [p.key]: (e.target as HTMLInputElement).value,
-                                }))
-                              }
-                            />
-                          )}
+                          </label>
+                          <button
+                            class="btn primary sm"
+                            disabled={selectedWf.guarded || !skillLoaded}
+                            onClick={() =>
+                              void callServerJson(appRef.current!, "comfyui_ui_workflow_action", {
+                                action: "save_skill",
+                                relPath: skillPath,
+                                workflowId: selectedWf.id,
+                                content: skillContent,
+                              })
+                                .then(() => setStatusBanner("工作流资料已更新：" + skillPath))
+                                .catch((e) => setStatusBanner(String(e)))
+                            }
+                          >
+                            {t(lang, "saveSkill")}
+                          </button>
                         </div>
-                      );
-                    })}
+                        <textarea
+                          readOnly={selectedWf.guarded || !skillLoaded}
+                          class="textarea"
+                          style={{ minHeight: "160px" }}
+                          value={skillContent}
+                          onInput={(e) => setSkillContent((e.target as HTMLTextAreaElement).value)}
+                        />
+                      </div>
+                    )}
 
-                    </div>
-                    <div class="row" style={{ marginTop: "12px" }}>
-                      <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
-                        <button disabled={!formReady||selectedWf.guarded} title={selectedWf.guarded?'原版本模板为只读，可以调整本次参数运行。':undefined}
+                    <div class="run-dock">
+                      <div class="toolbar-group">
+                        <button
+                          disabled={!formReady || selectedWf.guarded}
+                          title={
+                            selectedWf.guarded
+                              ? "原版本模板为只读，可以调整本次参数运行。"
+                              : undefined
+                          }
                           class="btn sm"
                           onClick={() =>
                             void callServerJson(appRef.current!, "comfyui_ui_workflow_action", {
                               action: "update_params",
                               workflowId: selectedWf.id,
-                              params: paramDraft,
+                              params: { ...paramDraft, ...advOverrides },
                             }).then(() => setStatusBanner("参数默认配置已保存"))
                           }
                         >
                           {t(lang, "saveParams")}
                         </button>
                         <button
-                          class="btn sm"
+                          class={`btn sm ${skillOpen ? "primary" : ""}`}
                           onClick={() => {
-                            const seq=++skillRead.current;
-                            if(skillOpen){setSkillOpen(false);setSkillLoaded(false);return;}
-                            setSkillPath('SKILL.md');setSkillOpen(true);setSkillLoaded(false);setSkillContent('');
-                            void callServerJson<{content:string}>(appRef.current!,'comfyui_ui_workflow_action',{action:'read_skill',workflowId:selectedWf.id,relPath:'SKILL.md'})
-                              .then(r=>{if(seq===skillRead.current){setSkillContent(r.content||'');setSkillLoaded(true);}})
-                              .catch(e=>{if(seq===skillRead.current)setStatusBanner(String(e));});
+                            const seq = ++skillRead.current;
+                            if (skillOpen) {
+                              setSkillOpen(false);
+                              setSkillLoaded(false);
+                              return;
+                            }
+                            setSkillPath("SKILL.md");
+                            setSkillOpen(true);
+                            setSkillLoaded(false);
+                            setSkillContent("");
+                            void callServerJson<{ content: string }>(
+                              appRef.current!,
+                              "comfyui_ui_workflow_action",
+                              {
+                                action: "read_skill",
+                                workflowId: selectedWf.id,
+                                relPath: "SKILL.md",
+                              },
+                            )
+                              .then((r) => {
+                                if (seq === skillRead.current) {
+                                  setSkillContent(r.content || "");
+                                  setSkillLoaded(true);
+                                }
+                              })
+                              .catch((e) => {
+                                if (seq === skillRead.current) setStatusBanner(String(e));
+                              });
                           }}
                         >
                           {t(lang, "skillTitle")}
                         </button>
                       </div>
-                      <div style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+
+                      <div class="toolbar-group" style={{ gap: "8px" }}>
                         <span class="muted">{t(lang, "batchCount")}</span>
                         <select
                           class="select"
-                          style={{ width: "62px", padding: "3px 6px" }}
-                          aria-label={lang==="en"?"Batch count":"批次数量"}
+                          style={{ width: "64px", padding: "4px 6px" }}
+                          aria-label={lang === "en" ? "Batch count" : "批次数量"}
                           value={String(batchCount)}
-                          onChange={(e) => setBatchCount(Number((e.target as HTMLSelectElement).value) || 1)}
+                          onChange={(e) =>
+                            setBatchCount(Number((e.target as HTMLSelectElement).value) || 1)
+                          }
                         >
                           {[1, 2, 3, 4, 6, 8].map((n) => (
-                            <option key={n} value={n}>{n}</option>
+                            <option key={n} value={n}>
+                              {n}
+                            </option>
                           ))}
                         </select>
-                        <button class="btn primary sm" disabled={!formReady || working || !!uncertain || Object.keys(uploadBlocks).length>0}
-                          onClick={()=>void doRun()}>
+                        <button
+                          class="btn primary run-cta"
+                          disabled={
+                            !formReady ||
+                            working ||
+                            !!uncertain ||
+                            Object.keys(uploadBlocks).length > 0
+                          }
+                          onClick={() => void doRun()}
+                        >
+                          <IconPlay size={12} />
                           {t(lang, "runNow")}
                         </button>
                       </div>
                     </div>
-
-                    {!selectedWf.guarded && <div class="card">
-                      <button class="btn sm" type="button" onClick={()=>void chooseOutputs()}>选择输出节点</button>
-                      {!!availableOutputs.length && <fieldset><legend>输出节点（留空运行全部）</legend>
-                        {availableOutputs.map(node=><label key={node.id}>
-                          <input type="checkbox" checked={outputNodes.includes(node.id)} onChange={e=>{
-                            const checked=e.currentTarget.checked;editEpoch.current++;
-                            setOutputNodes(value=>checked?[...value,node.id]:value.filter(id=>id!==node.id));
-                          }}/>{node.title} · {node.id}
-                        </label>)}</fieldset>}
-                      {batchCount>1&&<div class="row">
-                        <label><input type="checkbox" checked={startPaused} onChange={e=>{editEpoch.current++;setStartPaused(e.currentTarget.checked);}}/>先暂停提交</label>
-                        {!!selectedWf.params.some(p=>p.kind==="seed")&&<label>批量 Seed
-                          <select class="select" value={seedStrategy} onChange={e=>{editEpoch.current++;setSeedStrategy(e.currentTarget.value as typeof seedStrategy);}}>
-                            <option value="">自动</option><option value="fixed">固定</option><option value="increment">递增</option><option value="random">随机</option>
-                          </select></label>}
-                        {["random","increment"].includes(seedStrategy)&&selectedWf.params.filter(p=>p.kind==="seed").length>1&&<label>Seed 输入
-                          <select class="select" value={seedKey} onChange={e=>{editEpoch.current++;setSeedKey(e.currentTarget.value);}}>
-                            <option value="">选择节点</option>{selectedWf.params.filter(p=>p.kind==="seed").map(p=><option key={p.key} value={p.key}>{p.nodeTitle||p.nodeType} · {p.nodeId}</option>)}
-                          </select></label>}
-                      </div>}
-                    </div>}
-                    {uncertain && <div class="card" role="status">提交键：<code>{uncertain}</code>
-                      <button class="btn sm" onClick={async()=>{
-                        try{const r=await callServerJson<any>(appRef.current!,'comfyui_find_submission',{idempotencyKey:uncertain});
-                          if(r.found && (r.job?.id||r.jobIds?.length)){attempt.current.delete(selectedWf.id);setUncertain('');setTab('queue');await loadSnapshot();}
-                          else if(r.found===false){setCheckedAbsent(uncertain);setStatusBanner('没有找到登记记录；这不代表 ComfyUI 未接收，先核对原队列。');}
-                        }catch(e){setStatusBanner(String(e));}
-                      }}>按原提交键找回</button>
-                      {checkedAbsent===uncertain && <button class="btn sm" onClick={()=>{if(attempt.current.get(selectedWf.id)!==uncertain)return;
-                        attempt.current.delete(selectedWf.id);retryKey.current.set(selectedWf.id,uncertain);setCheckedAbsent('');setUncertain('');setStatusBanner('未自动提交。再次点击运行将复用原键；如参数变更被拒绝，请核对原记录。');}}>我已核实未提交，允许使用原键重试</button>}</div>}
-                    {skillOpen && (
-                      <div style={{ marginTop: "10px" }}>
-                        <label>按需读取 Skill 文件 <select value={skillPath} onChange={async e=>{
-                          const rel=e.currentTarget.value,wid=selectedWf.id,seq=++skillRead.current;setSkillPath(rel);setSkillLoaded(false);setSkillContent('');
-                          try{const r=await callServerJson<{content:string}>(appRef.current!,'comfyui_ui_workflow_action',{action:'read_skill',workflowId:wid,relPath:rel});if(seq===skillRead.current){setSkillContent(r.content||'');setSkillLoaded(true);}}
-                          catch(e){setStatusBanner(String(e));}
-                        }}>{[...new Set(['SKILL.md',...selectedWf.skillFiles])].map(x=><option value={x}>{x}</option>)}</select></label>
-                        <textarea readOnly={selectedWf.guarded || !skillLoaded}
-                          class="textarea"
-                          style={{ minHeight: "150px" }}
-                          value={skillContent}
-                          onInput={(e) => setSkillContent((e.target as HTMLTextAreaElement).value)}
-                        />
-                        <button
-                          class="btn primary sm"
-                          disabled={selectedWf.guarded || !skillLoaded}
-                          style={{ marginTop: "6px" }}
-                          onClick={() =>
-                            void callServerJson(appRef.current!, "comfyui_ui_workflow_action", {
-                              action: "save_skill",relPath:skillPath,
-                              workflowId: selectedWf.id,
-                              content: skillContent,
-                            }).then(() => setStatusBanner("工作流资料已更新：" + skillPath)).catch(e=>setStatusBanner(String(e)))
-                          }
-                        >
-                          {t(lang, "saveSkill")}
-                        </button>
-                      </div>
-                    )}
-                  </div>
+                  </section>
                 )}
               </div>
             )}
@@ -1298,70 +2569,131 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         {/* TAB 3: ASSETS */}
         {tab === "assets" && (
           <>
-            <div class="row">
-              <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+            <div class="command-bar">
+              <div class="segmented" role="group" aria-label="Asset media filter">
                 {(["all", "image", "video", "audio"] as const).map((k) => (
                   <button
                     key={k}
                     class={`btn sm ${assetFilter === k ? "primary" : ""}`}
-                    onClick={() => {setAssetOffset(0);setAssetFilter(k);}}
+                    onClick={() => {
+                      setAssetOffset(0);
+                      setAssetFilter(k);
+                    }}
                   >
                     {k === "all" ? t(lang, "all") : k.toUpperCase()}
                   </button>
                 ))}
               </div>
-              <div style={{ display: "flex", gap: "6px", flex: 1, maxWidth: "340px" }}>
+              <div style={{ display: "flex", gap: "6px", flex: "1 1 240px", maxWidth: "400px" }}>
                 <input
                   class="input"
                   placeholder="搜索文件名、模型或工作流..."
                   value={assetSearch}
-                  maxLength={256} onInput={(e) => {setAssetOffset(0);setAssetSearch(e.currentTarget.value);}}
+                  maxLength={256}
+                  onInput={(e) => {
+                    setAssetOffset(0);
+                    setAssetSearch(e.currentTarget.value);
+                  }}
                 />
+                {assetSearch && (
+                  <button
+                    type="button"
+                    class="btn ghost sm icon-only"
+                    aria-label="Clear search"
+                    onClick={() => {
+                      setAssetOffset(0);
+                      setAssetSearch("");
+                    }}
+                  >
+                    ✕
+                  </button>
+                )}
                 <button class="btn sm" onClick={() => void runJobAction("open_dir")}>
+                  <IconFolder size={12} />
                   {t(lang, "openFolder")}
                 </button>
               </div>
             </div>
 
-            {((state?.assetTotal??0)>assetWindow.current || assetOffset>0) && <nav class="pager" aria-label="生成资产翻页">
-              <button class="btn sm" disabled={!assetOffset} onClick={()=>setAssetOffset(Math.max(0,assetOffset-assetWindow.current))}>上一页资产</button>
-              <small>{assetOffset+1}–{Math.min(assetOffset+assetWindow.current,state?.assetTotal??0)} / {state?.assetTotal}</small>
-              <button class="btn sm" disabled={assetOffset+assetWindow.current>=(state?.assetTotal??0)} onClick={()=>setAssetOffset(assetOffset+assetWindow.current)}>下一页资产</button>
-            </nav>}
+            {((state?.assetTotal ?? 0) > assetWindow.current || assetOffset > 0) && (
+              <nav class="pager" aria-label="生成资产翻页">
+                <button
+                  class="btn sm"
+                  disabled={!assetOffset}
+                  onClick={() => setAssetOffset(Math.max(0, assetOffset - assetWindow.current))}
+                >
+                  上一页资产
+                </button>
+                <small class="mono muted">
+                  {assetOffset + 1}–
+                  {Math.min(assetOffset + assetWindow.current, state?.assetTotal ?? 0)} /{" "}
+                  {state?.assetTotal}
+                </small>
+                <button
+                  class="btn sm"
+                  disabled={assetOffset + assetWindow.current >= (state?.assetTotal ?? 0)}
+                  onClick={() => setAssetOffset(assetOffset + assetWindow.current)}
+                >
+                  下一页资产
+                </button>
+              </nav>
+            )}
+
             {filteredAssets.length === 0 ? (
-              <div class="card muted">{t(lang, "noAssets")}</div>
+              <div class="card empty-state">
+                <span class="empty-state-icon">
+                  <IconAssets size={20} />
+                </span>
+                <p>{t(lang, "noAssets")}</p>
+              </div>
             ) : (
               <div class="assets-grid">
                 {filteredAssets.map((a) => (
-                  <div class="card" key={a.id} style={{ padding: "8px" }}>
-                    <button type="button" class="thumb-box" aria-label={a.filename} onClick={() => void handleOpenLightbox(a)}>
+                  <div class="card asset-card" key={a.id}>
+                    <button
+                      type="button"
+                      class="thumb-box"
+                      aria-label={a.filename}
+                      onClick={() => void handleOpenLightbox(a)}
+                    >
                       {a.kind === "image" && thumbUrls[a.id] ? (
-                        <img src={thumbUrls[a.id]} alt={a.filename} />
+                        <>
+                          <img src={thumbUrls[a.id]} alt={a.filename} />
+                          <span class="thumb-kind-badge">{a.kind.toUpperCase()}</span>
+                        </>
                       ) : (
-                        <span class="mono muted">{a.kind?.toUpperCase() || "FILE"}</span>
+                        <>
+                          {a.kind === "video" ? (
+                            <IconVideo size={26} />
+                          ) : a.kind === "audio" ? (
+                            <IconAudio size={26} />
+                          ) : (
+                            <IconAssets size={26} />
+                          )}
+                          <span class="mono muted" style={{ fontSize: "11px" }}>
+                            {a.kind?.toUpperCase() || "FILE"}
+                          </span>
+                        </>
                       )}
                     </button>
-                    <div
-                      style={{
-                        marginTop: "6px",
-                        fontWeight: 600,
-                        fontSize: "12px",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      }}
-                    >
+                    <div class="asset-title" title={a.filename}>
                       {a.filename}
                     </div>
-                    <div class="muted" style={{ fontSize: "11px" }}>
+                    <div class="asset-sub" title={a.workflowName}>
                       {a.workflowName}
                     </div>
-                    <div class="row" style={{ marginTop: "6px" }}>
+                    <div class="row" style={{ marginTop: "2px" }}>
                       {a.workflowId && (
                         <button
                           class="btn sm"
                           onClick={() => {
-                            if(a.paramsSummary){applyAssetParams.current={id:a.workflowId!,values:a.paramsSummary};setAssetParamEpoch(n=>n+1);}
+                            if (a.paramsSummary) {
+                              applyAssetParams.current = {
+                                id: a.workflowId!,
+                                values: a.paramsSummary,
+                              };
+                              setAssetParamEpoch((n) => n + 1);
+                            }
                             setSelectedWfId(a.workflowId!);
                             setTab("workflows");
                           }}
@@ -1380,7 +2712,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                           {t(lang, "confirmDelete")}
                         </button>
                       ) : (
-                        <button class="btn sm" onClick={() => setConfirmDeleteId(a.id)}>
+                        <button class="btn ghost danger-hover sm" onClick={() => setConfirmDeleteId(a.id)}>
                           {t(lang, "delete")}
                         </button>
                       )}
@@ -1395,149 +2727,472 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         {/* TAB 4: SETTINGS */}
         {tab === "settings" && (
           <div class="grid-2">
+            <div class="card" style={{ gridColumn: "1 / -1" }}>
+              <div class="row" style={{ marginBottom: "10px" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                  <strong style={{ fontSize: "14px" }}>{t(lang, "updateTitle")}</strong>
+                  <span class="endpoint-tag">
+                    v{state?.pluginInfo?.version || version}
+                  </span>
+                  {(state?.pluginInfo?.isTestBuild ?? version.includes("-")) && (
+                    <span class="pill queued">{t(lang, "testBuildBadge")}</span>
+                  )}
+                  {state?.pluginInfo?.installMode && (
+                    <span class="pill">{state.pluginInfo.installMode}</span>
+                  )}
+                  {state?.pluginInfo?.localCommitSha && (
+                    <span class="endpoint-tag">
+                      @{state.pluginInfo.localCommitSha.slice(0, 7)}
+                    </span>
+                  )}
+                  {updateCheck && (
+                    <span
+                      class={`pill ${
+                        updateCheck.updateAvailable
+                          ? "running"
+                          : updateCheck.updateReason === "local_ahead"
+                            ? "queued"
+                            : "completed"
+                      }`}
+                    >
+                      {updateCheck.updateReason === "version_newer"
+                        ? t(lang, "updateAvailable")
+                        : updateCheck.updateReason === "commit_ahead"
+                          ? t(lang, "updateCommitAhead")
+                          : updateCheck.updateReason === "local_ahead"
+                            ? t(lang, "updateLocalAhead")
+                            : t(lang, "updateUpToDate")}
+                    </span>
+                  )}
+                </div>
+
+                <div class="toolbar-group" style={{ flexWrap: "wrap" }}>
+                  <button
+                    class="btn sm"
+                    disabled={updateChecking || updateApplying}
+                    onClick={() => void handleCheckUpdate()}
+                  >
+                    <IconRefresh size={12} />
+                    {updateChecking ? t(lang, "checkingUpdate") : t(lang, "checkUpdate")}
+                  </button>
+                  {updateCheck?.updateAvailable &&
+                    (updateConfirm ? (
+                      <span style={{ display: "inline-flex", gap: "6px", alignItems: "center" }}>
+                        <button class="btn sm" onClick={() => setUpdateConfirm(false)}>
+                          {t(lang, "goBack")}
+                        </button>
+                        <button
+                          class="btn primary sm"
+                          disabled={updateApplying}
+                          onClick={() => void handleApplyUpdate()}
+                        >
+                          <IconDownload size={12} />
+                          {updateApplying ? t(lang, "applyingUpdate") : t(lang, "confirmApplyUpdate")}
+                        </button>
+                      </span>
+                    ) : (
+                      <button
+                        class="btn primary sm"
+                        disabled={updateApplying}
+                        onClick={() => setUpdateConfirm(true)}
+                      >
+                        <IconDownload size={12} />
+                        {t(lang, "applyUpdate")}
+                      </button>
+                    ))}
+                </div>
+              </div>
+
+              {updateCheck ? (
+                <div class="kv-grid">
+                  <span class="kv-key">目标仓库 / 分支</span>
+                  <span class="kv-val">
+                    {updateCheck.repository} ({updateCheck.branch})
+                  </span>
+                  <span class="kv-key">远端 main 版本</span>
+                  <span class="kv-val">
+                    v{updateCheck.remoteVersion}
+                    {updateCheck.remoteIsTestBuild ? ` (${t(lang, "testBuildBadge")})` : ""}
+                    {updateCheck.remoteCommitSha ? ` · @${updateCheck.remoteCommitSha.slice(0, 7)}` : ""}
+                  </span>
+                  {updateCheck.remoteCommitMessage && (
+                    <>
+                      <span class="kv-key">最新提交</span>
+                      <span class="kv-val">{updateCheck.remoteCommitMessage}</span>
+                    </>
+                  )}
+                  <span class="kv-key">检测时间</span>
+                  <span class="kv-val">{updateCheck.checkedAt}</span>
+                </div>
+              ) : (
+                <div class="muted" style={{ fontSize: "12px" }}>
+                  以 GitHub <code class="mono">main</code> 分支为基准检测新版本与新提交。点击右侧「{t(lang, "checkUpdate")}」获取最新状态。
+                </div>
+              )}
+
+              {updateCheck?.commitCheckNote && (
+                <div class="muted" style={{ marginTop: "6px", fontSize: "11.5px" }}>
+                  {updateCheck.commitCheckNote}
+                </div>
+              )}
+
+              {updateApplied && (
+                <div
+                  class={`panel-section ${updateApplied.requiresReload ? "" : ""}`}
+                  style={{
+                    marginTop: "10px",
+                    borderColor: updateApplied.updated ? "var(--agy-success)" : "var(--agy-warn)",
+                  }}
+                >
+                  <div style={{ fontWeight: 600, fontSize: "12.5px" }}>{updateApplied.message}</div>
+                  {updateApplied.requiresReload && (
+                    <div class="muted" style={{ marginTop: "4px", fontSize: "12px" }}>
+                      {t(lang, "reloadNotice")}
+                    </div>
+                  )}
+                  {updateApplied.manualCommands && updateApplied.manualCommands.length > 0 && (
+                    <pre class="log-console" style={{ marginTop: "8px", maxHeight: "110px" }}>
+                      {updateApplied.manualCommands.join("\n")}
+                    </pre>
+                  )}
+                </div>
+              )}
+            </div>
+
             <div class="card">
-              <div style={{ fontWeight: 700, marginBottom: "8px" }}>{t(lang, "tabSettings")}</div>
-              {state?.viewRecoveryAvailable===true && <details class="migration" onToggle={e=>{if(!e.currentTarget.open){setShowCode(false);setRestoreEntry(false);}}}>
-                <summary>无宿主会话标识的视图恢复码</summary>
-                <p>此页面未绑定原对话。关闭前可保存自己的恢复码；在同一台设备、本地配置下重新打开同一 Studio 后，可找回此视图以前提交的任务。持码者也能访问这些记录。不要发到对话中；本页不自动保存或发送它。</p>
-                <button class="btn sm" onClick={()=>setShowCode(!showCode)}>{showCode?'隐藏我的恢复码':'显示我的视图恢复码'}</button>
-                {showCode && <label>我的视图恢复码<input aria-label="我的视图恢复码" readOnly class="input mono" value={revealViewCode()} onFocus={e=>e.currentTarget.select()}/>
-                  <button class="btn sm" onClick={async()=>{try{await navigator.clipboard.writeText(revealViewCode());setStatusBanner('已复制到本机剪贴板。');}catch{setStatusBanner('宿主不允许写剪贴板，请手动选中恢复码复制。');}}}>复制视图恢复码</button></label>}
-                <button class="btn sm" onClick={()=>{setRestoreEntry(!restoreEntry);setShowCode(false);}}>使用已保存的视图恢复码</button>
-                {restoreEntry && <div><label>输入已保存的视图恢复码<input ref={restoreInput} type="password" class="input" autoComplete="off" spellcheck={false} maxLength={64}/></label>
-                  <p>将清除本页当前的表单、预览和选择，已有任务继续在后台运行。若希望稍后返回，请先保存当前码。不会转移旧版数据授权。</p>
-                  <button class="btn" onClick={()=>{try{resumeViewCode(restoreInput.current?.value||'');onResume();}catch(e){setStatusBanner(e instanceof Error?e.message:'无法恢复视图。');}}}>确认恢复此视图</button></div>}
-              </details>}
+              <div class="row" style={{ marginBottom: "12px" }}>
+                <strong style={{ fontSize: "14px" }}>{t(lang, "tabSettings")}</strong>
+                <span class="endpoint-tag">v{version}</span>
+              </div>
+
+              {state?.viewRecoveryAvailable === true && (
+                <details
+                  class="migration"
+                  onToggle={(e) => {
+                    if (!e.currentTarget.open) {
+                      setShowCode(false);
+                      setRestoreEntry(false);
+                    }
+                  }}
+                >
+                  <summary>无宿主会话标识的视图恢复码</summary>
+                  <p>
+                    此页面未绑定原对话。关闭前可保存自己的恢复码；在同一台设备、本地配置下重新打开同一
+                    Studio 后，可找回此视图以前提交的任务。持码者也能访问这些记录。不要发到对话中；本页不自动保存或发送它。
+                  </p>
+                  <button class="btn sm" onClick={() => setShowCode(!showCode)}>
+                    {showCode ? "隐藏我的恢复码" : "显示我的视图恢复码"}
+                  </button>
+                  {showCode && (
+                    <label style={{ display: "block", marginTop: "8px" }}>
+                      我的视图恢复码
+                      <input
+                        aria-label="我的视图恢复码"
+                        readOnly
+                        class="input mono"
+                        value={revealViewCode()}
+                        onFocus={(e) => e.currentTarget.select()}
+                      />
+                      <button
+                        class="btn sm"
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(revealViewCode());
+                            setStatusBanner("已复制到本机剪贴板。");
+                          } catch {
+                            setStatusBanner("宿主不允许写剪贴板，请手动选中恢复码复制。");
+                          }
+                        }}
+                      >
+                        复制视图恢复码
+                      </button>
+                    </label>
+                  )}
+                  <button
+                    class="btn sm"
+                    onClick={() => {
+                      setRestoreEntry(!restoreEntry);
+                      setShowCode(false);
+                    }}
+                  >
+                    使用已保存的视图恢复码
+                  </button>
+                  {restoreEntry && (
+                    <div style={{ marginTop: "8px" }}>
+                      <label style={{ display: "block" }}>
+                        输入已保存的视图恢复码
+                        <input
+                          ref={restoreInput}
+                          type="password"
+                          class="input"
+                          autoComplete="off"
+                          spellcheck={false}
+                          maxLength={64}
+                        />
+                      </label>
+                      <p>
+                        将清除本页当前的表单、预览和选择，已有任务继续在后台运行。若希望稍后返回，请先保存当前码。不会转移旧版数据授权。
+                      </p>
+                      <button
+                        class="btn primary sm"
+                        onClick={() => {
+                          try {
+                            resumeViewCode(restoreInput.current?.value || "");
+                            onResume();
+                          } catch (e) {
+                            setStatusBanner(e instanceof Error ? e.message : "无法恢复视图。");
+                          }
+                        }}
+                      >
+                        确认恢复此视图
+                      </button>
+                    </div>
+                  )}
+                </details>
+              )}
+
               <details class="migration">
                 <summary>恢复旧版数据（可选）</summary>
-                <p>如曾使用 0.1.x 安装包，可用原会话码将获授权的任务、模板与资产直接显示在本 Studio；不会复制文件或启动生成。</p>
-                {state?.linkedLegacy ? <span>已关联旧记录。</span> : <label>旧版会话码
-                  <input class="input" ref={legacyKey} type="password" autoComplete="off" spellcheck={false} maxLength={32} />
-                </label>}
-                <button class="btn sm" disabled={migrationBusy} onClick={async()=>{
-                  const app=appRef.current; if(!app || migrationBusy)return;
-                  const linked=!!state?.linkedLegacy, key=legacyKey.current?.value.trim();
-                  if(!linked && !/^[0-9a-f]{32}$/i.test(key||'')){setStatusBanner('请输入有效的 32 位旧版会话码。');return;}
-                  setMigrationBusy(true);
-                  try{
-                    await callServerJson(app,"comfyui_ui_settings_action",linked?{action:'unlink_legacy',confirm:true}:{action:'link_legacy',sessionKey:key,confirm:true});
-                    if(legacyKey.current)legacyKey.current.value='';
-                    await loadSnapshot();
-                    setStatusBanner(linked?'已解除关联，未删除任何旧记录。':'旧记录已在同一套列表中显示；未重新运行任务。');
-                  }catch {setStatusBanner("未能恢复或解除关联。请检查会话码、旧数据目录和宿主版本。");}
-                  finally{setMigrationBusy(false);}
-                }}>{state?.linkedLegacy?'解除关联（不删除）':'恢复此会话的记录'}</button>
-              </details>
-              <div style={{ marginBottom: "8px" }}>
-                <label class="muted">{t(lang, "settingsApiUrl")}</label>
-                <input
-                  class="input"
-                  value={activeSettings.comfyUrl || ""}
-                  onInput={(e) =>
-                    setSettingsDraft((s) => ({ ...s, comfyUrl: (e.target as HTMLInputElement).value }))
-                  }
-                />
-              </div>
-              <div style={{ marginBottom: "8px" }}>
-                <label class="muted">{t(lang, "settingsTimeout")}</label>
-                <input
-                  class="input"
-                  type="number"
-                  aria-label={t(lang,"settingsTimeout")} min={1} max={86400} step={1} value={Number.isNaN(activeSettings.defaultTimeoutSec)?'':activeSettings.defaultTimeoutSec ?? 300}
-                  onInput={(e) =>
-                    setSettingsDraft((s) => ({
-                      ...s,
-                      defaultTimeoutSec:e.currentTarget.valueAsNumber,
-                    }))
-                  }
-                />
-              </div>
-              <div style={{ marginBottom: "8px" }}>
-                <label class="muted">{t(lang, "settingsNotify")}</label>
-                <select
-                  class="select"
-                  aria-label={t(lang,"settingsNotify")} value={activeSettings.notifyMode || "none"}
-                  onChange={(e) =>
-                    setSettingsDraft((s) => ({
-                      ...s,
-                      notifyMode: (e.target as HTMLSelectElement).value as PluginSettings["notifyMode"],
-                    }))
-                  }
-                >
-                  <option value="none">none — 仅后台记录与原生任务返回唤醒 (默认)</option>
-                  <option value="sidecar_send_message">sidecar_send_message — Sidecar 通过 agentapi 续接原对话</option>
-                  <option value="sidecar_new_conversation">sidecar_new_conversation — Sidecar 启动新会话汇报完成</option>
-                </select>
-              </div>
-              <label style={{ display: "flex", gap: "8px", alignItems: "center", marginBottom: "10px" }}>
-                <input
-                  type="checkbox"
-                  checked={Boolean(activeSettings.debugLogging)}
-                  onChange={(e) =>
-                    setSettingsDraft((s) => ({
-                      ...s,
-                      debugLogging: (e.target as HTMLInputElement).checked,
-                    }))
-                  }
-                />
-                <span>{t(lang, "settingsDebug")}</span>
-              </label>
-              <div style={{ display: "flex", gap: "8px" }}>
-                {notifyApproval && <div role="group" aria-label="开启 Agent 完成通知"><p>完成后可能唤起模型或启动额外对话。仍需本机操作人授权和有效绑定，已保存不等于已投递。</p>
-                  <button class="btn sm" onClick={()=>setNotifyApproval(false)}>暂不开启</button>
-                  <button class="btn sm" onClick={()=>void saveSettings(true)}>确认保存完成通知策略</button></div>}
-                <button class="btn primary sm" disabled={notifyApproval} onClick={()=>void saveSettings()}>
-                  {t(lang, "settingsSave")}
-                </button>
+                <p>
+                  如曾使用 0.1.x 安装包，可用原会话码将获授权的任务、模板与资产直接显示在本
+                  Studio；不会复制文件或启动生成。
+                </p>
+                {state?.linkedLegacy ? (
+                  <span class="pill completed" style={{ marginRight: "8px" }}>
+                    已关联旧记录。
+                  </span>
+                ) : (
+                  <label style={{ display: "block", marginBottom: "6px" }}>
+                    旧版会话码
+                    <input
+                      class="input mono"
+                      ref={legacyKey}
+                      type="password"
+                      autoComplete="off"
+                      spellcheck={false}
+                      maxLength={32}
+                    />
+                  </label>
+                )}
                 <button
                   class="btn sm"
-                  onClick={() =>
-                    void callServerJson(appRef.current!, "comfyui_ui_settings_action", {
-                      action: "reconnect_ws",
-                    }).then(loadSnapshot)
-                  }
+                  disabled={migrationBusy}
+                  onClick={async () => {
+                    const app = appRef.current;
+                    if (!app || migrationBusy) return;
+                    const linked = !!state?.linkedLegacy;
+                    const key = legacyKey.current?.value.trim();
+                    if (!linked && !/^[0-9a-f]{32}$/i.test(key || "")) {
+                      setStatusBanner("请输入有效的 32 位旧版会话码。");
+                      return;
+                    }
+                    setMigrationBusy(true);
+                    try {
+                      await callServerJson(
+                        app,
+                        "comfyui_ui_settings_action",
+                        linked
+                          ? { action: "unlink_legacy", confirm: true }
+                          : { action: "link_legacy", sessionKey: key, confirm: true },
+                      );
+                      if (legacyKey.current) legacyKey.current.value = "";
+                      await loadSnapshot();
+                      setStatusBanner(
+                        linked
+                          ? "已解除关联，未删除任何旧记录。"
+                          : "旧记录已在同一套列表中显示；未重新运行任务。",
+                      );
+                    } catch {
+                      setStatusBanner(
+                        "未能恢复或解除关联。请检查会话码、旧数据目录和宿主版本。",
+                      );
+                    } finally {
+                      setMigrationBusy(false);
+                    }
+                  }}
                 >
-                  {t(lang, "reconnectWs")}
+                  {state?.linkedLegacy ? "解除关联（不删除）" : "恢复此会话的记录"}
                 </button>
+              </details>
+
+              <div class="form-stack">
+                <div class="form-field">
+                  <label>{t(lang, "settingsApiUrl")}</label>
+                  <input
+                    class="input mono"
+                    value={activeSettings.comfyUrl || ""}
+                    onInput={(e) =>
+                      setSettingsDraft((s) => ({
+                        ...s,
+                        comfyUrl: (e.target as HTMLInputElement).value,
+                      }))
+                    }
+                  />
+                </div>
+                <div class="form-field">
+                  <label>{t(lang, "settingsTimeout")}</label>
+                  <input
+                    class="input mono"
+                    type="number"
+                    aria-label={t(lang, "settingsTimeout")}
+                    min={1}
+                    max={86400}
+                    step={1}
+                    value={
+                      Number.isNaN(activeSettings.defaultTimeoutSec)
+                        ? ""
+                        : (activeSettings.defaultTimeoutSec ?? 300)
+                    }
+                    onInput={(e) =>
+                      setSettingsDraft((s) => ({
+                        ...s,
+                        defaultTimeoutSec: e.currentTarget.valueAsNumber,
+                      }))
+                    }
+                  />
+                </div>
+                <div class="form-field">
+                  <label>{t(lang, "settingsNotify")}</label>
+                  <select
+                    class="select"
+                    aria-label={t(lang, "settingsNotify")}
+                    value={activeSettings.notifyMode || "none"}
+                    onChange={(e) =>
+                      setSettingsDraft((s) => ({
+                        ...s,
+                        notifyMode: (e.target as HTMLSelectElement)
+                          .value as PluginSettings["notifyMode"],
+                      }))
+                    }
+                  >
+                    <option value="none">none — 仅后台记录与原生任务返回唤醒 (默认)</option>
+                    <option value="sidecar_send_message">
+                      sidecar_send_message — Sidecar 通过 agentapi 续接原对话
+                    </option>
+                    <option value="sidecar_new_conversation">
+                      sidecar_new_conversation — Sidecar 启动新会话汇报完成
+                    </option>
+                  </select>
+                </div>
+                <label class="bool-toggle" style={{ width: "fit-content" }}>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(activeSettings.debugLogging)}
+                    onChange={(e) =>
+                      setSettingsDraft((s) => ({
+                        ...s,
+                        debugLogging: (e.target as HTMLInputElement).checked,
+                      }))
+                    }
+                  />
+                  <span>{t(lang, "settingsDebug")}</span>
+                </label>
+
+                {notifyApproval && (
+                  <div class="panel-section" role="group" aria-label="开启 Agent 完成通知" style={{ marginTop: 0 }}>
+                    <p style={{ margin: "0 0 8px", fontSize: "12px" }}>
+                      完成后可能唤起模型或启动额外对话。仍需本机操作人授权和有效绑定，已保存不等于已投递。
+                    </p>
+                    <div class="toolbar-group">
+                      <button class="btn sm" onClick={() => setNotifyApproval(false)}>
+                        暂不开启
+                      </button>
+                      <button class="btn primary sm" onClick={() => void saveSettings(true)}>
+                        确认保存完成通知策略
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div class="toolbar-group" style={{ marginTop: "2px", gap: "8px" }}>
+                  <button
+                    class="btn primary sm"
+                    disabled={notifyApproval}
+                    onClick={() => void saveSettings()}
+                  >
+                    {t(lang, "settingsSave")}
+                  </button>
+                  <button
+                    class="btn sm"
+                    onClick={() =>
+                      void callServerJson(appRef.current!, "comfyui_ui_settings_action", {
+                        action: "reconnect_ws",
+                      }).then(loadSnapshot)
+                    }
+                  >
+                    <IconRefresh size={12} />
+                    {t(lang, "reconnectWs")}
+                  </button>
+                </div>
               </div>
             </div>
 
             <div class="card">
-              <div class="row" style={{ marginBottom: "8px" }}>
-                <strong>{t(lang, "wsStatus")}</strong>
-                <span class="mono muted">v{version}</span>
+              <div class="row" style={{ marginBottom: "10px" }}>
+                <strong style={{ fontSize: "14px" }}>{t(lang, "wsStatus")}</strong>
+                <span class={`pill ${wsConnected ? "completed" : state?.ws.reconnecting ? "queued" : "failed"}`}>
+                  {wsConnected
+                    ? t(lang, "connected")
+                    : state?.ws.reconnecting
+                      ? t(lang, "reconnecting")
+                      : t(lang, "disconnected")}
+                </span>
               </div>
-              <div class="muted mono" style={{ fontSize: "11px" }}>
-                <div>URL: {state?.ws.url}</div>
-                <div>ClientId: {state?.ws.clientId}</div>
-                <div>Last Event: {state?.ws.lastEventAt || "—"}</div>
-                <div>Reconnect Attempt: {state?.ws.reconnectAttempt ?? 0}</div>
-                <div>Output Archive: {state?.settings.outputArchiveDir}</div>
-                <details><summary>操作人已授权的本地目录</summary><div>工作流：{state?.settings.comfyWorkflowsDir||'未配置'}</div>
-                  <div>模型：{state?.settings.comfyModelsDir||'未配置'}</div><div>ComfyUI 输出：{state?.settings.comfyOutputDir||'未配置'}</div>
-                  <small>修改授权目录请使用本机操作人配置入口；面板不能扩大文件权限。</small></details>
+
+              <div class="kv-grid">
+                <span class="kv-key">URL</span>
+                <span class="kv-val">{state?.ws.url || "—"}</span>
+                <span class="kv-key">ClientId</span>
+                <span class="kv-val">{state?.ws.clientId || "—"}</span>
+                <span class="kv-key">Last Event</span>
+                <span class="kv-val">{state?.ws.lastEventAt || "—"}</span>
+                <span class="kv-key">Reconnect</span>
+                <span class="kv-val">{state?.ws.reconnectAttempt ?? 0}</span>
+                <span class="kv-key">Archive Dir</span>
+                <span class="kv-val">{state?.settings.outputArchiveDir || "—"}</span>
               </div>
+
+              <details class="migration" style={{ marginTop: "10px" }}>
+                <summary>操作人已授权的本地目录</summary>
+                <div class="kv-grid" style={{ marginTop: "8px" }}>
+                  <span class="kv-key">工作流</span>
+                  <span class="kv-val">{state?.settings.comfyWorkflowsDir || "未配置"}</span>
+                  <span class="kv-key">模型</span>
+                  <span class="kv-val">{state?.settings.comfyModelsDir || "未配置"}</span>
+                  <span class="kv-key">ComfyUI 输出</span>
+                  <span class="kv-val">{state?.settings.comfyOutputDir || "未配置"}</span>
+                </div>
+                <small class="muted" style={{ display: "block", marginTop: "6px" }}>
+                  修改授权目录请使用本机操作人配置入口；面板不能扩大文件权限。
+                </small>
+              </details>
+
               <div class="row" style={{ margin: "12px 0 6px" }}>
-                <strong>{t(lang, "logsTitle")}</strong>
-                <button class="btn sm" onClick={() => void runJobAction("clear_logs")}>
+                <strong style={{ fontSize: "13px" }}>{t(lang, "logsTitle")}</strong>
+                <button class="btn ghost sm" onClick={() => void runJobAction("clear_logs")}>
+                  <IconTrash size={12} />
                   {t(lang, "clearLogs")}
                 </button>
               </div>
-              <pre
-                class="mono muted"
-                style={{
-                  maxHeight: "180px",
-                  overflow: "auto",
-                  background: "var(--agy-surface-alt)",
-                  padding: "8px",
-                  borderRadius: "6px",
-                  fontSize: "11px",
-                }}
-              >
-                {(state?.logs || [])
-                  .slice(-30)
-                  .map((l) => `${l.ts.slice(11, 19)} [${l.level}] ${l.scope}: ${l.message}`)
-                  .join("\n") || "—"}
+              <pre class="log-console">
+                {(state?.logs || []).length === 0
+                  ? "—"
+                  : (state?.logs || []).slice(-30).map((l, idx) => (
+                      <div
+                        key={idx}
+                        class={
+                          l.level === "error"
+                            ? "log-line-error"
+                            : l.level === "warn"
+                              ? "log-line-warn"
+                              : l.level === "debug"
+                                ? "log-line-debug"
+                                : ""
+                        }
+                      >
+                        {`${l.ts.slice(11, 19)} [${l.level}] ${l.scope}: ${l.message}`}
+                      </div>
+                    ))}
               </pre>
             </div>
           </div>
@@ -1547,30 +3202,65 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       {/* Import Workflow Modal */}
       {importModalOpen && (
         <div class="modal-backdrop" onClick={() => setImportModalOpen(false)}>
-          <div class="modal-card" onClick={(e) => e.stopPropagation()}>
-            <div class="row" style={{ marginBottom: "8px" }}>
-              <strong>导入 ComfyUI 工作流 JSON</strong>
-              <button class="btn sm" onClick={() => setImportModalOpen(false)}>✕</button>
+          <div class="modal-card" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+            <div class="modal-header">
+              <strong style={{ fontSize: "15px" }}>导入 ComfyUI 工作流 JSON</strong>
+              <button class="btn ghost sm icon-only" onClick={() => setImportModalOpen(false)}>
+                ✕
+              </button>
             </div>
-            <input
-              class="input"
-              placeholder="工作流名称 (例如 FLUX 产品摄影)"
-              value={importName}
-              onInput={(e) => setImportName((e.target as HTMLInputElement).value)}
-              style={{ marginBottom: "8px" }}
-            />
-            <label>分类<input class="input" maxLength={100} value={importCategory} onInput={e=>setImportCategory(e.currentTarget.value)}/></label>
-            <label>标签（逗号分隔）<input class="input" maxLength={600} value={importTags} onInput={e=>setImportTags(e.currentTarget.value)}/></label>
-            <label>工作流说明 / 使用经验<textarea class="textarea" maxLength={3000} value={importNotes} onInput={e=>setImportNotes(e.currentTarget.value)}/></label>
-            <textarea
-              class="textarea"
-              style={{ minHeight: "180px" }}
-              placeholder="粘贴 ComfyUI UI 导出 JSON 或 API Prompt JSON..."
-              value={importJsonText}
-              onInput={(e) => setImportJsonText((e.target as HTMLTextAreaElement).value)}
-            />
-            <div class="row" style={{ marginTop: "10px", justifyContent: "flex-end" }}>
+            <div class="form-stack">
+              <div class="form-field">
+                <input
+                  class="input"
+                  placeholder="工作流名称 (例如 FLUX 产品摄影)"
+                  value={importName}
+                  onInput={(e) => setImportName((e.target as HTMLInputElement).value)}
+                />
+              </div>
+              <div class="param-grid">
+                <label class="form-field">
+                  <span>分类</span>
+                  <input
+                    class="input"
+                    maxLength={100}
+                    value={importCategory}
+                    onInput={(e) => setImportCategory(e.currentTarget.value)}
+                  />
+                </label>
+                <label class="form-field">
+                  <span>标签（逗号分隔）</span>
+                  <input
+                    class="input"
+                    maxLength={600}
+                    value={importTags}
+                    onInput={(e) => setImportTags(e.currentTarget.value)}
+                  />
+                </label>
+              </div>
+              <label class="form-field">
+                <span>工作流说明 / 使用经验</span>
+                <textarea
+                  class="textarea"
+                  maxLength={3000}
+                  value={importNotes}
+                  onInput={(e) => setImportNotes(e.currentTarget.value)}
+                />
+              </label>
+              <textarea
+                class="textarea"
+                style={{ minHeight: "180px" }}
+                placeholder="粘贴 ComfyUI UI 导出 JSON 或 API Prompt JSON..."
+                value={importJsonText}
+                onInput={(e) => setImportJsonText((e.target as HTMLTextAreaElement).value)}
+              />
+            </div>
+            <div class="modal-footer">
+              <button class="btn sm" onClick={() => setImportModalOpen(false)}>
+                {lang === "en" ? "Cancel" : "取消"}
+              </button>
               <button class="btn primary sm" onClick={() => void handleImportJson()}>
+                <IconUpload size={12} />
                 导入并提取参数
               </button>
             </div>
@@ -1578,55 +3268,177 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         </div>
       )}
 
-      {detailJob && appRef.current && !lightboxAsset && <JobDetails key={detailJob} app={appRef.current} id={detailJob} lang={lang} summary={state?.jobs.find(j=>j.id===detailJob)} onClose={()=>setDetailJob(null)} onAsset={a=>void handleOpenLightbox(a)}/>}
+      {detailJob && appRef.current && !lightboxAsset && (
+        <JobDetails
+          key={detailJob}
+          app={appRef.current}
+          id={detailJob}
+          lang={lang}
+          summary={state?.jobs.find((j) => j.id === detailJob)}
+          onClose={() => setDetailJob(null)}
+          onAsset={(a) => void handleOpenLightbox(a)}
+        />
+      )}
+
       {/* Asset Lightbox Modal */}
       {lightboxAsset && (
         <div class="modal-backdrop" onClick={closeLightbox}>
-          <div class="modal-card" onClick={(e) => e.stopPropagation()}>
-            <div class="row" style={{ marginBottom: "8px" }}>
-              <strong>{lightboxAsset.filename}</strong>
-              <button class="btn sm" onClick={closeLightbox}>✕</button>
+          <div class="modal-card" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+            <div class="modal-header">
+              <div style={{ minWidth: 0 }}>
+                <strong style={{ fontSize: "14.5px", wordBreak: "break-all" }}>
+                  {lightboxAsset.filename}
+                </strong>
+                <div class="muted" style={{ fontSize: "11.5px" }}>
+                  {lightboxAsset.workflowName}
+                </div>
+              </div>
+              <button class="btn ghost sm icon-only" onClick={closeLightbox}>
+                ✕
+              </button>
             </div>
+
             {lightboxAsset.kind === "image" && lightboxDataUrl && (
-              <img
-                src={lightboxDataUrl}
-                alt={lightboxAsset.filename}
-                style={{ width: "100%", maxHeight: "420px", objectFit: "contain", borderRadius: "8px" }}
-              />
+              <div class="lightbox-stage">
+                <img src={lightboxDataUrl} alt={lightboxAsset.filename} />
+              </div>
             )}
             {lightboxAsset.kind === "video" && lightboxDataUrl && (
-              <video src={lightboxDataUrl} controls style={{ width: "100%", borderRadius: "8px" }} />
+              <div class="lightbox-stage">
+                <video src={lightboxDataUrl} controls />
+              </div>
             )}
             {lightboxAsset.kind === "audio" && lightboxDataUrl && (
-              <audio src={lightboxDataUrl} controls style={{ width: "100%" }} />
+              <div class="panel-section" style={{ marginTop: 0 }}>
+                <audio src={lightboxDataUrl} controls style={{ width: "100%" }} />
+              </div>
             )}
-            <div class="muted mono" style={{ marginTop: "8px", fontSize: "11px" }}>
-              <div>工作流: {lightboxAsset.workflowName}</div>
-              <div>时间: {lightboxAsset.createdAt}</div>
-              <div>任务: {lightboxAsset.jobId}</div>
-              {lightboxAsset.paramsSummary && <details><summary>本次提交的参数</summary><pre>{JSON.stringify(lightboxAsset.paramsSummary,null,2).slice(0,16000)}</pre></details>}
-              {lightboxAsset.modelSummary && <div>模型: {lightboxAsset.modelSummary}</div>}
-              {lightboxAsset.localPath && <div>本地路径: {lightboxAsset.localPath}</div>}
+
+            <div class="modal-meta">
+              <div class="kv-grid">
+                <span class="kv-key">工作流</span>
+                <span class="kv-val">{lightboxAsset.workflowName}</span>
+                <span class="kv-key">时间</span>
+                <span class="kv-val">{lightboxAsset.createdAt || "—"}</span>
+                <span class="kv-key">任务</span>
+                <span class="kv-val">{lightboxAsset.jobId}</span>
+                {lightboxAsset.modelSummary && (
+                  <>
+                    <span class="kv-key">模型</span>
+                    <span class="kv-val">{lightboxAsset.modelSummary}</span>
+                  </>
+                )}
+                {lightboxAsset.localPath && (
+                  <>
+                    <span class="kv-key">本地路径</span>
+                    <span class="kv-val">{lightboxAsset.localPath}</span>
+                  </>
+                )}
+              </div>
+              {lightboxAsset.paramsSummary && (
+                <details style={{ marginTop: "8px" }}>
+                  <summary class="muted" style={{ cursor: "pointer" }}>
+                    本次提交的参数
+                  </summary>
+                  <pre style={{ marginTop: "6px" }}>
+                    {JSON.stringify(lightboxAsset.paramsSummary, null, 2).slice(0, 16000)}
+                  </pre>
+                </details>
+              )}
             </div>
-            <div class="row" style={{ marginTop: "10px", justifyContent: "flex-end" }}>
-              {forgetId===lightboxAsset.id?<span role="group"><small>不删除本机文件。移除后将不再显示在本插件资产库。</small>
-                <button class="btn sm" onClick={()=>setForgetId('')}>返回</button>
-                <button class="btn sm" onClick={async()=>{
-                  const a=lightboxAsset;setForgetId('');
-                  try{await callServerJson(appRef.current!,'comfyui_forget_asset',{jobId:a.jobId,outputId:(a as AssetRecord&{outputId?:string}).outputId??a.id,confirm:true});
-                    if(lightboxIdentity.current===a.id)closeLightbox();await loadSnapshot();setStatusBanner('已移除索引；本机文件保留。');
-                  }catch(e){setStatusBanner(String(e));}
-                }}>确认仅移除索引</button></span>:<button class="btn sm" onClick={()=>setForgetId(lightboxAsset.id)}>仅从资产库移除…</button>}
-              <button class="btn sm" onClick={()=>void copyAssetPath(lightboxAsset)}>{t(lang,'copyPath')}</button>
-              {copyFallback && <label>请在本地复制（Ctrl+C）<input class="input" ref={el=>{el?.select();}} readOnly value={copyFallback}/></label>}
-              {lightboxAsset.kind==='image' && supportsCurrentChatMessage && appRef.current?.getHostCapabilities()?.message?.image &&
-                (assetAttach?<span role="group"><span>宿主模型可能读取所选图片。</span><button class="btn sm" onClick={()=>setAssetAttach(false)}>不发送</button>
-                <button class="btn sm" onClick={()=>{setAssetAttach(false);void handleSendJobToAgent({id:lightboxAsset.jobId,outputs:[lightboxAsset]},false,true,lightboxAsset.id);}}>确认发送所选图片</button></span>:
-                <button class="btn sm" onClick={()=>setAssetAttach(true)}>将所选图片附到当前对话…</button>)}
+
+            <div class="modal-footer">
+              {forgetId === lightboxAsset.id ? (
+                <span
+                  role="group"
+                  style={{ display: "inline-flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}
+                >
+                  <small class="muted">不删除本机文件。移除后将不再显示在本插件资产库。</small>
+                  <button class="btn sm" onClick={() => setForgetId("")}>
+                    返回
+                  </button>
+                  <button
+                    class="btn danger sm"
+                    onClick={async () => {
+                      const a = lightboxAsset;
+                      setForgetId("");
+                      try {
+                        await callServerJson(appRef.current!, "comfyui_forget_asset", {
+                          jobId: a.jobId,
+                          outputId: (a as AssetRecord & { outputId?: string }).outputId ?? a.id,
+                          confirm: true,
+                        });
+                        if (lightboxIdentity.current === a.id) closeLightbox();
+                        await loadSnapshot();
+                        setStatusBanner("已移除索引；本机文件保留。");
+                      } catch (e) {
+                        setStatusBanner(String(e));
+                      }
+                    }}
+                  >
+                    确认仅移除索引
+                  </button>
+                </span>
+              ) : (
+                <button class="btn sm" onClick={() => setForgetId(lightboxAsset.id)}>
+                  仅从资产库移除…
+                </button>
+              )}
+              <button class="btn sm" onClick={() => void copyAssetPath(lightboxAsset)}>
+                <IconCopy size={12} />
+                {t(lang, "copyPath")}
+              </button>
+              {copyFallback && (
+                <label class="form-field" style={{ width: "100%", marginTop: "6px" }}>
+                  <span>请在本地复制（Ctrl+C）</span>
+                  <input
+                    class="input mono"
+                    ref={(el) => {
+                      el?.select();
+                    }}
+                    readOnly
+                    value={copyFallback}
+                  />
+                </label>
+              )}
+              {lightboxAsset.kind === "image" &&
+                supportsCurrentChatMessage &&
+                appRef.current?.getHostCapabilities()?.message?.image &&
+                (assetAttach ? (
+                  <span
+                    role="group"
+                    style={{ display: "inline-flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}
+                  >
+                    <span class="muted">宿主模型可能读取所选图片。</span>
+                    <button class="btn sm" onClick={() => setAssetAttach(false)}>
+                      不发送
+                    </button>
+                    <button
+                      class="btn primary sm"
+                      onClick={() => {
+                        setAssetAttach(false);
+                        void handleSendJobToAgent(
+                          { id: lightboxAsset.jobId, outputs: [lightboxAsset] },
+                          false,
+                          true,
+                          lightboxAsset.id,
+                        );
+                      }}
+                    >
+                      确认发送所选图片
+                    </button>
+                  </span>
+                ) : (
+                  <button class="btn sm" onClick={() => setAssetAttach(true)}>
+                    将所选图片附到当前对话…
+                  </button>
+                ))}
               {lightboxAsset.localPath && (
                 <button
                   class="btn sm"
-                  onClick={() => void handleOpenFileInAntigravity(lightboxAsset.localPath,lightboxAsset.id)}
+                  onClick={() =>
+                    void handleOpenFileInAntigravity(lightboxAsset.localPath, lightboxAsset.id)
+                  }
                 >
                   {t(lang, "openInSidePane")}
                 </button>
@@ -1635,24 +3447,33 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                 <button
                   class="btn sm"
                   onClick={async () => {
-                    if(!currentBlob.current||currentBlob.current.size>8*1024*1024){setStatusBanner("大文件请从本机输出目录打开。");return;}
-                    const b64=toBase64(new Uint8Array(await currentBlob.current.arrayBuffer()));
+                    if (!currentBlob.current || currentBlob.current.size > 8 * 1024 * 1024) {
+                      setStatusBanner("大文件请从本机输出目录打开。");
+                      return;
+                    }
+                    const b64 = toBase64(new Uint8Array(await currentBlob.current.arrayBuffer()));
                     if (appRef.current && b64) {
-                      void appRef.current.downloadFile({
-                        contents: [
-                          {
-                            type: "resource",
-                            resource: {
-                              uri: `ui://agy-comfyui/exports/${encodeURIComponent(lightboxAsset.filename)}`,
-                              mimeType: lightboxAsset.mimeType,
-                              blob: b64,
+                      void appRef.current
+                        .downloadFile({
+                          contents: [
+                            {
+                              type: "resource",
+                              resource: {
+                                uri: `ui://agy-comfyui/exports/${encodeURIComponent(lightboxAsset.filename)}`,
+                                mimeType: lightboxAsset.mimeType,
+                                blob: b64,
+                              },
                             },
-                          },
-                        ],
-                      }).then(r=>{if(r.isError)setStatusBanner('宿主拒绝下载；可复制本地路径。');}).catch(e=>setStatusBanner(String(e)));
+                          ],
+                        })
+                        .then((r) => {
+                          if (r.isError) setStatusBanner("宿主拒绝下载；可复制本地路径。");
+                        })
+                        .catch((e) => setStatusBanner(String(e)));
                     }
                   }}
                 >
+                  <IconDownload size={12} />
                   {t(lang, "download")}
                 </button>
               )}
@@ -1660,6 +3481,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                 class="btn primary sm"
                 onClick={() => void runJobAction("open_dir", { assetId: lightboxAsset.id })}
               >
+                <IconFolder size={12} />
                 {t(lang, "openFolder")}
               </button>
             </div>

@@ -405,7 +405,12 @@ export async function startMockComfyServer(options = {}) {
       }
 
       if (running.length > 0 || !modeConfig.autoComplete) {
-        pending.push([number, promptId, item.prompt]);
+        const entry = [number, promptId, item.prompt];
+        if (body.front === true) {
+          pending.unshift(entry);
+        } else {
+          pending.push(entry);
+        }
         broadcastStatus();
       } else {
         running.push([number, promptId, item.prompt]);
@@ -425,10 +430,41 @@ export async function startMockComfyServer(options = {}) {
       return;
     }
 
+    if (req.method === "POST" && pathname === "/history") {
+      const body = JSON.parse((await readBody()).toString("utf8") || "{}");
+      if (body.clear === true) {
+        for (const k of Object.keys(history)) delete history[k];
+      }
+      if (Array.isArray(body.delete)) {
+        for (const pid of body.delete) delete history[String(pid)];
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end("{}");
+      return;
+    }
+
     if (req.method === "GET" && pathname.startsWith("/history/")) {
       const pid = decodeURIComponent(pathname.slice("/history/".length));
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(history[pid] ? { [pid]: history[pid] } : {}));
+      return;
+    }
+
+    if (req.method === "GET" && (pathname === "/internal/logs/raw" || pathname === "/api/internal/logs/raw")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ entries: [{ t: new Date().toISOString(), m: "ComfyUI mock ready\n" }], size: { cols: 120, rows: 40 } }));
+      return;
+    }
+
+    if (req.method === "GET" && (pathname === "/embeddings" || pathname === "/api/embeddings")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(["easynegative.safetensors"]));
+      return;
+    }
+
+    if (req.method === "GET" && (pathname === "/extensions" || pathname === "/api/extensions")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(["core/index.js"]));
       return;
     }
 
@@ -471,6 +507,13 @@ export async function startMockComfyServer(options = {}) {
       return;
     }
 
+    if (req.method === "POST" && pathname.startsWith("/api/userdata/")) {
+      await readBody();
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end("{}");
+      return;
+    }
+
     res.writeHead(404);
     res.end("Not Found");
   });
@@ -501,6 +544,38 @@ export async function startMockComfyServer(options = {}) {
       prev.destroy();
     }
     socketsByClientId.set(clientId, socket);
+    let rxBuf = Buffer.alloc(0);
+    socket.on("data", (chunk) => {
+      rxBuf = Buffer.concat([rxBuf, chunk]);
+      while (rxBuf.length >= 2) {
+        const opcode = rxBuf[0] & 0x0f;
+        const masked = (rxBuf[1] & 0x80) !== 0;
+        let payloadLen = rxBuf[1] & 0x7f;
+        let offset = 2;
+        if (payloadLen === 126) {
+          if (rxBuf.length < 4) return;
+          payloadLen = rxBuf.readUInt16BE(2);
+          offset = 4;
+        } else if (payloadLen === 127) {
+          if (rxBuf.length < 10) return;
+          payloadLen = Number(rxBuf.readBigUInt64BE(2));
+          offset = 10;
+        }
+        const maskLen = masked ? 4 : 0;
+        if (rxBuf.length < offset + maskLen + payloadLen) return;
+        const maskKey = masked ? rxBuf.subarray(offset, offset + 4) : null;
+        const payload = Buffer.from(rxBuf.subarray(offset + maskLen, offset + maskLen + payloadLen));
+        if (maskKey) {
+          for (let i = 0; i < payload.length; i += 1) payload[i] ^= maskKey[i & 3];
+        }
+        rxBuf = rxBuf.subarray(offset + maskLen + payloadLen);
+        if (opcode === 0x9 && !socket.destroyed) {
+          socket.write(encodeWsFrame(0xA, payload));
+        } else if (opcode === 0x8 && !socket.destroyed) {
+          socket.end();
+        }
+      }
+    });
     socket.on("close", () => {
       allSockets.delete(socket);
       if (socketsByClientId.get(clientId) === socket) {
@@ -522,6 +597,7 @@ export async function startMockComfyServer(options = {}) {
     running,
     pending,
     uploads,
+    objectInfo,
     getFreeMemoryCalls: () => freeMemoryCalls,
     setAutoComplete: (v) => {
       modeConfig.autoComplete = v;

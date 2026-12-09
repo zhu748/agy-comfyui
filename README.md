@@ -1,15 +1,19 @@
-# ComfyUI Studio · agy-comfyui 0.2.2
+# ComfyUI Studio · agy-comfyui 0.2.3-beta.1（测试版）
 
 用 Google Antigravity 驱动已安装的本机 ComfyUI Desktop。保留 GitHub 项目原来的**一个 ComfyUI Studio**、一套常用工具和一个任务队列。它主要监听 ComfyUI 的 WebSocket，不需要 Agent 写命令每 90 秒查一次。生成仍由你的模型和 GPU 完成。
 
 0.2.1 对之前两个交付版本重新做了行为审查：修复重试重复入队、历史结果找不全、同 ID 工作流误选、中文参考资料丢失和通知关后补发等问题。[逐项对照、取舍与证据](docs/PARITY-0.2.1.md)
 
-## 0.2.2 的任务控制
+## 0.2.3-beta.1（测试版）与 0.2.2 任务控制
+
+- **检测与从 `main` 分支更新。** 当前版本标记为测试版（`0.2.3-beta.1`）。可在 **Studio 设置 → 版本与更新 (main 分支)**、Antigravity 对话工具（`comfyui_check_update` / `comfyui_update_plugin({confirm:true})`）或本机 CLI（`node dist/scoped/configure.mjs --check-update` / `--update`）中，以 GitHub `main` 分支的 `plugin.json` 与最新提交为基准检测并更新插件，完成后重载 Antigravity 即可生效。
 
 - **接管已有任务。** 在任务队列填入当前 ComfyUI 设备的 `prompt_id`，或使用 `comfyui_attach_job`。Studio 归档该会话可访问的输出。取消外部任务需要明确确认，逐步进度和预览取决于原客户端的事件路由。
 - **精确 Seed 和选定输出。** 导入原始 Workflow JSON 或以十进制字符串传大 Seed。可在「选择输出节点」勾选需要的分支，或先使用 `comfyui_get_workflow({workflowId, includeOutputNodes:true})` 查询可用输出，再传 `outputNodes`。
-- **托管批次。** 在同一工作台选多项生成时，可固定、递增或随机 Seed。暂停作用于仍在 Studio 中的待提交项，取消会停掉余项并按 ID 请求取消已提交项。Agent 可给 `comfyui_run_workflow` 传 `managedBatch:true`，用 `comfyui_batch_control` 暂停、恢复、确认取消或重跑失败项。
-- **明确提交结果。** 已接受、已拒绝和待确认分别返回。失败记录带原任务 ID 和节点问题。核对时使用 `comfyui_get_job({jobId,reconcile:true})` 或按原幂等键查找。
+- **托管批次与参数扫描。** 在同一工作台选多项生成时，可固定、递增或随机 Seed（含 `seedKey: "__ALL__"` 同步全部采样器），支持 `paramOverrides` 多组参数扫描、`front: true` 优先插队，以及跳过单条待执行项（`comfyui_batch_control({ action: "skip_entry", ... })`）。暂停作用于仍在 Studio 中的待提交项，取消会停掉余项并按 ID 请求取消已提交项。Agent 可给 `comfyui_run_workflow` 传 `managedBatch:true`，用 `comfyui_batch_control` 暂停、恢复、跳过、确认取消或按条/按批重跑失败项。
+- **实时队列、工作流双向维护与节点拓扑。** 可通过 `comfyui_get_queue` 或面板顶部队列区查看 running/pending 并一键接管（`attach`）；`comfyui_get_workflow` 支持 `liveChoices: true` 与 `includeTopology: true`；支持用 `comfyui_update_workflow`、`comfyui_delete_workflow` 或 `comfyui_control({ action: "save_userdata_workflow", confirm: true })` 编辑、删除及将工作流推回 ComfyUI `userdata`（含子图展开、`forceInput` 与多槽 Bypass 解析）。
+- **显存/历史清理与自定义节点授权。** `comfyui_control` 新增 `free_memory_only` 与 `clear_history`（需 `confirm: true`）；`comfyui_system_info` 可附带日志、Embeddings、扩展及完整队列详情；`comfyui_validate_workflow` 对已安装未信任自定义节点返回结构化 `untrustedNodes`，由本机操作人通过 `node dist/scoped/configure.mjs --list-device-nodes` / `--trust-device-node <Class...>` 显式授权。
+- **明确提交结果。** 已接受、已拒绝和待确认分别返回。失败记录带原任务 ID 和节点问题，同时采集运行中逐节点进度、文本节点输出与视频/音频媒体。核对时使用 `comfyui_get_job({jobId,reconcile:true})` 或按原幂等键查找。
 
 [合并记录与兼容范围](docs/CONTROL-MERGE.md)
 

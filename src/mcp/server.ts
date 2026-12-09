@@ -2,6 +2,7 @@ import { ManagedBatches } from "../jobs/managed-batches.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { pathToFileURL } from "node:url";
+import path from "node:path";
 import { ComfyClient } from "../comfyui/client.js";
 import { selectBestComfyEndpoint } from "../comfyui/discovery.js";
 import { ComfyWsMonitor } from "../comfyui/ws-monitor.js";
@@ -28,6 +29,7 @@ export function createComfyMcpRuntime(options: { dataDir?: string } = {}): Comfy
   const settings = store.getSettings();
 
   const client = new ComfyClient(settings.comfyUrl, settings.allowRemote);
+  client.setUploadReceiptsFile(path.join(store.paths.dataDir, "upload-receipts.json"));
   const ws = new ComfyWsMonitor({
     httpUrl: settings.comfyUrl,
     allowRemote: settings.allowRemote,

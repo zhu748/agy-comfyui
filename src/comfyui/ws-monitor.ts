@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
+import WebSocket from "ws";
 import { logger } from "../shared/logger.js";
 import type { WsStatusSnapshot } from "../shared/types.js";
 import { assertAllowedComfyUrl } from "./discovery.js";
@@ -74,7 +75,7 @@ export interface ComfyWsEventMap {
       metadata?: Record<string, unknown>;
     },
   ];
-  text_output: [{ nodeId: string; text: string }];
+  text_output: [{ promptId?: string; nodeId: string; text: string }];
   feature_flags: [Record<string, unknown>];
 }
 
@@ -84,12 +85,18 @@ export class ComfyWsMonitor extends EventEmitter {
   private allowRemote: boolean;
   private ws: WebSocket | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
+  private heartbeatTimer: NodeJS.Timeout | null = null;
+  private pongTimeoutTimer: NodeJS.Timeout | null = null;
   private closedExplicitly = false;
   private connected = false;
   private reconnecting = false;
   private hasEverConnected = false;
   private reconnectAttempt = 0;
   private maxReconnectDelayMs: number;
+  private heartbeatIntervalMs: number;
+  private pongTimeoutMs: number;
+  private supportsPong = false;
+  private lastActivityAtMs = 0;
   private queueRemaining = 0;
   private lastEventAt?: string;
   private lastError?: string;
@@ -104,6 +111,13 @@ export class ComfyWsMonitor extends EventEmitter {
   private finishPrompt(id: string) {
     this.runningIds.delete(id);
     if (this.activePromptId === id) this.activePromptId = undefined;
+  }
+  syncRunningIds(ids: string[]): void {
+    this.runningIds.clear();
+    for (const id of ids) {
+      if (id) this.runningIds.add(id);
+    }
+    this.activePromptId = ids.length === 1 ? ids[0] : undefined;
   }
   async ready(timeoutMs = 5000): Promise<void> {
     if (this.connected) return;
@@ -128,6 +142,8 @@ export class ComfyWsMonitor extends EventEmitter {
       allowRemote?: boolean;
       clientId?: string;
       maxReconnectDelayMs?: number;
+      heartbeatIntervalMs?: number;
+      pongTimeoutMs?: number;
     } = {},
   ) {
     super();
@@ -138,6 +154,8 @@ export class ComfyWsMonitor extends EventEmitter {
       this.allowRemote,
     );
     this.maxReconnectDelayMs = options.maxReconnectDelayMs ?? 15000;
+    this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 25000;
+    this.pongTimeoutMs = options.pongTimeoutMs ?? 10000;
   }
 
   getClientId(): string {
@@ -209,19 +227,63 @@ export class ComfyWsMonitor extends EventEmitter {
     }
   }
 
+  private clearHeartbeatTimers(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    if (this.pongTimeoutTimer) {
+      clearTimeout(this.pongTimeoutTimer);
+      this.pongTimeoutTimer = null;
+    }
+  }
+
+  private startHeartbeat(sock: WebSocket): void {
+    this.clearHeartbeatTimers();
+    if (this.heartbeatIntervalMs <= 0) return;
+    this.heartbeatTimer = setInterval(() => {
+      if (this.ws !== sock || sock.readyState !== WebSocket.OPEN) return;
+      try {
+        sock.ping();
+      } catch {
+        return;
+      }
+      if (this.pongTimeoutTimer) clearTimeout(this.pongTimeoutTimer);
+      const pingSentAt = Date.now();
+      this.pongTimeoutTimer = setTimeout(() => {
+        this.pongTimeoutTimer = null;
+        if (this.ws !== sock || sock.readyState !== WebSocket.OPEN) return;
+        // Terminate silent dead connections if server supports pong OR zero messages arrived since ping
+        if (this.supportsPong || this.lastActivityAtMs < pingSentAt) {
+          logger.warn("ws-monitor", "WebSocket heartbeat timeout; terminating stale socket");
+          try {
+            sock.terminate();
+          } catch {
+            sock.close();
+          }
+        }
+      }, this.pongTimeoutMs);
+      this.pongTimeoutTimer.unref?.();
+    }, this.heartbeatIntervalMs);
+    this.heartbeatTimer.unref?.();
+  }
+
   private teardownSocket(): void {
+    this.clearHeartbeatTimers();
     this.connected = false;
     this.activePromptId = undefined;
     this.runningIds.clear();
     if (this.ws) {
       const sock = this.ws;
       this.ws = null;
-      sock.onopen = null;
-      sock.onmessage = null;
-      sock.onerror = null;
-      sock.onclose = null;
+      sock.removeAllListeners();
+      sock.on("error", () => {});
       try {
-        sock.close();
+        if (sock.readyState === WebSocket.CONNECTING) {
+          sock.terminate();
+        } else {
+          sock.close();
+        }
       } catch {
         // ignore close errors
       }
@@ -247,13 +309,15 @@ export class ComfyWsMonitor extends EventEmitter {
 
     this.ws = sock;
 
-    sock.onopen = () => {
+    sock.on("open", () => {
       if (this.ws !== sock) return;
       const wasReconnect = this.hasEverConnected;
       this.hasEverConnected = true;
       this.connected = true;
       this.reconnecting = false;
       this.reconnectAttempt = 0;
+      this.supportsPong = false;
+      this.lastActivityAtMs = Date.now();
       this.lastError = undefined;
       this.lastEventAt = new Date().toISOString();
 
@@ -272,6 +336,8 @@ export class ComfyWsMonitor extends EventEmitter {
         // older servers ignore or don't support client messages
       }
 
+      this.startHeartbeat(sock);
+
       logger.info(
         "ws-monitor",
         wasReconnect ? "WebSocket reconnected" : "WebSocket connected",
@@ -283,50 +349,72 @@ export class ComfyWsMonitor extends EventEmitter {
       if (wasReconnect) {
         this.emit("reconnected");
       }
-    };
+    });
 
-    sock.onmessage = (event) => {
+    sock.on("pong", () => {
       if (this.ws !== sock) return;
-      this.lastEventAt = new Date().toISOString();
-      if (typeof event.data === "string") {
-        this.handleTextMessage(event.data);
-      } else if (event.data instanceof ArrayBuffer) {
-        this.handleBinaryMessage(Buffer.from(event.data));
-      } else if (ArrayBuffer.isView(event.data)) {
-        this.handleBinaryMessage(
-          Buffer.from(
-            event.data.buffer,
-            event.data.byteOffset,
-            event.data.byteLength,
-          ),
-        );
+      this.supportsPong = true;
+      this.lastActivityAtMs = Date.now();
+      if (this.pongTimeoutTimer) {
+        clearTimeout(this.pongTimeoutTimer);
+        this.pongTimeoutTimer = null;
       }
-    };
+    });
 
-    sock.onerror = () => {
+    sock.on("message", (data, isBinary) => {
       if (this.ws !== sock) return;
-      this.lastError = `WebSocket error connecting to ${wsUrl}`;
+      this.lastActivityAtMs = Date.now();
+      this.lastEventAt = new Date().toISOString();
+      if (this.pongTimeoutTimer) {
+        clearTimeout(this.pongTimeoutTimer);
+        this.pongTimeoutTimer = null;
+      }
+      if (!isBinary) {
+        const text = typeof data === "string"
+          ? data
+          : Buffer.isBuffer(data)
+            ? data.toString("utf8")
+            : Array.isArray(data)
+              ? Buffer.concat(data).toString("utf8")
+              : Buffer.from(data).toString("utf8");
+        this.handleTextMessage(text);
+      } else if (Buffer.isBuffer(data)) {
+        this.handleBinaryMessage(data);
+      } else if (data instanceof ArrayBuffer) {
+        this.handleBinaryMessage(Buffer.from(data));
+      } else if (Array.isArray(data)) {
+        this.handleBinaryMessage(Buffer.concat(data));
+      } else {
+        this.handleBinaryMessage(Buffer.from(data as any));
+      }
+    });
+
+    sock.on("error", (err) => {
+      if (this.ws !== sock) return;
+      this.lastError = err?.message || `WebSocket error connecting to ${wsUrl}`;
       logger.warn("ws-monitor", this.lastError);
-    };
+    });
 
-    sock.onclose = (ev) => {
+    sock.on("close", (code, reasonBuf) => {
       if (this.ws !== sock) return;
+      const reason = Buffer.isBuffer(reasonBuf) ? reasonBuf.toString("utf8") : String(reasonBuf || "");
       const wasConnected = this.connected;
+      this.clearHeartbeatTimers();
       this.connected = false;
       this.activePromptId = undefined;
       this.runningIds.clear();
       this.ws = null;
-      this.emit("close", { code: ev.code, reason: ev.reason });
+      this.emit("close", { code, reason });
       if (!this.closedExplicitly) {
         if (wasConnected) {
           logger.warn(
             "ws-monitor",
-            `WebSocket disconnected (code=${ev.code}), scheduling reconnect`,
+            `WebSocket disconnected (code=${code}), scheduling reconnect`,
           );
         }
         this.scheduleReconnect();
       }
-    };
+    });
   }
 
   private scheduleReconnect(): void {
@@ -551,7 +639,11 @@ export class ComfyWsMonitor extends EventEmitter {
       if (buf.length < 8 + nodeIdLen) return;
       const nodeId = buf.subarray(8, 8 + nodeIdLen).toString("utf8");
       const text = buf.subarray(8 + nodeIdLen).toString("utf8");
-      this.emit("text_output", { nodeId, text });
+      this.emit("text_output", {
+        promptId: this.unambiguous() || this.activePromptId,
+        nodeId,
+        text,
+      });
       return;
     }
 

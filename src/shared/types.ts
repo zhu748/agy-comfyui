@@ -141,6 +141,12 @@ export interface ComfyJob {
   paramsUsed?: Record<string, unknown>;
   promptGraph?: Record<string, any>;
   outputs: JobOutputMedia[];
+  textOutputs?: Array<{
+    nodeId: string;
+    nodeTitle?: string;
+    text: string;
+    updatedAt: string;
+  }>;
   preview?: JobPreviewFrame;
   error?: {
     message: string;

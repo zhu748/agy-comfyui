@@ -1,26 +1,32 @@
 import { render } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
-import type { ComfyJob, WsStatusSnapshot } from "../shared/types.js";
+import type { ComfyJob, MediaKind, WsStatusSnapshot } from "../shared/types.js";
 import { formatDuration } from "./i18n.js";
 import { callServerJson, connectStudioApp, createStudioApp } from "./rpc.js";
-import { RetryJob,type RetryLedger } from "./job-tools.js";
+import { RetryJob, type RetryLedger } from "./job-tools.js";
+import { IconStudio, IconStop, IconSend } from "./icons.js";
 import "./styles.css";
 
 function InlineJobCard() {
   const [job, setJob] = useState<ComfyJob | null>(null);
   const [ws, setWs] = useState<WsStatusSnapshot | null>(null);
-  const [outputPreviewUrl, setOutputPreviewUrl] = useState<string | null>(null);
+  const [outputMedia, setOutputMedia] = useState<{ dataUrl: string; kind: MediaKind } | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const appRef = useRef<ReturnType<typeof createStudioApp> | null>(null);
   const selectRef = useRef<(id: string, data?: ComfyJob) => void>(() => {});
-  const targetRef = useRef('');
-  const actionLock = useRef(false),rerunLedger=useRef<RetryLedger>(new Map());
-  const [busy, setBusy] = useState(false),[canMessage,setCanMessage]=useState(false),[confirmOpen,setConfirmOpen]=useState(false);
+  const targetRef = useRef("");
+  const actionLock = useRef(false);
+  const rerunLedger = useRef<RetryLedger>(new Map());
+  const [busy, setBusy] = useState(false);
+  const [canMessage, setCanMessage] = useState(false);
+  const [confirmOpen, setConfirmOpen] = useState(false);
 
   useEffect(() => {
     const app = createStudioApp("agy-comfyui-inline-card");
     appRef.current = app;
-    let ready = false, closed = false, generation = 0;
+    let ready = false;
+    let closed = false;
+    let generation = 0;
     let controller: AbortController | undefined;
     let timer: number | undefined;
     let current: ComfyJob | undefined;
@@ -32,7 +38,15 @@ function InlineJobCard() {
     const start = () => {
       stopWatch();
       const id = targetRef.current;
-      if (!ready || closed || !id || document.hidden || (current?.id === id && current.status === 'unresolved')) return;
+      if (
+        !ready ||
+        closed ||
+        !id ||
+        document.hidden ||
+        (current?.id === id && current.status === "unresolved")
+      ) {
+        return;
+      }
       const epoch = generation;
       controller = new AbortController();
       const signal = controller.signal;
@@ -42,19 +56,31 @@ function InlineJobCard() {
           // The card follows only the job specified by this invocation. A missing,
           // malformed or late host launch is never grounds to read "latest job".
           const res = await callServerJson<{ ws?: WsStatusSnapshot; job?: ComfyJob }>(
-            app, "comfyui_watch_job", { jobId: id, includePreview: true, waitMs: first ? 0 : 12000 }, signal);
+            app,
+            "comfyui_watch_job",
+            { jobId: id, includePreview: true, waitMs: first ? 0 : 12000 },
+            signal,
+          );
           if (!alive()) return;
           if (res.job?.id !== id) throw new Error("宿主返回了不同的任务编号；未展示该结果。");
           current = res.job;
           setJob(current);
           setErrorMsg(null);
           if (res.ws) setWs(res.ws);
-          if (["completed","failed","canceled","unresolved"].includes(current.status)) {
-            const image = current.outputs?.find(o => o.kind === 'image');
-            if (current.status === 'completed' && image) {
-              const media = await callServerJson<{dataUrl?: string}>(app, 'comfyui_ui_job_media',
-                { assetId:image.id, jobId:id, mode:'asset' }, signal).catch(() => ({} as {dataUrl?:string}));
-              if (alive() && media.dataUrl) setOutputPreviewUrl(media.dataUrl);
+          if (["completed", "failed", "canceled", "unresolved"].includes(current.status)) {
+            const mediaOut = current.outputs?.find(
+              (o) => o.kind === "image" || o.kind === "video" || o.kind === "audio",
+            );
+            if (current.status === "completed" && mediaOut) {
+              const media = await callServerJson<{ dataUrl?: string }>(
+                app,
+                "comfyui_ui_job_media",
+                { assetId: mediaOut.id, jobId: id, mode: "asset" },
+                signal,
+              ).catch(() => ({} as { dataUrl?: string }));
+              if (alive() && media.dataUrl) {
+                setOutputMedia({ dataUrl: media.dataUrl, kind: mediaOut.kind || "image" });
+              }
             }
             return;
           }
@@ -68,41 +94,63 @@ function InlineJobCard() {
       };
       void watch(true);
     };
-    const select = (id:string, data?:ComfyJob) => {
-      if (closed || typeof id !== 'string' || !id || id.length > 256 || data && data.id !== id) return;
+    const select = (id: string, data?: ComfyJob) => {
+      if (closed || typeof id !== "string" || !id || id.length > 256 || (data && data.id !== id)) {
+        return;
+      }
       if (data) current = data;
       else if (targetRef.current !== id) current = undefined;
       if (targetRef.current !== id) {
         targetRef.current = id;
-        setWs(null);setConfirmOpen(false);
-        setOutputPreviewUrl(null);
+        setWs(null);
+        setConfirmOpen(false);
+        setOutputMedia(null);
         setErrorMsg(null);
         setJob(data || null);
       } else if (data) setJob(data);
       start();
     };
     selectRef.current = select;
-    app.ontoolinput = ({arguments: args}) => {
-      if (args && typeof args.jobId === 'string') select(args.jobId);
+    app.ontoolinput = ({ arguments: args }) => {
+      if (args && typeof args.jobId === "string") select(args.jobId);
     };
     app.ontoolresult = (params) => {
       try {
         const text = params.content?.find((c) => c.type === "text")?.text;
-        const data = params.structuredContent || JSON.parse(text || '{}');
+        const data = params.structuredContent || JSON.parse(text || "{}");
         if (data.job?.id) select(data.job.id, data.job);
-      } catch { /* No verified job to display yet. */ }
+      } catch {
+        /* No verified job to display yet. */
+      }
     };
     const close = () => {
-      closed = true; ready = false; stopWatch();
-      document.removeEventListener('visibilitychange', start);
-      window.removeEventListener('pagehide',close);
+      closed = true;
+      ready = false;
+      stopWatch();
+      document.removeEventListener("visibilitychange", start);
+      window.removeEventListener("pagehide", close);
     };
-    app.onteardown = async () => { close(); return {}; };
-    document.addEventListener('visibilitychange', start);
-    window.addEventListener('pagehide',close);
-    void connectStudioApp(app).then(() => { if (!closed) { ready = true; setCanMessage(!!app.getHostCapabilities()?.message?.text); start(); } })
-      .catch(e => { if (!closed) setErrorMsg(String(e)); });
-    return () => { close(); void app.close().catch(() => {}); };
+    app.onteardown = async () => {
+      close();
+      return {};
+    };
+    document.addEventListener("visibilitychange", start);
+    window.addEventListener("pagehide", close);
+    void connectStudioApp(app)
+      .then(() => {
+        if (!closed) {
+          ready = true;
+          setCanMessage(!!app.getHostCapabilities()?.message?.text);
+          start();
+        }
+      })
+      .catch((e) => {
+        if (!closed) setErrorMsg(String(e));
+      });
+    return () => {
+      close();
+      void app.close().catch(() => {});
+    };
   }, []);
 
   const statusText = (s?: ComfyJob["status"]) => {
@@ -126,34 +174,60 @@ function InlineJobCard() {
 
   const handleAction = async (action: "cancel" | "retry" | "recheck") => {
     if (!appRef.current || !job || actionLock.current) return;
-    actionLock.current = true; setBusy(true);
+    actionLock.current = true;
+    setBusy(true);
     const target = job.id;
     try {
-      const res = action === "recheck"
-        ? await callServerJson<{ job: ComfyJob }>(appRef.current, "comfyui_get_job", { jobId: target, reconcile: true })
-        : await callServerJson<{ job: ComfyJob }>(appRef.current, "comfyui_ui_job_action", { action, jobId: target });
-      if (action === "recheck" && res.job?.id !== target) throw Error("任务编号不匹配；未展示其他任务的结果。");
-      if (action === "recheck" && targetRef.current === target) setErrorMsg(res.job.status === 'unresolved' ? "仍未取得可核实的历史记录；未重新提交任务。" : null);
+      const res =
+        action === "recheck"
+          ? await callServerJson<{ job: ComfyJob }>(appRef.current, "comfyui_get_job", {
+              jobId: target,
+              reconcile: true,
+            })
+          : await callServerJson<{ job: ComfyJob }>(appRef.current, "comfyui_ui_job_action", {
+              action,
+              jobId: target,
+            });
+      if (action === "recheck" && res.job?.id !== target) {
+        throw Error("任务编号不匹配；未展示其他任务的结果。");
+      }
+      if (action === "recheck" && targetRef.current === target) {
+        setErrorMsg(
+          res.job.status === "unresolved"
+            ? "仍未取得可核实的历史记录；未重新提交任务。"
+            : null,
+        );
+      }
       if (targetRef.current === target && res.job?.id) selectRef.current(res.job.id, res.job);
     } catch (err: any) {
       if (targetRef.current === target) setErrorMsg(err?.message || String(err));
-    } finally { actionLock.current = false; setBusy(false); }
+    } finally {
+      actionLock.current = false;
+      setBusy(false);
+    }
   };
 
   const pct = job?.status === "unresolved" ? null : job?.progress.percent;
-  const imgSrc = outputPreviewUrl || job?.preview?.dataUrl;
+  const imgSrc =
+    (outputMedia?.kind === "image" ? outputMedia.dataUrl : null) || job?.preview?.dataUrl;
 
   return (
-    <div style={{ padding: "10px" }}>
-      <div class="card">
-        <div class="row">
-          <div style={{ fontWeight: 700, fontSize: "14px" }}>
-            {job?.workflowName || "ComfyUI 生成任务"}
+    <div class="inline-wrap">
+      <div class="card inline-card">
+        <div class="job-card-head">
+          <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0 }}>
+            <span class="brand-mark" style={{ width: "22px", height: "22px", borderRadius: "6px" }}>
+              <IconStudio size={13} />
+            </span>
+            <div style={{ minWidth: 0 }}>
+              <div class="job-card-name">{job?.workflowName || "ComfyUI 生成任务"}</div>
+              {job?.id && <span class="job-card-id">{job.id}</span>}
+            </div>
           </div>
-          <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+          <div style={{ display: "flex", gap: "6px", alignItems: "center", flexShrink: 0 }}>
             {ws && (
-              <span class="muted">
-                <span class={`dot ${ws.connected ? "ok" : ws.reconnecting ? "warn" : "off"}`} />{" "}
+              <span class="conn-pill">
+                <span class={`dot ${ws.connected ? "ok" : ws.reconnecting ? "warn" : "off"}`} />
                 {ws.connected ? "WS 实时" : "离线"}
               </span>
             )}
@@ -161,66 +235,145 @@ function InlineJobCard() {
           </div>
         </div>
 
-        {job?.status !== "unresolved" && <div class="progress-track">
-          <div
-            class={`progress-fill ${
-              job?.status === "completed"
-                ? "done"
-                : !job?.progress.isDeterminate && job?.status === "running"
-                  ? "indeterminate"
-                  : ""
-            }`}
-            style={{ width: `${job?.status === "completed" ? 100 : (pct ?? 0)}%` }}
-          />
-        </div>}
-
-        <div class="row" style={{ marginTop: "4px" }}>
-          <span class="muted">
-            {job?.progress.label || "初始化中..."}
-          </span>
-          <span class="mono muted" style={{ fontSize: "11px" }}>
-            {job?.durationMs ? formatDuration(job.durationMs) : ""}
-            {pct !== null && pct !== undefined ? ` · ${pct}%` : ""}
-          </span>
-        </div>
-
-        {imgSrc && (
-          <div style={{ marginTop: "10px", textAlign: "center" }}>
-            <img
-              src={imgSrc}
-              alt={job?.workflowName || "preview"}
-              style={{ maxWidth: "100%", maxHeight: "280px", borderRadius: "8px", objectFit: "contain" }}
+        {job?.status !== "unresolved" && (
+          <div class="progress-track">
+            <div
+              class={`progress-fill ${
+                job?.status === "completed"
+                  ? "done"
+                  : !job?.progress.isDeterminate && job?.status === "running"
+                    ? "indeterminate"
+                    : ""
+              }`}
+              style={{ width: `${job?.status === "completed" ? 100 : (pct ?? 0)}%` }}
             />
           </div>
         )}
 
-        {job?.error && (
-          <div style={{ marginTop: "8px", color: "var(--agy-danger)", fontSize: "12px" }}>
-            错误: {job.error.message}
+        <div class="job-metrics" style={{ marginTop: "4px" }}>
+          <span class="muted">{job?.progress.label || "初始化中..."}</span>
+          <span class="mono muted" style={{ fontSize: "11px" }}>
+            {job?.progress.totalNodes && job?.progress.executedNodeCount !== undefined ? (
+              <span>
+                {job.progress.executedNodeCount}/{job.progress.totalNodes} 节点 ·{" "}
+              </span>
+            ) : null}
+            {job?.durationMs ? (
+              <span>
+                {formatDuration(job.durationMs)}
+                {pct !== null && pct !== undefined ? " · " : ""}
+              </span>
+            ) : null}
+            {pct !== null && pct !== undefined ? <span>{pct}%</span> : null}
+          </span>
+        </div>
+
+        {outputMedia?.kind === "video" && (
+          <div class="inline-media-stage">
+            <video src={outputMedia.dataUrl} controls />
+          </div>
+        )}
+        {outputMedia?.kind === "audio" && (
+          <div class="panel-section" style={{ marginTop: "10px", padding: "8px 10px" }}>
+            <audio src={outputMedia.dataUrl} controls style={{ width: "100%" }} />
+          </div>
+        )}
+        {imgSrc && outputMedia?.kind !== "video" && outputMedia?.kind !== "audio" && (
+          <div class="inline-media-stage">
+            <img src={imgSrc} alt={job?.workflowName || "preview"} />
           </div>
         )}
 
+        {job?.textOutputs && job.textOutputs.length > 0 && (
+          <div class="text-output-box">
+            {job.textOutputs.map((txt) => (
+              <div key={txt.nodeId} style={{ marginBottom: "4px" }}>
+                <strong class="muted">{txt.nodeTitle || `Node #${txt.nodeId}`}:</strong>{" "}
+                <span style={{ whiteSpace: "pre-wrap" }}>{txt.text.slice(0, 500)}</span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {job?.error && <div class="error-callout">错误: {job.error.message}</div>}
+
         {errorMsg && (
-          <div style={{ marginTop: "6px", color: "var(--agy-danger)", fontSize: "11px" }}>{errorMsg}</div>
+          <div class="error-callout" style={{ fontSize: "11.5px" }}>
+            {errorMsg}
+          </div>
         )}
 
         {job && (
-          <div class="row" style={{ marginTop: "10px", justifyContent: "flex-end" }}>
-            {job.status === "unresolved" &&
-              <button disabled={busy} class="btn sm" onClick={() => void handleAction("recheck")}>核对原任务结果</button>}
+          <div class="job-card-footer">
+            {job.status === "unresolved" && (
+              <button disabled={busy} class="btn sm" onClick={() => void handleAction("recheck")}>
+                核对原任务结果
+              </button>
+            )}
             {(job.status === "running" || job.status === "queued") && (
-              <button disabled={busy} class="btn danger sm" onClick={() => void handleAction("cancel")}>
+              <button
+                disabled={busy}
+                class="btn danger sm"
+                onClick={() => void handleAction("cancel")}
+              >
+                <IconStop size={11} />
                 取消任务
               </button>
             )}
-            {(job.status === "failed" || job.status === "canceled" || job.status === "completed") && (
-              <RetryJob key={job.id} id={job.id} ledger={rerunLedger.current} app={appRef.current} onSuccess={next=>{if(targetRef.current===job.id)selectRef.current(next.id);}}/>
+            {(job.status === "failed" ||
+              job.status === "canceled" ||
+              job.status === "completed") && (
+              <RetryJob
+                key={job.id}
+                id={job.id}
+                ledger={rerunLedger.current}
+                app={appRef.current}
+                onSuccess={(next) => {
+                  if (targetRef.current === job.id) selectRef.current(next.id);
+                }}
+              />
             )}
-            {canMessage?<span>{confirmOpen?<><small>将向当前对话请求打开 Studio，可能触发模型调用。</small>
-              <button class="btn sm" onClick={()=>setConfirmOpen(false)}>返回</button>
-              <button class="btn sm" onClick={async()=>{setConfirmOpen(false);try{const r=await appRef.current?.sendMessage({role:'user',content:[{type:'text',text:'请打开 ComfyUI Studio 查看任务 '+job.id+' 的详情。'}]});if(r?.isError)throw Error('宿主拒绝请求。');}catch(e){setErrorMsg(String(e));}}}>确认请求打开</button></>
-              :<button class="btn primary sm" onClick={()=>setConfirmOpen(true)}>请求对话打开 Studio…</button>}</span>
-              :<small>可从 Antigravity 插件菜单打开 ComfyUI Studio。</small>}
+            {canMessage ? (
+              <span style={{ display: "inline-flex", alignItems: "center", gap: "5px", flexWrap: "wrap" }}>
+                {confirmOpen ? (
+                  <>
+                    <small class="muted">将向当前对话请求打开 Studio，可能触发模型调用。</small>
+                    <button class="btn sm" onClick={() => setConfirmOpen(false)}>
+                      返回
+                    </button>
+                    <button
+                      class="btn primary sm"
+                      onClick={async () => {
+                        setConfirmOpen(false);
+                        try {
+                          const r = await appRef.current?.sendMessage({
+                            role: "user",
+                            content: [
+                              {
+                                type: "text",
+                                text: "请打开 ComfyUI Studio 查看任务 " + job.id + " 的详情。",
+                              },
+                            ],
+                          });
+                          if (r?.isError) throw Error("宿主拒绝请求。");
+                        } catch (e) {
+                          setErrorMsg(String(e));
+                        }
+                      }}
+                    >
+                      确认请求打开
+                    </button>
+                  </>
+                ) : (
+                  <button class="btn primary sm" onClick={() => setConfirmOpen(true)}>
+                    <IconSend size={12} />
+                    请求对话打开 Studio…
+                  </button>
+                )}
+              </span>
+            ) : (
+              <small class="muted">可从 Antigravity 插件菜单打开 ComfyUI Studio。</small>
+            )}
           </div>
         )}
       </div>

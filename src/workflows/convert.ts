@@ -113,9 +113,6 @@ function getWidgetNamesFromObjectInfo(
       const isWidget = isWidgetInputSpec(spec);
       if (!isWidget) continue;
 
-      // Linked widgets still consume an entry in UI widgets_values ONLY if not hidden;
-      // ComfyUI stores a placeholder in widgets_values for widget inputs unless connected-excluded,
-      // Wait: actually in ComfyUI LiteGraph DOM widgets remain in widgets_values even when linked!
       widgets.push(inputName);
 
       // ComfyUI LiteGraph automatically inserts control_after_generate after INT widgets named seed/noise_seed
@@ -128,6 +125,13 @@ function getWidgetNamesFromObjectInfo(
       ) {
         widgets.push(`${inputName}:ctrl`);
       }
+      if (
+        opts.image_upload === true ||
+        opts.video_upload === true ||
+        opts.audio_upload === true
+      ) {
+        widgets.push("upload");
+      }
 
       void connectedWidgetNames;
     }
@@ -138,16 +142,185 @@ function getWidgetNamesFromObjectInfo(
 function isWidgetInputSpec(spec: unknown): boolean {
   if (!Array.isArray(spec) || spec.length === 0) return false;
   const first = spec[0];
+  const opts = spec[1];
+  if (opts && typeof opts === "object" && (opts as Record<string, unknown>).forceInput === true) {
+    return false;
+  }
   if (Array.isArray(first)) return true; // COMBO choices list
   const t = String(first || "").toUpperCase();
   if (["INT", "FLOAT", "STRING", "BOOLEAN", "COMBO", "DYNAMICCOMBO"].includes(t)) {
     return true;
   }
-  const opts = spec[1];
   if (opts && typeof opts === "object" && "default" in opts) {
     return true;
   }
   return false;
+}
+
+function normalizeLinkTuple(
+  row:
+    | [number, number | string, number, number | string, number, string]
+    | { id: number; origin_id: number | string; origin_slot: number; target_id: number | string; target_slot: number; type?: string },
+): [number, number | string, number, number | string, number, string] | null {
+  if (Array.isArray(row) && row.length >= 5) {
+    return [
+      Number(row[0]),
+      row[1],
+      Number(row[2] ?? 0),
+      row[3],
+      Number(row[4] ?? 0),
+      String(row[5] || "*"),
+    ];
+  }
+  if (row && typeof row === "object" && "id" in row) {
+    return [
+      Number(row.id),
+      row.origin_id,
+      Number(row.origin_slot ?? 0),
+      row.target_id,
+      Number(row.target_slot ?? 0),
+      String(row.type || "*"),
+    ];
+  }
+  return null;
+}
+
+function flattenUiSubgraphs(
+  rootGraph: UiWorkflowGraph,
+  subgraphsById = new Map(
+    (rootGraph.definitions?.subgraphs || []).map((sg) => [String(sg.id), sg] as const),
+  ),
+  counters = { nextNode: 10000, nextLink: 10000 },
+  depth = 0,
+): UiWorkflowGraph {
+  if (subgraphsById.size === 0 || depth > 8) return rootGraph;
+
+  let nodes: UiNode[] = (rootGraph.nodes || []).map((n) => ({
+    ...n,
+    inputs: n.inputs ? n.inputs.map((i) => ({ ...i })) : undefined,
+    outputs: n.outputs ? n.outputs.map((o) => ({ ...o, links: o.links ? [...o.links] : o.links })) : undefined,
+  }));
+  let links: Array<[number, number | string, number, number | string, number, string]> = [];
+  for (const row of rootGraph.links || []) {
+    const t = normalizeLinkTuple(row);
+    if (t) links.push(t);
+  }
+
+  for (const n of nodes) {
+    const numId = Number(n.id);
+    if (Number.isFinite(numId) && numId >= counters.nextNode) counters.nextNode = Math.trunc(numId) + 1;
+  }
+  for (const l of links) {
+    if (Number.isFinite(l[0]) && l[0] >= counters.nextLink) counters.nextLink = Math.trunc(l[0]) + 1;
+  }
+
+  const expandedNodes: UiNode[] = [];
+  for (const node of nodes) {
+    const sgDef = subgraphsById.get(String(node.type));
+    // Leave muted/bypassed subgraph nodes unexpanded so mode===2 / mode===4 routing still applies cleanly
+    if (!sgDef || node.mode === 2 || node.mode === 4) {
+      expandedNodes.push(node);
+      continue;
+    }
+
+    const sgLinksRaw: Array<[number, number | string, number, number | string, number, string]> = [];
+    for (const row of sgDef.links || []) {
+      const t = normalizeLinkTuple(row);
+      if (t) sgLinksRaw.push(t);
+    }
+
+    // Recursively flatten nested subgraphs inside sgDef first
+    const flatSg = flattenUiSubgraphs(
+      {
+        nodes: (sgDef.nodes || []).map((inner) => ({ ...inner })),
+        links: sgLinksRaw,
+        definitions: rootGraph.definitions,
+      },
+      subgraphsById,
+      counters,
+      depth + 1,
+    );
+
+    const innerIdMap = new Map<string, string>();
+    const clonedInners = new Map<string, UiNode>();
+    for (const inner of flatSg.nodes || []) {
+      const freshId = String(counters.nextNode++);
+      innerIdMap.set(String(inner.id), freshId);
+      const clone: UiNode = {
+        ...inner,
+        id: freshId,
+        inputs: inner.inputs ? inner.inputs.map((i) => ({ ...i, link: null })) : undefined,
+        outputs: inner.outputs ? inner.outputs.map((o) => ({ ...o, links: o.links ? [...o.links] : o.links })) : undefined,
+      };
+      clonedInners.set(freshId, clone);
+      expandedNodes.push(clone);
+    }
+
+    const subInTargets = new Map<number, Array<{ targetNodeId: string; targetSlot: number; type: string }>>();
+    const subOutOrigin = new Map<number, { originNodeId: string; originSlot: number }>();
+
+    for (const l of flatSg.links || []) {
+      const [, origIdRaw, origSlot, tgtIdRaw, tgtSlot, lType] = l;
+      const origStr = String(origIdRaw);
+      const tgtStr = String(tgtIdRaw);
+
+      if (origStr === "-10") {
+        const mappedTgt = innerIdMap.get(tgtStr);
+        if (mappedTgt) {
+          const list = subInTargets.get(origSlot) || [];
+          list.push({ targetNodeId: mappedTgt, targetSlot: tgtSlot, type: lType });
+          subInTargets.set(origSlot, list);
+        }
+        continue;
+      }
+      if (tgtStr === "-20") {
+        const mappedOrig = innerIdMap.get(origStr);
+        if (mappedOrig) {
+          subOutOrigin.set(tgtSlot, { originNodeId: mappedOrig, originSlot: origSlot });
+        }
+        continue;
+      }
+
+      const mappedOrig = innerIdMap.get(origStr);
+      const mappedTgt = innerIdMap.get(tgtStr);
+      if (!mappedOrig || !mappedTgt) continue;
+      const freshLinkId = counters.nextLink++;
+      links.push([freshLinkId, mappedOrig, origSlot, mappedTgt, tgtSlot, lType]);
+      const tgtNode = clonedInners.get(mappedTgt);
+      if (tgtNode?.inputs?.[tgtSlot]) {
+        tgtNode.inputs[tgtSlot].link = freshLinkId;
+      }
+    }
+
+    // Rewire parent links targeting or leaving the subgraph instance node
+    const nextLinks: typeof links = [];
+    for (const l of links) {
+      let [lid, origId, origSlot, tgtId, tgtSlot, lType] = l;
+      if (String(origId) === String(node.id)) {
+        const mappedOut = subOutOrigin.get(origSlot);
+        if (mappedOut) {
+          origId = mappedOut.originNodeId;
+          origSlot = mappedOut.originSlot;
+        }
+      }
+      if (String(tgtId) === String(node.id)) {
+        const targets = subInTargets.get(tgtSlot) || [];
+        for (const t of targets) {
+          const freshLinkId = counters.nextLink++;
+          nextLinks.push([freshLinkId, origId, origSlot, t.targetNodeId, t.targetSlot, lType]);
+          const innerTgt = clonedInners.get(t.targetNodeId);
+          if (innerTgt?.inputs?.[t.targetSlot]) {
+            innerTgt.inputs[t.targetSlot].link = freshLinkId;
+          }
+        }
+        continue;
+      }
+      nextLinks.push([lid, origId, origSlot, tgtId, tgtSlot, lType]);
+    }
+    links = nextLinks;
+  }
+
+  return { ...rootGraph, nodes: expandedNodes, links };
 }
 
 export function convertWorkflowToApi(
@@ -169,7 +342,7 @@ export function convertWorkflowToApi(
     return { format: "api", apiPrompt: cleaned };
   }
 
-  const graph = unwrapped as UiWorkflowGraph;
+  const graph = flattenUiSubgraphs(unwrapped as UiWorkflowGraph);
   const nodeMap = new Map<string, UiNode>();
   const setNodeMap = new Map<string, UiNode>();
 

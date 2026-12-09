@@ -1,9 +1,10 @@
 import { wirePromptSeeds } from "../workflows/seed.js";
 import { safePart, safeSub } from "../scoped/engine/transport.js";
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import type { ComfyMediaRef, ComfySystemStats } from "../shared/types.js";
-import { guessMimeType } from "../config/paths.js";
+import { atomicWriteJson, guessMimeType } from "../config/paths.js";
 import { assertAllowedComfyUrl } from "./discovery.js";
 
 export interface ComfyQueueResponse {
@@ -59,25 +60,67 @@ export class ComfyClientError extends Error {
   }
 }
 
+interface StoredUploadReceipt {
+  relativePath: string;
+  mime: string;
+  at: number;
+  endpoint: string;
+  scope: string;
+}
+
+const UPLOAD_RECEIPT_TTL_MS = 24 * 60 * 60 * 1000;
+
 export class ComfyClient {
   private baseUrl: string;
   private allowRemote: boolean;
   private apiPrefix = "";
   private routeKnown = false;
-  private deviceUploads = new Map<
-    string,
-    {
-      relativePath: string;
-      mime: string;
-      at: number;
-      endpoint: string;
-      scope: string;
+  private uploadReceiptsFile?: string;
+  private deviceUploads = new Map<string, StoredUploadReceipt>();
+
+  setUploadReceiptsFile(filePath: string): void {
+    this.uploadReceiptsFile = filePath;
+    try {
+      if (!fs.existsSync(filePath)) return;
+      const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      if (!Array.isArray(raw)) return;
+      const cutoff = Date.now() - UPLOAD_RECEIPT_TTL_MS;
+      for (const item of raw) {
+        if (
+          item &&
+          typeof item.endpoint === "string" &&
+          typeof item.scope === "string" &&
+          typeof item.relativePath === "string" &&
+          typeof item.mime === "string" &&
+          typeof item.at === "number" &&
+          item.at >= cutoff
+        ) {
+          this.deviceUploads.set(
+            JSON.stringify([item.endpoint, item.scope, item.relativePath]),
+            item,
+          );
+        }
+      }
+    } catch {
+      // ignore corrupted optional receipt cache
     }
-  >();
+  }
+
+  private persistUploadReceipts(): void {
+    if (!this.uploadReceiptsFile) return;
+    try {
+      const cutoff = Date.now() - UPLOAD_RECEIPT_TTL_MS;
+      const list = [...this.deviceUploads.values()].filter((r) => r.at >= cutoff);
+      atomicWriteJson(this.uploadReceiptsFile, list);
+    } catch {
+      // non-critical persistence
+    }
+  }
+
   /** Only actual input upload responses from this Comfy device+Studio count as receipts. */
   recentInputMedia(scope?: string) {
     if (!scope) return [];
-    const age = Date.now() - 30 * 60 * 1000;
+    const age = Date.now() - UPLOAD_RECEIPT_TTL_MS;
     return [...this.deviceUploads.values()]
       .filter(
         (r) => r.scope === scope && r.endpoint === this.baseUrl && r.at >= age,
@@ -290,6 +333,7 @@ export class ComfyClient {
       extraData?: Record<string, unknown>;
       outputNodes?: string[];
       catalog?: Record<string, unknown>;
+      front?: boolean;
     },
   ): Promise<ComfyPromptResponse> {
     const promptId = options.promptId || randomUUID();
@@ -298,6 +342,7 @@ export class ComfyClient {
       client_id: options.clientId,
       prompt_id: promptId,
     };
+    if (options.front) payload.front = true;
     if (options.outputNodes?.length) payload.partial_execution_targets = options.outputNodes;
     if (options.extraData) {
       payload.extra_data = options.extraData;
@@ -468,6 +513,7 @@ export class ComfyClient {
       });
       while (this.deviceUploads.size > 256)
         this.deviceUploads.delete(this.deviceUploads.keys().next().value!);
+      this.persistUploadReceipts();
     }
     return {
       name: result.name as string,
@@ -587,25 +633,103 @@ export class ComfyClient {
     };
   }
 
+  async clearHistory(promptId?: string): Promise<void> {
+    await this.requestJson("/history", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(promptId ? { delete: [promptId] } : { clear: true }),
+    });
+  }
+
+  async getLogs(): Promise<{ entries?: Array<Record<string, unknown>>; raw?: string }> {
+    for (const route of ["/internal/logs/raw", "/logs"]) {
+      try {
+        const res = await this.requestRaw(route, { method: "GET" }, 8000, true);
+        if (!res.ok) continue;
+        const body = (await readBounded(res, 2 * 1024 * 1024)).toString("utf8");
+        try {
+          const parsed = JSON.parse(body);
+          if (parsed && typeof parsed === "object") {
+            return {
+              entries: Array.isArray((parsed as any).entries) ? (parsed as any).entries : undefined,
+              raw: typeof (parsed as any).raw === "string" ? (parsed as any).raw : body,
+            };
+          }
+        } catch {
+          return { raw: body };
+        }
+      } catch {
+        // try next endpoint
+      }
+    }
+    return {};
+  }
+
+  async getEmbeddings(): Promise<string[]> {
+    try {
+      const data = await this.requestJson<unknown>("/embeddings", {}, 8000);
+      return Array.isArray(data) ? data.map(String) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async getExtensions(): Promise<string[]> {
+    try {
+      const data = await this.requestJson<unknown>("/extensions", {}, 8000);
+      return Array.isArray(data) ? data.map(String) : [];
+    } catch {
+      return [];
+    }
+  }
+
   async listUserDataWorkflows(): Promise<string[]> {
-    const v2 = await this.requestRaw(
-      "/api/v2/userdata?path=workflows",
-      { method: "GET" },
-      8000,
-      false,
-    );
-    if (v2.ok) {
+    const collected = new Set<string>();
+    const visitV2 = async (dirPath: string, depth: number): Promise<boolean> => {
+      if (depth > 3 || collected.size >= 200) return true;
+      const v2 = await this.requestRaw(
+        `/api/v2/userdata?path=${encodeURIComponent(dirPath)}`,
+        { method: "GET" },
+        8000,
+        false,
+      );
+      if (!v2.ok) return false;
       const data = (await v2.json()) as
         | Array<{ path?: string; name?: string; type?: string }>
         | string[];
-      if (Array.isArray(data)) {
-        return data
-          .map((item) =>
-            typeof item === "string" ? item : item.path || item.name || "",
-          )
-          .filter((n) => n.endsWith(".json"));
+      if (!Array.isArray(data)) return false;
+      for (const item of data) {
+        if (collected.size >= 200) break;
+        if (typeof item === "string") {
+          if (item.endsWith(".json")) collected.add(item.replace(/^workflows\//i, ""));
+          continue;
+        }
+        const rawPath = String(item.path || item.name || "").replace(/\\/g, "/");
+        if (!rawPath) continue;
+        const isDir = item.type === "dir" || item.type === "folder" || (!rawPath.includes(".") && item.type !== "file");
+        if (isDir) {
+          const subDir = rawPath.startsWith("workflows/")
+            ? rawPath
+            : dirPath === "workflows"
+              ? `workflows/${rawPath}`
+              : `${dirPath}/${rawPath}`;
+          await visitV2(subDir, depth + 1);
+        } else if (rawPath.endsWith(".json")) {
+          const clean = rawPath.replace(/^workflows\//i, "");
+          collected.add(clean);
+        }
       }
+      return true;
+    };
+
+    try {
+      if (await visitV2("workflows", 0)) {
+        return [...collected];
+      }
+    } catch {
+      // fall through to v1
     }
+
     const v1 = await this.requestRaw(
       "/api/userdata?dir=workflows",
       { method: "GET" },
@@ -636,5 +760,36 @@ export class ComfyClient {
       );
     }
     return res.text();
+  }
+
+  async saveUserDataFile(relPath: string, content: string): Promise<string> {
+    const cleanSub = relPath.replace(/\\/g, "/").replace(/^\/+/, "").replace(/^workflows\//i, "");
+    if (!cleanSub || cleanSub.includes("..") || !safeSub(path.posix.dirname(cleanSub) === "." ? "" : path.posix.dirname(cleanSub))) {
+      throw new Error("Invalid userdata workflow filename.");
+    }
+    const base = path.posix.basename(cleanSub);
+    const finalBase = base.endsWith(".json") ? base : `${base}.json`;
+    if (!safePart(finalBase)) {
+      throw new Error("Invalid userdata workflow filename.");
+    }
+    const dir = path.posix.dirname(cleanSub);
+    const normalizedRel = dir === "." ? `workflows/${finalBase}` : `workflows/${dir}/${finalBase}`;
+    const res = await this.requestRaw(
+      `/api/userdata/${encodeURIComponent(normalizedRel)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: content,
+      },
+      10000,
+      false,
+    );
+    if (!res.ok) {
+      throw new ComfyClientError(
+        `Failed to save userdata ${normalizedRel}: HTTP ${res.status}`,
+        res.status,
+      );
+    }
+    return normalizedRel;
   }
 }

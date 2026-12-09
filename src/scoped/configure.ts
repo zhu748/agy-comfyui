@@ -1,19 +1,37 @@
 import { PluginStore } from "../store/store.js";
 import { configureDirectories } from "../merged/directory-policy.js";
-import { setNativeNodeTrust } from "../merged/node-policy.js";
+import { listNativeNodeGrants, setNativeNodeTrust, setNativeNodeTrusts } from "../merged/node-policy.js";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { withOperator, digest, newTicket, validHostId } from "./service/operator.js";
 import { configureShared, createNativeBindTicket } from "./service/classic-route.js";
 import { fresh } from "./service/common.js";
+import { resolveDataDir } from "../config/paths.js";
+import { applyPluginUpdate, checkPluginUpdate } from "../config/updater.js";
 const usage =
-  "node dist/scoped/configure.mjs --session <会话键> [--bind-current | --new-project <宿主配置的项目ID> | --disable-notifications] [--output-dir <本地目录>] [--models-dir <本地目录>] [--workflows-dir <本地目录>] [--trust-node <审核过的本机自定义节点类> | --untrust-node <类名>] [--revoke-output-dir] [--revoke-models-dir] [--revoke-workflows-dir]；本机自定义节点：--trust-device-node <类名> | --untrust-device-node <类名> [--device-url <本机端点>]；创建本机视图恢复码：--new-view-code；默认 Studio 本机用途目录：不加 --session，使用相同的 --output-dir / --models-dir / --workflows-dir 或 --revoke-*-dir。默认 Studio 通知：不加 --session，使用 --bind-current | --new-project <项目ID> | --disable-notifications";
+  "node dist/scoped/configure.mjs --session <会话键> [--bind-current | --new-project <宿主配置的项目ID> | --disable-notifications] [--output-dir <本地目录>] [--models-dir <本地目录>] [--workflows-dir <本地目录>] [--trust-node <审核过的本机自定义节点类> | --untrust-node <类名>] [--revoke-output-dir] [--revoke-models-dir] [--revoke-workflows-dir]；本机自定义节点：--list-device-nodes | --trust-device-node <类名>... | --untrust-device-node <类名>... [--device-url <本机端点>]；检测/更新主分支：--check-update | --update；创建本机视图恢复码：--new-view-code；默认 Studio 本机用途目录：不加 --session，使用相同的 --output-dir / --models-dir / --workflows-dir 或 --revoke-*-dir。默认 Studio 通知：不加 --session，使用 --bind-current | --new-project <项目ID> | --disable-notifications";
 async function main() {
   const argv = process.argv.slice(2);
   if (argv.length === 1 && argv[0] === "--new-view-code") {
     console.log(
       JSON.stringify({ viewCode: fresh(), hint: "可选的本机视图恢复码。妥善保管；不要公开或记录到日志。" }),
     );
+    return;
+  }
+  if (!argv.includes("--session") && argv.length === 1 && (argv[0] === "--check-update" || argv[0] === "--update")) {
+    const dataDir = resolveDataDir();
+    if (argv[0] === "--check-update") {
+      console.log(JSON.stringify(await checkPluginUpdate({ dataDir }), null, 2));
+    } else {
+      console.log(JSON.stringify(await applyPluginUpdate({ confirm: true, dataDir }), null, 2));
+    }
+    return;
+  }
+  if (!argv.includes("--session") && argv[0] === "--list-device-nodes") {
+    if (!(argv.length === 1 || (argv.length === 3 && argv[1] === "--device-url" && argv[2] && !argv[2].startsWith("--")))) {
+      throw Error(usage);
+    }
+    console.log(JSON.stringify(await listNativeNodeGrants(argv[2])));
     return;
   }
   if (!argv.includes("--session") && /^--(?:revoke-)?(?:workflows|models|output)-dir$/.test(argv[0]??"")) {
@@ -33,15 +51,32 @@ async function main() {
     !argv.includes("--session") &&
     ["--trust-device-node", "--untrust-device-node", "--trust-node", "--untrust-node"].includes(argv[0])
   ) {
-    if (
-      !argv[1] ||
-      argv[1].startsWith("--") ||
-      !(argv.length === 2 || (argv.length === 4 && argv[2] === "--device-url"))
-    )
-      throw Error(usage);
-    const trusted = argv[0] === "--trust-device-node" || argv[0] === "--trust-node";
-    await setNativeNodeTrust(argv[1], trusted, argv[3]);
-    console.log(JSON.stringify({ ok: true, trusted }));
+    const modeFlag = argv[0];
+    const trusted = modeFlag === "--trust-device-node" || modeFlag === "--trust-node";
+    const classes: string[] = [];
+    let deviceUrl: string | undefined;
+    for (let i = 1; i < argv.length; i++) {
+      const tok = argv[i];
+      if (tok === "--device-url") {
+        if (deviceUrl !== undefined || !argv[i + 1] || argv[i + 1].startsWith("--")) throw Error(usage);
+        deviceUrl = argv[++i];
+      } else if (tok === modeFlag) {
+        if (!argv[i + 1] || argv[i + 1].startsWith("--")) throw Error(usage);
+        classes.push(argv[++i]);
+      } else if (tok.startsWith("--")) {
+        throw Error(usage);
+      } else {
+        classes.push(tok);
+      }
+    }
+    if (!classes.length) throw Error(usage);
+    if (classes.length === 1) {
+      await setNativeNodeTrust(classes[0], trusted, deviceUrl);
+      console.log(JSON.stringify({ ok: true, trusted }));
+    } else {
+      const res = await setNativeNodeTrusts(classes, trusted, deviceUrl);
+      console.log(JSON.stringify({ ok: true, ...res }));
+    }
     return;
   }
   if (!argv.length || argv.includes("--help")) {
