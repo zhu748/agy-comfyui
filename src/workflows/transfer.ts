@@ -1,3 +1,4 @@
+import { parseWorkflowJson } from "./seed.js";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import path from "node:path";
 import type { WorkflowRecord } from "../shared/types.js";
@@ -150,7 +151,7 @@ export function importWorkflowPresetZip(
       "Invalid preset zip: missing workflow.json or api_prompt.json.",
     );
   }
-  const rawWorkflow = JSON.parse(strFromU8(rawBytes)) as Record<string, any>;
+  const rawWorkflow = parseWorkflowJson(strFromU8(rawBytes));
 
   // Validate all relative destinations before publishing a workflow; Windows aliases must not
   // silently replace each other and a rejected skill entry must not leave a phantom workflow.

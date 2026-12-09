@@ -341,7 +341,7 @@ export class PluginStore {
 
   /** Adopt the prompt ID acknowledged by this request or proven by the original queue/history
    * marker + client id. Never steal another run's identity, including across two live writers. */
-  acknowledgePrompt(job: ComfyJob, pid: string): ComfyJob | undefined {
+  acknowledgePrompt(job: ComfyJob, pid: string, issues?: ComfyJob["submissionIssues"]): ComfyJob | undefined {
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(pid)) return undefined;
     return this.change(() => {
       const current = this.state.jobs[job.id];
@@ -358,8 +358,17 @@ export class PluginStore {
         )
       )
         return undefined;
-      if (!current.pendingPromptAck && current.promptId === pid) return current;
+      if (!current.pendingPromptAck && current.promptId === pid) {
+        if (issues?.length && !current.submissionIssues?.length) {
+          current.submissionIssues = issues;
+          current.revision = (current.revision ?? 0) + 1;
+          this.save();
+        }
+        return current;
+      }
       current.promptId = pid;
+      current.submissionStatus = "accepted";
+      if (issues?.length) current.submissionIssues = issues;
       delete current.pendingPromptAck;
       delete current.pendingAckSearchStoppedAt;
       if (current.status === "unresolved" && !current.historySignalAt) {
@@ -372,6 +381,21 @@ export class PluginStore {
       current.revision = (current.revision ?? 0) + 1;
       this.save();
       return current;
+    });
+  }
+
+  adoptExternalJob(job: ComfyJob): ComfyJob {
+    return this.change(() => {
+      const existing = Object.values(this.state.jobs).find(
+        row => row.promptId === job.promptId && (!row.comfyUrl || row.comfyUrl === job.comfyUrl),
+      );
+      if (existing) {
+        if (!job.studioScope || existing.studioScope !== job.studioScope) throw Error("此 prompt_id 已关联到其他上下文。");
+        return existing;
+      }
+      this.state.jobs[job.id] = { ...job, revision: 1 };
+      this.save();
+      return this.state.jobs[job.id];
     });
   }
 

@@ -1471,18 +1471,30 @@ var PluginStore = class {
   }
   /** Adopt the prompt ID acknowledged by this request or proven by the original queue/history
    * marker + client id. Never steal another run's identity, including across two live writers. */
-  acknowledgePrompt(job, pid) {
+  acknowledgePrompt(job, pid, issues) {
     if (/^[A-Za-z0-9_-]{1,128}$/.test(pid))
       return this.change(() => {
         let current = this.state.jobs[job.id];
         if (!(!current || current.clientId !== job.clientId || current.comfyUrl !== job.comfyUrl || !current.pendingPromptAck && current.promptId !== pid || Object.values(this.state.jobs).some(
           (j) => j.id !== current.id && j.comfyUrl === current.comfyUrl && j.promptId === pid
         )))
-          return !current.pendingPromptAck && current.promptId === pid || (current.promptId = pid, delete current.pendingPromptAck, delete current.pendingAckSearchStoppedAt, current.status === "unresolved" && !current.historySignalAt && (current.status = "queued", current.progress = {
+          return !current.pendingPromptAck && current.promptId === pid ? (issues?.length && !current.submissionIssues?.length && (current.submissionIssues = issues, current.revision = (current.revision ?? 0) + 1, this.save()), current) : (current.promptId = pid, current.submissionStatus = "accepted", issues?.length && (current.submissionIssues = issues), delete current.pendingPromptAck, delete current.pendingAckSearchStoppedAt, current.status === "unresolved" && !current.historySignalAt && (current.status = "queued", current.progress = {
             ...current.progress,
             label: "\u5DF2\u627E\u56DE\u63D0\u4EA4\uFF0C\u6B63\u5728\u786E\u8BA4\u6267\u884C\u72B6\u6001\u2026"
-          }), current.revision = (current.revision ?? 0) + 1, this.save()), current;
+          }), current.revision = (current.revision ?? 0) + 1, this.save(), current);
       });
+  }
+  adoptExternalJob(job) {
+    return this.change(() => {
+      let existing = Object.values(this.state.jobs).find(
+        (row) => row.promptId === job.promptId && (!row.comfyUrl || row.comfyUrl === job.comfyUrl)
+      );
+      if (existing) {
+        if (!job.studioScope || existing.studioScope !== job.studioScope) throw Error("\u6B64 prompt_id \u5DF2\u5173\u8054\u5230\u5176\u4ED6\u4E0A\u4E0B\u6587\u3002");
+        return existing;
+      }
+      return this.state.jobs[job.id] = { ...job, revision: 1 }, this.save(), this.state.jobs[job.id];
+    });
   }
   saveJob(job, observed) {
     return this.change(() => {
@@ -1638,7 +1650,11 @@ var import_proper_lockfile2 = __toESM(require_proper_lockfile(), 1);
 import { promises as fs5 } from "node:fs";
 import path5 from "node:path";
 
+// src/workflows/seed.ts
+var MAX_SEED = (1n << 64n) - 1n;
+
 // src/scoped/library/graph.ts
+var MAX_GRAPH_BYTES = 1024 * 1024;
 var record = (v) => v !== null && typeof v == "object" && !Array.isArray(v) && [Object.prototype, null].includes(Object.getPrototypeOf(v)), LOCAL_NODE_CLASSES = new Set(`
 CheckpointLoaderSimple VAELoader UNETLoader CLIPLoader DualCLIPLoader TripleCLIPLoader CLIPVisionLoader CLIPVisionEncode
 LoraLoader LoraLoaderModelOnly UpscaleModelLoader ImageUpscaleWithModel CLIPSetLastLayer

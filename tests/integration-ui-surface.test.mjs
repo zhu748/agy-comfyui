@@ -361,3 +361,46 @@ test('archive-only forget is ID-bound and separately confirmed; never routes to 
   assert.deepEqual(calls.filter(c=>c.name==='comfyui_forget_asset').map(c=>c.arguments),[{jobId:'owned',outputId:'out-ref',confirm:true}]);
   assert.ok(!calls.some(c=>c.name==='comfyui_ui_job_action'));assert.deepEqual(errors,[]);
 });
+
+test("release Studio edits an exact Seed, chooses an output and controls the staged batch in the existing queue", opts, async t => {
+  let batch;
+  const workflow = {
+    id: "flow", name: "Selective", nodeCount: 3, category: "test", sourceFormat: "api",
+    tags: [], loadArea: [], skillFiles: [],
+    params: [{ key: "seed", labelZh: "精确 Seed", label:"Exact Seed", kind: "seed", valueType: "integer",
+      defaultValue: "18446744073709551614", nodeId: "4", inputName: "seed" }],
+  };
+  const {frame:f, calls, errors} = await fixture(t, "studio.html", async(name,args) => {
+    if (name === "comfyui_ui_state") return {
+      ws:{connected:true}, settings:{language:"zh-CN"}, jobs:[], assets:[], logs:[],
+      workflows:[workflow], batches: batch ? [batch] : [],
+    };
+    if (name === "comfyui_get_workflow") return {...workflow,outputNodes:[{id:"7",title:"预览输出"},{id:"8",title:"完整输出"}]};
+    if (name === "comfyui_ui_workflow_action" && args.action === "validate") return {validation:{valid:true}};
+    if (name === "comfyui_ui_workflow_action" && args.action === "run") {
+      batch={id:"batch-test",name:"Selective",paused:true,canceled:false,entries:[{status:"staged"},{status:"staged"}]};
+      return {ok:true,batch};
+    }
+    if (name === "comfyui_batch_control" && args.action === "resume") {
+      batch={...batch,paused:false};
+      return {batch};
+    }
+    throw Error("Unexpected operation "+name);
+  });
+  await f.getByRole("button",{name:/工作流管理/}).click();
+  await f.getByRole("button",{name:"选择输出节点"}).click();
+  await f.getByLabel(/预览输出/).check();
+  await f.getByLabel("精确 Seed").fill("18446744073709551613");
+  await f.getByLabel("批次数量").selectOption("2");
+  await f.getByLabel("批量 Seed").selectOption("increment");
+  await f.getByLabel("先暂停提交").check();
+  await f.getByRole("button",{name:"一键运行"}).first().click();
+  await f.getByRole("button",{name:"恢复提交"}).click();
+  const run=calls.find(c=>c.name==="comfyui_ui_workflow_action"&&c.arguments.action==="run");
+  assert.ok(run);
+  assert.equal(run.arguments.params.seed,"18446744073709551613");
+  assert.deepEqual(run.arguments.outputNodes,["7"]);
+  assert.equal(run.arguments.seedStrategy,"increment");
+  assert.equal(run.arguments.startPaused,true);
+  assert.deepEqual(errors,[]);
+});

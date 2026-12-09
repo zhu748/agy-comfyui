@@ -1,3 +1,4 @@
+import { ManagedBatches } from "../jobs/managed-batches.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { pathToFileURL } from "node:url";
@@ -51,7 +52,8 @@ export function createComfyMcpRuntime(options: { dataDir?: string } = {}): Comfy
 
   const endpointEpoch = { value: 0 };
   const broker = new Broker();
-  const context = {store,client,ws,jobManager,endpointEpoch};
+  const batches = new ManagedBatches(store, jobManager, client, ws);
+  const context = {store,client,ws,jobManager,batches,endpointEpoch};
   const catalog = combinedRegistry(server,broker,context);
   registerComfyTools(catalog.view,context);
   catalog.finalize();
@@ -83,11 +85,13 @@ export function createComfyMcpRuntime(options: { dataDir?: string } = {}): Comfy
         }
       }
       ws.start();
+      batches.start();
       await jobManager.reconcileActiveJobs().catch(() => {});
     })();
   };
 
   const shutdown = async () => {
+    batches.stop();
     ws.stop();
     await broker.close().catch(() => {});
     await server.close().catch(() => {});

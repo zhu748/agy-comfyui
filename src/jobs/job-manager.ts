@@ -22,6 +22,7 @@ import type {
   JobOutputMedia,
   RunMode,
 } from "../shared/types.js";
+import type { NativeNoticePlan } from "../shared/types.js";
 import type { PluginStore } from "../store/store.js";
 
 const MAX_STEP_PREVIEW_BYTES = 1024 * 1024;
@@ -38,6 +39,9 @@ export interface SubmitJobOptions {
   conversationId?: string;
   paramsUsed?: Record<string, unknown>;
   requeuedFromJobId?: string;
+  outputNodes?: string[];
+  endpoint?: string;
+  noticePlan?: NativeNoticePlan | null;
 }
 
 export interface WaitJobOptions {
@@ -459,6 +463,9 @@ export class JobManager extends EventEmitter {
     });
 
     this.ws.on("status", ({ queueRemaining }) => {
+      if (this.store.listJobs().some(j => j.origin === "external" && this.current(j) && !isTerminal(j.status))) {
+        void this.reconcileActiveJobs().catch(() => {});
+      }
       if (queueRemaining === 0) {
         this.externalExecution = null;
       }
@@ -734,6 +741,7 @@ export class JobManager extends EventEmitter {
 
   async submitWorkflow(opts: SubmitJobOptions): Promise<ComfyJob> {
     const comfyUrl = this.client.getBaseUrl();
+    if (opts.endpoint && comfyUrl !== opts.endpoint) throw Error("请先连接原任务所用的 ComfyUI 端点。");
     const catalog = await this.client.catalogForSubmit(opts.verifiedCatalog);
     await this.ws.ready();
     await assertNativeNodePolicy(opts.prompt, catalog, comfyUrl, {
@@ -761,13 +769,13 @@ export class JobManager extends EventEmitter {
 
     this.store.syncIfModifiedExternally();
     const submittedAt = new Date().toISOString();
-    const noticePlan = await captureNativeNoticePlan(
+    const noticePlan = opts.noticePlan === undefined ? await captureNativeNoticePlan(
       this.store.getSettings().notifyMode,
       this.store.getNotificationEpoch(),
       opts.conversationId,
       submittedAt,
       opts.studioScope,
-    );
+    ) : opts.noticePlan;
     if (this.client.getBaseUrl() !== comfyUrl)
       throw new Error(
         "ComfyUI endpoint changed before submission; no prompt was sent.",
@@ -793,6 +801,7 @@ export class JobManager extends EventEmitter {
       },
       paramsUsed: opts.paramsUsed,
       promptGraph: opts.prompt,
+      outputNodes: opts.outputNodes,
       outputs: [],
       createdAt: submittedAt,
       requeuedFromJobId: opts.requeuedFromJobId,
@@ -806,6 +815,8 @@ export class JobManager extends EventEmitter {
       const res = await this.client.queuePrompt(opts.prompt, {
         clientId,
         promptId,
+        outputNodes: opts.outputNodes,
+        catalog,
         extraData: {
           agy_job_id: jobId,
           ...(opts.conversationId
@@ -814,7 +825,7 @@ export class JobManager extends EventEmitter {
         },
       });
       // Never replace a WS terminal/progress update with the original queued POST snapshot.
-      const latest = this.store.acknowledgePrompt(job, res.prompt_id);
+      const latest = this.store.acknowledgePrompt(job, res.prompt_id, promptIssues(res.node_errors));
       if (!latest)
         throw Error("设备返回的任务 ID 无法唯一关联；请按插件任务 ID 核实。");
       this.replayEarly(latest);
@@ -825,8 +836,10 @@ export class JobManager extends EventEmitter {
       const live = this.store.getJob(job.id) || job;
       if (isTerminal(live.status) || !live.pendingPromptAck) return live;
       if ([400, 401, 403, 404, 405, 413, 415, 422].includes(err?.status)) {
-        this.finalizeError(live, { message: err.message });
-        throw err;
+        live.submissionStatus = "rejected";
+        live.submissionIssues = promptIssues(err?.body?.node_errors);
+        this.finalizeError(live, { message: String(err.message).slice(0, 1600) });
+        return this.store.getJob(job.id) || live;
       }
       // Network failures can happen after a successful POST. Preserve the ID for
       // recovery/wait and never re-submit automatically or report definite failure.
@@ -961,11 +974,50 @@ export class JobManager extends EventEmitter {
     });
   }
 
-  async cancelJob(jobId: string): Promise<ComfyJob> {
+  async attachExternalJob(promptId: string, studioScope: string, name?: string): Promise<ComfyJob> {
+    if (!studioScope || !/^[A-Za-z0-9_-]{8,128}$/.test(promptId)) throw Error("需要当前会话以及有效的 ComfyUI prompt_id。");
+    const endpoint = this.client.getBaseUrl();
+    const assertEndpoint = () => {
+      if (this.client.getBaseUrl() !== endpoint) throw Error("ComfyUI 连接已切换，任务未登记。");
+    };
+    this.store.syncIfModifiedExternally();
+    const known = this.store.getJobByPromptId(promptId, endpoint);
+    if (known) {
+      if (known.studioScope !== studioScope) throw Error("此 prompt_id 已关联到其他上下文。");
+      await this.reconcileSingleJob(known.id);
+      return this.store.getJob(known.id) || known;
+    }
+
+    const queue = await this.client.getQueue();
+    const running = queue.queue_running?.find(row => row[1] === promptId);
+    const pending = [...(queue.queue_pending || [])].sort((a, b) => Number(a[0]) - Number(b[0]));
+    const rank = pending.findIndex(row => row[1] === promptId);
+    const history = running || rank >= 0 ? undefined : (await this.client.getHistory(promptId))[promptId];
+    assertEndpoint();
+    if (!running && rank < 0 && !history) throw Error("在当前设备队列和历史中找不到此 prompt_id。");
+    const row = running || pending[rank] || history?.prompt;
+    if (Array.isArray(row) && row[1] !== promptId) throw Error("设备未能证实该 prompt_id。");
+    const meta = row?.[3] as { client_id?: unknown } | undefined;
+    const clientId = typeof meta?.client_id === "string" ? meta.client_id : "";
+    const status = running ? "running" : rank >= 0 ? "queued" : "unresolved";
+    const newJob = this.store.adoptExternalJob({
+      id: `job_${Date.now().toString(36)}_${randomUUID().slice(0, 6)}`,
+      origin: "external", comfyUrl: endpoint, promptId, clientId, studioScope, status, mode: "async",
+      workflowName: name || "外部 ComfyUI 任务", outputs: [], createdAt: new Date().toISOString(),
+      progress: { percent: 0, isDeterminate: false, label: "已关联外部任务",
+        queuePosition: rank >= 0 ? rank + 1 : undefined },
+    });
+    this.emit("job_updated", newJob);
+    if (history) await this.reconcileSingleJob(newJob.id);
+    return this.store.getJob(newJob.id) || newJob;
+  }
+
+  async cancelJob(jobId: string, confirmExternal = false): Promise<ComfyJob> {
     const job = this.store.getJob(jobId);
     if (!job) {
       throw new Error(`Job "${jobId}" not found.`);
     }
+    if (job.origin === "external" && !confirmExternal) throw Error("取消外部任务需要明确确认。");
     if (isTerminal(job.status)) {
       return job;
     }
@@ -1040,6 +1092,8 @@ export class JobManager extends EventEmitter {
       reservedJobId: options.reservedJobId,
       paramsUsed: prev.paramsUsed,
       requeuedFromJobId: prev.id,
+      outputNodes: prev.outputNodes,
+      endpoint: prev.comfyUrl,
     });
   }
 
@@ -1170,12 +1224,28 @@ export class JobManager extends EventEmitter {
     try {
       const history = await this.client.getHistory(job.promptId);
       const entry = history?.[job.promptId];
-      if (!entry) return;
+      if (!entry) {
+        if (job.origin === "external" && this.current(job)) {
+          const observed = {revision: job.revision ?? 0, promptId: job.promptId, comfyUrl: job.comfyUrl};
+          const queue = await this.client.getQueue();
+          if (!this.current(job)) return;
+          const running = queue.queue_running?.some(row => row[1] === job.promptId);
+          const pending = [...(queue.queue_pending || [])].sort((a,b) => Number(a[0]) - Number(b[0]));
+          const rank = pending.findIndex(row => row[1] === job.promptId);
+          if (running && job.status !== "running") {
+            this.persistAndNotify({...job, status:"running", startedAt:job.startedAt || new Date().toISOString(),
+              progress:{...job.progress, queuePosition:0, label:"外部任务正在运行"}}, observed);
+          } else if (!running && rank >= 0 && (job.status !== "queued" || job.progress.queuePosition !== rank + 1)) {
+            this.persistAndNotify({...job, status:"queued", progress:{...job.progress, queuePosition:rank+1, label:"外部任务排队中"}}, observed);
+          }
+        }
+        return;
+      }
       const row = entry.prompt;
       const meta = Array.isArray(row) ? row[3] : undefined;
       if (
         (Array.isArray(row) && row[1] && row[1] !== job.promptId) ||
-        (meta?.agy_job_id && meta.agy_job_id !== job.id) ||
+        (job.origin !== "external" && meta?.agy_job_id && meta.agy_job_id !== job.id) ||
         (meta?.client_id && meta.client_id !== job.clientId)
       )
         return;
@@ -1423,6 +1493,20 @@ export class JobManager extends EventEmitter {
       }
     }
   }
+}
+
+function promptIssues(value: unknown): ComfyJob["submissionIssues"] {
+  if (!value || typeof value !== "object") return;
+  const issues = Object.entries(value).flatMap(([nodeId, entry]) => {
+    const errors = entry?.errors;
+    if (!Array.isArray(errors)) return [];
+    return errors.flatMap(error => typeof error?.message === "string" ? [{
+      nodeId: nodeId.slice(0, 128),
+      code: typeof error.type === "string" ? error.type.slice(0, 100) : undefined,
+      message: String(error.message + (typeof error.details === "string" ? " · " + error.details : "")).slice(0, 450),
+    }] : []);
+  }).slice(0, 25);
+  return issues.length ? issues : undefined;
 }
 
 export function isTerminal(status: ComfyJob["status"]): boolean {

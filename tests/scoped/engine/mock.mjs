@@ -35,6 +35,7 @@ export function preview(pid, b = PNG) {
 export async function mock(opts = {}) {
   const state = {
     posts: [],
+    wirePrompts: [],
     requests: [],
     sockets: new Map(),
     history: new Map(),
@@ -79,6 +80,7 @@ export async function mock(opts = {}) {
         bytes = Buffer.concat(chunks);
       }
       if (route === '/prompt' && req.method === 'POST') {
+        state.wirePrompts.push(bytes.toString("utf8"));
         const d = JSON.parse(bytes);
         if (opts.badPrompt)
           return send(res, { error: { message: 'Invalid inputs' }, node_errors: { 4: {} } }, 400);

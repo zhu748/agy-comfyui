@@ -1,3 +1,4 @@
+import { wirePromptSeeds } from "../workflows/seed.js";
 import { safePart, safeSub } from "../scoped/engine/transport.js";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
@@ -287,14 +288,17 @@ export class ComfyClient {
       clientId: string;
       promptId?: string;
       extraData?: Record<string, unknown>;
+      outputNodes?: string[];
+      catalog?: Record<string, unknown>;
     },
   ): Promise<ComfyPromptResponse> {
     const promptId = options.promptId || randomUUID();
     const payload: Record<string, unknown> = {
-      prompt,
+      prompt: wirePromptSeeds(prompt, options.catalog),
       client_id: options.clientId,
       prompt_id: promptId,
     };
+    if (options.outputNodes?.length) payload.partial_execution_targets = options.outputNodes;
     if (options.extraData) {
       payload.extra_data = options.extraData;
     }
@@ -353,12 +357,15 @@ export class ComfyClient {
         10000,
         false,
       );
-      await r.body?.cancel();
+      let result: unknown;
+      const bytes = await readBounded(r, 64 * 1024);
+      try { result = JSON.parse(bytes.toString("utf8")); } catch { /* older acknowledgments may have no JSON */ }
       if (!r.ok)
         throw new ComfyClientError(
           `设备未确认单任务取消（HTTP ${r.status}）；未调用全局中断。`,
           r.status,
         );
+      if (result && typeof result === "object" && "cancelled" in result && result.cancelled === false) return { action: "not_found" };
       return { action: "interrupted_running" };
     }
 
