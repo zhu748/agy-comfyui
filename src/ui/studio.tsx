@@ -24,6 +24,7 @@ import { workflowRevision, workflowRevisionRefusal } from "./workflow-revision.j
 import { useWorkflowEditor, type EditorParameter } from "./workflow-editor.js";
 import { JobTextPreviews } from "./job-text-output.js";
 import { DeviceQueueDrawer, isQueueAttachReceipt, useDeviceQueuePeek, type QueueAttachSelection } from "./device-queue.js";
+import { NodeCandidateReview } from "./node-candidate-review.js";
 import { LiveFrame, readBlob } from "./media.js";
 import { JobDetails,RetryJob,type RetryLedger } from "./job-tools.js";
 import {
@@ -376,6 +377,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const resetWatch=useRef<(restart:boolean)=>void>(()=>{});
   const snapshotFlight = useRef<Promise<void> | null>(null);
   const telemetry = useRef<StudioStatePayload | null>(null);
+  const deviceVisit = useRef(0);
   const jobWindow = useRef(40), assetWindow = useRef(60);
   const issued = useRef(0), accepted = useRef(0);
   type ListQuery={jobOffset?:number;assetOffset?:number;assetSearch?:string;jobStatus?:string;assetKind?:string};
@@ -399,6 +401,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       ...(wait && revision ? {afterRevision:revision,watchMs:18000} : {}),
     },signal);
     if(signal?.aborted || appRef.current!==app || n<accepted.current || queryKey!==listQueryKey.current || queryKey!==wantedQuery.current)return;
+    if(telemetry.current && telemetry.current.settings?.comfyUrl!==next.settings?.comfyUrl)deviceVisit.current++;
     if(telemetry.current?.linkedLegacy && !next.linkedLegacy){
       scopeEpoch.current++;lightboxIdentity.current='';rerunLedger.current.clear(); setDetailJob(null);setAssetAttach(false);setCopyFallback('');applyAssetParams.current=null;retryIntent.current.clear();setLightboxAsset(null);setLightboxDataUrl(null);setThumbUrls({});setFlowDetail(null);
       setSkillContent('');setSkillOpen(false);setSelectedWfId(null);setParamDraft({});attempt.current.clear();setTemplateReview(new Map());
@@ -1117,21 +1120,29 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     ? "The old workflow revision was stopped before submission. Reload and review the current template before running."
     : "已停止旧版本操作，未提交本次运行。请重新读取并复核当前模板。";
   const validationRead = useRef(0);
-  const [draftCheck, setDraftCheck] = useState<({ fresh: () => boolean } & DraftReadback) | null>(null);
-  const validateDraft = async () => {
+  const [draftCheck, setDraftCheck] = useState<({ fresh: () => boolean; candidates?:{evidence:unknown} } & DraftReadback) | null>(null);
+  const [candidateRead,setCandidateRead]=useState<(()=>boolean)|null>(null);
+  const validateDraft = async (includeCandidates=false) => {
     const app=appRef.current,w=selectedWf;
-    if(!app || !w || !formReady || editingBlocked || staleTemplate || runLock.current || Object.keys(uploadBlocks).length) return;
+    if(!app || !w || !formReady || editingBlocked || staleTemplate || runLock.current || Object.keys(uploadBlocks).length ||
+      includeCandidates && (w.guarded || candidateRead?.())) return;
     const request=++validationRead.current, before=editEpoch.current, scope=scopeEpoch.current;
+    const navigation=visibleTab.current.revision;
+    const visit=deviceVisit.current;
     const endpoint=telemetry.current?.settings?.comfyUrl;
     const fresh=()=>request===validationRead.current && before===editEpoch.current && scope===scopeEpoch.current &&
-      appRef.current===app && showWorkflowFeedback(w.id) && endpoint===telemetry.current?.settings?.comfyUrl &&
+      appRef.current===app && showWorkflowFeedback(w.id) && navigation===visibleTab.current.revision &&
+      visit===deviceVisit.current && endpoint===telemetry.current?.settings?.comfyUrl &&
       w.updatedAt===telemetry.current?.workflows.find(item=>item.id===w.id)?.updatedAt;
     setDraftCheck(null);
+    if(includeCandidates)setCandidateRead(()=>fresh);
     let expected: string | undefined;
     try{
       const intent = workflowActions(w);
       expected=intent.expectedRevision;
-      const {validation}=await callServerJson<ValidationReply>(app,'comfyui_ui_workflow_action',intent.validate);
+      const {validation}=await callServerJson<ValidationReply>(app,'comfyui_ui_workflow_action',{
+        ...intent.validate,...(includeCandidates ? {includeNodeCandidates:true}:{}),
+      });
       if(!fresh())return;
       const observed=workflowRevision(validation?.executionPlan?.workflowUpdatedAt);
       if(expected && observed && expected!==observed){
@@ -1140,11 +1151,12 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         return;
       }
       const summary=draftReadback(validation,lang,intent.count);
+      const candidates=includeCandidates && (!expected || observed===expected) ? {evidence:validation.nodeCandidates} : undefined;
       if(!observed || !expected){
         setDraftCheck({fresh,message:expected
           ? `${revisionNotConfirmed} ${intent.count>1 && !summary.batch ? summary.message : validation.valid ? "" : summary.message}`.trim()
-          : `${summary.message} ${lang==="en"?"Template revision was not pinned.":"本次未锁定模板版本。"}`});
-      } else setDraftCheck({fresh,...summary});
+          : `${summary.message} ${lang==="en"?"Template revision was not pinned.":"本次未锁定模板版本。"}`,candidates});
+      } else setDraftCheck({fresh,...summary,candidates});
     }catch(error){
       if(error instanceof ServerToolError && workflowRevisionRefusal(error.data,w.id,expected) && expected && fresh()){
         noteTemplateReview(w.id,expected);
@@ -1152,6 +1164,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         return;
       }
       if(fresh())setDraftCheck({fresh,message:error instanceof Error?error.message:String(error)});
+    }finally{
+      if(includeCandidates)setCandidateRead(current=>current===fresh?null:current);
     }
   };
 
@@ -2233,6 +2247,14 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                           <IconCheck size={12} />
                           {t(lang, "validate")}
                         </button>
+                        {!selectedWf.guarded && (
+                          <button class="btn sm" disabled={!formReady || editingBlocked || staleTemplate || working ||
+                            !!candidateRead?.() || Object.keys(uploadBlocks).length>0}
+                            onClick={()=>void validateDraft(true)}
+                          >
+                            {lang==="en"?"Check local missing-node hints":"查看缺失节点线索"}
+                          </button>
+                        )}
                         {!selectedWf.guarded && !pagedWorkflow && (
                           <button
                             class="btn sm"
@@ -2384,8 +2406,11 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                       <>
                         <p class="muted" role="status">{draftCheck.message}</p>
                         {draftCheck.batch && <BatchPreview batch={draftCheck.batch} lang={lang} />}
+                        {draftCheck.candidates && <NodeCandidateReview evidence={draftCheck.candidates.evidence} lang={lang}/>}
                       </>
                     )}
+                    {candidateRead?.() && <p class="muted" role="status">{lang==="en"
+                      ?"Checking local missing-node hints…":"正在核对本机缺失节点线索…"}</p>}
 
                     {wfTopology && wfTopology.wfId === selectedWf.id && (
                       <div class="topology-box">

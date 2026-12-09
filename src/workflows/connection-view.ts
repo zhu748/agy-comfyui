@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { LOCAL_NODE_CLASSES, nodeTrustMetadata } from "../scoped/library/graph.js";
+import { LOCAL_NODE_CLASSES, nodeTrustMetadata, normalizeWorkflow } from "../scoped/library/graph.js";
 
 export const WORKFLOW_CONNECTION_LIMITS = Object.freeze({
   nodes: 1024, inputs: 50_000, portsPerNode: 256, outputSlots: 128, candidates: 4096, page: 24, identifierBytes: 160,
@@ -194,9 +194,9 @@ function describePort(raw: unknown, node: GraphNode, inputName: string, catalog:
 
 /** A declared, fixed socket suggestion, not proof that custom validation,
  * policy, media files, or the resulting workflow allows execution. */
-export function projectWorkflowConnections(
+function connectionEvidence(
   apiPrompt: unknown, request: WorkflowConnectionRequest, catalog?: unknown,
-): WorkflowConnectionProjection {
+): { page: WorkflowConnectionProjection; allItems: (WorkflowInputPort | WorkflowSourceSlot)[] } {
   const limits = WORKFLOW_CONNECTION_LIMITS;
   const kind = request.inputName === undefined ? "inputs" : "sources";
   const id = isConnectionNodeId(request.nodeId) ? request.nodeId : undefined;
@@ -263,7 +263,16 @@ export function projectWorkflowConnections(
   const limit = Number.isSafeInteger(request.limit) ? Math.max(1, Math.min(request.limit!, limits.page)) : limits.page;
   const page = items.slice(offset, offset + limit);
   const end = offset + page.length;
-  return { ...stable, total: items.length, offset, limit, evidenceRevision, items: page, ...(end < items.length ? { nextOffset: end } : {}) };
+  return {
+    page: { ...stable, total: items.length, offset, limit, evidenceRevision, items: page, ...(end < items.length ? { nextOffset: end } : {}) },
+    allItems: items,
+  };
+}
+
+export function projectWorkflowConnections(
+  apiPrompt: unknown, request: WorkflowConnectionRequest, catalog?: unknown,
+): WorkflowConnectionProjection {
+  return connectionEvidence(apiPrompt, request, catalog).page;
 }
 
 export interface WorkflowConnectionViewRequest extends Omit<WorkflowConnectionRequest, "nodeId"> {
@@ -273,6 +282,10 @@ export interface WorkflowConnectionViewRequest extends Omit<WorkflowConnectionRe
   revisionScope?: string;
 }
 
+function viewRevision(revisionScope: string | undefined, evidenceRevision: string) {
+  return createHash("sha256").update(JSON.stringify(["workflow-connection-view/v1", revisionScope ?? null, evidenceRevision])).digest("hex");
+}
+
 export function workflowConnectionView(apiPrompt: unknown, catalog: unknown, request: WorkflowConnectionViewRequest) {
   const { targetNodeId, inputName, expectedRevision, revisionScope } = request;
   if (!isConnectionNodeId(targetNodeId) || (inputName !== undefined && !isConnectionInputName(inputName)))
@@ -280,8 +293,68 @@ export function workflowConnectionView(apiPrompt: unknown, catalog: unknown, req
   if (!readNode(targetNodeId, own(apiPrompt, targetNodeId)))
     return { ok: false as const, code: "TARGET_NOT_FOUND" as const };
   const { evidenceRevision, nodeId: _id, ...projection } = projectWorkflowConnections(apiPrompt, { ...request, nodeId: targetNodeId }, catalog);
-  const revision = createHash("sha256").update(JSON.stringify(["workflow-connection-view/v1", revisionScope ?? null, evidenceRevision])).digest("hex");
+  const revision = viewRevision(revisionScope, evidenceRevision);
   if (expectedRevision !== undefined && expectedRevision !== revision)
     return { ok: false as const, code: "STALE_REVISION" as const, revision };
   return { ok: true as const, ...projection, targetNodeId, revision };
+}
+
+export interface WorkflowEdgeVariantRequest {
+  targetNodeId: string;
+  inputName: string;
+  sourceNodeId: string;
+  sourceSlot: number;
+  expectedRevision: string;
+  revisionScope?: string;
+}
+
+type EdgeVariantFailure =
+  | "INVALID_REQUEST" | "TARGET_NOT_FOUND" | "CATALOG_UNAVAILABLE" | "STALE_REVISION"
+  | "GRAPH_UNSUPPORTED" | "CANDIDATE_UNVERIFIED" | "EDGE_UNCHANGED" | "VARIANT_UNSUPPORTED";
+const failEdge = (code: EdgeVariantFailure) => ({ ok: false as const, code });
+
+/**
+ * Internal preparation only. Keep proposedGraph private: it still contains the
+ * template's input values. The caller may validate it with the same native
+ * read-only policy used for saved workflows, but never submit or write it here.
+ */
+export function prepareWorkflowEdgeVariant(apiPrompt: unknown, catalog: unknown, request: WorkflowEdgeVariantRequest) {
+  const { targetNodeId, inputName, sourceNodeId, sourceSlot, expectedRevision, revisionScope } = request;
+  if (!isConnectionNodeId(targetNodeId) || !isConnectionInputName(inputName) || !isConnectionNodeId(sourceNodeId) ||
+      !Number.isSafeInteger(sourceSlot) || sourceSlot < 0 ||
+      typeof expectedRevision !== "string" || !/^[a-f0-9]{64}$/.test(expectedRevision))
+    return failEdge("INVALID_REQUEST");
+  const rawTarget = own(apiPrompt, targetNodeId);
+  const targetNode = readNode(targetNodeId, rawTarget);
+  if (!targetNode || !record(apiPrompt) || !record(rawTarget)) return failEdge("TARGET_NOT_FOUND");
+  const { page, allItems } = connectionEvidence(apiPrompt, { nodeId: targetNodeId, inputName }, catalog);
+  if (page.catalogState !== "available") return failEdge("CATALOG_UNAVAILABLE");
+  const revision = viewRevision(revisionScope, page.evidenceRevision);
+  if (revision !== expectedRevision) return failEdge("STALE_REVISION");
+  if (page.graphState !== "analyzed") return failEdge("GRAPH_UNSUPPORTED");
+  const candidate = allItems.find((item): item is WorkflowSourceSlot =>
+    "nodeId" in item && item.nodeId === sourceNodeId && item.slot === sourceSlot);
+  if (!candidate || !page.target || page.target.declaration !== "concrete") return failEdge("CANDIDATE_UNVERIFIED");
+  const before = page.target.current;
+  if (before.state === "linked" && before.sourceNodeId === sourceNodeId && before.sourceSlot === sourceSlot)
+    return failEdge("EDGE_UNCHANGED");
+
+  // Only build the one replacement for a source in the same bounded evidence
+  // set as the R11 cursor, including eligible candidates on later pages.
+  const replaced = { ...apiPrompt, [targetNodeId]: {
+    ...rawTarget, inputs: { ...targetNode.inputs, [inputName]: [sourceNodeId, sourceSlot] },
+  } };
+  try {
+    const projected = scanGraph(normalizeWorkflow(replaced));
+    if (projected.state !== "analyzed" || projected.cycleDependent.size) return failEdge("VARIANT_UNSUPPORTED");
+    // Retain the exact original graph metadata/inputs in the private copy; the
+    // normalization above is evidence, not a second transformation.
+    const proposedGraph = structuredClone(replaced);
+    return { ok: true as const, proposedGraph, baselineHasCycle: page.existingCycle === true, edge: {
+      targetNodeId, inputName, before, after: { state: "linked" as const, sourceNodeId, sourceSlot },
+      declaredType: candidate.type, revision,
+    } };
+  } catch {
+    return failEdge("VARIANT_UNSUPPORTED");
+  }
 }

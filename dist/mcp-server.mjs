@@ -11100,7 +11100,7 @@ var require_websocket = __commonJS({
     var net = __require("net");
     var querystring = __require("querystring");
     var tls = __require("tls");
-    var { randomBytes: randomBytes10, createHash: createHash14 } = __require("crypto");
+    var { randomBytes: randomBytes11, createHash: createHash14 } = __require("crypto");
     var { Duplex, Readable } = __require("stream");
     var { URL: URL2 } = __require("url");
     var PerMessageDeflate2 = require_permessage_deflate();
@@ -11654,7 +11654,7 @@ var require_websocket = __commonJS({
         }
       }
       const defaultPort = isSecure ? 443 : 80;
-      const key2 = randomBytes10(16).toString("base64");
+      const key2 = randomBytes11(16).toString("base64");
       const request = isSecure ? https.request : http2.request;
       const protocolSet = /* @__PURE__ */ new Set();
       let perMessageDeflate;
@@ -47692,6 +47692,15 @@ var workflowTime = (v) => {
   const n = typeof v === "string" ? Date.parse(v) : NaN;
   return Number.isSafeInteger(n) && n >= 0 && n <= MAX_WORKFLOW_TIME ? n : 0;
 };
+var WorkflowVariantStoreError = class extends Error {
+  constructor(code, message, options) {
+    super(message, options);
+    this.code = code;
+    this.name = "WorkflowVariantStoreError";
+  }
+};
+var variantId = (id2) => /^[\p{L}\p{N}_-]{1,64}$/u.test(id2) && !/^(?:__proto__|constructor|prototype|con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])$/i.test(id2);
+var variantIdKey = (id2) => id2.normalize("NFC").toLowerCase();
 function createDefaultSettings(paths) {
   return {
     comfyUrl: process.env.COMFYUI_URL || "http://127.0.0.1:8188",
@@ -47943,6 +47952,135 @@ var PluginStore = class {
       }
       return saved;
     });
+  }
+  /** Publish one reviewed API graph at an explicitly new ID. No import,
+   * suffix, replacement, or source metadata/skill authority is granted. */
+  createWorkflowIfSourceRevision(candidate, sourceId, expectedSourceUpdatedAt, beforeCommit) {
+    const id2 = candidate.id;
+    if (!variantId(id2) || variantIdKey(id2) === variantIdKey(sourceId))
+      throw new WorkflowVariantStoreError("INVALID_DESTINATION", "\u53D8\u4F53\u5FC5\u987B\u4F7F\u7528\u4E0D\u540C\u7684\u6709\u6548\u672C\u673A\u5DE5\u4F5C\u6D41 ID\u3002");
+    const dir = this.paths.workflowsDir;
+    const file3 = path11.join(dir, `${id2}.json`);
+    const exists = () => new WorkflowVariantStoreError("DESTINATION_EXISTS", "\u6307\u5B9A\u7684\u5DE5\u4F5C\u6D41 ID\u3001\u539F\u59CB\u6587\u4EF6\u6216\u6280\u80FD\u5305\u5DF2\u5B58\u5728\uFF1B\u672A\u8986\u76D6\u3002");
+    const requireLocalDirectory = (directory, allowMissing = false) => {
+      try {
+        const stat2 = fs11.lstatSync(directory);
+        if (!stat2.isDirectory())
+          throw new WorkflowVariantStoreError("INVALID_DESTINATION", "\u53D8\u4F53\u5FC5\u987B\u4FDD\u5B58\u5230\u5F53\u524D\u5DE5\u4F5C\u5BA4\u7684\u672C\u673A\u5DE5\u4F5C\u6D41\u76EE\u5F55\u3002");
+        const real = fs11.realpathSync(directory);
+        const same2 = process.platform === "win32" ? real.toLowerCase() === directory.toLowerCase() : real === directory;
+        if (!same2)
+          throw new WorkflowVariantStoreError("INVALID_DESTINATION", "\u53D8\u4F53\u5FC5\u987B\u4FDD\u5B58\u5230\u5F53\u524D\u5DE5\u4F5C\u5BA4\u7684\u672C\u673A\u5DE5\u4F5C\u6D41\u76EE\u5F55\u3002");
+        return true;
+      } catch (cause) {
+        if (cause instanceof WorkflowVariantStoreError) throw cause;
+        if (allowMissing && cause.code === "ENOENT") return false;
+        throw new WorkflowVariantStoreError("DESTINATION_CHECK_FAILED", "\u65E0\u6CD5\u6838\u5BF9\u672C\u673A\u5DE5\u4F5C\u6D41\u76EE\u5F55\uFF1B\u672A\u4FDD\u5B58\u53D8\u4F53\u3002", { cause });
+      }
+    };
+    const requireVacant = (directory, basename, allowMissing = false) => {
+      if (!requireLocalDirectory(directory, allowMissing)) return;
+      try {
+        const key2 = variantIdKey(basename);
+        if (fs11.readdirSync(directory).some((e) => variantIdKey(e) === key2) || fs11.lstatSync(path11.join(directory, basename), { throwIfNoEntry: false })) throw exists();
+      } catch (cause) {
+        if (cause instanceof WorkflowVariantStoreError) throw cause;
+        throw new WorkflowVariantStoreError("DESTINATION_CHECK_FAILED", "\u65E0\u6CD5\u6838\u5BF9\u6307\u5B9A\u7684\u65B0\u5DE5\u4F5C\u6D41\u6587\u4EF6\u6216\u6280\u80FD\u5305\uFF1B\u672A\u4FDD\u5B58\u53D8\u4F53\u3002", { cause });
+      }
+    };
+    const checkFiles = () => {
+      requireVacant(dir, `${id2}.json`);
+      requireVacant(this.paths.skillsDir, id2, true);
+    };
+    const publish = () => {
+      const source = Object.hasOwn(this.state.workflows, sourceId) ? this.state.workflows[sourceId] : void 0;
+      if (!source || source.id !== sourceId || source.updatedAt !== expectedSourceUpdatedAt)
+        throw new WorkflowVariantStoreError("SOURCE_CHANGED", "\u539F\u5DE5\u4F5C\u6D41\u5DF2\u88AB\u66F4\u65B0\u6216\u5220\u9664\uFF1B\u8BF7\u91CD\u65B0\u6838\u5BF9\u540E\u518D\u4FDD\u5B58\u53D8\u4F53\u3002");
+      if (Object.keys(this.state.workflows).some((key2) => variantIdKey(key2) === variantIdKey(id2)))
+        throw exists();
+      checkFiles();
+      const ms = Math.max(Date.now(), this.workflowUpdatedAtFloor() + 1, workflowTime(source.updatedAt) + 1);
+      if (ms > MAX_WORKFLOW_TIME)
+        throw new WorkflowVariantStoreError("WRITE_FAILED", "\u65E0\u6CD5\u5206\u914D\u53D8\u4F53\u7248\u672C\uFF1B\u672A\u4FDD\u5B58\u3002");
+      const version2 = new Date(ms).toISOString();
+      const saved = {
+        id: id2,
+        name: candidate.name,
+        category: candidate.category,
+        tags: candidate.tags,
+        description: candidate.description,
+        sourceFormat: "api",
+        createdAt: version2,
+        updatedAt: version2,
+        verified: false,
+        rawWorkflow: candidate.apiPrompt,
+        apiPrompt: candidate.apiPrompt,
+        params: candidate.params,
+        loadArea: candidate.loadArea
+      };
+      const temp = path11.join(dir, `.workflow-variant-${randomUUID4()}.tmp`);
+      let tempIdentity;
+      try {
+        try {
+          const content = JSON.stringify(saved.rawWorkflow, null, 2);
+          const fd2 = fs11.openSync(temp, "wx", 384);
+          try {
+            tempIdentity = fs11.fstatSync(fd2);
+            fs11.writeFileSync(fd2, content);
+            fs11.fsyncSync(fd2);
+          } finally {
+            fs11.closeSync(fd2);
+          }
+        } catch (cause) {
+          throw new WorkflowVariantStoreError("WRITE_FAILED", "\u65E0\u6CD5\u51C6\u5907\u53D8\u4F53\u6587\u4EF6\uFF1B\u672A\u6539\u52A8\u539F\u5DE5\u4F5C\u6D41\u3002", { cause });
+        }
+        checkFiles();
+        beforeCommit?.();
+        try {
+          fs11.linkSync(temp, file3);
+        } catch (cause) {
+          if (cause.code === "EEXIST") throw exists();
+          throw new WorkflowVariantStoreError("WRITE_FAILED", "\u65E0\u6CD5\u5B89\u5168\u521B\u5EFA\u53D8\u4F53\u6587\u4EF6\uFF1B\u672A\u6539\u52A8\u539F\u5DE5\u4F5C\u6D41\u3002", { cause });
+        }
+      } finally {
+        if (tempIdentity) {
+          try {
+            const named = fs11.lstatSync(temp);
+            if (named.isFile() && named.ino === tempIdentity.ino && named.dev === tempIdentity.dev) fs11.unlinkSync(temp);
+          } catch {
+          }
+        }
+      }
+      const previous = this.state;
+      const next = { ...previous, workflows: { ...previous.workflows, [id2]: saved }, workflowUpdatedAtFloor: ms };
+      this.state = next;
+      try {
+        this.save();
+      } catch (cause) {
+        if (this.state === next) this.state = previous;
+        throw new WorkflowVariantStoreError(
+          "WRITE_FAILED",
+          "\u53D8\u4F53\u7D22\u5F15\u672A\u80FD\u4FDD\u5B58\u3002\u65B0\u539F\u59CB\u6587\u4EF6\u53EF\u80FD\u5DF2\u7559\u4E0B\uFF1B\u8BF7\u6838\u5BF9\u8BE5 ID\uFF0C\u4E0D\u8981\u8986\u76D6\u3002\u539F\u5DE5\u4F5C\u6D41\u672A\u6539\u52A8\u3002",
+          { cause }
+        );
+      }
+      return saved;
+    };
+    let published;
+    try {
+      return this.change(() => published = publish());
+    } catch (cause) {
+      if (!published) throw cause;
+      try {
+        if (this.getCurrentWorkflowUpdatedAt(id2) === published.updatedAt) return published;
+      } catch {
+      }
+      throw new WorkflowVariantStoreError(
+        "WRITE_OUTCOME_UNKNOWN",
+        "\u53D8\u4F53\u4FDD\u5B58\u540E\u65E0\u6CD5\u518D\u6B21\u6838\u5BF9\u7D22\u5F15\uFF1B\u8BF7\u68C0\u67E5\u786E\u5207 ID\uFF0C\u4E0D\u8981\u76F4\u63A5\u91CD\u8BD5\u3002",
+        { cause }
+      );
+    }
   }
   deleteWorkflow(id2) {
     return this.change(() => {
@@ -48932,6 +49070,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
   dirty = /* @__PURE__ */ new Map();
   saves = /* @__PURE__ */ new Map();
   terminalChecks = /* @__PURE__ */ new Map();
+  outputRefreshes = /* @__PURE__ */ new WeakMap();
   checks = /* @__PURE__ */ new Map();
   recoveryAbort = new AbortController();
   reconnectRecoveryAbort = new AbortController();
@@ -49707,17 +49846,26 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
     if (Array.isArray(h2.prompt) && (h2.prompt[1] && h2.prompt[1] !== pid || !this.matchingMeta(s, h2.prompt[3])))
       return false;
     const count = s.job.outputs.length;
-    if (isObj(h2.outputs))
-      for (const [n, v] of Object.entries(h2.outputs)) this.mergeOutputs(s, outputs(n, v));
+    const observedOutputs = isObj(h2.outputs) ? Object.entries(h2.outputs) : void 0;
+    const missingKnownMedia = new Set(s.job.outputs.map((o) => o.id));
+    for (const [n, v] of observedOutputs ?? []) {
+      const refs = outputs(n, v);
+      if (missingKnownMedia.size) for (const ref of refs) missingKnownMedia.delete(ref.id);
+      this.mergeOutputs(s, refs);
+    }
+    const verifiedOutputMap = !!observedOutputs && observedOutputs.every(([n, v]) => nodeOk(n) && isObj(v)) && // Previously attributed WS media cannot be erased by a shorter
+    // snapshot which claims success but omits those known outputs.
+    missingKnownMedia.size === 0;
     const st = h2.status;
     const msgs = Array.isArray(st?.messages) ? st.messages : [];
     const interrupt = msgs.find((m) => Array.isArray(m) && m[0] === "execution_interrupted");
     const issue2 = msgs.find((m) => Array.isArray(m) && m[0] === "execution_error");
     const success2 = st?.completed === true || st?.status_str === "success" || msgs.some((m) => Array.isArray(m) && m[0] === "execution_success");
+    const succeededHistory = success2 && !interrupt && st?.status_str !== "error" && !issue2;
     if (done(s.job.status)) {
       if (enrich) {
         const changed = s.job.outputs.length > count;
-        if (success2 && !s.historyComplete) {
+        if (succeededHistory && verifiedOutputMap && !s.historyComplete) {
           s.historyComplete = true;
           if (!changed) void this.save(s).catch(() => {
           });
@@ -49729,8 +49877,9 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
       }
       return true;
     }
-    if (s.textCaptureVersion === 1 && (interrupt || st?.status_str === "error" || issue2 || success2) && isObj(h2.outputs) && Array.isArray(h2.prompt) && h2.prompt[1] === pid && h2.prompt[3]?.client_id === this.store.clientId && h2.prompt[3]?.agy_comfyui_job_id === s.job.id) {
-      s.localText = completeScopedTextOutputs(s.localText, h2.outputs);
+    if (s.textCaptureVersion === 1 && (interrupt || st?.status_str === "error" || issue2 || success2) && observedOutputs && Array.isArray(h2.prompt) && h2.prompt[1] === pid && h2.prompt[3]?.client_id === this.store.clientId && h2.prompt[3]?.agy_comfyui_job_id === s.job.id) {
+      if (verifiedOutputMap) s.localText = completeScopedTextOutputs(s.localText, h2.outputs);
+      else for (const [n, v] of observedOutputs) s.localText = addScopedTextOutput(s.localText, n, v);
     }
     if (interrupt) this.setTerminal(s, "cancelled", "Execution interrupted.");
     else if (st?.status_str === "error" || issue2) {
@@ -49741,7 +49890,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
         safeError(issue2?.[1]?.exception_message ?? "ComfyUI reported an execution error.")
       );
     } else if (success2) {
-      s.historyComplete = true;
+      if (verifiedOutputMap) s.historyComplete = true;
       this.setTerminal(s, "succeeded");
     } else return false;
     return true;
@@ -49944,9 +50093,15 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
   /** An explicit asset request can recover media if /history was published only after WS completion. */
   async refreshOutputs(scope, id2) {
     const s = this.owned(scope, id2);
-    if (s.job.status === "succeeded" && !s.historyComplete && s.server === this.base) {
-      await this.history(s, true).catch(() => {
-      });
+    if (!this.closed && s.job.status === "succeeded" && !s.historyComplete && s.server === this.base) {
+      let pending = this.outputRefreshes.get(s);
+      if (!pending) {
+        pending = this.history(s, true, this.httpMs, this.recoveryAbort.signal).then(() => {
+        }, () => {
+        }).finally(() => this.outputRefreshes.delete(s));
+        this.outputRefreshes.set(s, pending);
+      }
+      await pending;
     }
     return clone2(s.job);
   }
@@ -54016,7 +54171,7 @@ async function readNativeCompletion(store, receipt, includeImage = false) {
 }
 
 // src/mcp/tools.ts
-import { createHmac as createHmac4, randomBytes as randomBytes9, randomUUID as randomUUID12 } from "node:crypto";
+import { createHmac as createHmac5, randomBytes as randomBytes10, randomUUID as randomUUID12 } from "node:crypto";
 
 // src/workflows/outputs.ts
 function listOutputNodes(prompt, catalog) {
@@ -54134,6 +54289,133 @@ function queueAttachReceipts() {
       return !!parsed && !target.connection.aborted && timingSafeEqual3(Buffer.from(parsed[1], "hex"), Buffer.from(sign(target), "hex"));
     }
   };
+}
+
+// src/mcp/edge-save-proof.ts
+import { createHmac as createHmac4, randomBytes as randomBytes9, timingSafeEqual as timingSafeEqual4 } from "node:crypto";
+var ttlMs = 5 * 6e4;
+var proofPattern = /^(\d{13})\.([a-f0-9]{64})\.([a-f0-9]{64})$/;
+var isEdgeSaveProof = (value) => typeof value === "string" && value.length === 143 && proofPattern.test(value);
+var sameDigest = (a, b) => timingSafeEqual4(Buffer.from(a, "hex"), Buffer.from(b, "hex"));
+function edgeSaveProofs() {
+  const key2 = randomBytes9(32);
+  const signature = (intent, expires, evidence2) => createHmac4("sha256", key2).update(JSON.stringify([
+    "reviewed-edge-save/v1",
+    intent.contextId,
+    intent.endpoint,
+    intent.epoch,
+    intent.sourceWorkflowId,
+    intent.expectedSourceUpdatedAt,
+    intent.targetNodeId,
+    intent.inputName,
+    intent.sourceNodeId,
+    intent.sourceSlot,
+    intent.expectedConnectionRevision,
+    expires,
+    evidence2
+  ])).digest("hex");
+  function evidence(graph2, catalog, assessment) {
+    const h2 = createHmac4("sha256", key2).update("reviewed-edge-evidence/v1\0").update(JSON.stringify([graph2, assessment]));
+    const classes = [...new Set(Object.values(graph2).flatMap((n) => typeof n.class_type === "string" ? [n.class_type] : []))].sort();
+    for (const cls of classes) h2.update("\0").update(JSON.stringify([cls, Object.hasOwn(catalog, cls) ? catalog[cls] : null]));
+    return h2.digest("hex");
+  }
+  function issue2(intent, evidence2, now = Date.now()) {
+    const expires = now + ttlMs;
+    return { proof: `${expires}.${evidence2}.${signature(intent, expires, evidence2)}`, expiresAt: new Date(expires).toISOString() };
+  }
+  function authenticate(token, intent, now = Date.now()) {
+    if (!isEdgeSaveProof(token)) return;
+    const [, stamp, evidence2, mac4] = proofPattern.exec(token);
+    const expires = Number(stamp);
+    if (expires <= now || expires > now + ttlMs || !sameDigest(mac4, signature(intent, expires, evidence2))) return;
+    return { expires, evidence: evidence2 };
+  }
+  return { issue: issue2, authenticate, evidence, matches: (proof, digest2) => sameDigest(proof.evidence, digest2) };
+}
+
+// src/comfyui/queue-readback.ts
+var QUEUE_READBACK_LIMITS = Object.freeze({ running: 20, pending: 100, classTypes: 10 });
+var MAX_ENCODED_CLASS_BYTES = 192;
+function summarizeQueueGraph(value) {
+  const classTypes = /* @__PURE__ */ new Set();
+  let nodeCount = 0;
+  let sampled = false;
+  if (value && typeof value === "object") {
+    const graph2 = value;
+    for (const id2 in graph2) {
+      if (!Object.hasOwn(graph2, id2)) continue;
+      nodeCount++;
+      if (classTypes.size === QUEUE_READBACK_LIMITS.classTypes) {
+        sampled = true;
+        continue;
+      }
+      const n = graph2[id2];
+      const kind = n && typeof n === "object" ? n.class_type : void 0;
+      if (typeof kind !== "string" || !kind || classTypes.has(kind)) continue;
+      if (kind.length > MAX_ENCODED_CLASS_BYTES || Buffer.byteLength(JSON.stringify(kind)) > MAX_ENCODED_CLASS_BYTES) {
+        sampled = true;
+        continue;
+      }
+      classTypes.add(kind);
+    }
+  }
+  return { nodeCount, classTypes: [...classTypes], ...sampled ? { classTypesSampled: true } : {} };
+}
+var coercePriority = (value) => {
+  try {
+    return Number(value ?? 0);
+  } catch {
+    return NaN;
+  }
+};
+function projectedQueueNumber(row) {
+  const raw = row[0];
+  const n = coercePriority(raw);
+  return raw != null && Number.isFinite(n) ? n : null;
+}
+function leadingPendingQueue(rows) {
+  const heap = [];
+  const cap = QUEUE_READBACK_LIMITS.pending;
+  const cmp = (a, b) => a.value - b.value || a.index - b.index;
+  let malformedPriorities = false;
+  for (let index = 0; index < rows.length; index++) {
+    const row = rows[index];
+    const raw = row[0];
+    const value = coercePriority(raw);
+    if (!Number.isFinite(value)) {
+      return { rows: [...rows].sort((a, b) => coercePriority(a[0]) - coercePriority(b[0])).slice(0, cap), malformedPriorities: true };
+    }
+    if (typeof raw !== "number") malformedPriorities = true;
+    if (heap.length < cap) {
+      const entry2 = { index, value, row };
+      let at2 = heap.length;
+      heap.push(entry2);
+      while (at2 > 0) {
+        const parent = at2 - 1 >> 1;
+        if (cmp(heap[parent], entry2) >= 0) break;
+        heap[at2] = heap[parent];
+        at2 = parent;
+      }
+      heap[at2] = entry2;
+      continue;
+    }
+    const first = heap[0];
+    if (value >= first.value) continue;
+    const entry = { index, value, row };
+    let at = 0;
+    for (; ; ) {
+      const left = at * 2 + 1;
+      if (left >= heap.length) break;
+      const right = left + 1;
+      const child = right < heap.length && cmp(heap[right], heap[left]) > 0 ? right : left;
+      if (cmp(entry, heap[child]) >= 0) break;
+      heap[at] = heap[child];
+      at = child;
+    }
+    heap[at] = entry;
+  }
+  return { rows: heap.sort(cmp).map((item) => item.row), malformedPriorities };
 }
 
 // src/mcp/node-catalog-snapshot.ts
@@ -55475,6 +55757,9 @@ function validateWorkflow2(rawWorkflow, ctx = {}) {
 function enrichParamsWithObjectInfo(params, objectInfo) {
   return enrichWorkflowParamsLive(params, objectInfo);
 }
+function inferWorkflowCategory(apiPrompt, loadArea) {
+  return loadArea.some((slot) => slot.mediaType === "video") || Object.values(apiPrompt).some((node2) => /Video|Wan|Hunyuan/i.test(String(node2?.class_type || ""))) ? "video" : loadArea.some((slot) => slot.mediaType === "image") ? "img2img" : Object.values(apiPrompt).some((node2) => /Audio/i.test(String(node2?.class_type || ""))) ? "audio" : "txt2img";
+}
 function buildWorkflowRecord(options) {
   const converted = convertWorkflowToApi(options.executionWorkflow ?? options.rawWorkflow, options.objectInfo);
   if (options.executionWorkflow && converted.format !== "api")
@@ -55488,7 +55773,7 @@ function buildWorkflowRecord(options) {
   const sourceId = options.id;
   const slug = sourceId && /^(?:[\p{L}\p{N}_-]{1,64}|[\p{L}\p{N}_-]{1,64}-[1-9][0-9]{0,13})$/u.test(sourceId) ? sourceId : sanitizeSlug(sourceId || options.name, "workflow");
   const id2 = isWindowsDeviceName(slug) ? `wf-${slug}` : slug;
-  const inferredCategory = options.category || (loadArea.some((l) => l.mediaType === "video") || Object.values(apiPrompt).some((n) => /Video|Wan|Hunyuan/i.test(String(n?.class_type || ""))) ? "video" : loadArea.some((l) => l.mediaType === "image") ? "img2img" : Object.values(apiPrompt).some((n) => /Audio/i.test(String(n?.class_type || ""))) ? "audio" : "txt2img");
+  const inferredCategory = options.category || inferWorkflowCategory(apiPrompt, loadArea);
   return {
     id: id2,
     name: options.name,
@@ -55505,6 +55790,56 @@ function buildWorkflowRecord(options) {
     skillId: `wf-${id2}`,
     verified: options.verified ?? false,
     notes: options.notes
+  };
+}
+
+// src/workflows/edge-draft.ts
+var WORKFLOW_EDGE_DRAFT_LIMITS = Object.freeze({ idLength: 64, idBytes: 192, nameLength: 160, nodes: 1024 });
+var disallowedIds = /* @__PURE__ */ new Set(["__proto__", "constructor", "prototype"]);
+function isWorkflowEdgeDraftId(value) {
+  return typeof value === "string" && value.length >= 1 && value.length <= WORKFLOW_EDGE_DRAFT_LIMITS.idLength && /^[\p{L}\p{N}_-]+$/u.test(value) && Buffer.byteLength(value, "utf8") <= WORKFLOW_EDGE_DRAFT_LIMITS.idBytes && !disallowedIds.has(value.toLowerCase()) && !isWindowsDeviceName(value);
+}
+function isWorkflowEdgeDraftName(value) {
+  return typeof value === "string" && value.length >= 1 && value.length <= WORKFLOW_EDGE_DRAFT_LIMITS.nameLength && value === value.trim() && !/[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]/u.test(value);
+}
+function ownData(row, key2) {
+  return Object.getOwnPropertyDescriptor(row, key2)?.value;
+}
+function buildWorkflowEdgeDraft(checkedApiGraph, destination) {
+  if (!isWorkflowEdgeDraftId(destination.id) || !isWorkflowEdgeDraftName(destination.name))
+    throw Error("Invalid exact draft workflow ID or name.");
+  if (!record2(checkedApiGraph)) throw Error("Expected a checked native API graph.");
+  const projected = /* @__PURE__ */ Object.create(null);
+  let count = 0;
+  for (const id2 in checkedApiGraph) {
+    if (!Object.hasOwn(checkedApiGraph, id2)) continue;
+    if (++count > WORKFLOW_EDGE_DRAFT_LIMITS.nodes) throw Error("Draft API graph exceeds node limits.");
+    const node2 = ownData(checkedApiGraph, id2);
+    if (!record2(node2)) throw Error("Invalid node in the checked draft API graph.");
+    const classType = ownData(node2, "class_type"), inputs = ownData(node2, "inputs");
+    if (typeof classType !== "string" || !record2(inputs))
+      throw Error("Invalid node in the checked draft API graph.");
+    projected[id2] = { class_type: classType, inputs };
+  }
+  const apiPrompt = Object.fromEntries(Object.entries(normalizeWorkflow(projected)));
+  const rawWorkflow = structuredClone(apiPrompt);
+  const { params, loadArea } = extractWorkflowParams(apiPrompt);
+  const category = inferWorkflowCategory(apiPrompt, loadArea);
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  return {
+    id: destination.id,
+    name: destination.name,
+    category,
+    tags: [category, "api"],
+    description: `ComfyUI workflow (API, ${Object.keys(apiPrompt).length} nodes, ${params.length} parameters).`,
+    sourceFormat: "api",
+    createdAt: now,
+    updatedAt: now,
+    rawWorkflow,
+    apiPrompt,
+    params,
+    loadArea,
+    verified: false
   };
 }
 
@@ -55664,7 +55999,7 @@ function describePort(raw, node2, inputName, catalog) {
     return { ...result3, required: required2, declaredType: type, declaration: "literal_only" };
   return { ...result3, required: required2, declaredType: type, declaration: "concrete" };
 }
-function projectWorkflowConnections(apiPrompt, request, catalog) {
+function connectionEvidence(apiPrompt, request, catalog) {
   const limits = WORKFLOW_CONNECTION_LIMITS;
   const kind = request.inputName === void 0 ? "inputs" : "sources";
   const id2 = isConnectionNodeId(request.nodeId) ? request.nodeId : void 0;
@@ -55758,7 +56093,16 @@ function projectWorkflowConnections(apiPrompt, request, catalog) {
   const limit = Number.isSafeInteger(request.limit) ? Math.max(1, Math.min(request.limit, limits.page)) : limits.page;
   const page2 = items.slice(offset, offset + limit);
   const end = offset + page2.length;
-  return { ...stable, total: items.length, offset, limit, evidenceRevision, items: page2, ...end < items.length ? { nextOffset: end } : {} };
+  return {
+    page: { ...stable, total: items.length, offset, limit, evidenceRevision, items: page2, ...end < items.length ? { nextOffset: end } : {} },
+    allItems: items
+  };
+}
+function projectWorkflowConnections(apiPrompt, request, catalog) {
+  return connectionEvidence(apiPrompt, request, catalog).page;
+}
+function viewRevision(revisionScope, evidenceRevision) {
+  return createHash11("sha256").update(JSON.stringify(["workflow-connection-view/v1", revisionScope ?? null, evidenceRevision])).digest("hex");
 }
 function workflowConnectionView(apiPrompt, catalog, request) {
   const { targetNodeId, inputName, expectedRevision, revisionScope } = request;
@@ -55767,10 +56111,48 @@ function workflowConnectionView(apiPrompt, catalog, request) {
   if (!readNode(targetNodeId, own3(apiPrompt, targetNodeId)))
     return { ok: false, code: "TARGET_NOT_FOUND" };
   const { evidenceRevision, nodeId: _id, ...projection } = projectWorkflowConnections(apiPrompt, { ...request, nodeId: targetNodeId }, catalog);
-  const revision = createHash11("sha256").update(JSON.stringify(["workflow-connection-view/v1", revisionScope ?? null, evidenceRevision])).digest("hex");
+  const revision = viewRevision(revisionScope, evidenceRevision);
   if (expectedRevision !== void 0 && expectedRevision !== revision)
     return { ok: false, code: "STALE_REVISION", revision };
   return { ok: true, ...projection, targetNodeId, revision };
+}
+var failEdge = (code) => ({ ok: false, code });
+function prepareWorkflowEdgeVariant(apiPrompt, catalog, request) {
+  const { targetNodeId, inputName, sourceNodeId, sourceSlot, expectedRevision, revisionScope } = request;
+  if (!isConnectionNodeId(targetNodeId) || !isConnectionInputName(inputName) || !isConnectionNodeId(sourceNodeId) || !Number.isSafeInteger(sourceSlot) || sourceSlot < 0 || typeof expectedRevision !== "string" || !/^[a-f0-9]{64}$/.test(expectedRevision))
+    return failEdge("INVALID_REQUEST");
+  const rawTarget = own3(apiPrompt, targetNodeId);
+  const targetNode = readNode(targetNodeId, rawTarget);
+  if (!targetNode || !record3(apiPrompt) || !record3(rawTarget)) return failEdge("TARGET_NOT_FOUND");
+  const { page: page2, allItems } = connectionEvidence(apiPrompt, { nodeId: targetNodeId, inputName }, catalog);
+  if (page2.catalogState !== "available") return failEdge("CATALOG_UNAVAILABLE");
+  const revision = viewRevision(revisionScope, page2.evidenceRevision);
+  if (revision !== expectedRevision) return failEdge("STALE_REVISION");
+  if (page2.graphState !== "analyzed") return failEdge("GRAPH_UNSUPPORTED");
+  const candidate = allItems.find((item) => "nodeId" in item && item.nodeId === sourceNodeId && item.slot === sourceSlot);
+  if (!candidate || !page2.target || page2.target.declaration !== "concrete") return failEdge("CANDIDATE_UNVERIFIED");
+  const before = page2.target.current;
+  if (before.state === "linked" && before.sourceNodeId === sourceNodeId && before.sourceSlot === sourceSlot)
+    return failEdge("EDGE_UNCHANGED");
+  const replaced = { ...apiPrompt, [targetNodeId]: {
+    ...rawTarget,
+    inputs: { ...targetNode.inputs, [inputName]: [sourceNodeId, sourceSlot] }
+  } };
+  try {
+    const projected = scanGraph(normalizeWorkflow(replaced));
+    if (projected.state !== "analyzed" || projected.cycleDependent.size) return failEdge("VARIANT_UNSUPPORTED");
+    const proposedGraph = structuredClone(replaced);
+    return { ok: true, proposedGraph, baselineHasCycle: page2.existingCycle === true, edge: {
+      targetNodeId,
+      inputName,
+      before,
+      after: { state: "linked", sourceNodeId, sourceSlot },
+      declaredType: candidate.type,
+      revision
+    } };
+  } catch {
+    return failEdge("VARIANT_UNSUPPORTED");
+  }
 }
 
 // src/workflows/parameter-page.ts
@@ -57298,8 +57680,39 @@ var workflowConnectionSchema = external_exports.strictObject({
   inputName: external_exports.string().refine(isConnectionInputName).optional().describe("Exact declared target input; omit it to list the target's ports."),
   offset: external_exports.number().int().min(0).max(1e6).optional(),
   limit: external_exports.number().int().min(1).max(WORKFLOW_CONNECTION_LIMITS.page).optional(),
-  expectedRevision: external_exports.string().regex(/^[a-f0-9]{64}$/).optional().describe("Required for subsequent pages; use the returned connectionView.revision."),
+  expectedRevision: external_exports.string().regex(/^[a-f0-9]{64}$/).optional().describe("Required for subsequent pages and proposals; use the returned connectionView.revision from the same live target input."),
+  proposedSource: external_exports.strictObject({
+    nodeId: external_exports.string().refine(isConnectionNodeId).describe("Exact existing candidate node ID."),
+    slot: external_exports.number().int().min(0).max(WORKFLOW_CONNECTION_LIMITS.outputSlots - 1).describe("Existing candidate's zero-based output slot.")
+  }).optional().describe("Preview replacing or adding exactly this edge. Requires inputName, live candidate revision and expectedWorkflowUpdatedAt; no paging, save, or execution."),
   live: external_exports.boolean().optional().describe("Use the current device's node catalogue for type evidence (default true). False never queries the device.")
+});
+var edgeAnalysisCodes = /* @__PURE__ */ new Set(["EMPTY_WORKFLOW", "MISSING_CLASS_TYPE", "MISSING_NODE_TYPE", "BROKEN_LINK", "MISSING_MODEL", "NO_OUTPUT_NODE"]);
+function summarizeEdgeAnalysis(graph2, catalog, knownCycle = false) {
+  const checked = validateWorkflow2(graph2, { objectInfo: catalog });
+  const issueCounts = knownCycle ? { GRAPH_CYCLE: 1 } : {};
+  let errors = knownCycle ? 1 : 0, warnings = 0;
+  for (const { code, severity } of checked.issues) {
+    const key2 = edgeAnalysisCodes.has(code) ? code : "OTHER";
+    issueCounts[key2] = (issueCounts[key2] ?? 0) + 1;
+    if (severity === "error") errors++;
+    else if (severity === "warning") warnings++;
+  }
+  return { status: checked.valid && !knownCycle ? "no_errors_found" : "issues_found", nodeCount: checked.nodeCount, errors, warnings, issueCounts };
+}
+var edgePreviewFlags = { persisted: false, submitted: false, authorizesExecution: false };
+var edgeVariantSchema = external_exports.strictObject({
+  sourceWorkflowId: external_exports.string().min(1).max(100).describe("Exact saved native source workflow ID from the preview."),
+  expectedSourceUpdatedAt: workflowRevisionSchema.unwrap().describe("Exact source updatedAt used to obtain the preview."),
+  targetNodeId: external_exports.string().refine(isConnectionNodeId),
+  inputName: external_exports.string().refine(isConnectionInputName),
+  sourceNodeId: external_exports.string().refine(isConnectionNodeId),
+  sourceSlot: external_exports.number().int().min(0).max(WORKFLOW_CONNECTION_LIMITS.outputSlots - 1),
+  expectedConnectionRevision: external_exports.string().regex(/^[a-f0-9]{64}$/).describe("Exact R12 live candidate revision used for the eligible preview."),
+  proof: external_exports.string().length(143).refine(isEdgeSaveProof).describe("Short-lived edgePreview.saveAsNew.proof from the same authorized context."),
+  destinationWorkflowId: external_exports.string().refine(isWorkflowEdgeDraftId).describe("Exact unused native workflow ID (no suffix or overwrite)."),
+  destinationName: external_exports.string().refine(isWorkflowEdgeDraftName).describe("Explicit name for the new copy."),
+  confirm: external_exports.literal(true).describe("Explicitly confirm saving one new unverified copy. Never alters or runs the source.")
 });
 var editorOffsetSchema = external_exports.number().int().min(0).max(1e6).optional();
 var editorKeySchema = external_exports.string().min(1).max(256);
@@ -57835,7 +58248,8 @@ function registerAppTool(server, name, config2, cb) {
 function registerComfyTools(server, ctx) {
   const epoch = ctx.endpointEpoch ?? { value: 0 };
   const attachReceipts = queueAttachReceipts();
-  const editorRevisionKey = randomBytes9(32);
+  const edgeReceipts = edgeSaveProofs();
+  const editorRevisionKey = randomBytes10(32);
   const checkCurrent = (serial) => {
     if (serial !== epoch.value) throw Error("\u8FDE\u63A5\u9009\u62E9\u5DF2\u88AB\u8F83\u65B0\u7684\u64CD\u4F5C\u53D6\u4EE3\uFF1B\u672A\u6539\u52A8\u7AEF\u70B9\u3002");
   };
@@ -57846,7 +58260,7 @@ function registerComfyTools(server, ctx) {
       signal.throwIfAborted();
       const wf = pinnedWorkflow(ctx.store, expected, workflowId, false, false);
       const identity2 = { ok: true, id: wf.id, updatedAt: wf.updatedAt };
-      const catalogueToken = (scope, evidence) => createHmac4("sha256", editorRevisionKey).update(JSON.stringify([wf.id, wf.updatedAt, scope, evidence])).digest("hex");
+      const catalogueToken = (scope, evidence) => createHmac5("sha256", editorRevisionKey).update(JSON.stringify([wf.id, wf.updatedAt, scope, evidence])).digest("hex");
       if (view.kind === "parameters") {
         const parameterPage = workflowEditorParameterPage(wf.params, { ...view, kind: view.parameterKind }, void 0, wf.apiPrompt);
         const loadArea = wf.loadArea.slice(0, 32).flatMap(({ slotId, mediaType, label, nodeId, nodeType, inputName }) => [slotId, nodeId, nodeType, inputName].every((s) => typeof s === "string" && s.length <= 160 && s.length > 0) ? [{ slotId, mediaType, label: String(label ?? "").slice(0, 100), nodeId, nodeType, inputName }] : []);
@@ -57917,6 +58331,114 @@ function registerComfyTools(server, ctx) {
       issues: [...inspected.issues.map((i) => i.code === "MISSING_MODEL" ? { ...i, severity: "error" } : i), ...policy.errors.map((message) => ({ severity: "error", code: "LOCAL_POLICY", message })), ...policy.warnings.map((message) => ({ severity: "warning", code: "LOCAL_POLICY", message }))]
     };
   };
+  const revisionScopeForConnections = (id2, updatedAt, serial, endpoint, wantCatalog) => createHmac5("sha256", editorRevisionKey).update(JSON.stringify(["workflow-connections", id2, updatedAt, serial, endpoint, wantCatalog])).digest("hex");
+  async function durableEdgeDraft(proposedGraph, catalog, endpoint, id2, name) {
+    let draft;
+    try {
+      draft = buildWorkflowEdgeDraft(proposedGraph, { id: id2, name });
+    } catch {
+      return { status: "draft_unsupported" };
+    }
+    try {
+      const analysis = summarizeEdgeAnalysis(draft.apiPrompt, catalog);
+      if (analysis.status !== "no_errors_found") return { status: "graph_issues" };
+      const policy = await checkNativeNodePolicy(draft.apiPrompt, catalog, endpoint);
+      if (!policy.liveValidated) return { status: "check_unavailable" };
+      if (!policy.valid) return { status: "policy_not_portable" };
+      const hash2 = edgeReceipts.evidence(draft.apiPrompt, catalog, {
+        analysis,
+        localPolicy: { status: "no_errors_found", errors: policy.errors.length, warnings: policy.warnings.length }
+      });
+      return { status: "eligible", draft, hash: hash2 };
+    } catch {
+      return { status: "check_unavailable" };
+    }
+  }
+  const failEdgeSave = (code, error62) => jsonTextResult({ code, error: error62, saved: false, submitted: false, authorizesExecution: false }, [], true);
+  async function saveReviewedEdge(args, signal) {
+    const scope = callScope();
+    if (!scope || scope.ownerAvailable === false)
+      return failEdgeSave("WORKFLOW_EDGE_VARIANT_OWNER_REQUIRED", "\u6B64\u4E0A\u4E0B\u6587\u6CA1\u6709\u5DF2\u6388\u6743\u7684\u5DE5\u4F5C\u6D41\u4FDD\u5B58\u8EAB\u4EFD\u3002");
+    const serial = epoch.value, endpoint = ctx.client.getBaseUrl();
+    const intent = { ...args, contextId: scope.contextId, endpoint, epoch: serial };
+    const receipt = edgeReceipts.authenticate(args.proof, intent);
+    if (!receipt) return failEdgeSave("WORKFLOW_EDGE_VARIANT_PROOF_INVALID", "\u9884\u6F14\u51ED\u636E\u5DF2\u8FC7\u671F\u3001\u4E0D\u5C5E\u4E8E\u5F53\u524D\u4E0A\u4E0B\u6587\u6216\u4E0E\u6B64\u8BF7\u6C42\u4E0D\u7B26\uFF1B\u8BF7\u91CD\u65B0\u9884\u6F14\u8BE5\u8FDE\u7EBF\u3002");
+    let deviceChanged = false, expired = false, commitStarted = false;
+    const fence = () => {
+      signal.throwIfAborted();
+      if (serial !== epoch.value || endpoint !== ctx.client.getBaseUrl()) {
+        deviceChanged = true;
+        throw Error("edge save device changed");
+      }
+      if (receipt.expires <= Date.now()) {
+        expired = true;
+        throw Error("edge save proof expired");
+      }
+    };
+    try {
+      fence();
+      const saved = pinnedWorkflow(ctx.store, args.expectedSourceUpdatedAt, args.sourceWorkflowId, false, false);
+      const catalogue = catalogFrom({ objectInfo: await ctx.client.getObjectInfo().catch(() => void 0) });
+      fence();
+      assertWorkflowRevision(ctx.store, saved.updatedAt, saved.id);
+      if (!catalogue) return failEdgeSave("WORKFLOW_EDGE_VARIANT_CATALOG_UNAVAILABLE", "\u5F53\u524D\u8BBE\u5907\u76EE\u5F55\u4E0D\u53EF\u6838\u5BF9\uFF1B\u672A\u4FDD\u5B58\u65B0\u526F\u672C\u3002");
+      const proposal = prepareWorkflowEdgeVariant(saved.apiPrompt, catalogue, {
+        targetNodeId: args.targetNodeId,
+        inputName: args.inputName,
+        sourceNodeId: args.sourceNodeId,
+        sourceSlot: args.sourceSlot,
+        expectedRevision: args.expectedConnectionRevision,
+        revisionScope: revisionScopeForConnections(saved.id, saved.updatedAt, serial, endpoint, true)
+      });
+      if (!proposal.ok) return failEdgeSave("WORKFLOW_EDGE_VARIANT_EVIDENCE_CHANGED", "\u65E0\u6CD5\u91CD\u65B0\u6838\u5BF9\u5DF2\u9884\u6F14\u7684\u8FDE\u7EBF\uFF1B\u8BF7\u91CD\u65B0\u8BFB\u53D6\u5019\u9009\u5E76\u9884\u6F14\u3002");
+      const checked = await durableEdgeDraft(proposal.proposedGraph, catalogue, endpoint, args.destinationWorkflowId, args.destinationName);
+      fence();
+      assertWorkflowRevision(ctx.store, saved.updatedAt, saved.id);
+      if (checked.status === "check_unavailable") return failEdgeSave("WORKFLOW_EDGE_VARIANT_CHECK_UNAVAILABLE", "\u5F53\u524D\u65E0\u6CD5\u5B8C\u6210\u672C\u673A\u4FDD\u5B58\u68C0\u67E5\uFF1B\u8BF7\u91CD\u65B0\u9884\u6F14\u3002");
+      if (checked.status !== "eligible" || !edgeReceipts.matches(receipt, checked.hash))
+        return failEdgeSave("WORKFLOW_EDGE_VARIANT_EVIDENCE_CHANGED", "\u5019\u9009\u8FDE\u7EBF\u3001\u8BBE\u5907\u58F0\u660E\u6216\u672C\u673A\u7B56\u7565\u68C0\u67E5\u5DF2\u53D8\u5316\uFF1B\u8BF7\u91CD\u65B0\u9884\u6F14\u3002");
+      commitStarted = true;
+      const created = ctx.store.createWorkflowIfSourceRevision(checked.draft, saved.id, saved.updatedAt, fence);
+      return jsonTextResult({
+        imported: true,
+        saved: true,
+        submitted: false,
+        authorizesExecution: false,
+        workflow: { id: created.id, name: created.name, updatedAt: created.updatedAt, verified: false }
+      });
+    } catch (error62) {
+      if (deviceChanged) return failEdgeSave("WORKFLOW_EDGE_VARIANT_DEVICE_CHANGED", "\u68C0\u67E5\u671F\u95F4\u8BBE\u5907\u5DF2\u5207\u6362\uFF1B\u8BF7\u5728\u5F53\u524D\u8BBE\u5907\u91CD\u65B0\u9884\u6F14\u3002");
+      if (expired) return failEdgeSave("WORKFLOW_EDGE_VARIANT_PROOF_INVALID", "\u9884\u6F14\u51ED\u636E\u5DF2\u8FC7\u671F\uFF1B\u8BF7\u91CD\u65B0\u9884\u6F14\u3002");
+      if (error62 instanceof WorkflowRevisionError) return failEdgeSave("WORKFLOW_EDGE_VARIANT_SOURCE_CHANGED", "\u6E90\u5DE5\u4F5C\u6D41\u5DF2\u4FEE\u6539\u3001\u5220\u9664\u6216\u65E0\u6CD5\u6838\u5BF9\uFF1B\u8BF7\u91CD\u65B0\u9009\u62E9\u5E76\u9884\u6F14\u5F53\u524D\u7248\u672C\u3002");
+      if (error62 instanceof WorkflowVariantStoreError) {
+        const messages = {
+          SOURCE_CHANGED: "\u6E90\u5DE5\u4F5C\u6D41\u5DF2\u4FEE\u6539\u6216\u5220\u9664\uFF1B\u8BF7\u91CD\u65B0\u9884\u6F14\u5F53\u524D\u7248\u672C\u3002",
+          DESTINATION_EXISTS: "\u76EE\u6807 ID \u5DF2\u88AB\u5DE5\u4F5C\u6D41\u3001\u539F\u59CB\u6587\u4EF6\u6216\u6280\u80FD\u5305\u5360\u7528\uFF1B\u672A\u8986\u76D6\u6216\u81EA\u52A8\u6DFB\u52A0\u540E\u7F00\u3002",
+          INVALID_DESTINATION: "\u76EE\u6807\u4E0D\u662F\u6709\u6548\u7684\u65B0\u539F\u751F\u5DE5\u4F5C\u6D41 ID\u3002",
+          DESTINATION_CHECK_FAILED: "\u65E0\u6CD5\u786E\u8BA4\u76EE\u6807 ID \u662F\u5426\u53EF\u7528\uFF1B\u672A\u4FDD\u5B58\u3002",
+          WRITE_FAILED: "\u65B0\u526F\u672C\u672A\u5199\u5165\u5DE5\u4F5C\u6D41\u7D22\u5F15\uFF0C\u4F46\u76EE\u6807\u539F\u59CB\u6587\u4EF6\u53EF\u80FD\u5DF2\u5B58\u5728\u3002\u8BF7\u5148\u6838\u5BF9\u76EE\u6807 ID\uFF0C\u4E0D\u8981\u8986\u76D6\u3002",
+          WRITE_OUTCOME_UNKNOWN: "\u65E0\u6CD5\u786E\u8BA4\u65B0\u526F\u672C\u662F\u5426\u5DF2\u4FDD\u5B58\u3002\u8BF7\u5148\u8BFB\u53D6\u76EE\u6807 ID\uFF0C\u4E0D\u8981\u76F4\u63A5\u91CD\u8BD5\u3002"
+        };
+        if (error62.code === "WRITE_OUTCOME_UNKNOWN") return jsonTextResult({
+          code: "WORKFLOW_EDGE_VARIANT_WRITE_OUTCOME_UNKNOWN",
+          error: messages.WRITE_OUTCOME_UNKNOWN,
+          saveStatus: "unconfirmed",
+          submitted: false,
+          authorizesExecution: false
+        }, [], true);
+        return failEdgeSave("WORKFLOW_EDGE_VARIANT_" + error62.code, messages[error62.code]);
+      }
+      if (signal.aborted) throw error62;
+      if (commitStarted) return jsonTextResult({
+        code: "WORKFLOW_EDGE_VARIANT_WRITE_OUTCOME_UNKNOWN",
+        error: "\u65E0\u6CD5\u786E\u8BA4\u65B0\u526F\u672C\u662F\u5426\u5DF2\u4FDD\u5B58\u3002\u8BF7\u5148\u8BFB\u53D6\u76EE\u6807 ID\uFF0C\u4E0D\u8981\u76F4\u63A5\u91CD\u8BD5\u3002",
+        saveStatus: "unconfirmed",
+        submitted: false,
+        authorizesExecution: false
+      }, [], true);
+      return failEdgeSave("WORKFLOW_EDGE_VARIANT_CHECK_UNAVAILABLE", "\u65E0\u6CD5\u5B8C\u6210\u4FDD\u5B58\u524D\u7684\u6838\u5BF9\uFF1B\u672A\u4FDD\u5B58\u3002");
+    }
+  }
   const catalogFrom = (info) => info.objectInfo && typeof info.objectInfo === "object" && !Array.isArray(info.objectInfo) && Object.keys(info.objectInfo).length ? info.objectInfo : void 0;
   async function checkVariants(rows, note, live, signal) {
     const checked = [];
@@ -58268,7 +58790,7 @@ function registerComfyTools(server, ctx) {
     "comfyui_get_queue",
     {
       title: "Inspect ComfyUI Queue & Recent History",
-      description: "Inspect live ComfyUI Desktop queue and optional recent history with sanitized owned-job mapping. To attach an unfamiliar row use its attachReceipt together with the exact promptId, so the selection stays pinned to the displayed device.",
+      description: "Inspect live ComfyUI Desktop queue (up to 20 running and the first 100 pending) and optional bounded history. classTypes is a small summary, not a dependency list. To attach an unfamiliar row use its attachReceipt with the exact promptId.",
       inputSchema: external_exports.strictObject({
         includeHistory: external_exports.boolean().optional().default(true),
         historyLimit: external_exports.number().int().min(1).max(50).optional().default(12)
@@ -58287,13 +58809,16 @@ function registerComfyTools(server, ctx) {
       assertSnapshot();
       let history;
       let historyUnavailable = false;
+      let historyTruncated = false;
       if (includeHistory) {
         const hist = await ctx.client.getHistory(void 0, historyLimit).catch(() => {
           historyUnavailable = true;
           return {};
         });
         assertSnapshot();
-        history = Object.entries(hist).slice(-historyLimit).reverse();
+        const entries = Object.entries(hist);
+        historyTruncated = entries.length > historyLimit;
+        history = entries.slice(-historyLimit).reverse();
       }
       ctx.store.syncIfModifiedExternally();
       const jobs = ctx.store.listJobs(), scope = callScope();
@@ -58314,21 +58839,18 @@ function registerComfyTools(server, ctx) {
       };
       const mapItem = (row) => {
         const pid = String(row?.[1] ?? "");
-        const promptObj = row?.[2] && typeof row[2] === "object" ? row[2] : {};
         const owned = pid ? ownedFor(pid, row) : void 0;
-        const classTypes = [...new Set(
-          Object.values(promptObj).map((n) => n && typeof n.class_type === "string" ? n.class_type : "").filter(Boolean)
-        )].slice(0, 10);
         return {
-          queueNumber: Number(row?.[0] ?? 0),
+          queueNumber: projectedQueueNumber(row),
           promptId: pid,
-          nodeCount: Object.keys(promptObj).length,
-          classTypes,
+          ...summarizeQueueGraph(row[2]),
           ...owned ? { knownJobId: owned.id, workflowName: owned.workflowName, status: owned.status } : attachment(pid)
         };
       };
-      const running = (queue.queue_running || []).slice(0, 20).map(mapItem);
-      const pending = (queue.queue_pending || []).slice().sort((a, b) => Number(a?.[0] ?? 0) - Number(b?.[0] ?? 0)).slice(0, 100).map(mapItem);
+      const runningCount = queue.queue_running.length, pendingCount = queue.queue_pending.length;
+      const running = queue.queue_running.slice(0, QUEUE_READBACK_LIMITS.running).map(mapItem);
+      const selected2 = leadingPendingQueue(queue.queue_pending);
+      const pending = selected2.rows.map(mapItem);
       const recentHistory = history?.map(([pid, entry]) => {
         const owned = ownedFor(pid, entry?.prompt);
         const outputsCount = entry?.outputs && typeof entry.outputs === "object" ? Object.values(entry.outputs).reduce(
@@ -58345,11 +58867,16 @@ function registerComfyTools(server, ctx) {
       });
       return jsonTextResult({
         url: endpoint,
-        runningCount: queue.queue_running?.length || 0,
-        pendingCount: queue.queue_pending?.length || 0,
+        runningCount,
+        pendingCount,
         running,
         pending,
+        ...running.length < runningCount ? { runningTruncated: true } : {},
+        ...pending.length < pendingCount ? { pendingTruncated: true } : {},
+        ...selected2.malformedPriorities ? { pendingOrderVerified: false } : {},
         ...recentHistory ? { history: recentHistory } : {},
+        ...recentHistory?.length === historyLimit ? { historyLimitReached: true } : {},
+        ...historyTruncated ? { historyTruncated: true } : {},
         ...historyUnavailable ? { historyUnavailable: true } : {}
       });
     }
@@ -58516,7 +59043,7 @@ function registerComfyTools(server, ctx) {
     "comfyui_get_workflow",
     {
       title: "Get Workflow Details & Parameters",
-      description: "Inspect a saved workflow. Use parameterView for compact parameter keys and optional choices, or connectionView for a value-free page of one target node's ports and compatible existing source slots. Neither view returns prompts or a graph. Connection evidence never authorizes execution or changes wiring.",
+      description: "Inspect a saved workflow. Use parameterView for compact parameter keys and optional choices, or connectionView for a value-free page of one target node's ports and compatible existing source slots. Neither view returns prompts or a graph. With a saved revision and live candidate revision, proposedSource previews one edge without saving or running it. An eligible authorized preview can return a short-lived proof to explicitly save a separate new, unverified copy.",
       inputSchema: external_exports.strictObject({
         workflowId: external_exports.string().describe("Workflow ID or exact name"),
         includePromptGraph: external_exports.boolean().optional().default(false),
@@ -58538,9 +59065,18 @@ function registerComfyTools(server, ctx) {
     async ({ workflowId, includePromptGraph, includeOutputNodes, includeTopology, liveChoices, parameterView, connectionView, expectedWorkflowUpdatedAt }, extra) => {
       ctx.store.syncIfModifiedExternally();
       if (connectionView !== void 0 || expectedWorkflowUpdatedAt !== void 0) {
-        const fail2 = (code, error62, details = {}) => jsonTextResult({ code, error: error62, ...details }, [], true);
+        const proposedSource = connectionView?.proposedSource;
+        const fail2 = (code, error62, details = {}) => jsonTextResult({ code, error: error62, ...details, ...proposedSource ? edgePreviewFlags : {} }, [], true);
         if (!connectionView || parameterView || includePromptGraph || includeTopology || includeOutputNodes)
           return fail2("WORKFLOW_CONNECTION_OPTION_CONFLICT", "\u7248\u672C\u6761\u4EF6\u5FC5\u987B\u4E0E connectionView \u4E00\u8D77\u4F7F\u7528\uFF1B\u8FDE\u7EBF\u89C6\u56FE\u4E0D\u80FD\u4E0E\u53C2\u6570\u9875\u3001\u5B8C\u6574\u56FE\u3001\u62D3\u6251\u6216\u8F93\u51FA\u6E05\u5355\u6DF7\u7528\u3002");
+        if (proposedSource) {
+          if (!connectionView.inputName || connectionView.offset !== void 0 || connectionView.limit !== void 0)
+            return fail2("WORKFLOW_CONNECTION_PROPOSAL_OPTIONS_REQUIRED", "\u5355\u6761\u8FDE\u7EBF\u9884\u6F14\u987B\u6307\u5B9A\u76EE\u6807\u8F93\u5165\uFF0C\u4E14\u4E0D\u80FD\u4E0E\u5206\u9875\u53C2\u6570\u540C\u65F6\u4F7F\u7528\u3002");
+          if (!expectedWorkflowUpdatedAt || !connectionView.expectedRevision)
+            return fail2("WORKFLOW_CONNECTION_PROPOSAL_REVISIONS_REQUIRED", "\u5355\u6761\u8FDE\u7EBF\u9884\u6F14\u987B\u5E26\u4E0A\u4FDD\u5B58\u7248\u672C updatedAt \u53CA\u540C\u4E00\u76EE\u6807\u8F93\u5165\u7684\u5B9E\u65F6\u6765\u6E90\u5019\u9009\u9875 revision\u3002");
+          if (!(connectionView.live ?? liveChoices))
+            return fail2("WORKFLOW_CONNECTION_PROPOSAL_REQUIRES_LIVE", "\u79BB\u7EBF\u8BC1\u636E\u4E0D\u80FD\u6838\u5BF9\u62DF\u8BAE\u8FDE\u7EBF\uFF1B\u8BF7\u5148\u8BFB\u53D6\u5F53\u524D\u8BBE\u5907\u4E0A\u7684\u5B9E\u65F6\u6765\u6E90\u5019\u9009\u3002");
+        }
         if ((connectionView.offset ?? 0) > 0 && !connectionView.expectedRevision)
           return fail2("WORKFLOW_CONNECTION_REVISION_REQUIRED", "\u8BFB\u53D6\u540E\u7EED\u8FDE\u7EBF\u9875\u987B\u5E26\u4E0A\u4E4B\u524D\u8FD4\u56DE\u7684 connectionView.revision\u3002");
         try {
@@ -58565,7 +59101,96 @@ function registerComfyTools(server, ctx) {
           const catalogue = targetOnly ? exact && exactDefinition && typeof exactDefinition === "object" && !Array.isArray(exactDefinition) ? Object.fromEntries([[exact, exactDefinition]]) : void 0 : catalogFrom({ objectInfo: rawInfo });
           const catalogState = !wantCatalog || !targetExists ? "not_requested" : catalogue ? "available" : "unavailable";
           const catalogScope = catalogue ? targetOnly ? "target_class" : "device_catalog" : "none";
-          const revisionScope = createHmac4("sha256", editorRevisionKey).update(JSON.stringify(["workflow-connections", saved.id, saved.updatedAt, serial2, endpoint, wantCatalog])).digest("hex");
+          const revisionScope = revisionScopeForConnections(saved.id, saved.updatedAt, serial2, endpoint, wantCatalog);
+          if (proposedSource) {
+            const inputName = connectionView.inputName, expectedRevision = connectionView.expectedRevision;
+            const details = { id: saved.id, updatedAt: saved.updatedAt, catalogState, catalogScope };
+            const proposal = prepareWorkflowEdgeVariant(saved.apiPrompt, catalogue, {
+              targetNodeId: connectionView.targetNodeId,
+              inputName,
+              expectedRevision,
+              revisionScope,
+              sourceNodeId: proposedSource.nodeId,
+              sourceSlot: proposedSource.slot
+            });
+            if (!proposal.ok) {
+              const descriptions = {
+                INVALID_REQUEST: "\u62DF\u8BAE\u8FDE\u7EBF\u4E0D\u7B26\u5408\u5355\u6761\u8FDE\u7EBF\u9884\u6F14\u8981\u6C42\u3002",
+                TARGET_NOT_FOUND: "\u4FDD\u5B58\u56FE\u4E2D\u6CA1\u6709\u6B64\u7CBE\u786E\u76EE\u6807\u8282\u70B9\u3002",
+                CATALOG_UNAVAILABLE: "\u65E0\u6CD5\u6838\u5BF9\u5F53\u524D\u8BBE\u5907\u76EE\u5F55\uFF1B\u672A\u9884\u6F14\u6216\u63A5\u53D7\u62DF\u8BAE\u8FDE\u7EBF\u3002",
+                STALE_REVISION: "\u6765\u6E90\u5019\u9009\u6216\u8BBE\u5907\u8BC1\u636E\u5DF2\u53D8\u5316\uFF1B\u8BF7\u91CD\u65B0\u8BFB\u53D6\u6B64\u76EE\u6807\u8F93\u5165\u7684\u5B9E\u65F6\u6765\u6E90\u5019\u9009\u3002",
+                GRAPH_UNSUPPORTED: "\u4E0D\u80FD\u5728\u5F53\u524D\u4FDD\u5B58\u56FE\u4E2D\u53EF\u9760\u6838\u5BF9\u6B64\u8FDE\u7EBF\u3002",
+                CANDIDATE_UNVERIFIED: "\u672A\u4ECE\u5F53\u524D\u5019\u9009\u8BC1\u636E\u4E2D\u786E\u8BA4\u8BE5\u7CBE\u786E\u8282\u70B9\u4E0E\u8F93\u51FA\u69FD\u3002",
+                EDGE_UNCHANGED: "\u76EE\u6807\u8F93\u5165\u5DF2\u4F7F\u7528\u8BE5\u6765\u6E90\uFF1B\u6CA1\u6709\u4E0D\u540C\u7684\u8FDE\u7EBF\u53EF\u9884\u6F14\u3002",
+                VARIANT_UNSUPPORTED: "\u66FF\u6362\u8FD9\u6761\u8FDE\u7EBF\u540E\u65E0\u6CD5\u53EF\u9760\u6838\u5BF9\u56FE\u7ED3\u6784\u3002"
+              };
+              return fail2(
+                proposal.code === "STALE_REVISION" ? "WORKFLOW_CONNECTION_REVISION_MISMATCH" : "WORKFLOW_CONNECTION_PROPOSAL_" + proposal.code,
+                descriptions[proposal.code],
+                details
+              );
+            }
+            if (!catalogue) return fail2("WORKFLOW_CONNECTION_PROPOSAL_CATALOG_UNAVAILABLE", "\u65E0\u6CD5\u6838\u5BF9\u5F53\u524D\u8BBE\u5907\u76EE\u5F55\uFF1B\u672A\u9884\u6F14\u6216\u63A5\u53D7\u62DF\u8BAE\u8FDE\u7EBF\u3002", details);
+            let baseline, hypothetical, policy;
+            try {
+              baseline = summarizeEdgeAnalysis(saved.apiPrompt, catalogue, proposal.baselineHasCycle);
+              hypothetical = summarizeEdgeAnalysis(proposal.proposedGraph, catalogue);
+              policy = await checkNativeNodePolicy(
+                proposal.proposedGraph,
+                catalogue,
+                endpoint,
+                { mediaInputs: ctx.client.recentInputMedia(callScope()?.contextId) }
+              );
+            } catch {
+              policy = void 0;
+            }
+            extra.signal.throwIfAborted();
+            if (serial2 !== epoch.value || ctx.client.getBaseUrl() !== endpoint)
+              return fail2("WORKFLOW_CONNECTION_DEVICE_CHANGED", "\u9884\u6F14\u671F\u95F4\u8BBE\u5907\u5DF2\u5207\u6362\uFF0C\u8BF7\u91CD\u65B0\u8BFB\u53D6\u5F53\u524D\u8BBE\u5907\u7684\u6765\u6E90\u5019\u9009\u3002");
+            assertWorkflowRevision(ctx.store, saved.updatedAt, saved.id);
+            if (!baseline || !hypothetical || !policy)
+              return fail2("WORKFLOW_CONNECTION_PROPOSAL_CHECK_UNAVAILABLE", "\u4E0D\u80FD\u5B8C\u6210\u62DF\u8BAE\u56FE\u7684\u672C\u673A\u68C0\u67E5\uFF0C\u672A\u8FD4\u56DE\u90E8\u5206\u68C0\u67E5\u7ED3\u679C\u3002", details);
+            const scope = callScope();
+            let saveAsNew;
+            if (!scope || scope.ownerAvailable === false) saveAsNew = { status: "owner_required" };
+            else if (hypothetical.status !== "no_errors_found" || !policy.valid) saveAsNew = { status: "preview_issues" };
+            else {
+              const checked = await durableEdgeDraft(proposal.proposedGraph, catalogue, endpoint, "edge-preview", "Edge preview");
+              extra.signal.throwIfAborted();
+              if (serial2 !== epoch.value || ctx.client.getBaseUrl() !== endpoint)
+                return fail2("WORKFLOW_CONNECTION_DEVICE_CHANGED", "\u9884\u6F14\u671F\u95F4\u8BBE\u5907\u5DF2\u5207\u6362\uFF0C\u8BF7\u91CD\u65B0\u8BFB\u53D6\u5F53\u524D\u8BBE\u5907\u7684\u6765\u6E90\u5019\u9009\u3002");
+              assertWorkflowRevision(ctx.store, saved.updatedAt, saved.id);
+              const intent = {
+                sourceWorkflowId: saved.id,
+                expectedSourceUpdatedAt: saved.updatedAt,
+                targetNodeId: connectionView.targetNodeId,
+                inputName,
+                sourceNodeId: proposedSource.nodeId,
+                sourceSlot: proposedSource.slot,
+                expectedConnectionRevision: expectedRevision
+              };
+              saveAsNew = checked.status === "eligible" ? { status: "eligible", ...edgeReceipts.issue({ ...intent, contextId: scope.contextId, endpoint, epoch: serial2 }, checked.hash) } : { status: checked.status };
+            }
+            return jsonTextResult({ ...details, edgePreview: {
+              ...proposal.edge,
+              mode: "hypothetical_only",
+              socketCompatibility: "matched",
+              ...edgePreviewFlags,
+              saveAsNew,
+              validation: {
+                scope: "whole_saved_graph",
+                baseline,
+                hypothetical,
+                localPolicy: {
+                  status: !policy.liveValidated ? "unavailable" : policy.valid ? "no_errors_found" : "issues_found",
+                  reportedErrors: policy.errors.length,
+                  reportedWarnings: policy.warnings.length
+                },
+                modelFiles: "not_checked",
+                deviceExecution: "not_checked"
+              }
+            } });
+          }
           const view = workflowConnectionView(saved.apiPrompt, catalogue, { ...connectionView, revisionScope });
           if (!view.ok) {
             const error62 = view.code === "TARGET_NOT_FOUND" ? "\u4FDD\u5B58\u56FE\u4E2D\u6CA1\u6709\u6B64\u7CBE\u786E\u76EE\u6807\u8282\u70B9\u3002" : view.code === "INVALID_TARGET" ? "\u6CA1\u6709\u53EF\u6838\u5B9E\u7684\u6307\u5B9A\u76EE\u6807\u8F93\u5165\uFF1B\u8BF7\u5148\u8BFB\u53D6\u76EE\u6807\u8282\u70B9\u7684\u8F93\u5165\u3002" : view.code === "STALE_REVISION" ? "\u5DE5\u4F5C\u6D41\u6216\u8BBE\u5907\u76EE\u5F55\u8BC1\u636E\u5DF2\u53D8\u5316\uFF1B\u8BF7\u4ECE\u504F\u79FB\u91CF 0 \u91CD\u65B0\u8BFB\u53D6\u3002" : "\u4FDD\u5B58\u56FE\u4E0D\u80FD\u53EF\u9760\u6838\u5BF9\uFF1B\u672A\u8FD4\u56DE\u731C\u6D4B\u7684\u8FDE\u7EBF\u5EFA\u8BAE\u3002";
@@ -58581,7 +59206,11 @@ function registerComfyTools(server, ctx) {
             connectionView: { ...body, catalogState, catalogScope, ...candidateCoverage ? { candidateCoverage } : {}, authorizesExecution: false }
           });
         } catch (error62) {
-          if (error62 instanceof WorkflowRevisionError) return jsonTextResult(error62.detail, [], true);
+          if (error62 instanceof WorkflowRevisionError) return jsonTextResult(proposedSource ? {
+            ...error62.detail,
+            ...edgePreviewFlags,
+            nextStep: "\u91CD\u65B0\u8BFB\u53D6\u4FDD\u5B58\u7248\u672C\u53CA\u8BE5\u76EE\u6807\u8F93\u5165\u7684\u5B9E\u65F6\u6765\u6E90\u5019\u9009\uFF0C\u7136\u540E\u9884\u6F14\u65B0\u7248\u672C\u3002"
+          } : error62.detail, [], true);
           throw error62;
         }
       }
@@ -58733,8 +59362,9 @@ function registerComfyTools(server, ctx) {
     "comfyui_import_workflow",
     {
       title: "Import or Sync ComfyUI Workflow",
-      description: "Register a ComfyUI UI or API workflow from a local file path, raw JSON, or ComfyUI Desktop's saved userdata workflows directory. Extracts editable parameters, Load Area slots, and initializes its isolated Skill Pack without overwriting existing workflows by default.",
+      description: "Register a ComfyUI UI or API workflow from a local file path, raw JSON, or ComfyUI Desktop's saved userdata workflows directory. Extracts editable parameters and Load Area slots. As a separate native mode, pass only edgeVariant to explicitly save a reviewed single-edge variant under an unused exact ID. It never alters the source, uploads or runs anything, or transfers trust.",
       inputSchema: external_exports.strictObject({
+        edgeVariant: edgeVariantSchema.optional().describe("Native reviewed create-only edge variant; use only this object, no normal import fields."),
         notes: external_exports.string().max(16384).optional(),
         references: external_exports.record(external_exports.string().max(72), external_exports.string().max(8192)).optional(),
         name: external_exports.string().optional().describe("Human-readable workflow name"),
@@ -58744,23 +59374,17 @@ function registerComfyTools(server, ctx) {
         category: external_exports.string().optional(),
         tags: external_exports.array(external_exports.string()).optional(),
         description: external_exports.string().optional(),
-        overwrite: external_exports.boolean().optional().default(false),
-        autoValidate: external_exports.boolean().optional().default(true)
+        overwrite: external_exports.boolean().optional(),
+        autoValidate: external_exports.boolean().optional()
       })
     },
-    async ({
-      notes,
-      references,
-      name,
-      filePath,
-      workflowJson,
-      fromComfyUserData,
-      category,
-      tags,
-      description,
-      overwrite,
-      autoValidate
-    }) => {
+    async (args, extra) => {
+      if (args.edgeVariant !== void 0) {
+        if (Object.keys(args).some((key2) => key2 !== "edgeVariant"))
+          return failEdgeSave("WORKFLOW_EDGE_VARIANT_INVALID_REQUEST", "\u4FDD\u5B58\u65B0\u8FDE\u7EBF\u526F\u672C\u4E0D\u80FD\u4E0E\u666E\u901A\u5BFC\u5165\u3001\u8986\u76D6\u3001\u5907\u6CE8\u6216\u5F15\u7528\u9009\u9879\u6DF7\u7528\u3002");
+        return saveReviewedEdge(args.edgeVariant, extra.signal);
+      }
+      const { notes, references, name, filePath, workflowJson, fromComfyUserData, category, tags, description, overwrite = false, autoValidate = true } = args;
       validateSkillReferenceImports(notes, references);
       ctx.store.syncIfModifiedExternally();
       if ([fromComfyUserData, filePath, workflowJson].filter((v) => v !== void 0).length !== 1)
@@ -60348,6 +60972,19 @@ var requiredKey = (k) => {
   return k;
 };
 var unsupportedLegacyPlan = () => Error("\u65E7\u5DE5\u4F5C\u533A\u4E0D\u63D0\u4F9B\u6267\u884C\u8BA1\u5212\uFF1B\u672A\u63D0\u4EA4\u3002\u53EF\u5BFC\u5165\u5F53\u524D\u5DE5\u4F5C\u6D41\u5E93\u540E\u7528 includePlan:true \u6838\u5BF9\u3002");
+var edgeVariantRefusal = (code, error62) => text2({
+  ok: false,
+  code,
+  error: error62,
+  saved: false,
+  persisted: false,
+  submitted: false,
+  authorizesExecution: false
+}, true);
+var edgeVariantLegacy = () => edgeVariantRefusal(
+  "WORKFLOW_EDGE_VARIANT_LEGACY_UNSUPPORTED",
+  "\u65E7\u5DE5\u4F5C\u533A\u7684\u8FDE\u7EBF\u4E0E\u6A21\u677F\u4E0D\u53EF\u7528\u6B64\u64CD\u4F5C\uFF1B\u8BF7\u7528\u539F\u751F\u5DE5\u4F5C\u6D41\u91CD\u65B0\u6838\u5BF9\u8FDE\u7EBF\u3002\u672A\u4FDD\u5B58\u6216\u63D0\u4EA4\u3002"
+);
 var catalogJob = (j) => {
   const { textOutputs, paramsUsed, preview, ...rest } = j;
   const { nodeStates, ...progressFields } = rest.progress ?? {};
@@ -60433,6 +61070,19 @@ function combinedRegistry(server, broker, ctx) {
   }
   async function route(k, raw, e) {
     const explicit = Object.hasOwn(raw, "sessionKey");
+    const edgeVariantImport = k === "import_workflow" && raw.edgeVariant !== void 0;
+    if (edgeVariantImport && explicit) return edgeVariantLegacy();
+    if (edgeVariantImport && Object.keys(raw).some((name) => name !== "edgeVariant"))
+      return edgeVariantRefusal(
+        "WORKFLOW_EDGE_VARIANT_INVALID_REQUEST",
+        "\u53E6\u5B58\u8FDE\u7EBF\u53D8\u4F53\u53EA\u63A5\u53D7 edgeVariant\uFF0C\u4E0D\u80FD\u6DF7\u7528\u666E\u901A\u5BFC\u5165\u3001\u6587\u4EF6\u6216\u8986\u76D6\u9009\u9879\u3002\u672A\u4FDD\u5B58\u6216\u63D0\u4EA4\u3002"
+      );
+    if (edgeVariantImport) {
+      const variant = raw.edgeVariant;
+      const source = variant.sourceWorkflowId, destination = variant.destinationWorkflowId;
+      if (typeof source === "string" && /^legacy:/i.test(source) || typeof destination === "string" && (/^legacy:/i.test(destination) || historicId(destination)))
+        return edgeVariantLegacy();
+    }
     const linking = k === "restore_legacy" || k === "ui_settings_action" && raw.action === "link_legacy";
     if (linking) {
       if (raw.confirm !== true || !KEY.test(raw.sessionKey || "")) throw Error("\u6062\u590D\u65E7\u8D44\u6599\u9700\u8981\u5DF2\u77E5\u7684 32 \u4F4D\u5BC6\u94A5\u4E0E confirm:true\u3002");
@@ -60485,6 +61135,11 @@ function combinedRegistry(server, broker, ctx) {
     }
     const scope = await contexts.resolve(e);
     const trustedConversation = contexts.trustedConversationId(e);
+    if (edgeVariantImport && scope.ownerAvailable === false)
+      return edgeVariantRefusal(
+        "WORKFLOW_EDGE_VARIANT_OWNER_REQUIRED",
+        "\u5F53\u524D\u533F\u540D\u7A97\u53E3\u6CA1\u6709\u53EF\u4FE1\u5DE5\u4F5C\u5BA4\u8EAB\u4EFD\uFF1B\u8BF7\u5728\u539F\u4F1A\u8BDD\u6216\u5DF2\u6388\u6743\u7A97\u53E3\u91CD\u65B0\u6838\u5BF9\u8FDE\u7EBF\u3002\u672A\u4FDD\u5B58\u6216\u63D0\u4EA4\u3002"
+      );
     if (k === "watch_job" && raw.inlineWatch !== void 0) {
       const { inlineWatch, ...watch } = raw;
       raw = watch;
@@ -60536,6 +61191,29 @@ function combinedRegistry(server, broker, ctx) {
     if (scope.ownerAvailable === false && actionNeedsOwner) throw Error("\u5BBF\u4E3B\u6CA1\u6709\u63D0\u4F9B\u53EF\u6062\u590D\u7684\u6240\u5C5E\u4F1A\u8BDD\uFF1B\u672A\u63D0\u4EA4\u6216\u4FEE\u6539\u4EFB\u52A1\u3002\u8BF7\u5728\u672C\u5BF9\u8BDD\u6253\u5F00 Studio\uFF0C\u6216\u7528\u672C\u673A\u914D\u7F6E\u7A0B\u5E8F\u751F\u6210\u5E76\u4FDD\u7BA1\u89C6\u56FE\u6062\u590D\u7801\uFF0C\u6BCF\u6B21\u8C03\u7528\u5728 _meta \u4E2D\u4F20 agy-comfyui/view-capability\u3002");
     return callScopes.run({ ...scope, conversationId: contexts.trustedConversationId(e) }, async () => {
       const key2 = scope.sessionKey;
+      if (edgeVariantImport) {
+        const variant = raw.edgeVariant;
+        const source = variant.sourceWorkflowId;
+        const handle = decodeWorkflowHandle(source);
+        const id2 = handle?.id ?? source;
+        ctx.store.syncIfModifiedExternally();
+        if (historicId(id2)) {
+          if (ctx.store.getWorkflow(id2)?.id !== id2)
+            return handle?.origin === "native" ? edgeVariantRefusal("WORKFLOW_EDGE_VARIANT_SOURCE_UNAVAILABLE", "\u6307\u5B9A\u7684\u539F\u751F\u6A21\u677F\u4E0D\u5B58\u5728\u3002\u672A\u4FDD\u5B58\u6216\u63D0\u4EA4\u3002") : edgeVariantLegacy();
+          if (!handle && key2) {
+            const overlap3 = await intersectWorkflowIds([id2], async (offset) => {
+              const page2 = await broker.call("list_workflows", { sessionKey: key2, offset, limit: 250 }, e.signal);
+              return { workflows: page2.workflows, total: page2.total };
+            });
+            if (overlap3.has(id2))
+              return edgeVariantRefusal(
+                "WORKFLOW_EDGE_VARIANT_AMBIGUOUS_SOURCE",
+                "\u6B64 ID \u540C\u65F6\u6307\u5411\u4E24\u4E2A\u5DF2\u6388\u6743\u6765\u6E90\uFF1B\u8BF7\u4F7F\u7528 native: \u9650\u5B9A\u7684\u6A21\u677F\u5E76\u4FDD\u7559\u539F\u751F\u9884\u89C8\u51ED\u8BC1\u3002\u672A\u4FDD\u5B58\u6216\u63D0\u4EA4\u3002"
+              );
+          }
+        }
+        return callback(k, { edgeVariant: { ...variant, sourceWorkflowId: id2 } }, e);
+      }
       const appAction = k.startsWith("ui_");
       const owner2 = { contextId: scope.contextId, conversationId: contexts.trustedConversationId(e) };
       const keyArgs = (a) => ({ ...a, sessionKey: requiredKey(key2) });

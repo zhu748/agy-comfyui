@@ -141,6 +141,7 @@ export class JobEngine extends EventEmitter {
   private dirty = new Map<string, NodeJS.Timeout>();
   private saves = new Map<string, Promise<void>>();
   private terminalChecks = new Map<string, { hint: boolean; promise: Promise<void> }>();
+  private outputRefreshes = new WeakMap<IndexedStoredJob, Promise<void>>();
   private checks = new Map<string, { promise: Promise<void>; signal: AbortSignal }>();
   private recoveryAbort = new AbortController();
   private reconnectRecoveryAbort = new AbortController();
@@ -1041,8 +1042,17 @@ export class JobEngine extends EventEmitter {
     )
       return false;
     const count = s.job.outputs.length;
-    if (isObj(h.outputs))
-      for (const [n, v] of Object.entries(h.outputs)) this.mergeOutputs(s, outputs(n, v));
+    const observedOutputs = isObj(h.outputs) ? Object.entries(h.outputs) : undefined;
+    const missingKnownMedia = new Set(s.job.outputs.map(o => o.id));
+    for (const [n, v] of observedOutputs ?? []) {
+      const refs = outputs(n, v);
+      if (missingKnownMedia.size) for (const ref of refs) missingKnownMedia.delete(ref.id);
+      this.mergeOutputs(s, refs);
+    }
+    const verifiedOutputMap = !!observedOutputs && observedOutputs.every(([n, v]) => nodeOk(n) && isObj(v)) &&
+      // Previously attributed WS media cannot be erased by a shorter
+      // snapshot which claims success but omits those known outputs.
+      missingKnownMedia.size === 0;
     const st = h.status;
     const msgs = Array.isArray(st?.messages) ? st.messages : [];
     const interrupt = msgs.find((m: any) => Array.isArray(m) && m[0] === 'execution_interrupted');
@@ -1051,10 +1061,13 @@ export class JobEngine extends EventEmitter {
       st?.completed === true ||
       st?.status_str === 'success' ||
       msgs.some((m: any) => Array.isArray(m) && m[0] === 'execution_success');
+    // Success/interrupt and materialization of the UI output map are separate
+    // facts. A status-only or malformed reply cannot seal later readback.
+    const succeededHistory = success && !interrupt && st?.status_str !== 'error' && !issue;
     if (done(s.job.status)) {
       if (enrich) {
         const changed = s.job.outputs.length > count;
-        if (success && !s.historyComplete) {
+        if (succeededHistory && verifiedOutputMap && !s.historyComplete) {
           s.historyComplete = true;
           if (!changed) void this.save(s).catch(() => {});
         }
@@ -1068,9 +1081,10 @@ export class JobEngine extends EventEmitter {
     // An ordinary status/history match allows older metadata/media, but
     // text capture requires *both* original markers and an exact prompt ID.
     if (s.textCaptureVersion === 1 && (interrupt || st?.status_str === 'error' || issue || success) &&
-      isObj(h.outputs) && Array.isArray(h.prompt) && h.prompt[1] === pid &&
+      observedOutputs && Array.isArray(h.prompt) && h.prompt[1] === pid &&
       h.prompt[3]?.client_id === this.store.clientId && h.prompt[3]?.agy_comfyui_job_id === s.job.id) {
-      s.localText = completeScopedTextOutputs(s.localText, h.outputs);
+      if (verifiedOutputMap) s.localText = completeScopedTextOutputs(s.localText, h.outputs);
+      else for (const [n, v] of observedOutputs) s.localText = addScopedTextOutput(s.localText, n, v);
     }
     if (interrupt) this.setTerminal(s, 'cancelled', 'Execution interrupted.');
     else if (st?.status_str === 'error' || issue) {
@@ -1081,7 +1095,7 @@ export class JobEngine extends EventEmitter {
         safeError(issue?.[1]?.exception_message ?? 'ComfyUI reported an execution error.'),
       );
     } else if (success) {
-      s.historyComplete = true;
+      if (verifiedOutputMap) s.historyComplete = true;
       this.setTerminal(s, 'succeeded');
     } else return false;
     return true;
@@ -1331,10 +1345,17 @@ export class JobEngine extends EventEmitter {
   /** An explicit asset request can recover media if /history was published only after WS completion. */
   async refreshOutputs(scope: string, id: string): Promise<Job> {
     const s = this.owned(scope, id);
-    if (s.job.status === 'succeeded' && !s.historyComplete && s.server === this.base) {
+    if (!this.closed && s.job.status === 'succeeded' && !s.historyComplete && s.server === this.base) {
       // History enrichment is opportunistic. Previously recorded outputs
       // remain readable metadata even when the source server is now offline.
-      await this.history(s, true).catch(() => {});
+      let pending = this.outputRefreshes.get(s);
+      if (!pending) {
+        pending = this.history(s, true, this.httpMs, this.recoveryAbort.signal)
+          .then(() => {}, () => {})
+          .finally(() => this.outputRefreshes.delete(s));
+        this.outputRefreshes.set(s, pending);
+      }
+      await pending;
     }
     return clone(s.job);
   }

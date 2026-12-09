@@ -153,3 +153,21 @@ agy plugin validate release/agy-comfyui-0.2.0.zip --strict --json
 - **设备队列/持久化**：`tests/jobs-queue-attach-r11.test.mjs` 经真实 stdio 和两个回环设备验证相同任务编号、A→B→A、交叉会话/服务重启、缺少归属、归档时切换。过期回执不读取另一个设备，不自动关联；已经关联则只回原范围任务 ID，不能报成未关联。已取得的指定历史不再重复读取。
 - **Studio/兼容设备**：`tests/ui-device-queue-r10.test.mjs` 实际 Chromium 覆盖点击回执行为、主动手输流程、已关联但回读失败、迟到界面响应。`tests/scoped/review/r11-http-readiness.test.mjs` 覆盖重新打开的工作室：HTTP 查询与验证时零 WS 握手/零生成，WS 未连时不提交；恢复后用户显式运行才产生一次 POST。
 - **真实环境未验证项**：未把协议设备当真实 GPU、第三方节点实现或 Manager 安装；未在 Windows Antigravity、官方 agy CLI 和历史正式安装包上验收。新连线候选不等于自动修线/授权；旧记录如已将推断端点写死且无来源标记，不可凭今天的数据追溯原始设备。
+
+## 第十二轮：假设连线与队列观察成本
+
+从 `846be4b` 独立验收。Node 24.22.3 + Chromium 158.0.8127.0 整套 **467 项：457 通过、0 失败、10 条件跳过**。最低 Node 22.15.0 的本轮新增非浏览器专项 **19/19**。类型检查、构建、打包、两种 ZIP 的校验和/共用内容相等及分别解包后的独立 MCP 入口均通过。
+
+- `tests/mcp-edge-preview-r12.test.mjs`、`tests/workflow-edge-variant-r12.test.mjs`：实际 stdio、回环设备验证来源/模板/设备变化、分页外但可证明的来源、拒绝旧作用域、源图不变，以及预演能解除目标上的循环。检查零 POST/上传/保存，已经或仍被本地策略阻止可以与插槽匹配同时出现。
+- `tests/jobs-queue-readback-r12.test.mjs`：合成 25,000 节点图取节点值 25,000 次 → 10 次，仍精确计数所有键；8,000 行排序键读取 158,470 次 → 8,000 次，前 100 项逐行相同。请求仍是一次队列 GET、按需一次历史 GET；不以 GET 数量推算真实 GPU 延迟。
+- `tests/scoped/review/r12-output-evidence.test.mjs`、`tests/ui-node-candidates-r12.test.mjs`：两个 Broker 中已成功但历史尚缺媒体的任务能保留并补齐；实际 Chromium 验证本机候选仅按需出示、换回同地址也不恢复陈旧结果。Sidecar 与通知范围不扩大。
+- `tests/package-snapshot-r12.test.mjs` 验证两包共享条目即使在本机变化也保留初次读取字节。额外用相同冻结输入运行旧/新真实打包器：压缩调用 313 → 259，输入 12,616,462 → 7,496,465 字节，安装包和源码包对应结果均用 `cmp` 验证完全相同；不是跨版本包的哈希相等。未验证真实 Windows、GPU/自定义模型、原生宿主或真实 Manager/官方 CLI；历史安装条件跳过未计作通过。
+
+## 第十三轮：新模板的授权与落盘
+
+双轮共同基线为 `846be4b`。最终 Node 24.22.3 + Chromium 158.0.8127.0 整套 **486 项：476 通过、0 失败、10 条件跳过**；最低 Node 22.15.0 未启用 Chromium，另一次全库 **486 项：428 通过、0 失败、58 条件跳过**。类型检查、编译、安装/源码 ZIP 哈希及运行内容一致性均通过；两种 Node 分别在两个 ZIP 的独立解包目录完成真实 stdio 发现。另将安装 ZIP 单独解开，以其二进制运行一条端到端“预演 → 明确另存”的成功用例，不仅测试源码目录。
+
+- **端到端新建**：`tests/mcp-edge-save-r13.test.mjs` 验证在原会话、原设备与固定版本上建成新模板、原始文件字节及源记录不变、成功只含新 ID/版本、未触发上传或 POST。覆盖凭据篡改/过期、设备目录或源版本变化、非可转移媒体授权和同目标重试；成功案例从发布包再跑一次。凭据在读取中途到期也不写入。
+- **原子与故障**：`tests/store-edge-variant-r13.test.mjs` 经真实并发写锁验证旧索引、未编目文件、相似大小写/规范化形式、孤立 Skill 目录均不被覆盖。分别验证原始文件创建失败、原始文件出现但索引写入失败、以及已落盘但后续确认出错，保留用户已有信息、不谎报新图已验证。`tests/workflow-edge-draft-r13.test.mjs` 核对必要的图值及 64 位 Seed 精度，同时排除原注解、Skill/媒体回执等外围信息。
+- **权限与界面**：`tests/scoped/review/r13-edge-variant-routing.test.mjs` 走 stdio 实际验证匿名、显式旧会话、同名歧义、跨用户上下文和已关联工作区路由；旧库/源图不改，错误作用域不访问设备。`tests/ui-device-queue-r10.test.mjs` 经 Chromium 分开显示设备编号、已知顺序、抽样类和历史上限，不新增设备请求。
+- **边界**：所有 ComfyUI 行为由本机协议替身提供。未验证真实 Windows Antigravity、GPU/第三方模型、Manager 现场及官方 agy CLI/历史发行包。兼容引擎 R12 的延迟输出修复不表示原生历史必定完整。

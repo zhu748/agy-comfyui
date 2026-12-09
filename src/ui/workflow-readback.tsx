@@ -20,6 +20,7 @@ export type ValidationReply = {
     valid: boolean;
     liveValidated?: boolean;
     issues?: { severity?: string; message: string }[];
+    nodeCandidates?: unknown;
     executionPlan?: { batch?: BatchEvidence; workflowUpdatedAt?: string };
   };
 };

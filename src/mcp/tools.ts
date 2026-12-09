@@ -18,6 +18,8 @@ import { nativeOutputPath } from "../merged/receipts.js";
 import { waitForStudioChange } from '../merged/ui-events.js';
 import { studioWorkflowRow } from "./studio-workflow-summary.js";
 import { queueAttachPromptId, queueAttachReceipts } from "./queue-attach-receipt.js";
+import { edgeSaveProofs, isEdgeSaveProof } from "./edge-save-proof.js";
+import { leadingPendingQueue, projectedQueueNumber, QUEUE_READBACK_LIMITS, summarizeQueueGraph } from "../comfyui/queue-readback.js";
 import { readLocalNodeCandidates } from "./node-catalog-snapshot.js";
 import { callScope,visibleAsset,visibleJob } from "./call-scope.js";
 import { checkNativeNodePolicy } from "../merged/node-policy.js";
@@ -32,10 +34,11 @@ import { logger } from "../shared/logger.js";
 import { formatJobTextView } from "../shared/job-text-view.js";
 import { jobTextViewSchema } from "./job-text-schema.js";
 import type { ComfyJob, PluginSettings, WorkflowRecord } from "../shared/types.js";
-import type { PluginStore } from "../store/store.js";
+import { WorkflowVariantStoreError, type PluginStore } from "../store/store.js";
 import { alignInstalledModelOptions, gatherAnalyzeContext, validateWorkflow } from "../workflows/analyze.js";
 import { findApiConnectedComponents } from "../workflows/graph.js";
-import { isConnectionInputName, isConnectionNodeId, workflowConnectionView, WORKFLOW_CONNECTION_LIMITS } from "../workflows/connection-view.js";
+import { buildWorkflowEdgeDraft, isWorkflowEdgeDraftId, isWorkflowEdgeDraftName } from "../workflows/edge-draft.js";
+import { isConnectionInputName, isConnectionNodeId, prepareWorkflowEdgeVariant, workflowConnectionView, WORKFLOW_CONNECTION_LIMITS } from "../workflows/connection-view.js";
 import { workflowParameterPage, workflowEditorParameterPage, workflowEditorValue, workflowEditorChoices, WORKFLOW_PARAMETER_PAGE_LIMITS as pageLimits } from "../workflows/parameter-page.js";
 import {
   applyWorkflowParams,
@@ -89,9 +92,46 @@ const workflowConnectionSchema=z.strictObject({
   inputName:z.string().refine(isConnectionInputName).optional().describe("Exact declared target input; omit it to list the target's ports."),
   offset:z.number().int().min(0).max(1000000).optional(),
   limit:z.number().int().min(1).max(WORKFLOW_CONNECTION_LIMITS.page).optional(),
-  expectedRevision:z.string().regex(/^[a-f0-9]{64}$/).optional().describe("Required for subsequent pages; use the returned connectionView.revision."),
+  expectedRevision:z.string().regex(/^[a-f0-9]{64}$/).optional().describe("Required for subsequent pages and proposals; use the returned connectionView.revision from the same live target input."),
+  proposedSource:z.strictObject({
+    nodeId:z.string().refine(isConnectionNodeId).describe("Exact existing candidate node ID."),
+    slot:z.number().int().min(0).max(WORKFLOW_CONNECTION_LIMITS.outputSlots-1).describe("Existing candidate's zero-based output slot."),
+  }).optional().describe("Preview replacing or adding exactly this edge. Requires inputName, live candidate revision and expectedWorkflowUpdatedAt; no paging, save, or execution."),
   live:z.boolean().optional().describe("Use the current device's node catalogue for type evidence (default true). False never queries the device."),
 });
+
+// Public preview reports fixed analysis categories only. Native validation
+// messages can include arbitrary saved values (prompt text, model filenames,
+// and input paths); none are returned by the read-only connection proposal.
+const edgeAnalysisCodes = new Set(["EMPTY_WORKFLOW","MISSING_CLASS_TYPE","MISSING_NODE_TYPE","BROKEN_LINK","MISSING_MODEL","NO_OUTPUT_NODE"]);
+function summarizeEdgeAnalysis(graph:Record<string,any>, catalog:Record<string,any>, knownCycle=false) {
+  const checked=validateWorkflow(graph,{objectInfo:catalog});
+  const issueCounts:Record<string,number>=knownCycle?{GRAPH_CYCLE:1}:{};
+  let errors=knownCycle?1:0, warnings=0;
+  for(const {code,severity} of checked.issues){
+    const key=edgeAnalysisCodes.has(code)?code:"OTHER";
+    issueCounts[key]=(issueCounts[key]??0)+1;
+    if(severity==='error')errors++;else if(severity==='warning')warnings++;
+  }
+  return {status:checked.valid&&!knownCycle?'no_errors_found':'issues_found',nodeCount:checked.nodeCount,errors,warnings,issueCounts};
+}
+const edgePreviewFlags={persisted:false,submitted:false,authorizesExecution:false} as const;
+
+const edgeVariantSchema=z.strictObject({
+  sourceWorkflowId:z.string().min(1).max(100).describe("Exact saved native source workflow ID from the preview."),
+  expectedSourceUpdatedAt:workflowRevisionSchema.unwrap().describe("Exact source updatedAt used to obtain the preview."),
+  targetNodeId:z.string().refine(isConnectionNodeId),
+  inputName:z.string().refine(isConnectionInputName),
+  sourceNodeId:z.string().refine(isConnectionNodeId),
+  sourceSlot:z.number().int().min(0).max(WORKFLOW_CONNECTION_LIMITS.outputSlots-1),
+  expectedConnectionRevision:z.string().regex(/^[a-f0-9]{64}$/).describe("Exact R12 live candidate revision used for the eligible preview."),
+  proof:z.string().length(143).refine(isEdgeSaveProof).describe("Short-lived edgePreview.saveAsNew.proof from the same authorized context."),
+  destinationWorkflowId:z.string().refine(isWorkflowEdgeDraftId).describe("Exact unused native workflow ID (no suffix or overwrite)."),
+  destinationName:z.string().refine(isWorkflowEdgeDraftName).describe("Explicit name for the new copy."),
+  confirm:z.literal(true).describe("Explicitly confirm saving one new unverified copy. Never alters or runs the source."),
+});
+type EdgeVariantInput=z.infer<typeof edgeVariantSchema>;
+type EdgeCheckIdentity=Pick<EdgeVariantInput,'sourceWorkflowId'|'expectedSourceUpdatedAt'|'targetNodeId'|'inputName'|'sourceNodeId'|'sourceSlot'|'expectedConnectionRevision'>;
 
 const editorOffsetSchema=z.number().int().min(0).max(1000000).optional();
 const editorKeySchema=z.string().min(1).max(256);
@@ -664,6 +704,7 @@ function registerAppTool<TInput extends z.ZodType>(
 export function registerComfyTools(server: Pick<McpServer,"registerTool"|"registerResource">, ctx: ToolRuntimeContext): void {
   const epoch = ctx.endpointEpoch ?? { value: 0 };
   const attachReceipts = queueAttachReceipts();
+  const edgeReceipts=edgeSaveProofs();
   // Process-local, opaque catalogue epochs; the client cannot derive or reuse
   // them as identifiers for a device, workflow value or another server run.
   const editorRevisionKey=randomBytes(32);
@@ -751,6 +792,97 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       issues:[...inspected.issues.map(i=>i.code==='MISSING_MODEL'?{...i,severity:'error' as const}:i),...policy.errors.map(message=>({severity:'error' as const,code:'LOCAL_POLICY',message})),...policy.warnings.map(message=>({severity:'warning' as const,code:'LOCAL_POLICY',message}))],
     };
   };
+  const revisionScopeForConnections=(id:string,updatedAt:string,serial:number,endpoint:string,wantCatalog:boolean)=>
+    createHmac('sha256',editorRevisionKey)
+      .update(JSON.stringify(['workflow-connections',id,updatedAt,serial,endpoint,wantCatalog])).digest('hex');
+
+  // Durable variants may not rely on scoped upload/selected-file receipts.
+  // Recheck the exact cleaned copy; checking a source graph with current media
+  // grants does not authorize copying those grants to another template.
+  async function durableEdgeDraft(
+    proposedGraph:Record<string,any>, catalog:Record<string,any>, endpoint:string, id:string, name:string,
+  ) {
+    let draft:WorkflowRecord;
+    try { draft=buildWorkflowEdgeDraft(proposedGraph,{id,name}); }
+    catch { return {status:'draft_unsupported' as const}; }
+    try {
+      const analysis=summarizeEdgeAnalysis(draft.apiPrompt,catalog);
+      if(analysis.status!=='no_errors_found')return {status:'graph_issues' as const};
+      const policy=await checkNativeNodePolicy(draft.apiPrompt,catalog,endpoint);
+      if(!policy.liveValidated)return {status:'check_unavailable' as const};
+      if(!policy.valid)return {status:'policy_not_portable' as const};
+      const hash=edgeReceipts.evidence(draft.apiPrompt,catalog,{analysis,
+        localPolicy:{status:'no_errors_found',errors:policy.errors.length,warnings:policy.warnings.length}});
+      return {status:'eligible' as const,draft,hash};
+    } catch { return {status:'check_unavailable' as const}; }
+  }
+  const failEdgeSave=(code:string,error:string)=>jsonTextResult({code,error,saved:false,submitted:false,authorizesExecution:false},[],true);
+
+  async function saveReviewedEdge(args:EdgeVariantInput,signal:AbortSignal) {
+    const scope=callScope();
+    if(!scope||scope.ownerAvailable===false)
+      return failEdgeSave('WORKFLOW_EDGE_VARIANT_OWNER_REQUIRED','此上下文没有已授权的工作流保存身份。');
+    const serial=epoch.value, endpoint=ctx.client.getBaseUrl();
+    // The first signature check occurs before loading the source or touching
+    // the device, including for copied proofs, exact-tuple changes, and expiry.
+    const intent={...args,contextId:scope.contextId,endpoint,epoch:serial};
+    const receipt=edgeReceipts.authenticate(args.proof,intent);
+    if(!receipt)return failEdgeSave('WORKFLOW_EDGE_VARIANT_PROOF_INVALID','预演凭据已过期、不属于当前上下文或与此请求不符；请重新预演该连线。');
+    let deviceChanged=false,expired=false,commitStarted=false;
+    const fence=()=>{
+      signal.throwIfAborted();
+      if(serial!==epoch.value||endpoint!==ctx.client.getBaseUrl()){deviceChanged=true;throw Error('edge save device changed');}
+      if(receipt.expires<=Date.now()){expired=true;throw Error('edge save proof expired');}
+    };
+    try {
+      fence();
+      const saved=pinnedWorkflow(ctx.store,args.expectedSourceUpdatedAt,args.sourceWorkflowId,false,false);
+      const catalogue=catalogFrom({objectInfo:await ctx.client.getObjectInfo().catch(()=>undefined)});
+      fence();
+      assertWorkflowRevision(ctx.store,saved.updatedAt,saved.id);
+      if(!catalogue)return failEdgeSave('WORKFLOW_EDGE_VARIANT_CATALOG_UNAVAILABLE','当前设备目录不可核对；未保存新副本。');
+      const proposal=prepareWorkflowEdgeVariant(saved.apiPrompt,catalogue,{
+        targetNodeId:args.targetNodeId,inputName:args.inputName,sourceNodeId:args.sourceNodeId,sourceSlot:args.sourceSlot,
+        expectedRevision:args.expectedConnectionRevision,revisionScope:revisionScopeForConnections(saved.id,saved.updatedAt,serial,endpoint,true),
+      });
+      if(!proposal.ok)return failEdgeSave('WORKFLOW_EDGE_VARIANT_EVIDENCE_CHANGED','无法重新核对已预演的连线；请重新读取候选并预演。');
+      const checked=await durableEdgeDraft(proposal.proposedGraph,catalogue,endpoint,args.destinationWorkflowId,args.destinationName);
+      fence();
+      assertWorkflowRevision(ctx.store,saved.updatedAt,saved.id);
+      if(checked.status==='check_unavailable')return failEdgeSave('WORKFLOW_EDGE_VARIANT_CHECK_UNAVAILABLE','当前无法完成本机保存检查；请重新预演。');
+      if(checked.status!=='eligible'||!edgeReceipts.matches(receipt,checked.hash))
+        return failEdgeSave('WORKFLOW_EDGE_VARIANT_EVIDENCE_CHANGED','候选连线、设备声明或本机策略检查已变化；请重新预演。');
+
+      // Compare the exact source revision and require a fresh destination
+      // under the same store lock. No Skill Pack/notes or secondary writes.
+      commitStarted=true;
+      const created=ctx.store.createWorkflowIfSourceRevision(checked.draft,saved.id,saved.updatedAt,fence);
+      return jsonTextResult({imported:true,saved:true,submitted:false,authorizesExecution:false,
+        workflow:{id:created.id,name:created.name,updatedAt:created.updatedAt,verified:false}});
+    } catch(error) {
+      if(deviceChanged)return failEdgeSave('WORKFLOW_EDGE_VARIANT_DEVICE_CHANGED','检查期间设备已切换；请在当前设备重新预演。');
+      if(expired)return failEdgeSave('WORKFLOW_EDGE_VARIANT_PROOF_INVALID','预演凭据已过期；请重新预演。');
+      if(error instanceof WorkflowRevisionError)return failEdgeSave('WORKFLOW_EDGE_VARIANT_SOURCE_CHANGED','源工作流已修改、删除或无法核对；请重新选择并预演当前版本。');
+      if(error instanceof WorkflowVariantStoreError) {
+        const messages={
+          SOURCE_CHANGED:'源工作流已修改或删除；请重新预演当前版本。',
+          DESTINATION_EXISTS:'目标 ID 已被工作流、原始文件或技能包占用；未覆盖或自动添加后缀。',
+          INVALID_DESTINATION:'目标不是有效的新原生工作流 ID。',
+          DESTINATION_CHECK_FAILED:'无法确认目标 ID 是否可用；未保存。',
+          WRITE_FAILED:'新副本未写入工作流索引，但目标原始文件可能已存在。请先核对目标 ID，不要覆盖。',
+          WRITE_OUTCOME_UNKNOWN:'无法确认新副本是否已保存。请先读取目标 ID，不要直接重试。',
+        } as const;
+        if(error.code==='WRITE_OUTCOME_UNKNOWN')return jsonTextResult({code:'WORKFLOW_EDGE_VARIANT_WRITE_OUTCOME_UNKNOWN',
+          error:messages.WRITE_OUTCOME_UNKNOWN,saveStatus:'unconfirmed',submitted:false,authorizesExecution:false},[],true);
+        return failEdgeSave('WORKFLOW_EDGE_VARIANT_'+error.code,messages[error.code]);
+      }
+      if(signal.aborted)throw error;
+      if(commitStarted)return jsonTextResult({code:'WORKFLOW_EDGE_VARIANT_WRITE_OUTCOME_UNKNOWN',error:'无法确认新副本是否已保存。请先读取目标 ID，不要直接重试。',
+        saveStatus:'unconfirmed',submitted:false,authorizesExecution:false},[],true);
+      return failEdgeSave('WORKFLOW_EDGE_VARIANT_CHECK_UNAVAILABLE','无法完成保存前的核对；未保存。');
+    }
+  }
+
   type LiveNote = NonNullable<Parameters<typeof verifiedGraph>[2]>;
   const catalogFrom=(info:LiveNote['info'])=> info.objectInfo && typeof info.objectInfo==='object' && !Array.isArray(info.objectInfo) && Object.keys(info.objectInfo).length ? info.objectInfo : undefined;
   async function checkVariants(rows: PreparedVariant[], note: LiveNote, live: boolean, signal?: AbortSignal) {
@@ -1099,7 +1231,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Inspect ComfyUI Queue & Recent History",
       description:
-        "Inspect live ComfyUI Desktop queue and optional recent history with sanitized owned-job mapping. To attach an unfamiliar row use its attachReceipt together with the exact promptId, so the selection stays pinned to the displayed device.",
+        "Inspect live ComfyUI Desktop queue (up to 20 running and the first 100 pending) and optional bounded history. classTypes is a small summary, not a dependency list. To attach an unfamiliar row use its attachReceipt with the exact promptId.",
       inputSchema: z.strictObject({
         includeHistory: z.boolean().optional().default(true),
         historyLimit: z.number().int().min(1).max(50).optional().default(12),
@@ -1118,12 +1250,15 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       assertSnapshot();
       let history: [string, any][] | undefined;
       let historyUnavailable = false;
+      let historyTruncated = false;
       if (includeHistory) {
         const hist = await ctx.client.getHistory(undefined,historyLimit).catch(() => {
           historyUnavailable=true;return {};
         });
         assertSnapshot();
-        history=Object.entries(hist).slice(-historyLimit).reverse();
+        const entries=Object.entries(hist);
+        historyTruncated=entries.length>historyLimit;
+        history=entries.slice(-historyLimit).reverse();
       }
       ctx.store.syncIfModifiedExternally();
       const jobs=ctx.store.listJobs(),scope=callScope();
@@ -1149,28 +1284,19 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
 
       const mapItem = (row: unknown[]) => {
         const pid = String(row?.[1] ?? "");
-        const promptObj = row?.[2] && typeof row[2] === "object" ? (row[2] as Record<string, any>) : {};
         const owned = pid ? ownedFor(pid,row) : undefined;
-        const classTypes = [...new Set(
-          Object.values(promptObj)
-            .map((n: any) => (n && typeof n.class_type === "string" ? n.class_type : ""))
-            .filter(Boolean),
-        )].slice(0, 10);
         return {
-          queueNumber: Number(row?.[0] ?? 0),
+          queueNumber: projectedQueueNumber(row),
           promptId: pid,
-          nodeCount: Object.keys(promptObj).length,
-          classTypes,
+          ...summarizeQueueGraph(row[2]),
           ...(owned ? { knownJobId: owned.id, workflowName: owned.workflowName, status: owned.status } : attachment(pid)),
         };
       };
 
-      const running = (queue.queue_running || []).slice(0, 20).map(mapItem);
-      const pending = (queue.queue_pending || [])
-        .slice()
-        .sort((a, b) => Number(a?.[0] ?? 0) - Number(b?.[0] ?? 0))
-        .slice(0, 100)
-        .map(mapItem);
+      const runningCount=queue.queue_running.length,pendingCount=queue.queue_pending.length;
+      const running = queue.queue_running.slice(0, QUEUE_READBACK_LIMITS.running).map(mapItem);
+      const selected = leadingPendingQueue(queue.queue_pending);
+      const pending = selected.rows.map(mapItem);
 
       const recentHistory = history?.map(([pid, entry]) => {
           const owned = ownedFor(pid,entry?.prompt);
@@ -1191,11 +1317,16 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
 
       return jsonTextResult({
         url: endpoint,
-        runningCount: queue.queue_running?.length || 0,
-        pendingCount: queue.queue_pending?.length || 0,
+        runningCount,
+        pendingCount,
         running,
         pending,
+        ...(running.length<runningCount?{runningTruncated:true}:{}),
+        ...(pending.length<pendingCount?{pendingTruncated:true}:{}),
+        ...(selected.malformedPriorities?{pendingOrderVerified:false}:{}),
         ...(recentHistory ? { history: recentHistory } : {}),
+        ...(recentHistory?.length===historyLimit?{historyLimitReached:true}:{}),
+        ...(historyTruncated?{historyTruncated:true}:{}),
         ...(historyUnavailable ? {historyUnavailable:true} : {}),
       });
     },
@@ -1382,7 +1513,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Get Workflow Details & Parameters",
       description:
-        "Inspect a saved workflow. Use parameterView for compact parameter keys and optional choices, or connectionView for a value-free page of one target node's ports and compatible existing source slots. Neither view returns prompts or a graph. Connection evidence never authorizes execution or changes wiring.",
+        "Inspect a saved workflow. Use parameterView for compact parameter keys and optional choices, or connectionView for a value-free page of one target node's ports and compatible existing source slots. Neither view returns prompts or a graph. With a saved revision and live candidate revision, proposedSource previews one edge without saving or running it. An eligible authorized preview can return a short-lived proof to explicitly save a separate new, unverified copy.",
       inputSchema: z.strictObject({
         workflowId: z.string().describe("Workflow ID or exact name"),
         includePromptGraph: z.boolean().optional().default(false),
@@ -1404,9 +1535,18 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     async ({ workflowId, includePromptGraph, includeOutputNodes, includeTopology, liveChoices, parameterView, connectionView, expectedWorkflowUpdatedAt }, extra) => {
       ctx.store.syncIfModifiedExternally();
       if(connectionView!==undefined || expectedWorkflowUpdatedAt!==undefined){
-        const fail=(code:string,error:string,details:Record<string,unknown>={})=>jsonTextResult({code,error,...details},[],true);
+        const proposedSource=connectionView?.proposedSource;
+        const fail=(code:string,error:string,details:Record<string,unknown>={})=>jsonTextResult({code,error,...details,...(proposedSource?edgePreviewFlags:{})},[],true);
         if(!connectionView || parameterView || includePromptGraph || includeTopology || includeOutputNodes)
           return fail('WORKFLOW_CONNECTION_OPTION_CONFLICT','版本条件必须与 connectionView 一起使用；连线视图不能与参数页、完整图、拓扑或输出清单混用。');
+        if(proposedSource){
+          if(!connectionView.inputName||connectionView.offset!==undefined||connectionView.limit!==undefined)
+            return fail('WORKFLOW_CONNECTION_PROPOSAL_OPTIONS_REQUIRED','单条连线预演须指定目标输入，且不能与分页参数同时使用。');
+          if(!expectedWorkflowUpdatedAt||!connectionView.expectedRevision)
+            return fail('WORKFLOW_CONNECTION_PROPOSAL_REVISIONS_REQUIRED','单条连线预演须带上保存版本 updatedAt 及同一目标输入的实时来源候选页 revision。');
+          if(!(connectionView.live??liveChoices))
+            return fail('WORKFLOW_CONNECTION_PROPOSAL_REQUIRES_LIVE','离线证据不能核对拟议连线；请先读取当前设备上的实时来源候选。');
+        }
         if((connectionView.offset??0)>0&&!connectionView.expectedRevision)
           return fail('WORKFLOW_CONNECTION_REVISION_REQUIRED','读取后续连线页须带上之前返回的 connectionView.revision。');
         try {
@@ -1443,8 +1583,71 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           const catalogScope=catalogue?targetOnly?'target_class':'device_catalog':'none';
           // A continuation is specific to one saved revision and device lifetime,
           // but the cursor does not reveal internal endpoint addresses or paths.
-          const revisionScope=createHmac('sha256',editorRevisionKey)
-            .update(JSON.stringify(['workflow-connections',saved.id,saved.updatedAt,serial,endpoint,wantCatalog])).digest('hex');
+          const revisionScope=revisionScopeForConnections(saved.id,saved.updatedAt,serial,endpoint,wantCatalog);
+          if(proposedSource){
+            const inputName=connectionView.inputName!,expectedRevision=connectionView.expectedRevision!;
+            const details={id:saved.id,updatedAt:saved.updatedAt,catalogState,catalogScope};
+            const proposal=prepareWorkflowEdgeVariant(saved.apiPrompt,catalogue,{
+              targetNodeId:connectionView.targetNodeId,inputName,expectedRevision,revisionScope,
+              sourceNodeId:proposedSource.nodeId,sourceSlot:proposedSource.slot,
+            });
+            if(!proposal.ok){
+              const descriptions={
+                INVALID_REQUEST:'拟议连线不符合单条连线预演要求。',
+                TARGET_NOT_FOUND:'保存图中没有此精确目标节点。',
+                CATALOG_UNAVAILABLE:'无法核对当前设备目录；未预演或接受拟议连线。',
+                STALE_REVISION:'来源候选或设备证据已变化；请重新读取此目标输入的实时来源候选。',
+                GRAPH_UNSUPPORTED:'不能在当前保存图中可靠核对此连线。',
+                CANDIDATE_UNVERIFIED:'未从当前候选证据中确认该精确节点与输出槽。',
+                EDGE_UNCHANGED:'目标输入已使用该来源；没有不同的连线可预演。',
+                VARIANT_UNSUPPORTED:'替换这条连线后无法可靠核对图结构。',
+              } as const;
+              return fail(proposal.code==='STALE_REVISION'?'WORKFLOW_CONNECTION_REVISION_MISMATCH':'WORKFLOW_CONNECTION_PROPOSAL_'+proposal.code,
+                descriptions[proposal.code],details);
+            }
+            if(!catalogue)return fail('WORKFLOW_CONNECTION_PROPOSAL_CATALOG_UNAVAILABLE','无法核对当前设备目录；未预演或接受拟议连线。',details);
+            let baseline, hypothetical, policy;
+            try {
+              baseline=summarizeEdgeAnalysis(saved.apiPrompt,catalogue,proposal.baselineHasCycle);
+              hypothetical=summarizeEdgeAnalysis(proposal.proposedGraph,catalogue);
+              policy=await checkNativeNodePolicy(proposal.proposedGraph,catalogue,endpoint,
+                {mediaInputs:ctx.client.recentInputMedia(callScope()?.contextId)});
+            } catch {
+              // Even on a failed local check, do not leak exception text or
+              // present stale evidence as if it were a current proposal.
+              policy=undefined;
+            }
+            extra.signal.throwIfAborted();
+            if(serial!==epoch.value||ctx.client.getBaseUrl()!==endpoint)
+              return fail('WORKFLOW_CONNECTION_DEVICE_CHANGED','预演期间设备已切换，请重新读取当前设备的来源候选。');
+            assertWorkflowRevision(ctx.store,saved.updatedAt,saved.id);
+            if(!baseline||!hypothetical||!policy)
+              return fail('WORKFLOW_CONNECTION_PROPOSAL_CHECK_UNAVAILABLE','不能完成拟议图的本机检查，未返回部分检查结果。',details);
+            const scope=callScope();
+            let saveAsNew:{status:string;proof?:string;expiresAt?:string};
+            if(!scope||scope.ownerAvailable===false)saveAsNew={status:'owner_required'};
+            else if(hypothetical.status!=='no_errors_found'||!policy.valid)saveAsNew={status:'preview_issues'};
+            else {
+              const checked=await durableEdgeDraft(proposal.proposedGraph,catalogue,endpoint,'edge-preview','Edge preview');
+              extra.signal.throwIfAborted();
+              if(serial!==epoch.value||ctx.client.getBaseUrl()!==endpoint)
+                return fail('WORKFLOW_CONNECTION_DEVICE_CHANGED','预演期间设备已切换，请重新读取当前设备的来源候选。');
+              assertWorkflowRevision(ctx.store,saved.updatedAt,saved.id);
+              const intent:EdgeCheckIdentity={sourceWorkflowId:saved.id,expectedSourceUpdatedAt:saved.updatedAt,
+                targetNodeId:connectionView.targetNodeId,inputName,sourceNodeId:proposedSource.nodeId,sourceSlot:proposedSource.slot,
+                expectedConnectionRevision:expectedRevision};
+              saveAsNew=checked.status==='eligible'
+                ? {status:'eligible',...edgeReceipts.issue({...intent,contextId:scope.contextId,endpoint,epoch:serial},checked.hash)}
+                : {status:checked.status};
+            }
+            return jsonTextResult({...details,edgePreview:{
+              ...proposal.edge,mode:'hypothetical_only',socketCompatibility:'matched',...edgePreviewFlags,saveAsNew,
+              validation:{scope:'whole_saved_graph',baseline,hypothetical,
+                localPolicy:{status:!policy.liveValidated?'unavailable':policy.valid?'no_errors_found':'issues_found',
+                  reportedErrors:policy.errors.length,reportedWarnings:policy.warnings.length},
+                modelFiles:'not_checked',deviceExecution:'not_checked'},
+            }});
+          }
           const view=workflowConnectionView(saved.apiPrompt,catalogue,{...connectionView,revisionScope});
           if(!view.ok){
             const error=view.code==='TARGET_NOT_FOUND'?'保存图中没有此精确目标节点。':
@@ -1459,7 +1662,8 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           return jsonTextResult({id:saved.id,updatedAt:saved.updatedAt,catalogState,
             connectionView:{...body,catalogState,catalogScope,...(candidateCoverage?{candidateCoverage}:{}),authorizesExecution:false}});
         } catch(error) {
-          if(error instanceof WorkflowRevisionError)return jsonTextResult(error.detail,[],true);
+          if(error instanceof WorkflowRevisionError)return jsonTextResult(proposedSource?{...error.detail,...edgePreviewFlags,
+            nextStep:'重新读取保存版本及该目标输入的实时来源候选，然后预演新版本。'}:error.detail,[],true);
           throw error;
         }
       }
@@ -1619,8 +1823,9 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Import or Sync ComfyUI Workflow",
       description:
-        "Register a ComfyUI UI or API workflow from a local file path, raw JSON, or ComfyUI Desktop's saved userdata workflows directory. Extracts editable parameters, Load Area slots, and initializes its isolated Skill Pack without overwriting existing workflows by default.",
+        "Register a ComfyUI UI or API workflow from a local file path, raw JSON, or ComfyUI Desktop's saved userdata workflows directory. Extracts editable parameters and Load Area slots. As a separate native mode, pass only edgeVariant to explicitly save a reviewed single-edge variant under an unused exact ID. It never alters the source, uploads or runs anything, or transfers trust.",
       inputSchema: z.strictObject({
+        edgeVariant:edgeVariantSchema.optional().describe("Native reviewed create-only edge variant; use only this object, no normal import fields."),
         notes:z.string().max(16384).optional(),references:z.record(z.string().max(72),z.string().max(8192)).optional(),
         name: z.string().optional().describe("Human-readable workflow name"),
         filePath: z.string().optional().describe("Local authorized path to a ComfyUI .json workflow file"),
@@ -1632,21 +1837,17 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         category: z.string().optional(),
         tags: z.array(z.string()).optional(),
         description: z.string().optional(),
-        overwrite: z.boolean().optional().default(false),
-        autoValidate: z.boolean().optional().default(true),
+        overwrite: z.boolean().optional(),
+        autoValidate: z.boolean().optional(),
       }),
     },
-    async ({notes,references,
-      name,
-      filePath,
-      workflowJson,
-      fromComfyUserData,
-      category,
-      tags,
-      description,
-      overwrite,
-      autoValidate,
-    }) => {
+    async (args,extra) => {
+      if(args.edgeVariant!==undefined){
+        if(Object.keys(args).some(key=>key!=='edgeVariant'))
+          return failEdgeSave('WORKFLOW_EDGE_VARIANT_INVALID_REQUEST','保存新连线副本不能与普通导入、覆盖、备注或引用选项混用。');
+        return saveReviewedEdge(args.edgeVariant,extra.signal);
+      }
+      const {notes,references,name,filePath,workflowJson,fromComfyUserData,category,tags,description,overwrite=false,autoValidate=true}=args;
       validateSkillReferenceImports(notes,references);
       ctx.store.syncIfModifiedExternally();
       if([fromComfyUserData,filePath,workflowJson].filter(v=>v!==undefined).length!==1)

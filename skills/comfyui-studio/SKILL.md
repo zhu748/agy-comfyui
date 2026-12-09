@@ -75,3 +75,7 @@ description: 使用 agy-comfyui 插件操作本地 Windows ComfyUI Desktop 生�
 核查原生保存图的接线时，可在 `comfyui_get_workflow` 中提供 `connectionView:{targetNodeId:"12"}`，先找目标节点真实的输入名，再用 `connectionView:{targetNodeId:"12",inputName:"images"}` 查看这张图中已有的、类型可核对的来源节点 ID 与输出槽位。不需要完整图、提示词或其他参数值。翻页沿用这一视图的 `expectedRevision`。候选不代表实际可执行，不会改线、提交或授权；遇到未知/超限/旧版本时如实说明，不靠节点标题猜。实际修改或运行仍须另行处理并核对新图。
 
 用户从 `comfyui_get_queue` 的快照选中尚未关联的一行时，把该行的 `promptId` **和原样 `attachReceipt`** 一起交给 `comfyui_attach_job`。拒绝旧回执时重新读取原设备的快照并核对，不去掉回执、不重试别的设备。只有用户另行明确提供可信任务 ID 并选择当前设备时，才使用独立的手动接管流程。可查看历史不等于能收到 WS 进度或能提交。
+
+需要说明“如果改接这个节点，会怎样”时，保留来源候选页的 `revision` 与保存记录 `updatedAt`，再对同一个目标、同一设备调用 `comfyui_get_workflow`：顶层带 `expectedWorkflowUpdatedAt`，`connectionView` 内带 `targetNodeId`、`inputName`、`expectedRevision` 和 `proposedSource:{nodeId,slot}`。不要传分页参数。把 `edgePreview` 说成对单条连线的预演，不得说原图已改变、已校验模型文件或已生成。来源不再匹配、目录过期或模板被改时，不替换来源槽重试。
+
+只有用户明确想保留这次改线时才另存。先核对 `edgePreview.saveAsNew.status === "eligible"`，在同一视图中把原样短期 `proof`、源保存版本、来源候选版本、同一组节点/槽位和用户选定的新 ID/名称传给 `comfyui_import_workflow({edgeVariant:{…,confirm:true}})`，不混用普通导入/覆盖/备注参数。成功只报告新 ID 和 `verified:false`，不自动运行、覆盖或把源 Skill/媒体授权搬过去。凭据过期、设备或政策变化时重新预演；目标冲突或写入结论未知时先核对该确切 ID，不自动加后缀、重试或清理原始文件。

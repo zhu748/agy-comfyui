@@ -196,6 +196,8 @@ node dist/scoped/configure.mjs --disable-notifications
 
 要知道某个输入现在接在哪里，不必把整图和提示词交给 AI。用精确的原生模板 ID 调 `comfyui_get_workflow({workflowId:"my-workflow",connectionView:{targetNodeId:"12"}})` 看目标的输入名和当前连线，再把 `inputName:"images"` 加入 `connectionView`，列出这张图中类型可核对的来源节点与输出槽。把结果中的 `revision` 作为后续页的 `expectedRevision`，与 `nextOffset` 一同传入。`candidateCoverage:"partial"` 表示仍有无法判断的来源；不显示自定义类或动态插口，并不意味着它们实际上不能相连。此工具不会改线或执行。
 
+**预演与保存是两件事。** 对同一输入携带保存记录的 `expectedWorkflowUpdatedAt`、来源页的 `expectedRevision` 和 `proposedSource:{nodeId,slot}`，只在副本上预演一条线。只有你明确要保留新草稿，且 `edgePreview.saveAsNew.status` 为 `eligible`，才将原样 `proof`、两项版本、原图/目标/来源标识、明确的新 `destinationWorkflowId` 和 `destinationName` 放入 `comfyui_import_workflow` 的 `edgeVariant` 参数，并设 `confirm:true`。输入图不会被覆盖，目标已存在不会自动另取名；成功仅表示一个新的**未验证 API 模板**已保存，不代表生成已开始。新模板保留可执行图中的必要值，不复制画布布局、原图备注、Skill Pack 或授权。凭据仅在原视图与进程内短时有效，过期后须重新预演。
+
 ## 查缺失节点来自哪个包（可选，只读）
 
 在原生保存模板或 API 工作流的 `comfyui_validate_workflow` 参数中加 `"includeNodeCandidates": true`。插件先以当前设备的 `/object_info` 确认缺少的类，再用**操作人预先放置的本机快照**做精确匹配。不请求 Manager 接口或在线注册表，不扫描磁盘，也不安装、授权、启停节点。没放快照仍可正常验证；旧工作室或离线验证不会返回伪造候选。

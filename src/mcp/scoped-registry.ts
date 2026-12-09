@@ -1,4 +1,4 @@
-import { decodeWorkflowHandle,intersectWorkflowIds,qualifyWorkflowReply } from '../merged/workflow-identity.js';
+import { decodeWorkflowHandle,historicId,intersectWorkflowIds,qualifyWorkflowReply } from '../merged/workflow-identity.js';
 // One upstream MCP catalog. Previous data stays in its original directories, and
 // is projected in-place only after possession of a valid capability is proven.
 import { createHash, randomUUID } from 'node:crypto';
@@ -64,6 +64,11 @@ const unpack=(r:CallToolResult):Obj=>r.structuredContent??JSON.parse((r.content.
 const keep=(o:Obj)=>Object.fromEntries(Object.entries(o).filter(([,v])=>v!==undefined));
 const requiredKey=(k?:string)=>{if(!k)throw Error('请先在同一 Studio 的设置中恢复此旧工作区；不会查找或猜测其他工作区。');return k;};
 const unsupportedLegacyPlan=()=>Error('旧工作区不提供执行计划；未提交。可导入当前工作流库后用 includePlan:true 核对。');
+const edgeVariantRefusal=(code:string,error:string)=>text({
+  ok:false,code,error,saved:false,persisted:false,submitted:false,authorizesExecution:false,
+},true);
+const edgeVariantLegacy=()=>edgeVariantRefusal('WORKFLOW_EDGE_VARIANT_LEGACY_UNSUPPORTED',
+  '旧工作区的连线与模板不可用此操作；请用原生工作流重新核对连线。未保存或提交。');
 const catalogJob=(j:Obj)=>{
   const {textOutputs,paramsUsed,preview,...rest}=j;
   const {nodeStates,...progressFields}=rest.progress??{};
@@ -123,6 +128,18 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
   }
   async function route(k:string,raw:Obj,e:Extra):Promise<CallToolResult>{
     const explicit=Object.hasOwn(raw,'sessionKey');
+    const edgeVariantImport=k==='import_workflow'&&raw.edgeVariant!==undefined;
+    if(edgeVariantImport&&explicit)return edgeVariantLegacy();
+    if(edgeVariantImport&&Object.keys(raw).some(name=>name!=='edgeVariant'))
+      return edgeVariantRefusal('WORKFLOW_EDGE_VARIANT_INVALID_REQUEST',
+        '另存连线变体只接受 edgeVariant，不能混用普通导入、文件或覆盖选项。未保存或提交。');
+    if(edgeVariantImport){
+      const variant=raw.edgeVariant as Obj;
+      const source=variant.sourceWorkflowId,destination=variant.destinationWorkflowId;
+      if((typeof source==='string'&&/^legacy:/i.test(source)) ||
+        (typeof destination==='string'&&(/^legacy:/i.test(destination)||historicId(destination))))
+        return edgeVariantLegacy();
+    }
     const linking=k==='restore_legacy'||(k==='ui_settings_action'&&raw.action==='link_legacy');
     // Bearer recovery is explicit, never by ID enumeration. Do not persist or log an unproven bearer.
     if(linking){
@@ -173,6 +190,9 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     }
     const scope=await contexts.resolve(e);
     const trustedConversation=contexts.trustedConversationId(e);
+    if(edgeVariantImport&&scope.ownerAvailable===false)
+      return edgeVariantRefusal('WORKFLOW_EDGE_VARIANT_OWNER_REQUIRED',
+        '当前匿名窗口没有可信工作室身份；请在原会话或已授权窗口重新核对连线。未保存或提交。');
     if(k==='watch_job' && raw.inlineWatch!==undefined){
       const {inlineWatch,...watch}=raw;
       raw=watch;
@@ -204,6 +224,34 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     if(scope.ownerAvailable===false && actionNeedsOwner)throw Error('宿主没有提供可恢复的所属会话；未提交或修改任务。请在本对话打开 Studio，或用本机配置程序生成并保管视图恢复码，每次调用在 _meta 中传 agy-comfyui/view-capability。');
     return callScopes.run({...scope,conversationId:contexts.trustedConversationId(e)},async()=>{
       const key=scope.sessionKey;
+      if(edgeVariantImport){
+        const variant=raw.edgeVariant as Obj;
+        const source=variant.sourceWorkflowId;
+        const handle=decodeWorkflowHandle(source);
+        const id=handle?.id??source;
+        ctx.store.syncIfModifiedExternally();
+        if(historicId(id)){
+          // A historical-looking ID is native here only if it is an exact
+          // native record, not a name match. Preserve explicit disambiguation
+          // for old and native stores linked into the same authorized view.
+          if(ctx.store.getWorkflow(id)?.id!==id)
+            return handle?.origin==='native'
+              ? edgeVariantRefusal('WORKFLOW_EDGE_VARIANT_SOURCE_UNAVAILABLE','指定的原生模板不存在。未保存或提交。')
+              : edgeVariantLegacy();
+          if(!handle&&key){
+            const overlap=await intersectWorkflowIds([id],async offset=>{
+              const page=await broker.call('list_workflows',{sessionKey:key,offset,limit:250},e.signal);
+              return {workflows:page.workflows,total:page.total};
+            });
+            if(overlap.has(id))
+              return edgeVariantRefusal('WORKFLOW_EDGE_VARIANT_AMBIGUOUS_SOURCE',
+                '此 ID 同时指向两个已授权来源；请使用 native: 限定的模板并保留原生预览凭证。未保存或提交。');
+          }
+        }
+        // Native callback owns exact proof, revision, graph validation and
+        // create-only transaction. Never call the legacy import adapter.
+        return callback(k,{edgeVariant:{...variant,sourceWorkflowId:id}},e);
+      }
       const appAction=k.startsWith('ui_');
       const owner={contextId:scope.contextId,conversationId:contexts.trustedConversationId(e)};
       const keyArgs=(a:Obj)=>({...a,sessionKey:requiredKey(key)});

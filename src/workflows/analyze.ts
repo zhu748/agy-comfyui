@@ -243,6 +243,17 @@ export function enrichParamsWithObjectInfo(
   return enrichWorkflowParamsLive(params, objectInfo);
 }
 
+export function inferWorkflowCategory(apiPrompt: Record<string, any>, loadArea: WorkflowLoadAreaSlot[]): string {
+  return loadArea.some((slot) => slot.mediaType === "video") ||
+    Object.values(apiPrompt).some((node) => /Video|Wan|Hunyuan/i.test(String(node?.class_type || "")))
+    ? "video"
+    : loadArea.some((slot) => slot.mediaType === "image")
+      ? "img2img"
+      : Object.values(apiPrompt).some((node) => /Audio/i.test(String(node?.class_type || "")))
+        ? "audio"
+        : "txt2img";
+}
+
 export function buildWorkflowRecord(options: {
   id?: string;
   name: string;
@@ -272,16 +283,7 @@ export function buildWorkflowRecord(options: {
     : sanitizeSlug(sourceId || options.name, "workflow");
   const id = isWindowsDeviceName(slug) ? `wf-${slug}` : slug;
 
-  const inferredCategory =
-    options.category ||
-    (loadArea.some((l) => l.mediaType === "video") ||
-    Object.values(apiPrompt).some((n: any) => /Video|Wan|Hunyuan/i.test(String(n?.class_type || "")))
-      ? "video"
-      : loadArea.some((l) => l.mediaType === "image")
-        ? "img2img"
-        : Object.values(apiPrompt).some((n: any) => /Audio/i.test(String(n?.class_type || "")))
-          ? "audio"
-          : "txt2img");
+  const inferredCategory = options.category || inferWorkflowCategory(apiPrompt, loadArea);
 
   return {
     id,

@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { AssetRecord, ComfyJob } from '../shared/types.js';
-export const callScopes = new AsyncLocalStorage<{contextId:string;sessionKey?:string;conversationId?:string;mergeStudioBase?:true}>();
+export const callScopes = new AsyncLocalStorage<{contextId:string;sessionKey?:string;ownerAvailable?:boolean;conversationId?:string;mergeStudioBase?:true}>();
 export const callScope = () => callScopes.getStore();
 function visibleOwner(row:{studioScope?:string;conversationId?:string}) {
   const scope=callScope();

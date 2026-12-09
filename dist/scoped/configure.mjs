@@ -1336,7 +1336,13 @@ function archiveJobText(job) {
 var MAX_WORKFLOW_TIME = Date.parse("9999-12-31T23:59:59.999Z"), workflowTime = (v) => {
   let n = typeof v == "string" ? Date.parse(v) : NaN;
   return Number.isSafeInteger(n) && n >= 0 && n <= MAX_WORKFLOW_TIME ? n : 0;
-};
+}, WorkflowVariantStoreError = class extends Error {
+  constructor(code, message, options) {
+    super(message, options);
+    this.code = code;
+    this.name = "WorkflowVariantStoreError";
+  }
+}, variantId = (id) => /^[\p{L}\p{N}_-]{1,64}$/u.test(id) && !/^(?:__proto__|constructor|prototype|con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])$/i.test(id), variantIdKey = (id) => id.normalize("NFC").toLowerCase();
 function createDefaultSettings(paths) {
   return {
     comfyUrl: process.env.COMFYUI_URL || "http://127.0.0.1:8188",
@@ -1543,6 +1549,113 @@ var PluginStore = class {
       }
       return saved;
     });
+  }
+  /** Publish one reviewed API graph at an explicitly new ID. No import,
+   * suffix, replacement, or source metadata/skill authority is granted. */
+  createWorkflowIfSourceRevision(candidate, sourceId, expectedSourceUpdatedAt, beforeCommit) {
+    let id = candidate.id;
+    if (!variantId(id) || variantIdKey(id) === variantIdKey(sourceId))
+      throw new WorkflowVariantStoreError("INVALID_DESTINATION", "\u53D8\u4F53\u5FC5\u987B\u4F7F\u7528\u4E0D\u540C\u7684\u6709\u6548\u672C\u673A\u5DE5\u4F5C\u6D41 ID\u3002");
+    let dir = this.paths.workflowsDir, file2 = path4.join(dir, `${id}.json`), exists = () => new WorkflowVariantStoreError("DESTINATION_EXISTS", "\u6307\u5B9A\u7684\u5DE5\u4F5C\u6D41 ID\u3001\u539F\u59CB\u6587\u4EF6\u6216\u6280\u80FD\u5305\u5DF2\u5B58\u5728\uFF1B\u672A\u8986\u76D6\u3002"), requireLocalDirectory = (directory, allowMissing = !1) => {
+      try {
+        if (!fs4.lstatSync(directory).isDirectory())
+          throw new WorkflowVariantStoreError("INVALID_DESTINATION", "\u53D8\u4F53\u5FC5\u987B\u4FDD\u5B58\u5230\u5F53\u524D\u5DE5\u4F5C\u5BA4\u7684\u672C\u673A\u5DE5\u4F5C\u6D41\u76EE\u5F55\u3002");
+        let real = fs4.realpathSync(directory);
+        if (!(process.platform === "win32" ? real.toLowerCase() === directory.toLowerCase() : real === directory))
+          throw new WorkflowVariantStoreError("INVALID_DESTINATION", "\u53D8\u4F53\u5FC5\u987B\u4FDD\u5B58\u5230\u5F53\u524D\u5DE5\u4F5C\u5BA4\u7684\u672C\u673A\u5DE5\u4F5C\u6D41\u76EE\u5F55\u3002");
+        return !0;
+      } catch (cause) {
+        if (cause instanceof WorkflowVariantStoreError) throw cause;
+        if (allowMissing && cause.code === "ENOENT") return !1;
+        throw new WorkflowVariantStoreError("DESTINATION_CHECK_FAILED", "\u65E0\u6CD5\u6838\u5BF9\u672C\u673A\u5DE5\u4F5C\u6D41\u76EE\u5F55\uFF1B\u672A\u4FDD\u5B58\u53D8\u4F53\u3002", { cause });
+      }
+    }, requireVacant = (directory, basename, allowMissing = !1) => {
+      if (requireLocalDirectory(directory, allowMissing))
+        try {
+          let key = variantIdKey(basename);
+          if (fs4.readdirSync(directory).some((e) => variantIdKey(e) === key) || fs4.lstatSync(path4.join(directory, basename), { throwIfNoEntry: !1 })) throw exists();
+        } catch (cause) {
+          throw cause instanceof WorkflowVariantStoreError ? cause : new WorkflowVariantStoreError("DESTINATION_CHECK_FAILED", "\u65E0\u6CD5\u6838\u5BF9\u6307\u5B9A\u7684\u65B0\u5DE5\u4F5C\u6D41\u6587\u4EF6\u6216\u6280\u80FD\u5305\uFF1B\u672A\u4FDD\u5B58\u53D8\u4F53\u3002", { cause });
+        }
+    }, checkFiles = () => {
+      requireVacant(dir, `${id}.json`), requireVacant(this.paths.skillsDir, id, !0);
+    }, publish = () => {
+      let source = Object.hasOwn(this.state.workflows, sourceId) ? this.state.workflows[sourceId] : void 0;
+      if (!source || source.id !== sourceId || source.updatedAt !== expectedSourceUpdatedAt)
+        throw new WorkflowVariantStoreError("SOURCE_CHANGED", "\u539F\u5DE5\u4F5C\u6D41\u5DF2\u88AB\u66F4\u65B0\u6216\u5220\u9664\uFF1B\u8BF7\u91CD\u65B0\u6838\u5BF9\u540E\u518D\u4FDD\u5B58\u53D8\u4F53\u3002");
+      if (Object.keys(this.state.workflows).some((key) => variantIdKey(key) === variantIdKey(id)))
+        throw exists();
+      checkFiles();
+      let ms = Math.max(Date.now(), this.workflowUpdatedAtFloor() + 1, workflowTime(source.updatedAt) + 1);
+      if (ms > MAX_WORKFLOW_TIME)
+        throw new WorkflowVariantStoreError("WRITE_FAILED", "\u65E0\u6CD5\u5206\u914D\u53D8\u4F53\u7248\u672C\uFF1B\u672A\u4FDD\u5B58\u3002");
+      let version = new Date(ms).toISOString(), saved = {
+        id,
+        name: candidate.name,
+        category: candidate.category,
+        tags: candidate.tags,
+        description: candidate.description,
+        sourceFormat: "api",
+        createdAt: version,
+        updatedAt: version,
+        verified: !1,
+        rawWorkflow: candidate.apiPrompt,
+        apiPrompt: candidate.apiPrompt,
+        params: candidate.params,
+        loadArea: candidate.loadArea
+      }, temp = path4.join(dir, `.workflow-variant-${randomUUID()}.tmp`), tempIdentity;
+      try {
+        try {
+          let content = JSON.stringify(saved.rawWorkflow, null, 2), fd2 = fs4.openSync(temp, "wx", 384);
+          try {
+            tempIdentity = fs4.fstatSync(fd2), fs4.writeFileSync(fd2, content), fs4.fsyncSync(fd2);
+          } finally {
+            fs4.closeSync(fd2);
+          }
+        } catch (cause) {
+          throw new WorkflowVariantStoreError("WRITE_FAILED", "\u65E0\u6CD5\u51C6\u5907\u53D8\u4F53\u6587\u4EF6\uFF1B\u672A\u6539\u52A8\u539F\u5DE5\u4F5C\u6D41\u3002", { cause });
+        }
+        checkFiles(), beforeCommit?.();
+        try {
+          fs4.linkSync(temp, file2);
+        } catch (cause) {
+          throw cause.code === "EEXIST" ? exists() : new WorkflowVariantStoreError("WRITE_FAILED", "\u65E0\u6CD5\u5B89\u5168\u521B\u5EFA\u53D8\u4F53\u6587\u4EF6\uFF1B\u672A\u6539\u52A8\u539F\u5DE5\u4F5C\u6D41\u3002", { cause });
+        }
+      } finally {
+        if (tempIdentity)
+          try {
+            let named = fs4.lstatSync(temp);
+            named.isFile() && named.ino === tempIdentity.ino && named.dev === tempIdentity.dev && fs4.unlinkSync(temp);
+          } catch {
+          }
+      }
+      let previous = this.state, next = { ...previous, workflows: { ...previous.workflows, [id]: saved }, workflowUpdatedAtFloor: ms };
+      this.state = next;
+      try {
+        this.save();
+      } catch (cause) {
+        throw this.state === next && (this.state = previous), new WorkflowVariantStoreError(
+          "WRITE_FAILED",
+          "\u53D8\u4F53\u7D22\u5F15\u672A\u80FD\u4FDD\u5B58\u3002\u65B0\u539F\u59CB\u6587\u4EF6\u53EF\u80FD\u5DF2\u7559\u4E0B\uFF1B\u8BF7\u6838\u5BF9\u8BE5 ID\uFF0C\u4E0D\u8981\u8986\u76D6\u3002\u539F\u5DE5\u4F5C\u6D41\u672A\u6539\u52A8\u3002",
+          { cause }
+        );
+      }
+      return saved;
+    }, published;
+    try {
+      return this.change(() => published = publish());
+    } catch (cause) {
+      if (!published) throw cause;
+      try {
+        if (this.getCurrentWorkflowUpdatedAt(id) === published.updatedAt) return published;
+      } catch {
+      }
+      throw new WorkflowVariantStoreError(
+        "WRITE_OUTCOME_UNKNOWN",
+        "\u53D8\u4F53\u4FDD\u5B58\u540E\u65E0\u6CD5\u518D\u6B21\u6838\u5BF9\u7D22\u5F15\uFF1B\u8BF7\u68C0\u67E5\u786E\u5207 ID\uFF0C\u4E0D\u8981\u76F4\u63A5\u91CD\u8BD5\u3002",
+        { cause }
+      );
+    }
   }
   deleteWorkflow(id) {
     return this.change(() => {

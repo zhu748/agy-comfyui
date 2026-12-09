@@ -10921,6 +10921,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
   dirty = /* @__PURE__ */ new Map();
   saves = /* @__PURE__ */ new Map();
   terminalChecks = /* @__PURE__ */ new Map();
+  outputRefreshes = /* @__PURE__ */ new WeakMap();
   checks = /* @__PURE__ */ new Map();
   recoveryAbort = new AbortController();
   reconnectRecoveryAbort = new AbortController();
@@ -11696,17 +11697,26 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     if (Array.isArray(h2.prompt) && (h2.prompt[1] && h2.prompt[1] !== pid || !this.matchingMeta(s, h2.prompt[3])))
       return false;
     const count = s.job.outputs.length;
-    if (isObj(h2.outputs))
-      for (const [n, v] of Object.entries(h2.outputs)) this.mergeOutputs(s, outputs(n, v));
+    const observedOutputs = isObj(h2.outputs) ? Object.entries(h2.outputs) : void 0;
+    const missingKnownMedia = new Set(s.job.outputs.map((o) => o.id));
+    for (const [n, v] of observedOutputs ?? []) {
+      const refs = outputs(n, v);
+      if (missingKnownMedia.size) for (const ref of refs) missingKnownMedia.delete(ref.id);
+      this.mergeOutputs(s, refs);
+    }
+    const verifiedOutputMap = !!observedOutputs && observedOutputs.every(([n, v]) => nodeOk(n) && isObj(v)) && // Previously attributed WS media cannot be erased by a shorter
+    // snapshot which claims success but omits those known outputs.
+    missingKnownMedia.size === 0;
     const st = h2.status;
     const msgs = Array.isArray(st?.messages) ? st.messages : [];
     const interrupt = msgs.find((m) => Array.isArray(m) && m[0] === "execution_interrupted");
     const issue = msgs.find((m) => Array.isArray(m) && m[0] === "execution_error");
     const success = st?.completed === true || st?.status_str === "success" || msgs.some((m) => Array.isArray(m) && m[0] === "execution_success");
+    const succeededHistory = success && !interrupt && st?.status_str !== "error" && !issue;
     if (done(s.job.status)) {
       if (enrich) {
         const changed = s.job.outputs.length > count;
-        if (success && !s.historyComplete) {
+        if (succeededHistory && verifiedOutputMap && !s.historyComplete) {
           s.historyComplete = true;
           if (!changed) void this.save(s).catch(() => {
           });
@@ -11718,8 +11728,9 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
       }
       return true;
     }
-    if (s.textCaptureVersion === 1 && (interrupt || st?.status_str === "error" || issue || success) && isObj(h2.outputs) && Array.isArray(h2.prompt) && h2.prompt[1] === pid && h2.prompt[3]?.client_id === this.store.clientId && h2.prompt[3]?.agy_comfyui_job_id === s.job.id) {
-      s.localText = completeScopedTextOutputs(s.localText, h2.outputs);
+    if (s.textCaptureVersion === 1 && (interrupt || st?.status_str === "error" || issue || success) && observedOutputs && Array.isArray(h2.prompt) && h2.prompt[1] === pid && h2.prompt[3]?.client_id === this.store.clientId && h2.prompt[3]?.agy_comfyui_job_id === s.job.id) {
+      if (verifiedOutputMap) s.localText = completeScopedTextOutputs(s.localText, h2.outputs);
+      else for (const [n, v] of observedOutputs) s.localText = addScopedTextOutput(s.localText, n, v);
     }
     if (interrupt) this.setTerminal(s, "cancelled", "Execution interrupted.");
     else if (st?.status_str === "error" || issue) {
@@ -11730,7 +11741,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
         safeError(issue?.[1]?.exception_message ?? "ComfyUI reported an execution error.")
       );
     } else if (success) {
-      s.historyComplete = true;
+      if (verifiedOutputMap) s.historyComplete = true;
       this.setTerminal(s, "succeeded");
     } else return false;
     return true;
@@ -11933,9 +11944,15 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
   /** An explicit asset request can recover media if /history was published only after WS completion. */
   async refreshOutputs(scope, id) {
     const s = this.owned(scope, id);
-    if (s.job.status === "succeeded" && !s.historyComplete && s.server === this.base) {
-      await this.history(s, true).catch(() => {
-      });
+    if (!this.closed && s.job.status === "succeeded" && !s.historyComplete && s.server === this.base) {
+      let pending = this.outputRefreshes.get(s);
+      if (!pending) {
+        pending = this.history(s, true, this.httpMs, this.recoveryAbort.signal).then(() => {
+        }, () => {
+        }).finally(() => this.outputRefreshes.delete(s));
+        this.outputRefreshes.set(s, pending);
+      }
+      await pending;
     }
     return clone(s.job);
   }
@@ -14404,6 +14421,15 @@ var workflowTime = (v) => {
   const n = typeof v === "string" ? Date.parse(v) : NaN;
   return Number.isSafeInteger(n) && n >= 0 && n <= MAX_WORKFLOW_TIME ? n : 0;
 };
+var WorkflowVariantStoreError = class extends Error {
+  constructor(code, message, options) {
+    super(message, options);
+    this.code = code;
+    this.name = "WorkflowVariantStoreError";
+  }
+};
+var variantId = (id) => /^[\p{L}\p{N}_-]{1,64}$/u.test(id) && !/^(?:__proto__|constructor|prototype|con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])$/i.test(id);
+var variantIdKey = (id) => id.normalize("NFC").toLowerCase();
 function createDefaultSettings(paths) {
   return {
     comfyUrl: process.env.COMFYUI_URL || "http://127.0.0.1:8188",
@@ -14655,6 +14681,135 @@ var PluginStore = class {
       }
       return saved;
     });
+  }
+  /** Publish one reviewed API graph at an explicitly new ID. No import,
+   * suffix, replacement, or source metadata/skill authority is granted. */
+  createWorkflowIfSourceRevision(candidate, sourceId, expectedSourceUpdatedAt, beforeCommit) {
+    const id = candidate.id;
+    if (!variantId(id) || variantIdKey(id) === variantIdKey(sourceId))
+      throw new WorkflowVariantStoreError("INVALID_DESTINATION", "\u53D8\u4F53\u5FC5\u987B\u4F7F\u7528\u4E0D\u540C\u7684\u6709\u6548\u672C\u673A\u5DE5\u4F5C\u6D41 ID\u3002");
+    const dir = this.paths.workflowsDir;
+    const file2 = path14.join(dir, `${id}.json`);
+    const exists = () => new WorkflowVariantStoreError("DESTINATION_EXISTS", "\u6307\u5B9A\u7684\u5DE5\u4F5C\u6D41 ID\u3001\u539F\u59CB\u6587\u4EF6\u6216\u6280\u80FD\u5305\u5DF2\u5B58\u5728\uFF1B\u672A\u8986\u76D6\u3002");
+    const requireLocalDirectory = (directory, allowMissing = false) => {
+      try {
+        const stat = fs14.lstatSync(directory);
+        if (!stat.isDirectory())
+          throw new WorkflowVariantStoreError("INVALID_DESTINATION", "\u53D8\u4F53\u5FC5\u987B\u4FDD\u5B58\u5230\u5F53\u524D\u5DE5\u4F5C\u5BA4\u7684\u672C\u673A\u5DE5\u4F5C\u6D41\u76EE\u5F55\u3002");
+        const real = fs14.realpathSync(directory);
+        const same = process.platform === "win32" ? real.toLowerCase() === directory.toLowerCase() : real === directory;
+        if (!same)
+          throw new WorkflowVariantStoreError("INVALID_DESTINATION", "\u53D8\u4F53\u5FC5\u987B\u4FDD\u5B58\u5230\u5F53\u524D\u5DE5\u4F5C\u5BA4\u7684\u672C\u673A\u5DE5\u4F5C\u6D41\u76EE\u5F55\u3002");
+        return true;
+      } catch (cause) {
+        if (cause instanceof WorkflowVariantStoreError) throw cause;
+        if (allowMissing && cause.code === "ENOENT") return false;
+        throw new WorkflowVariantStoreError("DESTINATION_CHECK_FAILED", "\u65E0\u6CD5\u6838\u5BF9\u672C\u673A\u5DE5\u4F5C\u6D41\u76EE\u5F55\uFF1B\u672A\u4FDD\u5B58\u53D8\u4F53\u3002", { cause });
+      }
+    };
+    const requireVacant = (directory, basename, allowMissing = false) => {
+      if (!requireLocalDirectory(directory, allowMissing)) return;
+      try {
+        const key = variantIdKey(basename);
+        if (fs14.readdirSync(directory).some((e) => variantIdKey(e) === key) || fs14.lstatSync(path14.join(directory, basename), { throwIfNoEntry: false })) throw exists();
+      } catch (cause) {
+        if (cause instanceof WorkflowVariantStoreError) throw cause;
+        throw new WorkflowVariantStoreError("DESTINATION_CHECK_FAILED", "\u65E0\u6CD5\u6838\u5BF9\u6307\u5B9A\u7684\u65B0\u5DE5\u4F5C\u6D41\u6587\u4EF6\u6216\u6280\u80FD\u5305\uFF1B\u672A\u4FDD\u5B58\u53D8\u4F53\u3002", { cause });
+      }
+    };
+    const checkFiles = () => {
+      requireVacant(dir, `${id}.json`);
+      requireVacant(this.paths.skillsDir, id, true);
+    };
+    const publish = () => {
+      const source = Object.hasOwn(this.state.workflows, sourceId) ? this.state.workflows[sourceId] : void 0;
+      if (!source || source.id !== sourceId || source.updatedAt !== expectedSourceUpdatedAt)
+        throw new WorkflowVariantStoreError("SOURCE_CHANGED", "\u539F\u5DE5\u4F5C\u6D41\u5DF2\u88AB\u66F4\u65B0\u6216\u5220\u9664\uFF1B\u8BF7\u91CD\u65B0\u6838\u5BF9\u540E\u518D\u4FDD\u5B58\u53D8\u4F53\u3002");
+      if (Object.keys(this.state.workflows).some((key) => variantIdKey(key) === variantIdKey(id)))
+        throw exists();
+      checkFiles();
+      const ms = Math.max(Date.now(), this.workflowUpdatedAtFloor() + 1, workflowTime(source.updatedAt) + 1);
+      if (ms > MAX_WORKFLOW_TIME)
+        throw new WorkflowVariantStoreError("WRITE_FAILED", "\u65E0\u6CD5\u5206\u914D\u53D8\u4F53\u7248\u672C\uFF1B\u672A\u4FDD\u5B58\u3002");
+      const version = new Date(ms).toISOString();
+      const saved = {
+        id,
+        name: candidate.name,
+        category: candidate.category,
+        tags: candidate.tags,
+        description: candidate.description,
+        sourceFormat: "api",
+        createdAt: version,
+        updatedAt: version,
+        verified: false,
+        rawWorkflow: candidate.apiPrompt,
+        apiPrompt: candidate.apiPrompt,
+        params: candidate.params,
+        loadArea: candidate.loadArea
+      };
+      const temp = path14.join(dir, `.workflow-variant-${randomUUID8()}.tmp`);
+      let tempIdentity;
+      try {
+        try {
+          const content = JSON.stringify(saved.rawWorkflow, null, 2);
+          const fd = fs14.openSync(temp, "wx", 384);
+          try {
+            tempIdentity = fs14.fstatSync(fd);
+            fs14.writeFileSync(fd, content);
+            fs14.fsyncSync(fd);
+          } finally {
+            fs14.closeSync(fd);
+          }
+        } catch (cause) {
+          throw new WorkflowVariantStoreError("WRITE_FAILED", "\u65E0\u6CD5\u51C6\u5907\u53D8\u4F53\u6587\u4EF6\uFF1B\u672A\u6539\u52A8\u539F\u5DE5\u4F5C\u6D41\u3002", { cause });
+        }
+        checkFiles();
+        beforeCommit?.();
+        try {
+          fs14.linkSync(temp, file2);
+        } catch (cause) {
+          if (cause.code === "EEXIST") throw exists();
+          throw new WorkflowVariantStoreError("WRITE_FAILED", "\u65E0\u6CD5\u5B89\u5168\u521B\u5EFA\u53D8\u4F53\u6587\u4EF6\uFF1B\u672A\u6539\u52A8\u539F\u5DE5\u4F5C\u6D41\u3002", { cause });
+        }
+      } finally {
+        if (tempIdentity) {
+          try {
+            const named = fs14.lstatSync(temp);
+            if (named.isFile() && named.ino === tempIdentity.ino && named.dev === tempIdentity.dev) fs14.unlinkSync(temp);
+          } catch {
+          }
+        }
+      }
+      const previous = this.state;
+      const next = { ...previous, workflows: { ...previous.workflows, [id]: saved }, workflowUpdatedAtFloor: ms };
+      this.state = next;
+      try {
+        this.save();
+      } catch (cause) {
+        if (this.state === next) this.state = previous;
+        throw new WorkflowVariantStoreError(
+          "WRITE_FAILED",
+          "\u53D8\u4F53\u7D22\u5F15\u672A\u80FD\u4FDD\u5B58\u3002\u65B0\u539F\u59CB\u6587\u4EF6\u53EF\u80FD\u5DF2\u7559\u4E0B\uFF1B\u8BF7\u6838\u5BF9\u8BE5 ID\uFF0C\u4E0D\u8981\u8986\u76D6\u3002\u539F\u5DE5\u4F5C\u6D41\u672A\u6539\u52A8\u3002",
+          { cause }
+        );
+      }
+      return saved;
+    };
+    let published;
+    try {
+      return this.change(() => published = publish());
+    } catch (cause) {
+      if (!published) throw cause;
+      try {
+        if (this.getCurrentWorkflowUpdatedAt(id) === published.updatedAt) return published;
+      } catch {
+      }
+      throw new WorkflowVariantStoreError(
+        "WRITE_OUTCOME_UNKNOWN",
+        "\u53D8\u4F53\u4FDD\u5B58\u540E\u65E0\u6CD5\u518D\u6B21\u6838\u5BF9\u7D22\u5F15\uFF1B\u8BF7\u68C0\u67E5\u786E\u5207 ID\uFF0C\u4E0D\u8981\u76F4\u63A5\u91CD\u8BD5\u3002",
+        { cause }
+      );
+    }
   }
   deleteWorkflow(id) {
     return this.change(() => {

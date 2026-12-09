@@ -34,6 +34,21 @@ const workflowTime = (v: unknown) => {
   return Number.isSafeInteger(n) && n >= 0 && n <= MAX_WORKFLOW_TIME ? n : 0;
 };
 
+export class WorkflowVariantStoreError extends Error {
+  constructor(
+    readonly code: "SOURCE_CHANGED" | "DESTINATION_EXISTS" | "INVALID_DESTINATION" | "DESTINATION_CHECK_FAILED" | "WRITE_FAILED" | "WRITE_OUTCOME_UNKNOWN",
+    message: string,
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
+    this.name = "WorkflowVariantStoreError";
+  }
+}
+
+const variantId = (id: string) => /^[\p{L}\p{N}_-]{1,64}$/u.test(id) &&
+  !/^(?:__proto__|constructor|prototype|con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])$/i.test(id);
+const variantIdKey = (id: string) => id.normalize("NFC").toLowerCase();
+
 export function createDefaultSettings(paths: RuntimePaths): PluginSettings {
   return {
     comfyUrl: process.env.COMFYUI_URL || "http://127.0.0.1:8188",
@@ -353,6 +368,131 @@ export class PluginStore {
       }
       return saved;
     });
+  }
+
+  /** Publish one reviewed API graph at an explicitly new ID. No import,
+   * suffix, replacement, or source metadata/skill authority is granted. */
+  createWorkflowIfSourceRevision(
+    candidate: WorkflowRecord, sourceId: string, expectedSourceUpdatedAt: string, beforeCommit?: () => void,
+  ): WorkflowRecord {
+    const id = candidate.id;
+    if (!variantId(id) || variantIdKey(id) === variantIdKey(sourceId))
+      throw new WorkflowVariantStoreError("INVALID_DESTINATION", "变体必须使用不同的有效本机工作流 ID。");
+    const dir = this.paths.workflowsDir;
+    const file = path.join(dir, `${id}.json`);
+    const exists = () => new WorkflowVariantStoreError("DESTINATION_EXISTS", "指定的工作流 ID、原始文件或技能包已存在；未覆盖。");
+    const requireLocalDirectory = (directory: string, allowMissing = false) => {
+      try {
+        const stat = fs.lstatSync(directory);
+        if (!stat.isDirectory())
+          throw new WorkflowVariantStoreError("INVALID_DESTINATION", "变体必须保存到当前工作室的本机工作流目录。");
+        const real = fs.realpathSync(directory);
+        const same = process.platform === "win32" ? real.toLowerCase() === directory.toLowerCase() : real === directory;
+        if (!same)
+          throw new WorkflowVariantStoreError("INVALID_DESTINATION", "变体必须保存到当前工作室的本机工作流目录。");
+        return true;
+      } catch (cause) {
+        if (cause instanceof WorkflowVariantStoreError) throw cause;
+        if (allowMissing && (cause as NodeJS.ErrnoException).code === "ENOENT") return false;
+        throw new WorkflowVariantStoreError("DESTINATION_CHECK_FAILED", "无法核对本机工作流目录；未保存变体。", { cause });
+      }
+    };
+    const requireVacant = (directory: string, basename: string, allowMissing = false) => {
+      if (!requireLocalDirectory(directory, allowMissing)) return;
+      try {
+        // Match portable case/normalization aliases and lstat the exact path
+        // so a dangling symlink is not treated as space we can occupy.
+        const key = variantIdKey(basename);
+        if (fs.readdirSync(directory).some(e => variantIdKey(e) === key) ||
+          fs.lstatSync(path.join(directory, basename), { throwIfNoEntry: false })) throw exists();
+      } catch (cause) {
+        if (cause instanceof WorkflowVariantStoreError) throw cause;
+        throw new WorkflowVariantStoreError("DESTINATION_CHECK_FAILED", "无法核对指定的新工作流文件或技能包；未保存变体。", { cause });
+      }
+    };
+    const checkFiles = () => {
+      requireVacant(dir, `${id}.json`);
+      // Skill paths are resolved by workflow ID even when the new record has
+      // no skillId. An orphan pack would otherwise become visible on success.
+      requireVacant(this.paths.skillsDir, id, true);
+    };
+    const publish = () => {
+      const source = Object.hasOwn(this.state.workflows, sourceId) ? this.state.workflows[sourceId] : undefined;
+      if (!source || source.id !== sourceId || source.updatedAt !== expectedSourceUpdatedAt)
+        throw new WorkflowVariantStoreError("SOURCE_CHANGED", "原工作流已被更新或删除；请重新核对后再保存变体。");
+      if (Object.keys(this.state.workflows).some(key => variantIdKey(key) === variantIdKey(id)))
+        throw exists();
+      checkFiles();
+      const ms = Math.max(Date.now(), this.workflowUpdatedAtFloor() + 1, workflowTime(source.updatedAt) + 1);
+      if (ms > MAX_WORKFLOW_TIME)
+        throw new WorkflowVariantStoreError("WRITE_FAILED", "无法分配变体版本；未保存。");
+      const version = new Date(ms).toISOString();
+      const saved: WorkflowRecord = {
+        id, name: candidate.name, category: candidate.category, tags: candidate.tags, description: candidate.description,
+        sourceFormat: "api", createdAt: version, updatedAt: version, verified: false,
+        rawWorkflow: candidate.apiPrompt, apiPrompt: candidate.apiPrompt, params: candidate.params, loadArea: candidate.loadArea,
+      };
+      const temp = path.join(dir, `.workflow-variant-${randomUUID()}.tmp`);
+      let tempIdentity: fs.Stats | undefined;
+      try {
+        try {
+          const content = JSON.stringify(saved.rawWorkflow, null, 2);
+          const fd = fs.openSync(temp, "wx", 0o600);
+          try {
+            tempIdentity = fs.fstatSync(fd);
+            fs.writeFileSync(fd, content);
+            fs.fsyncSync(fd);
+          } finally { fs.closeSync(fd); }
+        } catch (cause) {
+          throw new WorkflowVariantStoreError("WRITE_FAILED", "无法准备变体文件；未改动原工作流。", { cause });
+        }
+        checkFiles();
+        // Run the caller's synchronous device/review/expiry fence after
+        // staging and just before the first publication. Preserve its error.
+        beforeCommit?.();
+        // An atomic no-replace publish, including against other filesystem
+        // writers that don't share store.json's lock. Never fall back to rename.
+        try { fs.linkSync(temp, file); }
+        catch (cause) {
+          if ((cause as NodeJS.ErrnoException).code === "EEXIST") throw exists();
+          throw new WorkflowVariantStoreError("WRITE_FAILED", "无法安全创建变体文件；未改动原工作流。", { cause });
+        }
+      } finally {
+        if (tempIdentity) {
+          try {
+            const named = fs.lstatSync(temp);
+            if (named.isFile() && named.ino === tempIdentity.ino && named.dev === tempIdentity.dev) fs.unlinkSync(temp);
+          }
+          catch { /* do not obscure the original result */ }
+        }
+      }
+      const previous = this.state;
+      const next = { ...previous, workflows: { ...previous.workflows, [id]: saved }, workflowUpdatedAtFloor: ms };
+      this.state = next;
+      try {
+        this.save();
+      } catch (cause) {
+        if (this.state === next) this.state = previous;
+        // An orphan is preferable to deleting a file another writer may
+        // already have adopted or replaced. Treat future retries as conflicts.
+        throw new WorkflowVariantStoreError("WRITE_FAILED",
+          "变体索引未能保存。新原始文件可能已留下；请核对该 ID，不要覆盖。原工作流未改动。", { cause });
+      }
+      return saved;
+    };
+    let published: WorkflowRecord | undefined;
+    try {
+      return this.change(() => (published = publish()));
+    } catch (cause) {
+      // The store lock may report an error while being released, after our
+      // own atomic publish returned. Do not report that case as "not saved".
+      if (!published) throw cause;
+      try {
+        if (this.getCurrentWorkflowUpdatedAt(id) === published.updatedAt) return published;
+      } catch { /* give the operator an explicit unknown outcome */ }
+      throw new WorkflowVariantStoreError("WRITE_OUTCOME_UNKNOWN",
+        "变体保存后无法再次核对索引；请检查确切 ID，不要直接重试。", { cause });
+    }
   }
 
   deleteWorkflow(id: string): boolean {

@@ -283,3 +283,65 @@ test('R11 verified post-commit association survives a failed readback, but malfo
   assert.equal(calls.filter(([name])=>name==='comfyui_attach_job').length,2);
   assert.deepEqual(errors,[]);
 });
+
+test('R13 Studio distinguishes scoped queue and history samples from true order or complete history',opts,async t=>{
+  let reads=0;
+  const {f,calls,errors}=await fixture(t,async(name,args)=>{
+    if(name==='comfyui_ui_state')return reply(state(a));
+    assert.equal(name,'comfyui_get_queue');
+    assert.deepEqual(args,{includeHistory:true,historyLimit:12});
+    if(++reads===1)return reply(queue(a,{
+      runningCount:23,runningTruncated:true,running:[prompt('active-row',{queueNumber:3})],
+      pendingCount:151,pendingTruncated:true,pendingOrderVerified:false,
+      pending:[
+        prompt('coerced-number',{queueNumber:7,nodeCount:125,classTypesSampled:true,
+          classTypes:['KSampler','<img src=x onerror=alert(1)>','CheckpointLoaderSimple',...Array.from({length:13},(_,i)=>'Type'+i)]}),
+        prompt('no-usable-number',{queueNumber:null}),
+      ],
+      historyLimitReached:true,historyTruncated:true,history:[{promptId:'history-row',statusStr:'success',outputsCount:1}],
+    }));
+    if(reads===2)return reply(queue(a,{
+      pendingCount:1,pending:[prompt('valid-priority',{queueNumber:-2.5})],
+      historyLimitReached:true,
+      history:Array.from({length:12},(_,i)=>({promptId:'limited-'+i,statusStr:'success',outputsCount:0})),
+    }));
+    if(reads===3)return reply(queue(a,{history:[{statusStr:'success'},null]}));
+    return reply(queue(a,{pendingCount:1,pending:[prompt('legacy-prompt',{queueNumber:11})]}));
+  });
+  const drawer=panel(f);
+  const refresh=drawer.getByRole('button',{name:'刷新设备快照',exact:true});
+  await open(f).click();
+  await drawer.getByText('运行中 23',{exact:true}).waitFor();
+  await drawer.getByText('等待中 151',{exact:true}).waitFor();
+  await drawer.getByText(/有界样本：运行中 1 项，等待中 2 项/).waitFor();
+  await drawer.getByText(/等待顺序未核实/).waitFor();
+  await drawer.getByText(/active-row · 设备队列编号 3/).waitFor();
+  await drawer.getByText(/coerced-number \(125 节点\)/).waitFor();
+  assert.equal(await drawer.getByText(/设备队列编号 7|#7/).count(),0);
+  await drawer.getByText('返回的节点类型样本（可能省略部分类型）',{exact:true}).click();
+  await drawer.getByText(/KSampler · <img src=x onerror=alert\(1\)> · CheckpointLoaderSimple/).waitFor();
+  assert.equal(await drawer.locator('img').count(),0);
+  assert.equal(await drawer.getByText(/Type12/).count(),0);
+  await drawer.getByText(/历史列表被裁剪/).waitFor();
+  assert.equal(await drawer.getByText(/可能还有更早的条目/).count(),0);
+  await drawer.getByText('最近历史 (1)',{exact:true}).click();
+  await drawer.getByText(/history-row · success \(1 媒体输出\)/).waitFor();
+
+  await refresh.click();
+  await drawer.getByText(/valid-priority · 设备队列编号 -2.5/).waitFor();
+  await drawer.getByText(/历史达到读取上限，可能还有更早的条目/).waitFor();
+  assert.equal(await drawer.getByText(/等待顺序未核实|历史列表被裁剪/).count(),0);
+
+  await refresh.click();
+  await drawer.getByText('此历史快照没有可显示的条目。',{exact:true}).waitFor();
+  await drawer.getByText('部分历史条目无法显示。',{exact:true}).waitFor();
+  assert.equal(await drawer.getByText('最近历史窗口内没有条目。',{exact:true}).count(),0);
+
+  await refresh.click();
+  await drawer.getByText(/legacy-prompt · 设备队列编号 11/).waitFor();
+  await drawer.getByText('最近历史窗口内没有条目。',{exact:true}).waitFor();
+  assert.equal(await drawer.getByText(/节点类型样本|有界样本|历史达到读取上限|等待顺序未核实/).count(),0);
+  assert.equal(reads,4,'showing class types and history must not make another device request');
+  assert.deepEqual(calls.map(([name])=>name).filter(name=>name!=='comfyui_ui_state'),Array(4).fill('comfyui_get_queue'));
+  assert.deepEqual(errors,[]);
+});

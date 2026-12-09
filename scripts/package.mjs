@@ -1,8 +1,8 @@
 // Reproducible, portable classic ZIP. No external ZIP program, network or Python needed.
-import { readdir, readFile, writeFile, mkdir } from 'node:fs/promises';
+import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { deflateRawSync } from 'node:zlib';
+import { gatherPackageEntries, preparePackageEntry } from './package-snapshot.mjs';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 const root = fileURLToPath(new URL('..', import.meta.url)),
@@ -19,39 +19,17 @@ await writeFile(path.join(root,'docs/MCP-INVENTORY.json'),inventory);
 const common = ['plugin.json','mcp_config.json','hooks.json','sidecars','rules','skills','assets','dist','examples',
   'Install.ps1','Uninstall.ps1','scripts/install.ps1','scripts/install.cmd','scripts/uninstall.ps1','scripts/windows',
   'LICENSE','NOTICE','README.md','THIRD_PARTY_NOTICES.md','ARCHITECTURE.md','RESEARCH.md','TEST_REPORT.md','REVIEW.zh-CN.md','CHANGELOG.md','docs/host','docs/AUDIT.md','docs/SCOPED-LICENSE.txt','docs/CONTROL-MERGE.md','docs/INTEGRATION.md','docs/PARITY-0.2.1.md','docs/PRIOR-INVENTORY.json','docs/MCP-INVENTORY.json','docs/INTEGRATED-TOOLS.md','docs/MERGED-UI.md','docs/upstream/SCOPED-RESEARCH.md','docs/upstream/SHARED-RESEARCH.md'];
-const source = [...common,'src','tests','scripts','package.json','package-lock.json','tsconfig.json','.gitignore','.gitattributes','.github','docs/upstream'];
-async function gather(relative, list) {
-  const full = path.join(root, relative);
-  const { lstat } = await import('node:fs/promises');
-  const st = await lstat(full);
-  if (st.isSymbolicLink()) throw Error('Refusing symlink ' + relative);
-  if (st.isDirectory()) {
-    for (const e of await readdir(full)) await gather(relative + '/' + e, list);
-  } else if (st.isFile()) list.set(relative, await readFile(full));
-}
+const sourceOnly = ['src','tests','scripts','package.json','package-lock.json','tsconfig.json','.gitignore','.gitattributes','.github','docs/upstream'];
 const sha = (b) => createHash('sha256').update(b).digest('hex');
-const table = Array.from({ length: 256 }, (_, x) => {
-  for (let i = 0; i < 8; i++) x = x & 1 ? 0xedb88320 ^ (x >>> 1) : x >>> 1;
-  return x >>> 0;
-});
-function crc(b) {
-  let x = 0xffffffff;
-  for (const v of b) x = table[(x ^ v) & 255] ^ (x >>> 8);
-  return (x ^ 0xffffffff) >>> 0;
-}
-async function pack(filename, paths) {
-  const list = new Map();
-  for (const p of paths) await gather(p, list);
+async function pack(filename, snapshot) {
+  const list = new Map(snapshot); // Each package's checksum manifest is distinct.
   const before = [...list.keys()].sort();
-  list.set('SHA256SUMS.txt', Buffer.from(before.map((k) => sha(list.get(k)) + '  ' + k).join('\n') + '\n'));
+  list.set('SHA256SUMS.txt', preparePackageEntry(Buffer.from(before.map((k) => list.get(k).hash + '  ' + k).join('\n') + '\n')));
   const locals = [],
     central = [];
   let offset = 0;
   for (const key of [...list.keys()].sort()) {
-    const data = list.get(key),
-      n = Buffer.from(key),
-      blob = deflateRawSync(data, { level: 9 });
-    const c = crc(data);
+    const {size,c,blob} = list.get(key), n = Buffer.from(key);
     const lh = Buffer.alloc(30);
     lh.writeUInt32LE(0x04034b50);
     lh.writeUInt16LE(20, 4);
@@ -60,7 +38,7 @@ async function pack(filename, paths) {
     lh.writeUInt16LE(0x21, 12);
     lh.writeUInt32LE(c, 14);
     lh.writeUInt32LE(blob.length, 18);
-    lh.writeUInt32LE(data.length, 22);
+    lh.writeUInt32LE(size, 22);
     lh.writeUInt16LE(n.length, 26);
     locals.push(lh, n, blob);
     const ch = Buffer.alloc(46);
@@ -72,7 +50,7 @@ async function pack(filename, paths) {
     ch.writeUInt16LE(0x21, 14);
     ch.writeUInt32LE(c, 16);
     ch.writeUInt32LE(blob.length, 20);
-    ch.writeUInt32LE(data.length, 24);
+    ch.writeUInt32LE(size, 24);
     ch.writeUInt16LE(n.length, 28);
     ch.writeUInt32LE(offset, 42);
     central.push(ch, n);
@@ -89,5 +67,10 @@ async function pack(filename, paths) {
   await writeFile(path.join(dest, filename), zip);
   console.log(sha(zip) + '  ' + filename + ' (' + list.size + ' files, ' + zip.length + ' bytes)');
 }
-await pack('agy-comfyui-' + ver + '.zip', common);
-await pack('agy-comfyui-' + ver + '-source.zip', source);
+// Read/hash/compress common entries once. Besides reducing work, this ensures
+// both output archives install the same bytes if a local file changes mid-build.
+const snapshot=new Map();
+for (const p of common) await gatherPackageEntries(root,p,snapshot);
+await pack('agy-comfyui-' + ver + '.zip', snapshot);
+for (const p of sourceOnly) await gatherPackageEntries(root,p,snapshot);
+await pack('agy-comfyui-' + ver + '-source.zip', snapshot);
