@@ -1,12 +1,67 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import layout from "../../scripts/package-layout.json" with {type:"json"};
 import { atomicWriteFile } from "./paths.js";
 import { assertReleasePath, parseReleaseChecksums, releasePathRegistry } from "../../scripts/windows/release-paths.mjs";
 
 export const BUNDLE_CHECKSUMS = "SHA256SUMS.txt";
 const maxManifestBytes = 16 * 1024 * 1024;
 const fileStat = (file: string) => fs.lstatSync(file, { throwIfNoEntry: false });
+
+// A source ZIP must retain buildable source from the same revision as dist.
+export const sourceBundleRoots = [...new Set(layout.sourceOnly.map(rel => rel.split("/")[0]))];
+export function prepareBundleLayout(root: string, stage: string): boolean {
+  const sums = path.join(root, BUNDLE_CHECKSUMS), stat = fileStat(sums);
+  const rawSource = fileStat(path.join(root, "src/mcp/server.ts"))?.isFile() &&
+    fileStat(path.join(root, "package.json"))?.isFile();
+  let source = false;
+  if (stat) {
+    if (!stat.isFile() || stat.size > maxManifestBytes) throw Error("当前安装包的 SHA256SUMS.txt 无法核验，未更新。");
+    const rows = parseReleaseChecksums(fs.readFileSync(sums, "utf8"));
+    source = rows.has("src/mcp/server.ts") || rows.has("package-lock.json");
+  }
+  if (!source && rawSource) {
+    throw Error("当前源码目录缺少可核验的源码包清单，无法安全原地更新。请将目标提交的完整源码解压到新目录，或从干净 Git 检出更新。");
+  }
+  const declaration = path.join(stage, "scripts/package-layout.json");
+  const candidate = fileStat(declaration);
+  const mismatch = "目标版本使用不同或不完整的发行布局，未原地更新。请将目标版本的完整发行包解压到新目录。";
+  if (candidate) {
+    if (!candidate.isFile() || candidate.size > 64 * 1024) throw Error(mismatch);
+    let next: Record<string, unknown>;
+    try { next = JSON.parse(fs.readFileSync(declaration, "utf8")); } catch { throw Error(mismatch); }
+    for (const key of ["common", "sourceOnly"] as const) {
+      const values = next?.[key];
+      if (!Array.isArray(values) || values.some(v => typeof v !== "string") ||
+          JSON.stringify([...values].sort()) !== JSON.stringify([...layout[key]].sort())) throw Error(mismatch);
+    }
+  } else {
+    // Older releases kept their layout inline. A new packager without its
+    // declared input is not one of those older releases.
+    const packager = path.join(stage, "scripts/package.mjs");
+    if (fileStat(packager)?.isFile() && fs.readFileSync(packager,"utf8").includes("./package-layout.json"))
+      throw Error(mismatch);
+  }
+  if (source) {
+    for (const rel of [...layout.sourceOnly, "src/mcp/server.ts", "scripts/build.mjs", "scripts/package.mjs"]) {
+      const st = fileStat(path.join(stage, rel));
+      if (!(["src", "tests", "scripts", ".github", "docs/upstream"].includes(rel) ? st?.isDirectory() : st?.isFile()))
+        throw Error("目标提交缺少完整源码包条目，未更新：" + rel);
+    }
+  } else if (stat) {
+    // GitHub commit archives contain developer files not shipped in the runtime ZIP.
+    // Filter only the temporary candidate. Existing files are checked before swap.
+    for (const group of ["scripts", "docs"]) {
+      const dir = path.join(stage, group);
+      if (!fileStat(dir)?.isDirectory()) continue;
+      const keep = new Set(layout.common.filter(rel => rel.startsWith(group + "/")).map(rel => rel.split("/")[1]));
+      for (const leaf of fs.readdirSync(dir))
+        if (!keep.has(leaf)) fs.rmSync(path.join(dir, leaf), {recursive:true, force:true});
+    }
+  }
+  return source;
+}
 
 // Update only the checksum rows for entries supplied by the pinned archive.
 // Never re-hash untouched local files to make a modified file appear verified.

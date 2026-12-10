@@ -1,4 +1,5 @@
 // Reproducible, portable classic ZIP. No external ZIP program, network or Python needed.
+import layout from './package-layout.json' with {type:'json'};
 import { lstat, readFile, writeFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -27,12 +28,7 @@ await mkdir(dest, { recursive: true });
 const inventory=execFileSync(process.execPath,[path.join(root,'scripts/verify/inventory.mjs'),root],{cwd:root,encoding:'utf8'});
 JSON.parse(inventory);
 await writeFile(path.join(root,'docs/MCP-INVENTORY.json'),inventory);
-const common = ['plugin.json','mcp_config.json','hooks.json','sidecars','rules','skills','assets','dist','examples',
-  'release-commits.json',
-  'Install.ps1','Uninstall.ps1','scripts/install.ps1','scripts/install.cmd','scripts/uninstall.ps1','scripts/windows',
-  'LICENSE','NOTICE','README.md','THIRD_PARTY_NOTICES.md','ARCHITECTURE.md','CHANGELOG.md',
-  'docs/host','docs/reviews','docs/SCOPED-LICENSE.txt','docs/PRIOR-INVENTORY.json','docs/MCP-INVENTORY.json','docs/INTEGRATED-TOOLS.md','docs/MERGED-UI.md'];
-const sourceOnly = ['src','tests','scripts','package.json','package-lock.json','tsconfig.json','.gitignore','.gitattributes','.github','docs/upstream'];
+const {common, sourceOnly} = layout;
 const sha = (b) => createHash('sha256').update(b).digest('hex');
 async function pack(filename, snapshot) {
   const list = new Map(snapshot); // Each package's checksum manifest is distinct.

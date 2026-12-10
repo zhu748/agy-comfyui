@@ -6168,15 +6168,17 @@ var ManagedBatches = class extends EventEmitter {
   view(batch) {
     return this.viewProjection(projectBatch(batch));
   }
+  entryStatus(batch, entry) {
+    const job = this.ownedJob(batch, entry);
+    const recorded = job?.pendingPromptAck && !isBatchJobTerminal(job.status) ? "unresolved" : job?.status;
+    return recorded ?? this.terminalEvidence(batch, entry) ?? (entry.skipped ? "skipped" : entry.dispatchFailed ? "failed" : entry.claimedAt ? "unconfirmed" : batch.canceled ? "skipped" : "staged");
+  }
   viewProjection(batch) {
     const entries = batch.entries.map((entry, index) => {
-      const job = this.ownedJob(batch, entry);
-      const recorded = job?.pendingPromptAck && !isBatchJobTerminal(job.status) ? "unresolved" : job?.status;
-      const status = recorded ?? this.terminalEvidence(batch, entry) ?? (entry.skipped ? "skipped" : entry.dispatchFailed ? "failed" : entry.claimedAt ? "unconfirmed" : batch.canceled ? "skipped" : "staged");
       return {
         index,
         jobId: entry.jobId,
-        status,
+        status: this.entryStatus(batch, entry),
         skipped: !!entry.skipped,
         problem: entry.problem,
         // Return a fresh bounded DTO; downstream formatting must not be able
@@ -6355,9 +6357,8 @@ var ManagedBatches = class extends EventEmitter {
     this.store.syncIfModifiedExternally();
     const batch = this.get(scope, id);
     const failed = batch.entries.filter(
-      (entry) => (!jobId || entry.jobId === jobId) && (entry.dispatchFailed || (this.ownedJob(batch, entry)?.status ?? this.terminalEvidence(batch, entry)) === "failed")
+      (entry) => (!jobId || entry.jobId === jobId) && this.entryStatus(batch, entry) === "failed"
     );
-    if (!failed.length) throw Error(jobId ? "\u6307\u5B9A\u7684\u6279\u6B21\u9879\u672A\u5904\u4E8E\u660E\u786E\u7684\u5931\u8D25\u72B6\u6001\u3002" : "\u6B64\u6279\u6B21\u6CA1\u6709\u660E\u786E\u5931\u8D25\u7684\u4EFB\u52A1\u3002");
     return { endpoint: batch.endpoint, title: batch.title, entries: failed };
   }
   async advance() {
@@ -6510,6 +6511,21 @@ function resolveWorkflowInputSpec(definition, inputName, readInput) {
     remaining = remaining.slice(dot + 1);
   }
   return { dynamicPath };
+}
+function displacedDynamicWidgets(definition, before, after, writtenInputs) {
+  const read = (inputs) => (key) => own(inputs, key);
+  const previous = read(before), current = read(after);
+  if (![...writtenInputs].some((key) => {
+    if (Object.is(previous(key), current(key))) return false;
+    const { spec } = resolveWorkflowInputSpec(definition, key, previous);
+    return Array.isArray(spec) && spec[0] === DYNAMIC_COMBO_V3;
+  })) return [];
+  return Object.keys(before).filter((key) => {
+    if (!key.includes(".") || writtenInputs.has(key) || !["string", "number", "boolean"].includes(typeof before[key])) return false;
+    const old = resolveWorkflowInputSpec(definition, key, previous);
+    if (!old.dynamicPath || old.spec === void 0) return false;
+    return resolveWorkflowInputSpec(definition, key, current).absentFromResolvedBranch === true;
+  });
 }
 
 // src/workflows/seed.ts
@@ -7947,6 +7963,25 @@ async function readOperator(dir) {
     throw Error("\u672C\u673A\u6388\u6743\u8BB0\u5F55\u683C\u5F0F\u65E0\u6548\u3002");
   return p;
 }
+async function withOperatorLock(dir, action) {
+  const release = await import_proper_lockfile3.default.lock(dir, {
+    lockfilePath: path7.join(dir, "operator.lock"),
+    retries: { retries: 4, minTimeout: 20, maxTimeout: 80 },
+    stale: 5e3
+  });
+  try {
+    return await action();
+  } finally {
+    await release();
+  }
+}
+async function dispatchWithOperatorTrust(dir, classes, dispatch) {
+  await withOperatorLock(dir, async () => {
+    const allowed = new Set((await readOperator(dir)).trustedClasses);
+    if (!classes.every((cls) => allowed.has(cls))) throw Error("Custom node grant is no longer present.");
+    dispatch();
+  });
+}
 
 // src/scoped/service/classic-route.ts
 var file = () => path8.join(dataHome(), "operator", "shared-notification-route.json");
@@ -8607,7 +8642,7 @@ function applyOverrides(raw, overrides = {}, info, options = {}) {
   if (!record2(overrides) || Object.keys(overrides).length > 256)
     throw Error("\u53C2\u6570\u8986\u76D6\u5FC5\u987B\u662F\u6700\u591A 256 \u9879\u7684\u5BF9\u8C61\u3002");
   const byKey = new Map(normalizedParameters(g).map((p) => [p.key, p]));
-  const previous = /* @__PURE__ */ new Map();
+  const edits = /* @__PURE__ */ new Map();
   for (const [k, v] of Object.entries(overrides)) {
     const p = byKey.get(k);
     if (!p)
@@ -8616,17 +8651,20 @@ function applyOverrides(raw, overrides = {}, info, options = {}) {
     if (err)
       throw Error(p.key + "\uFF1A" + err);
     const n = g[p.nodeId];
-    if (!previous.has(p.nodeId) && info)
-      previous.set(p.nodeId, { inputs: { ...n.inputs }, schema: schemaInputs(nodeSchema(info, n.class_type), n.inputs) });
+    if (info) {
+      let edit = edits.get(p.nodeId);
+      if (!edit) {
+        edit = { before: { ...n.inputs }, written: /* @__PURE__ */ new Set() };
+        edits.set(p.nodeId, edit);
+      }
+      edit.written.add(p.input);
+    }
     n.inputs[p.input] = v;
   }
-  for (const [id, before] of previous) {
-    const n = g[id], next = schemaInputs(nodeSchema(info, n.class_type), n.inputs);
-    const changed = [...before.schema.selectors].filter((k) => before.inputs[k] !== n.inputs[k]);
-    for (const k of Object.keys(before.inputs)) {
-      if (!own2(overrides, id + "." + k) && own2(before.schema.fields, k) && !own2(next.fields, k) && changed.some((sel) => k.startsWith(sel + ".")))
-        delete n.inputs[k];
-    }
+  for (const [id, { before, written }] of edits) {
+    const n = g[id];
+    for (const k of displacedDynamicWidgets(nodeSchema(info, n.class_type), before, n.inputs, written))
+      delete n.inputs[k];
   }
   g = alignInstalledModelOptions(g, info);
   const finalByKey = new Map(normalizedParameters(g, info).map((p) => [p.key, p]));
@@ -10698,14 +10736,14 @@ var JobManager = class _JobManager extends EventEmitter2 {
       if (!observed.length) return;
       let queue;
       try {
-        queue = await this.client.getQueue();
+        queue = await this.client.getQueue(selection);
       } catch {
-        return;
       }
+      if (!sameTarget()) return;
       const located = /* @__PURE__ */ new Map();
       const index = (row, position) => located.set(row[1], located.has(row[1]) ? null : { row, position });
-      for (const row of queue.queue_running) index(row, 0);
-      const pending = pendingQueueOrder(queue.queue_pending);
+      for (const row of queue?.queue_running ?? []) index(row, 0);
+      const pending = pendingQueueOrder(queue?.queue_pending ?? []);
       pending.rows.forEach((row, idx) => index(row, idx + 1));
       const missing = [];
       for (const before of observed) {
@@ -12088,6 +12126,9 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
   matchingMeta(s, meta) {
     return meta === void 0 || isObj(meta) && (!Object.hasOwn(meta, "client_id") || meta.client_id === this.store.clientId) && (!Object.hasOwn(meta, "agy_comfyui_job_id") || meta.agy_comfyui_job_id === s.job.id);
   }
+  provesSubmission(s, meta) {
+    return isObj(meta) && meta.client_id === this.store.clientId && meta.agy_comfyui_job_id === s.job.id;
+  }
   notificationPlans(scope, terminalOnly = false) {
     requireScope(scope);
     return [...this.jobs.values()].filter((s) => s.job.scope === scope && (!terminalOnly || done(s.job.status)) && validNotificationTag(s.notificationTag)).map((s) => ({ jobId: s.job.id, tag: s.notificationTag }));
@@ -12565,7 +12606,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
       relativePath: subfolder + "/" + result.name
     };
   }
-  async run(input, signal) {
+  async run(input, signal, guard) {
     this.enforceOpen();
     signal?.throwIfAborted();
     requireScope(input.scope);
@@ -12602,7 +12643,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
         return clone(old.job);
       }
     }
-    const p = this.submit(clone(input), sig2, signal);
+    const p = this.submit(clone(input), sig2, signal, guard);
     this.submissions.add(p);
     if (key) this.submitFlights.set(key, { signature: sig2, promise: p });
     try {
@@ -12612,18 +12653,21 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
       if (key) this.submitFlights.delete(key);
     }
   }
-  async submit(input, sig2, signal) {
+  async submit(input, sig2, signal, guard) {
     const target = this.base;
     const admission = AbortSignal.any(signal ? [this.shutdownAdmission.signal, this.recoveryAbort.signal, signal] : [this.shutdownAdmission.signal, this.recoveryAbort.signal]);
     const classes = [...new Set(Object.values(input.workflow).map((n) => n.class_type))];
+    const needsGrant = /* @__PURE__ */ new Set();
     for (let i = 0; i < classes.length; i += 4) {
       await Promise.all(
         classes.slice(i, i + 4).map(async (name) => {
           const part = await this.listNodes(name, admission);
           const def = isObj(part) && Object.hasOwn(part, name) ? part[name] : void 0;
           if (!isObj(def)) throw Error("Missing local ComfyUI node: " + safeError(name));
-          if (def.api_node === true || def.is_api_node === true || /^comfy_api_nodes(?:\.|$)/.test(String(def.python_module ?? "")))
+          const { cloud, custom } = nodeTrustMetadata(def);
+          if (cloud)
             throw Error("Cloud/API nodes are not enabled in this local-only studio: " + safeError(name));
+          if (!LOCAL_NODE_CLASSES.has(name) || custom) needsGrant.add(name);
         })
       );
     }
@@ -12638,8 +12682,14 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     const graphSize = Buffer.byteLength(JSON.stringify(input.workflow));
     if (this.graphBytes + graphSize > 192 * 1024 * 1024)
       throw Error("Studio workflow storage quota reached.");
-    this.graphBytes += graphSize;
     const id = randomUUID4();
+    const body = postJson({
+      client_id: this.store.clientId,
+      prompt_id: id,
+      prompt: wirePromptSeeds(input.workflow),
+      extra_data: { agy_comfyui_job_id: id }
+    });
+    this.graphBytes += graphSize;
     const s = {
       job: {
         id,
@@ -12677,27 +12727,34 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     this.index(s);
     this.pendingHttp.add(id);
     try {
-      if (this.closed || admission.aborted || this.base !== target) {
+      let post;
+      let stopped = "Request stopped before dispatch; no workflow was submitted.";
+      const startPost = () => {
+        if (post || this.closed || admission.aborted || this.base !== target) return;
+        this.sendJob(s);
+        post = json(s.server, "/prompt", body, this.httpMs, 1024 * 1024);
+        void post.catch(() => {
+        });
+      };
+      if (!this.closed && !admission.aborted && this.base === target) {
+        if (guard && needsGrant.size) {
+          try {
+            await guard([...needsGrant].sort(), startPost);
+          } catch {
+            stopped = "\u81EA\u5B9A\u4E49\u8282\u70B9\u7684\u672C\u673A\u4FE1\u4EFB\u5DF2\u64A4\u9500\u6216\u65E0\u6CD5\u786E\u8BA4\uFF1B\u6CA1\u6709\u63D0\u4EA4\u4EFB\u52A1\u3002";
+          }
+        } else startPost();
+      }
+      if (!post) {
+        s.requestSent = false;
         delete s.notificationTag;
-        this.setTerminal(s, "failed", "Request stopped before dispatch; no workflow was submitted.");
+        this.setTerminal(s, "failed", stopped);
         await this.save(s).catch(() => {
         });
         return clone(s.job);
       }
-      this.sendJob(s);
       try {
-        const result = await json(
-          s.server,
-          "/prompt",
-          postJson({
-            client_id: this.store.clientId,
-            prompt_id: id,
-            prompt: wirePromptSeeds(s.graph),
-            extra_data: { agy_comfyui_job_id: id }
-          }),
-          this.httpMs,
-          1024 * 1024
-        );
+        const result = await post;
         if (!isObj(result) || !idOk(result.prompt_id))
           throw Error("Missing valid prompt ID in acknowledgment.");
         if (!this.identify(s, result.prompt_id)) throw Error("ComfyUI returned a duplicate prompt ID.");
@@ -12906,7 +12963,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
   }
   ownsOutputHistory(s, pid, h2) {
     if (!isObj(h2) || !Array.isArray(h2.prompt)) return false;
-    return h2.prompt[1] === pid && h2.prompt[3]?.client_id === this.store.clientId && h2.prompt[3]?.agy_comfyui_job_id === s.job.id;
+    return h2.prompt[1] === pid && this.provesSubmission(s, h2.prompt[3]);
   }
   applyHistory(s, pid, h2, enrich = false, previousText) {
     if (this.closed || this.base !== s.server || s.job.promptId !== pid || !isObj(h2) || done(s.job.status) && !enrich)
@@ -12917,7 +12974,9 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     if (!evidence) return false;
     const historyStatus = evidence.outcome === "completed" ? "succeeded" : evidence.outcome === "canceled" ? "cancelled" : evidence.outcome;
     const owned = this.ownsOutputHistory(s, pid, h2);
+    if (!s.acknowledged && !owned) return false;
     if (done(s.job.status) && enrich && (historyStatus !== s.job.status || !owned)) return false;
+    if (owned && historyStatus) s.acknowledged = true;
     const count = s.job.outputs.length;
     const observedOutputs = owned && isObj(h2.outputs) ? Object.entries(h2.outputs) : void 0;
     const missingKnownMedia = new Set(s.job.outputs.map((o) => o.id));
@@ -13089,10 +13148,10 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
         if (!unchanged(s)) continue;
         const fromPrompt = byPid.get(s.job.promptId ?? "");
         const fromMarker = byJobMarker.get(s.job.id);
-        const exact = fromPrompt && this.matchingMeta(s, fromPrompt.meta) ? fromPrompt : void 0;
+        const exact = fromPrompt && this.matchingMeta(s, fromPrompt.meta) && (s.acknowledged || this.provesSubmission(s, fromPrompt.meta)) ? fromPrompt : void 0;
         const marked = fromMarker && byPid.get(fromMarker.pid) === fromMarker ? fromMarker : void 0;
-        const conflicting = fromPrompt === null || fromMarker === null || fromMarker && !marked || exact && marked && exact !== marked;
-        const ent = conflicting ? void 0 : exact ?? marked;
+        const conflicting = fromPrompt === null || fromMarker === null || fromMarker && !marked || exact && marked && exact !== marked || s.acknowledged && marked && marked.pid !== s.job.promptId;
+        const ent = conflicting ? void 0 : exact ?? (s.acknowledged ? void 0 : marked);
         if (ent && this.identify(s, ent.pid)) {
           s.acknowledged = true;
           s.job.status = ent.state;
@@ -13286,7 +13345,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     };
     let queuedOnly = false;
     const mentions = (x) => Array.isArray(x) && x[1] === pid;
-    const mine = (x) => mentions(x) && this.matchingMeta(s, x[3]) && (x[3]?.client_id === this.store.clientId || x[3]?.agy_comfyui_job_id === s.job.id);
+    const mine = (x) => mentions(x) && this.matchingMeta(s, x[3]) && (s.acknowledged ? x[3]?.client_id === this.store.clientId || x[3]?.agy_comfyui_job_id === s.job.id : this.provesSubmission(s, x[3]));
     const liveState = async () => {
       checkPreDispatch();
       const queue = await json(s.server, "/queue", { signal: preflight }, this.httpMs, 24 * 1024 * 1024).catch((error) => {
@@ -14395,7 +14454,8 @@ var Runtime = class {
   async dispatch(method, a, signal) {
     if (this.closing) fail("\u6B63\u5728\u9000\u51FA\u3002");
     if (method === "internal_take_notice") return this.notice(signal);
-    if (method === "internal_retry_exact_parent") method = "retry_job";
+    if (method === "internal_run_guarded_dispatch") method = "run_workflow";
+    if (method === "internal_retry_guarded_dispatch" || method === "internal_retry_exact_parent") method = "retry_job";
     if (signal?.aborted) fail("\u5DE5\u4F5C\u5BA4\u8BF7\u6C42\u5DF2\u505C\u6B62\u3002");
     if (method === "read_completion") return this.redemption(a, signal);
     if (method === "open_session" || ["open_panel", "studio", "side_panel"].includes(method)) {
@@ -14559,7 +14619,7 @@ var Runtime = class {
           scope: s.key,
           idempotencyKey: a.idempotencyKey,
           notificationTag: tag
-        }, signal);
+        }, signal, (classes, start) => dispatchWithOperatorTrust(s.dir, classes, start));
         return { job: this.job(s, job) };
       }
       case "find_submission": {
@@ -14669,7 +14729,7 @@ var Runtime = class {
           scope: s.key,
           idempotencyKey: a.idempotencyKey,
           notificationTag: tag
-        }, signal);
+        }, signal, (classes, start) => dispatchWithOperatorTrust(s.dir, classes, start));
         return { job: this.job(s, job) };
       }
       case "get_outputs":
@@ -15106,7 +15166,12 @@ var Broker = class {
     const invoke = (ep2, a) => {
       if (this.own?.token === ep2.token)
         return method === "ping" ? Promise.resolve({ ok: true, wire: WIRE, version: VERSION }) : this.rt.dispatch(method, a, signal);
-      return this.remote(ep2, method === "retry_job" ? "internal_retry_exact_parent" : method, a, 13e4, signal);
+      const wireMethod = method === "run_workflow" ? "internal_run_guarded_dispatch" : method === "retry_job" ? "internal_retry_guarded_dispatch" : method;
+      return this.remote(ep2, wireMethod, a, 13e4, signal).catch((error) => {
+        if (wireMethod !== method && error instanceof Error && error.message === "\u672A\u77E5\u5DE5\u5177\u3002")
+          throw Error("\u65E7\u5DE5\u4F5C\u5BA4\u534F\u8C03\u5668\u7F3A\u5C11\u63D0\u4EA4\u65F6\u4FE1\u4EFB\u6821\u9A8C\uFF1B\u6CA1\u6709\u63D0\u4EA4\u4EFB\u52A1\u3002\u8BF7\u5148\u5173\u95ED\u65E7 MCP \u5BA2\u6237\u7AEF\u548C Sidecar \u518D\u91CD\u8BD5\u3002");
+        throw error;
+      });
     };
     const ep = await this.endpoint();
     if (this.closed || signal?.aborted) fail("\u534F\u8C03\u5668\u8BF7\u6C42\u5DF2\u505C\u6B62\u3002");

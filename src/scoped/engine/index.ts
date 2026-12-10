@@ -8,6 +8,7 @@ import { Store, type IndexedStoredJob } from './store.js';
 import { addScopedTextOutput, completeScopedTextOutputs, type ScopedTextArchive } from './text-output.js';
 import { readPortLocks } from '../../comfyui/discovery.js';
 import { hasComfySystemStats, projectComfySystemStats } from '../../comfyui/system-stats.js';
+import { LOCAL_NODE_CLASSES, nodeTrustMetadata } from '../library/graph.js';
 import {
   fetchBytes,
   coherentMediaFields,
@@ -60,6 +61,9 @@ const ARCHIVE_BATCH = 16;
 const ARCHIVE_RECHECK_MS = 30000;
 type RecoveryOptions = { target?: IndexedStoredJob; offline?: boolean; explicit?: boolean; scope?: string };
 type HistoryObservation = 'terminal' | 'present' | 'absent' | 'unverified';
+// Internal coordinator hook: hold the local operator's grant lock through the
+// synchronous start of the POST, never through the device acknowledgement.
+type DispatchGuard = (classes: readonly string[], start: () => void) => Promise<void>;
 const idOk = (x: unknown): x is string =>
   typeof x === 'string' && /^[a-zA-Z0-9._-]{1,160}$/.test(x) && x !== '.' && x !== '..';
 const validQueueRows = (value: unknown) =>
@@ -254,6 +258,9 @@ export class JobEngine extends EventEmitter {
         (!Object.hasOwn(meta, 'client_id') || meta.client_id === this.store.clientId) &&
         (!Object.hasOwn(meta, 'agy_comfyui_job_id') || meta.agy_comfyui_job_id === s.job.id))
     );
+  }
+  private provesSubmission(s: IndexedStoredJob, meta: unknown) {
+    return isObj(meta) && meta.client_id === this.store.clientId && meta.agy_comfyui_job_id === s.job.id;
   }
   notificationPlans(scope: string, terminalOnly = false): { jobId: string; tag: string }[] {
     requireScope(scope);
@@ -772,7 +779,7 @@ export class JobEngine extends EventEmitter {
       relativePath: subfolder + '/' + result.name,
     };
   }
-  async run(input: RunInput, signal?: AbortSignal): Promise<Job> {
+  async run(input: RunInput, signal?: AbortSignal, guard?: DispatchGuard): Promise<Job> {
     this.enforceOpen();
     signal?.throwIfAborted();
     requireScope(input.scope);
@@ -826,7 +833,7 @@ export class JobEngine extends EventEmitter {
         return clone(old.job);
       }
     }
-    const p = this.submit(clone(input), sig, signal);
+    const p = this.submit(clone(input), sig, signal, guard);
     this.submissions.add(p);
     if (key) this.submitFlights.set(key, { signature: sig, promise: p });
     try {
@@ -836,7 +843,7 @@ export class JobEngine extends EventEmitter {
       if (key) this.submitFlights.delete(key);
     }
   }
-  private async submit(input: RunInput, sig: string, signal?: AbortSignal): Promise<Job> {
+  private async submit(input: RunInput, sig: string, signal?: AbortSignal, guard?: DispatchGuard): Promise<Job> {
     const target = this.base;
     const admission = AbortSignal.any(signal
       ? [this.shutdownAdmission.signal, this.recoveryAbort.signal, signal]
@@ -844,18 +851,17 @@ export class JobEngine extends EventEmitter {
     // Installed node catalogs may be tens of MiB. Check only the distinct classes in this
     // specific submission, including retries, with bounded fan-out and no whole-catalog clone.
     const classes = [...new Set(Object.values(input.workflow).map((n) => n.class_type))];
+    const needsGrant = new Set<string>();
     for (let i = 0; i < classes.length; i += 4) {
       await Promise.all(
         classes.slice(i, i + 4).map(async (name) => {
           const part = await this.listNodes(name, admission);
           const def = isObj(part) && Object.hasOwn(part, name) ? part[name] : undefined;
           if (!isObj(def)) throw Error('Missing local ComfyUI node: ' + safeError(name));
-          if (
-            def.api_node === true ||
-            def.is_api_node === true ||
-            /^comfy_api_nodes(?:\.|$)/.test(String(def.python_module ?? ''))
-          )
+          const { cloud, custom } = nodeTrustMetadata(def);
+          if (cloud)
             throw Error('Cloud/API nodes are not enabled in this local-only studio: ' + safeError(name));
+          if (!LOCAL_NODE_CLASSES.has(name) || custom) needsGrant.add(name);
         }),
       );
     }
@@ -875,8 +881,14 @@ export class JobEngine extends EventEmitter {
     const graphSize = Buffer.byteLength(JSON.stringify(input.workflow));
     if (this.graphBytes + graphSize > 192 * 1024 * 1024)
       throw Error('Studio workflow storage quota reached.');
-    this.graphBytes += graphSize;
     const id = randomUUID();
+    const body = postJson({
+      client_id: this.store.clientId,
+      prompt_id: id,
+      prompt: wirePromptSeeds(input.workflow),
+      extra_data: { agy_comfyui_job_id: id },
+    });
+    this.graphBytes += graphSize;
     const s: StoredJob = {
       job: {
         id,
@@ -915,29 +927,36 @@ export class JobEngine extends EventEmitter {
     this.index(s);
     this.pendingHttp.add(id);
     try {
-      // Write the request identity BEFORE dispatch. A crash or timeout never replays POST /prompt.
-      if (this.closed || admission.aborted || this.base !== target) {
+      // Reserve the request identity before POST. A crash or timeout never
+      // replays it. Recheck admission after waiting for the operator lock.
+      let post: Promise<unknown> | undefined;
+      let stopped = 'Request stopped before dispatch; no workflow was submitted.';
+      const startPost = () => {
+        if (post || this.closed || admission.aborted || this.base !== target) return;
+        this.sendJob(s);
+        // Do not tie an already-dispatched POST to cancellation of its caller.
+        post = json(s.server, '/prompt', body, this.httpMs, 1024 * 1024);
+        // The policy lock may be releasing while the device replies.
+        void post.catch(() => {});
+      };
+      if (!this.closed && !admission.aborted && this.base === target) {
+        if (guard && needsGrant.size) {
+          try {
+            await guard([...needsGrant].sort(), startPost);
+          } catch {
+            stopped = '自定义节点的本机信任已撤销或无法确认；没有提交任务。';
+          }
+        } else startPost();
+      }
+      if (!post) {
+        s.requestSent = false;
         delete s.notificationTag;
-        this.setTerminal(s, 'failed', 'Request stopped before dispatch; no workflow was submitted.');
+        this.setTerminal(s, 'failed', stopped);
         await this.save(s).catch(() => {});
         return clone(s.job);
       }
-      this.sendJob(s);
       try {
-        // Once dispatch starts, a cancelled caller does not cancel the GPU job
-        // or stop observing its acknowledgement through the durable reservation.
-        const result = await json(
-          s.server,
-          '/prompt',
-          postJson({
-            client_id: this.store.clientId,
-            prompt_id: id,
-            prompt: wirePromptSeeds(s.graph),
-            extra_data: { agy_comfyui_job_id: id },
-          }),
-          this.httpMs,
-          1024 * 1024,
-        );
+        const result = await post;
         if (!isObj(result) || !idOk(result.prompt_id))
           throw Error('Missing valid prompt ID in acknowledgment.');
         if (!this.identify(s, result.prompt_id)) throw Error('ComfyUI returned a duplicate prompt ID.');
@@ -1193,8 +1212,7 @@ export class JobEngine extends EventEmitter {
   }
   private ownsOutputHistory(s: IndexedStoredJob, pid: string, h: unknown): boolean {
     if (!isObj(h) || !Array.isArray(h.prompt)) return false;
-    return h.prompt[1] === pid &&
-      h.prompt[3]?.client_id === this.store.clientId && h.prompt[3]?.agy_comfyui_job_id === s.job.id;
+    return h.prompt[1] === pid && this.provesSubmission(s, h.prompt[3]);
   }
   private applyHistory(
     s: IndexedStoredJob, pid: string, h: unknown, enrich = false, previousText?: ScopedTextArchive,
@@ -1221,7 +1239,12 @@ export class JobEngine extends EventEmitter {
     // needs the exact submitted request and client, even on successful jobs.
     // An unmarked empty map must not permanently suppress later verified media.
     const owned = this.ownsOutputHistory(s, pid, h);
+    // The client-minted ID in an unacknowledged reservation is not an
+    // acceptance receipt. Legacy unmarked history remains usable only
+    // after the original submission identity has been established.
+    if (!s.acknowledged && !owned) return false;
     if (done(s.job.status) && enrich && (historyStatus !== s.job.status || !owned)) return false;
+    if (owned && historyStatus) s.acknowledged = true;
     const count = s.job.outputs.length;
     const observedOutputs = owned && isObj(h.outputs) ? Object.entries(h.outputs) : undefined;
     const missingKnownMedia = new Set(s.job.outputs.map(o => o.id));
@@ -1407,11 +1430,15 @@ export class JobEngine extends EventEmitter {
         if (!unchanged(s)) continue;
         const fromPrompt = byPid.get(s.job.promptId ?? '');
         const fromMarker = byJobMarker.get(s.job.id);
-        const exact = fromPrompt && this.matchingMeta(s, fromPrompt.meta) ? fromPrompt : undefined;
+        const exact = fromPrompt && this.matchingMeta(s, fromPrompt.meta) &&
+          (s.acknowledged || this.provesSubmission(s, fromPrompt.meta)) ? fromPrompt : undefined;
         const marked = fromMarker && byPid.get(fromMarker.pid) === fromMarker ? fromMarker : undefined;
         const conflicting = fromPrompt === null || fromMarker === null ||
-          (fromMarker && !marked) || (exact && marked && exact !== marked);
-        const ent = conflicting ? undefined : exact ?? marked;
+          (fromMarker && !marked) || (exact && marked && exact !== marked) ||
+          (s.acknowledged && marked && marked.pid !== s.job.promptId);
+        // Alternate IDs are recovery candidates only until the original
+        // job's server-issued prompt ID has been established.
+        const ent = conflicting ? undefined : exact ?? (s.acknowledged ? undefined : marked);
         if (ent && this.identify(s, ent.pid)) {
           s.acknowledged = true;
           s.job.status = ent.state;
@@ -1655,7 +1682,9 @@ export class JobEngine extends EventEmitter {
     const mine = (x: any) =>
       mentions(x) &&
       this.matchingMeta(s, x[3]) &&
-      (x[3]?.client_id === this.store.clientId || x[3]?.agy_comfyui_job_id === s.job.id);
+      (s.acknowledged
+        ? x[3]?.client_id === this.store.clientId || x[3]?.agy_comfyui_job_id === s.job.id
+        : this.provesSubmission(s, x[3]));
     const liveState = async () => {
       // A durable local record is not enough to authorize a current ComfyUI
       // queue mutation. Recheck ownership on both the initial and fallback path.

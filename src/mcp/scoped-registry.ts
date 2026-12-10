@@ -26,6 +26,7 @@ import { guardedUiAction } from '../merged/guarded-ui.js';
 import { wholeLegacyMedia } from '../merged/legacy-media.js';
 import * as native from '../merged/receipts.js';
 import { summarizeJobForModel,compactDetailParams,submissionState,openLocalFolder,endpointMismatch,expectedComfyUrlSchema, type ToolRuntimeContext } from './tools.js';
+import { hasRetrySource, retrySourceFingerprint, retrySourceRevisionPattern } from './retry-source.js';
 import { isTerminal } from '../jobs/job-manager.js';
 import type { ComfyJob } from '../shared/types.js';
 import { extractWorkflowTopology } from '../workflows/params.js';
@@ -67,7 +68,8 @@ function boundedStudio(snapshot:Obj){
 const unpack=(r:CallToolResult):Obj=>r.structuredContent??JSON.parse((r.content.find(b=>b.type==='text') as {text:string}).text);
 const keep=(o:Obj)=>Object.fromEntries(Object.entries(o).filter(([,v])=>v!==undefined));
 const requiredKey=(k?:string)=>{if(!k)throw Error('请先在同一 Studio 的设置中恢复此旧工作区；不会查找或猜测其他工作区。');return k;};
-const unsupportedLegacyPlan=()=>Error('旧工作区不提供执行计划；未提交。可导入当前工作流库后用 includePlan:true 核对。');
+const unsupportedLegacyPlan=()=>text({code:'WORKFLOW_OPTION_UNSUPPORTED',submitted:false,
+  error:'旧工作区不提供执行计划；未提交。可导入当前工作流库后用 includePlan:true 核对。'},true);
 const edgeVariantRefusal=(code:string,error:string)=>text({
   ok:false,code,error,saved:false,persisted:false,submitted:false,authorizesExecution:false,
 },true);
@@ -98,14 +100,6 @@ function reservationEntry(jobId:string,index:number,job:ComfyJob|undefined) {
     ...(job.archiveIndexOnly ? {archiveIndexOnly:true} : {}),
     ...(job.submissionIssues?.length ? {submissionIssueCount:job.submissionIssues.length} : {})};
 }
-// Output/text enrichment can update an archived row without changing what a
-// retry would send. Fingerprint the source identity and actual execution inputs,
-// not the record's general revision or any mutable output metadata.
-const retrySourceFingerprint=(job:ComfyJob)=>createHash('sha256').update(JSON.stringify([
-  job.id,job.promptId,job.clientId??null,job.studioScope??null,job.conversationId??null,job.comfyUrl??null,
-  job.comfyEndpointInferred===true,job.status,job.createdAt,job.workflowId??null,job.workflowName,job.mode,
-  job.outputNodes??null,job.paramsUsed??null,job.promptGraph??null,
-])).digest('hex');
 class RetrySourceChanged extends Error {}
 function graft(a:Shape,b?:Shape):Shape {
   if(!b)return a;
@@ -179,6 +173,11 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     const legacyReadError = () => text({ code:'WORKFLOW_OPTION_UNSUPPORTED', submitted:false,
       error:'旧工作室不支持此原生选项（设备或版本约束、参数或设备文件分页、连线视图或本机节点线索）；未执行。请改用原生工作流库。' },true);
     function unsupportedLegacyEvidence(){
+      if(k==='retry_job' && raw.expectedRetrySourceRevision!==undefined)
+        return text({code:'RETRY_SOURCE_REVISION_UNSUPPORTED',submitted:false,pendingConfirmation:false,
+          error:'旧工作区不提供原生重跑凭证；未提交。请先核对旧任务，再使用旧工作区支持的失败任务重试。'},true);
+      if((k==='validate_workflow'||k==='ui_workflow_action'&&raw.action==='validate')&&raw.includePlan===true)
+        return unsupportedLegacyPlan();
       if(k==='get_job' && raw.reconcile===true)
         return text({code:'JOB_RECONCILE_UNSUPPORTED',reconciled:false,
           error:'旧工作区不支持按任务主动核对设备历史。请重新读取已存状态或等待原任务；不要重新提交。'},true);
@@ -220,7 +219,6 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
         return callScoped(broker,k,keep({...args,includeGraph:args.includeGraph??includePromptGraph}),e);
       }
       if(k==='validate_workflow' && raw.includePlan!==undefined){
-        if(raw.includePlan)throw unsupportedLegacyPlan();
         const {includePlan:_includePlan,...compatible}=raw;
         return callScoped(broker,k,compatible,e);
       }
@@ -272,7 +270,9 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       (k==='ui_job_action'&&['retry','cancel','delete_asset','open_dir'].includes(raw.action)) ||
       (k==='ui_job_media') || (k==='get_outputs'&&!!raw.jobId));
     if(scope.ownerAvailable===false && actionNeedsOwner)throw Error('宿主没有提供可恢复的所属会话；未提交或修改任务。请在本对话打开 Studio，或用本机配置程序生成并保管视图恢复码，每次调用在 _meta 中传 agy-comfyui/view-capability。');
-    return callScopes.run({...scope,conversationId:contexts.trustedConversationId(e)},async()=>{
+    return callScopes.run({...scope,conversationId:trustedConversation,
+      ...(k==='get_job'?{retrySourceRevision:(job:ComfyJob)=>
+        contexts.retrySourceRevision(retrySourceFingerprint(job),scope.contextId)}:{})},async()=>{
       const key=scope.sessionKey;
       if(k==='find_submission'){
         const r=await findSubmission(ctx.store.paths.dataDir,scope.contextId,raw.idempotencyKey);
@@ -480,7 +480,9 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       if(k==='forget_asset'&&!targetPrivate)return text(await native.forgetNativeAsset(ctx.store,raw.jobId,owner,raw as any));
       if(retryNative){
         const jobId=z.string().trim().min(1).max(128).parse(raw.jobId), key=raw.idempotencyKey;
-        const request={operation:'retry',sourceJobId:jobId},root=ctx.store.paths.dataDir;
+        const expectedRevision=raw.expectedRetrySourceRevision;
+        const request={operation:'retry',sourceJobId:jobId,
+          ...(expectedRevision===undefined?{}:{expectedRetrySourceRevision:expectedRevision})},root=ctx.store.paths.dataDir;
         const replay=(jobIds:string[])=>{
           ctx.store.syncIfModifiedExternally();
           const stored=ctx.store.getJob(jobIds[0]),j=stored&&visibleJob(stored)?stored:undefined;
@@ -488,7 +490,17 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
           return text({ok:!rejected,replayed:true,jobIds,...submissionState(j?[j]:[],1),job:j?summarizeJobForModel(j):undefined},rejected);
         };
         if(key){const existing=await replaySubmission(root,scope.contextId,key,request,1);if(existing)return replay(existing.jobIds);}
+        // Reading a reservation awaited disk I/O; re-read the source before
+        // comparing it to the job the caller inspected.
+        ctx.store.syncIfModifiedExternally();
         const source=visibleNativeJob(jobId);
+        const sourceFingerprint=retrySourceFingerprint(source);
+        if(expectedRevision!==undefined) {
+          const current=hasRetrySource(source)?await contexts.retrySourceRevision(sourceFingerprint,scope.contextId):undefined;
+          e.signal.throwIfAborted();
+          if(current!==expectedRevision)return text({ok:false,code:'RETRY_SOURCE_CHANGED',jobId,
+            submitted:false,pendingConfirmation:false,error:'已核对的重跑来源已变化；没有发送新的生成请求。请重新查看原任务。'},true);
+        }
         if(!['failed','completed','canceled'].includes(source.status)||!source.promptGraph)throw Error('此任务尚未确认终态或没有可重跑的图；不会重提。');
         if(source.comfyEndpointInferred || !source.comfyUrl)return text({ok:false,code:'RETRY_SOURCE_DEVICE_UNVERIFIED',
           jobId,submitted:false,pendingConfirmation:false,error:'原任务没有可核实的原始设备地址；不会在补填地址或当前设备上重跑。若需要重新生成，请先另行验证一份工作流。'},true);
@@ -496,13 +508,10 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
         const mismatch=endpointMismatch(raw.expectedComfyUrl,endpoint);
         if(mismatch)return text({ok:false,...mismatch},true);
         if(source.comfyUrl&&source.comfyUrl!==endpoint)throw Error('请先返回原设备端点；未提交。');
-        const sourceFingerprint=retrySourceFingerprint(source);
         const verifySource=(j:ComfyJob|undefined)=>{
           if(!j || !visibleJob(j) || retrySourceFingerprint(j)!==sourceFingerprint)
             throw new RetrySourceChanged('原任务记录或用于重跑的配置已变化；没有发送新的生成请求。请重新核对原任务。');
         };
-        const info=await ctx.client.getObjectInfo(undefined,AbortSignal.any([selection,e.signal]));
-        await assertNativeNodePolicy(source.promptGraph,info,endpoint,{mediaInputs:ctx.client.recentInputMedia(scope.contextId)});
         const check=()=>{
           e.signal.throwIfAborted();
           if(selection.aborted||ctx.client.getBaseUrl()!==endpoint||ctx.endpointEpoch?.value!==serial)throw Error('设备连接已切换；未提交。');
@@ -511,6 +520,9 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
         };
         let reservation:Awaited<ReturnType<typeof reserveSubmission>>|undefined;
         try {
+          check();
+          const info=await ctx.client.getObjectInfo(undefined,AbortSignal.any([selection,e.signal]));
+          await assertNativeNodePolicy(source.promptGraph,info,endpoint,{mediaInputs:ctx.client.recentInputMedia(scope.contextId)});
           check();
           reservation=key?await reserveSubmission(root,scope.contextId,key,request,1):undefined;
           if(reservation&&!reservation.fresh)return replay(reservation.jobIds);
@@ -550,7 +562,6 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
           args={workflowId:raw.workflowId,mode:raw.mode,overrides:raw.params??raw.overrides,idempotencyKey:raw.idempotencyKey,label:raw.workflowName??raw.label,timeoutMs:raw.timeoutMs??(raw.waitTimeoutSec?Math.min(raw.waitTimeoutSec*1000,110000):undefined)};
         }
         if(k==='validate_workflow'){
-          if(raw.includePlan)throw unsupportedLegacyPlan();
           if(raw.checkRemoteServer===false)throw Error('此旧工作区验证仅支持联网核对。可用 get_workflow(includePromptGraph:true) 获取 API 图，再作为 workflowJson 做静态检查。');
           if(raw.workflowJson!==undefined)throw Error('只可指定一个工作流验证源。');
           args={workflowId:raw.workflowId,overrides:raw.params??raw.overrides};
@@ -910,7 +921,9 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       const [schema,description,readOnlyHint]=definitions[k];
       const shape=k==='get_media'?(schema as Shape).extend({mediaRevision:z.string().regex(/^[0-9a-f]{64}$/).optional()
         .describe('Native output only. Required at any nonzero offset; copy the mediaRevision returned by the first chunk.')}):
-        k==='retry_job'?(schema as Shape).extend({expectedComfyUrl:expectedComfyUrlSchema}):schema as Shape;
+        k==='retry_job'?(schema as Shape).extend({expectedComfyUrl:expectedComfyUrlSchema,
+          expectedRetrySourceRevision:z.string().regex(retrySourceRevisionPattern).optional()
+            .describe('Optional exact native retry source proof from get_job. Reread the original job if it has changed.')}):schema as Shape;
       const snapshot=k==='snapshot'?handlers.get('ui_state')?.schema:undefined;
       const opt=snapshot?graft(snapshot,shape):shape.shape.sessionKey?shape.partial({sessionKey:true}):shape;
       const desc=k==='bind_chat'?'确认本机配置程序签发的票据；绑定工作由宿主 PostToolUse 处理。':k==='snapshot'?'读取当前 Studio 可见的统一队列、工作流和资产快照。':description;
@@ -919,7 +932,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       const purpose = k==='update_settings'?'更新可修改的地址/等待时长，或关闭通知。目录和通知路由由本机操作人单独授权。':
         k==='find_submission'?'按当前 Studio 的原幂等键查找原始提交。原生多项提交按预留顺序返回逐项本地记录，不核对实时队列。legacyLookup:unavailable 表示旧工作区未能核对；找不到或核对不全时不要重新生成。':
         k==='get_media'?'按任务和输出 ID 读取媒体。原生后续片段必须携带首块的 mediaRevision。已关联旧工作区不能验证归档媒体版本，仅返回从偏移量 0 一次读完的小文件。':
-        k==='retry_job'?'重跑已结束的原生任务，可带 expectedComfyUrl 锁定设备。已恢复的旧工作区只支持重试失败或取消的任务。使用原幂等键查询已产生的任务，不要在结果不明时盲目重试。':
+        k==='retry_job'?'重跑已结束的原生任务，使用 get_job 返回的 retrySourceRevision 作为 expectedRetrySourceRevision，锁定检查过的执行参数和图；可带 expectedComfyUrl 锁定设备。已恢复的旧工作区只支持重试失败或取消的任务。使用原幂等键查询已产生的任务，不要在结果不明时盲目重试。':
         k==='debug_log'?'读取当前上下文最近的任务时间、状态和 ID；没有提示词、路径或其他上下文。':desc.replace(/本工作室/g,'当前上下文');
       publish(k,{description:purpose,inputSchema:opt,annotations:{readOnlyHint,openWorldHint:false}},(a,e)=>route(k,a,e),k==='open_session',pub);
     }

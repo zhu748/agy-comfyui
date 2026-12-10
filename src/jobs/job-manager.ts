@@ -1925,17 +1925,20 @@ export class JobManager extends EventEmitter {
 
       let queue;
       try {
-        queue = await this.client.getQueue();
+        queue = await this.client.getQueue(selection);
       } catch {
-        return; // server offline
+        // A queue route may be temporarily unavailable or malformed while
+        // exact history still works. It proves neither rank nor absence;
+        // keep the original active set eligible for read-only recovery.
       }
+      if (!sameTarget()) return;
 
       type Located = { row: ComfyQueueResponse["queue_pending"][number]; position: number };
       const located = new Map<string, Located | null>();
       const index = (row: Located["row"], position: number) =>
         located.set(row[1], located.has(row[1]) ? null : { row, position });
-      for (const row of queue.queue_running) index(row, 0);
-      const pending = pendingQueueOrder(queue.queue_pending);
+      for (const row of queue?.queue_running ?? []) index(row, 0);
+      const pending = pendingQueueOrder(queue?.queue_pending ?? []);
       pending.rows.forEach((row, idx) => index(row, idx + 1));
 
       const missing: string[] = [];
@@ -1959,8 +1962,8 @@ export class JobManager extends EventEmitter {
             running || pending.exact ? entry.position : undefined, before);
           continue;
         }
-        // A bulk sweep already checked this prompt against the validated
-        // queue snapshot. Only its exact history needs a follow-up read.
+        // A bulk sweep already attempted the queue snapshot. Only this
+        // job's exact history needs a follow-up read, never another queue scan.
         missing.push(live.id);
       }
       let next = 0;

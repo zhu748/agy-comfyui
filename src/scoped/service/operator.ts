@@ -37,21 +37,34 @@ export async function readOperator(dir: string): Promise<Operator> {
     throw Error('本机授权记录格式无效。');
   return p;
 }
-export async function withOperator<T>(k: string, action: (o: Operator) => T | Promise<T>): Promise<T> {
-  const dir = path.join(dataHome(), 'studios', keyOf(k));
-  if (!(await fs.stat(path.join(dir, 'state.json'))).isFile()) throw Error('工作室不存在');
+async function withOperatorLock<T>(dir: string, action: () => Promise<T>): Promise<T> {
   const release = await locks.lock(dir, {
     lockfilePath: path.join(dir, 'operator.lock'),
     retries: { retries: 4, minTimeout: 20, maxTimeout: 80 },
     stale: 5000,
   });
   try {
-    const file = path.join(dir, 'operator.json'),
-      o = await readOperator(dir);
-    const result = await action(o);
-    await atomic(file, o);
-    return result;
+    return await action();
   } finally {
     await release();
   }
+}
+
+export async function withOperator<T>(k: string, action: (o: Operator) => T | Promise<T>): Promise<T> {
+  const dir = path.join(dataHome(), 'studios', keyOf(k));
+  if (!(await fs.stat(path.join(dir, 'state.json'))).isFile()) throw Error('工作室不存在');
+  return withOperatorLock(dir, async () => {
+    const o = await readOperator(dir);
+    const result = await action(o);
+    await atomic(path.join(dir, 'operator.json'), o);
+    return result;
+  });
+}
+
+export async function dispatchWithOperatorTrust(dir: string, classes: readonly string[], dispatch: () => void) {
+  await withOperatorLock(dir, async () => {
+    const allowed = new Set((await readOperator(dir)).trustedClasses);
+    if (!classes.every(cls => allowed.has(cls))) throw Error('Custom node grant is no longer present.');
+    dispatch();
+  });
 }

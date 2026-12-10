@@ -90,7 +90,7 @@ test('batch confirmation cannot survive a tab return or a same-count change of f
   await button(f,confirmRetry).click();
   await f.getByText('已核实重跑批次：'+recordedBatchId,{exact:true}).waitFor();
   assert.equal(calls.length,1);
-  assert.deepEqual(calls[0][1],{action:'retry_failed',batchId,confirm:true,idempotencyKey:calls[0][1].idempotencyKey});
+  assert.deepEqual(calls[0][1],{action:'retry_failed',batchId,confirm:true,idempotencyKey:calls[0][1].idempotencyKey,expectedFailedJobIds:[jobs[1]]});
   assert.ok(calls[0][1].idempotencyKey);
   assert.deepEqual(errors,[]);
 });
@@ -179,11 +179,57 @@ test('unconfirmed batch retry survives pause, uses read-only original-key recove
   await f.getByText('已核实重跑批次：'+recordedBatchId,{exact:true}).waitFor();
   assert.equal(await button(f,lookup).count(),0);
   assert.deepEqual(calls,[
-    ['comfyui_batch_control',{action:'retry_failed',batchId,confirm:true,idempotencyKey:key}],
+    ['comfyui_batch_control',{action:'retry_failed',batchId,confirm:true,idempotencyKey:key,expectedFailedJobIds:[jobs[0]]}],
     ['comfyui_batch_control',{action:'pause',batchId}],
     ['comfyui_find_submission',{idempotencyKey:key}],
-    ['comfyui_batch_control',{action:'retry_failed',batchId,confirm:true,idempotencyKey:key}],
+    ['comfyui_batch_control',{action:'retry_failed',batchId,confirm:true,idempotencyKey:key,expectedFailedJobIds:[jobs[0]]}],
     ['comfyui_find_submission',{idempotencyKey:key}],
   ]);
+  assert.deepEqual(errors,[]);
+});
+
+test('a failed-job set conflict is a verified no-write and requires a fresh target confirmation',opts,async t=>{
+  let batch=rows(['failed','completed','staged']),attempts=0;
+  const {f,calls,errors}=await fixture(t,()=>batch,(_name,args)=>{
+    assert.equal(args.action,'retry_failed');
+    if(++attempts===1){
+      assert.deepEqual(args.expectedFailedJobIds,[jobs[0]]);
+      batch=rows(['completed','failed','staged'],{name:'Current failed targets'});
+      return {isError:true,structuredContent:{code:'BATCH_RETRY_TARGET_CHANGED',submitted:false,actualFailedJobIds:[jobs[1]]}};
+    }
+    assert.deepEqual(args.expectedFailedJobIds,[jobs[1]]);
+    return reply({batch:{id:recordedBatchId}});
+  });
+  await button(f,retry).click();
+  await button(f,confirmRetry).click();
+  await f.getByText(/失败任务列表已变化，未登记重跑/).waitFor();
+  await f.getByText('Current failed targets',{exact:true}).waitFor();
+  assert.equal(await button(f,lookup).count(),0);
+  assert.equal(await button(f,confirmRetry).count(),0);
+  await button(f,retry).click();
+  await button(f,confirmRetry).click();
+  await f.getByText('已核实重跑批次：'+recordedBatchId,{exact:true}).waitFor();
+  assert.notEqual(calls[0][1].idempotencyKey,calls[1][1].idempotencyKey);
+  assert.deepEqual(errors,[]);
+});
+
+test('changed failed targets do not reuse or replace a still-uncertain retry key',opts,async t=>{
+  let batch=rows(['failed','completed','staged']);
+  const {f,calls,errors,refresh}=await fixture(t,()=>batch,(_name,args)=>{
+    assert.deepEqual(args.expectedFailedJobIds,[jobs[0]]);
+    return reply({pendingConfirmation:true,batchId:recordedBatchId});
+  });
+  await button(f,retry).click();
+  await button(f,confirmRetry).click();
+  await button(f,lookup).waitFor();
+  const key=calls[0][1].idempotencyKey;
+  batch=rows(['completed','failed','staged'],{name:'Changed failed targets'});
+  await refresh();
+  await f.getByText('Changed failed targets',{exact:true}).waitFor();
+  await button(f,retry).click();
+  await button(f,confirmRetry).click();
+  await f.getByText(/请先用原提交键找回/).waitFor();
+  await f.getByText(key,{exact:true}).waitFor();
+  assert.equal(calls.length,1,"the earlier submission is recoverable but no retry was sent against different IDs");
   assert.deepEqual(errors,[]);
 });

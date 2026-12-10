@@ -183,3 +183,58 @@ test("installed native hook sends a scoped original-job reconcile cue, not a pla
   assert.doesNotMatch(first, /PRIVATE PROMPT|different-chat-job/);
   assert.deepEqual(invoke(), {});
 });
+
+for (const action of ["import_zip", "import_json", "sync_all_comfy_userdata"]) {
+  test(`Studio retires queued ${action} before host dispatch when its approval is no longer displayed`, opts, async t => {
+    const release = gate(t);
+    const {f, calls, errors} = await fixture(t, async (_name, args, state) => {
+      if (args.action === "free_memory_only") { await release.promise; return reply({}); }
+      assert.equal(args.action, action);
+      if (action === "sync_all_comfy_userdata") {
+        assert.equal(args.expectedComfyUrl, api);
+        return reply({comfyUrl:api, found:1, importedCount:1});
+      }
+      assert.equal(args.overwrite, false);
+      state.workflows = [flow, imported];
+      return reply({ok:true,workflow:imported});
+    });
+    const click = name => f.getByRole("button", {name,exact:true}).click();
+    const writes = () => calls.filter(call => call.args.action === action);
+    const file = f.locator('input[type=file][accept=".json,.zip"]');
+    const button = f.getByRole("button", {name:"从 ComfyUI 同步",exact:true});
+    const choose = () => file.setInputFiles({ name:"preset.zip", mimeType:"application/zip", buffer:Buffer.from("fixture ZIP bytes") });
+    const pasteImport = async () => {
+      await click("导入 JSON");
+      await paste(f).fill('{"1":{"class_type":"PreviewImage","inputs":{}}}');
+      await click("导入并提取参数");
+    };
+    for (let i=0;i<3;i++) await click("仅清缓存");
+    await t.waitFor(()=>assert.equal(calls.filter(call=>call.args.action==="free_memory_only").length,3));
+    if (action === "sync_all_comfy_userdata") {
+      await button.click();
+      assert.equal(await button.isDisabled(),true);
+    } else if (action === "import_zip") {
+      await choose();
+      await t.waitFor(async()=>assert.equal(await file.isDisabled(),true));
+    } else {
+      await pasteImport();
+      const dialog=f.getByRole("dialog");
+      await t.waitFor(async()=>assert.equal(await dialog.getAttribute("aria-busy"),"true"));
+      await click("取消");
+      await dialog.waitFor({state:"hidden"});
+    }
+    assert.deepEqual(writes(),[],"all host slots are still busy");
+    if (action !== "import_json") {
+      await f.getByRole("button",{name:/生成资产/}).click();
+      await f.getByRole("button",{name:/工作流管理/}).click();
+    }
+    release.resolve();
+    await t.waitFor(async()=>assert.equal(await (action==="sync_all_comfy_userdata" ? button : file).isEnabled(),true));
+    assert.deepEqual(writes(),[],"a retired approval must not write after the queue drains");
+    if (action === "import_zip") await choose();
+    else if (action === "import_json") await pasteImport();
+    else await button.click();
+    await t.waitFor(()=>assert.equal(writes().length,1));
+    assert.deepEqual(errors,[]);
+  });
+}

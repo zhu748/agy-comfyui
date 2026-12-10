@@ -221,10 +221,19 @@ function toBase64(bytes: Uint8Array): string {
   return btoa(bin);
 }
 
-function toFileUri(localPath: string): string {
-  const norm = localPath.replace(/\\/g, "/");
-  const encoded=norm.split('/').map((part,i)=>i===0 && /^[A-Za-z]:$/.test(part)?part:encodeURIComponent(part)).join('/');
-  return norm.startsWith("/") ? `file://${encoded}` : `file:///${encoded}`;
+function toFileUri(localPath: string): string | undefined {
+  const encodePath = (value:string) => value.split("/").map(encodeURIComponent).join("/");
+  // Preserve a Windows UNC authority, but do not reinterpret a backslash
+  // embedded in a POSIX filename as a path separator.
+  if (localPath.startsWith("\\\\")) {
+    const unc = /^\\\\([A-Za-z0-9._-]+)\\([^\\/]+)(?:[\\/](.*))?$/.exec(localPath);
+    if (!unc || unc[1]==="." || unc[1]==="..") return;
+    const tail = unc[3]?.replace(/\\/g,"/");
+    return `file://${unc[1]}/${encodeURIComponent(unc[2])}${tail===undefined?"":"/"+encodePath(tail)}`;
+  }
+  const drive = /^([A-Za-z]:)([\\/].*)$/.exec(localPath);
+  if (drive) return `file:///${drive[1]}${encodePath(drive[2].replace(/\\/g,"/"))}`;
+  if (localPath.startsWith("/")) return `file://${encodePath(localPath)}`;
 }
 
 function bannerTone(msg: string): "success" | "warn" | "danger" | "info" {
@@ -318,14 +327,19 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [batchConfirm,setBatchConfirm] = useState<{
     id:string; action:BatchConfirmationAction; target:string; navigation:number; device:number; scope:number; linked:boolean;
   } | null>(null);
-  const batchKeys = useRef(new Map<string,string>());
+  const batchKeys = useRef(new Map<string,{key:string;target:string}>());
   const batchFlights = useRef(new Set<string>());
   const [,refreshBatchControls] = useState(0);
   const [importModalOpen, setImportModalOpen] = useState(false);
+  const importDialogVisit = useRef(0);
+  const showImportDialog = (open:boolean) => {
+    importDialogVisit.current++;
+    setImportModalOpen(open);
+  };
   const importLock = useRef(false);
   const [importing, setImporting] = useState(false);
   useEffect(() => {
-    if (tab !== "workflows") setImportModalOpen(false);
+    if (tab !== "workflows") showImportDialog(false);
   }, [tab]);
   const [importCategory,setImportCategory]=useState(''),[importTags,setImportTags]=useState(''),[importNotes,setImportNotes]=useState('');
   const applyAssetParams=useRef<{id:string;values:Record<string,unknown>}|null>(null);
@@ -584,7 +598,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     if(telemetry.current?.linkedLegacy && !next.linkedLegacy){
       scopeEpoch.current++;lightboxVisit.current++;lightboxIdentity.current='';setConfirmDelete(null);rerunLedger.current.clear(); setDetailJob(null);setAssetAttach(false);setCopyFallback('');applyAssetParams.current=null;retryIntent.current.clear();setLightboxAsset(null);setLightboxDataUrl(null);setThumbUrls({});setFlowDetail(null);
       setSkillContent('');setSkillOpen(false);setSelectedWfId(null);setParamDraft({});attempt.current.clear();setTemplateReview(new Map());
-      setImportModalOpen(false);setImportJsonText("");setImportName("");setImportCategory("");setImportTags("");setImportNotes("");
+      showImportDialog(false);setImportJsonText("");setImportName("");setImportCategory("");setImportTags("");setImportNotes("");
       setJobPage(firstPage);setAssetPage(firstPage);
     }
     acceptedQuery.current=queryKey;accepted.current=n;telemetry.current=next;setState(next);
@@ -1093,13 +1107,13 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       // The cached path is display metadata, not authorization to open it.
       const {path}=await callServerJson<{path?:string}>(app,"comfyui_output_path",{jobId,outputId,openDirectory:false});
       if(!permitted())return;
-      if(typeof path!=="string" || !/^(?:[A-Za-z]:[\\/]|\/|\\\\)/.test(path))
-        throw Error(lang==="en"?"No authorized output path was returned.":"服务未返回已授权的输出路径。");
+      const uri=typeof path==="string" ? toFileUri(path) : undefined;
+      if(!uri)throw Error(lang==="en"?"No authorized output path was returned.":"服务未返回已授权的输出路径。");
       await (app as any).request({
         method: "com.google.antigravity/toggle-aux-pane",
         params: {
           tabType: "fileView",
-          uri: toFileUri(path),
+          uri,
         },
       },z.object({}).passthrough());
     } catch(error) {
@@ -1112,10 +1126,11 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     | { action:"import_zip"; zipBase64:string };
   const importWorkflow = async (prepare:()=>ImportRequest|Promise<ImportRequest>, fromDialog=false) => {
     const app=appRef.current, scope=scopeEpoch.current, navigation=visibleTab.current.revision;
-    const editorVisit=workflowVisit.current;
-    if (!app || importLock.current || visibleTab.current.tab!=="workflows") return;
+    const editorVisit=workflowVisit.current, dialog=importDialogVisit.current;
+    if (!app || importLock.current || visibleTab.current.tab!=="workflows" || fromDialog && !importModalOpen) return;
     const sameScope=()=>appRef.current===app && scope===scopeEpoch.current;
-    const current=()=>sameScope() && visibleTab.current.revision===navigation && workflowVisit.current===editorVisit;
+    const current=()=>sameScope() && visibleTab.current.revision===navigation && workflowVisit.current===editorVisit &&
+      (!fromDialog || importDialogVisit.current===dialog);
     // JSON and ZIP imports are not idempotent. A second in-flight import can
     // create a second saved template under a newly allocated ID.
     importLock.current=true;setImporting(true);
@@ -1123,9 +1138,11 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     try {
       const args=await prepare();
       if (!current()) return;
-      dispatched=true;
       const res=await callServerJson<{ok?:boolean;workflow?:{id?:string}}>(
-        app,"comfyui_ui_workflow_action",{...args,overwrite:false},
+        app,"comfyui_ui_workflow_action",{...args,overwrite:false},undefined,()=>{
+          if(!current())throw Error("Workflow import view retired.");
+          dispatched=true;
+        },
       );
       if (!sameScope()) return;
       const id=res.workflow?.id;
@@ -1133,7 +1150,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         throw Error(lang==="en"?"The service did not confirm a workflow ID.":"服务未确认导入的工作流编号。");
       if (current()) {
         if (fromDialog) {
-          setImportModalOpen(false);
+          showImportDialog(false);
           setImportJsonText("");
           setImportName("");setImportCategory("");setImportTags("");setImportNotes("");
         }
@@ -1163,7 +1180,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
 
   const handleSyncFromComfy = async () => {
     const app=appRef.current, endpoint=studioEndpoint(telemetry.current);
-    if (!app || !endpoint || syncLock.current) return;
+    if (!app || !endpoint || syncLock.current || visibleTab.current.tab!=="workflows") return;
     const scope=scopeEpoch.current,visit=deviceVisit.current,navigation=visibleTab.current.revision;
     const sameView=()=>appRef.current===app && scope===scopeEpoch.current;
     const current=()=>sameView() && visit===deviceVisit.current && navigation===visibleTab.current.revision;
@@ -1173,6 +1190,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         app,
         "comfyui_ui_workflow_action",
         { action: "sync_all_comfy_userdata",expectedComfyUrl:endpoint },
+        undefined,()=>{if(!current())throw Error("Workflow sync view retired.");},
       );
       if (!current()) { if(sameView())await loadSnapshot();return; }
       if (res.comfyUrl!==endpoint || !Number.isSafeInteger(res.found) || !Number.isSafeInteger(res.importedCount) ||
@@ -1912,9 +1930,18 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       if(batch.canceled || batch.paused!==(action==="resume") || !batch.entries.some(entry=>entry.status==="staged") ||
         action==="resume" && batchReadback(batch,lang).hasUnconfirmed)return;
     }
+    const expectedFailedJobIds=action==="retry_failed"
+      ? batch.entries.filter(entry=>entry.status==="failed").map(entry=>entry.jobId).sort() : undefined;
     const prior=batchKeys.current.get(batchId);
-    const retryKey=action==="retry_failed" ? prior ?? crypto.randomUUID() : prior;
+    const retryKey=action==="retry_failed" ? prior?.key ?? crypto.randomUUID() : prior?.key;
     if(action==="find_retry" && !retryKey)return;
+    if(action==="retry_failed" && approved && prior && prior.target!==approved.target){
+      setBatchConfirm(null);
+      setStatusBanner(lang==="en"
+        ?"The earlier retry targets a different failed-job list. Recover it with the original key before retrying again."
+        :"早先的重跑针对另一组失败项。请先用原提交键找回，再决定是否重跑。");
+      return;
+    }
     if(action!=="retry_failed")setBatchConfirm(previous=>previous?.id===batchId ? null : previous);
     batchFlights.current.add(batchId);refreshBatchControls(n=>n+1);
     const beforeDispatch=()=>{
@@ -1922,12 +1949,12 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       // navigation and the target at the actual host dispatch boundary.
       if(!sameView() || approved && !batchApprovalCurrent(approved))
         throw Error(lang==="en" ? "The batch target or view changed. No request was sent." : "批次目标或视图已切换；未发送请求。");
-      if(action==="retry_failed" && retryKey)batchKeys.current.set(batchId,retryKey);
+      if(action==="retry_failed" && retryKey && approved)batchKeys.current.set(batchId,{key:retryKey,target:approved.target});
     };
     try {
       if(action==="find_retry" || action==="retry_failed"){
         const r=await callServerJson<SubmissionLookup>(app,action==="find_retry" ? "comfyui_find_submission" : "comfyui_batch_control",
-          action==="find_retry" ? {idempotencyKey:retryKey} : {action,batchId,confirm:true,idempotencyKey:retryKey},
+          action==="find_retry" ? {idempotencyKey:retryKey} : {action,batchId,confirm:true,idempotencyKey:retryKey,expectedFailedJobIds},
           undefined,beforeDispatch);
         const found=classifySubmission(r);
         if(found.state==="recorded" && "batchId" in found && found.batchId!==batchId && r.pendingConfirmation!==true){
@@ -1956,7 +1983,15 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       }
       if(appRef.current===app && scope===scopeEpoch.current)await loadSnapshot();
     } catch(error) {
-      if(sameView())setStatusBanner(String(error));
+      const data=error instanceof ServerToolError ? error.data as {code?:string;submitted?:boolean}|undefined : undefined;
+      if(action==="retry_failed" && data && data.code==="BATCH_RETRY_TARGET_CHANGED" && data.submitted===false){
+        if(batchKeys.current.get(batchId)?.key===retryKey)batchKeys.current.delete(batchId);
+        setBatchConfirm(previous=>previous===approved?null:previous);
+        if(sameView())setStatusBanner(lang==="en"
+          ?"The failed-job list changed. No retry was staged. Review the updated batch and confirm again."
+          :"失败任务列表已变化，未登记重跑。请查看更新后的批次，再次确认。");
+        if(appRef.current===app && scope===scopeEpoch.current)await loadSnapshot();
+      }else if(sameView())setStatusBanner(String(error));
     } finally {
       batchFlights.current.delete(batchId);refreshBatchControls(n=>n+1);
     }
@@ -2067,7 +2102,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       if (lightboxAsset) closeLightbox();
-      else if (importModalOpen) setImportModalOpen(false);
+      else if (importModalOpen) showImportDialog(false);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -2413,7 +2448,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
               const uncertainCount = batch.entries.filter(e=>e.status==="unresolved" || e.status==="unconfirmed").length;
               const active = runningCount > 0 || uncertainCount > 0;
               const batchBusy=batchFlights.current.has(batch.id);
-              const originalRetryKey=batchKeys.current.get(batch.id);
+              const originalRetryKey=batchKeys.current.get(batch.id)?.key;
               const approved=batchConfirm?.id===batch.id && batchApprovalCurrent(batchConfirm) ? batchConfirm.action : undefined;
               return (
                 <div class="card batch-card" key={batch.id}>
@@ -2864,7 +2899,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                   <IconRefresh size={12} />
                   {t(lang, "syncComfyWf")}
                 </button>
-                <button class="btn sm" disabled={importing} onClick={() => setImportModalOpen(true)}>
+                <button class="btn sm" disabled={importing} onClick={() => showImportDialog(true)}>
                   <IconUpload size={12} />
                   {t(lang, "importJson")}
                 </button>
@@ -4422,12 +4457,12 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
 
       {/* Import Workflow Modal */}
       {importModalOpen && tab==="workflows" && (
-        <div class="modal-backdrop" onClick={() => setImportModalOpen(false)}>
+        <div class="modal-backdrop" onClick={() => showImportDialog(false)}>
           <div class="modal-card" role="dialog" aria-modal="true" aria-label="导入 ComfyUI 工作流 JSON"
             aria-busy={importing} onClick={(e) => e.stopPropagation()}>
             <div class="modal-header">
               <strong style={{ fontSize: "15px" }}>导入 ComfyUI 工作流 JSON</strong>
-              <button class="btn ghost sm icon-only" onClick={() => setImportModalOpen(false)}>
+              <button class="btn ghost sm icon-only" onClick={() => showImportDialog(false)}>
                 ✕
               </button>
             </div>
@@ -4483,7 +4518,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
               />
             </div>
             <div class="modal-footer">
-              <button class="btn sm" onClick={() => setImportModalOpen(false)}>
+              <button class="btn sm" onClick={() => showImportDialog(false)}>
                 {lang === "en" ? "Cancel" : "取消"}
               </button>
               <button class="btn primary sm" disabled={importing || !importJsonText.trim()} onClick={() => void handleImportJson()}>

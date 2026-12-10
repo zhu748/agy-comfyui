@@ -279,16 +279,19 @@ export class ManagedBatches extends EventEmitter {
     return this.viewProjection(projectBatch(batch));
   }
 
+  private entryStatus(batch: BatchIdentity & {canceled:boolean}, entry: EntryIdentity & Pick<Entry,"skipped"|"dispatchFailed">) {
+    const job = this.ownedJob(batch, entry);
+    const recorded = job?.pendingPromptAck && !isBatchJobTerminal(job.status) ? "unresolved" : job?.status;
+    return recorded ?? this.terminalEvidence(batch, entry) ??
+      (entry.skipped ? "skipped" : entry.dispatchFailed ? "failed" : entry.claimedAt ? "unconfirmed" : batch.canceled ? "skipped" : "staged");
+  }
+
   private viewProjection(batch: BatchProjection) {
     const entries = batch.entries.map((entry, index) => {
-      const job = this.ownedJob(batch, entry);
-      const recorded = job?.pendingPromptAck && !isBatchJobTerminal(job.status) ? "unresolved" : job?.status;
-      const status = recorded ?? this.terminalEvidence(batch, entry) ??
-        (entry.skipped ? "skipped" : entry.dispatchFailed ? "failed" : entry.claimedAt ? "unconfirmed" : batch.canceled ? "skipped" : "staged");
       return {
         index,
         jobId: entry.jobId,
-        status,
+        status: this.entryStatus(batch, entry),
         skipped: !!entry.skipped,
         problem: entry.problem,
         // Return a fresh bounded DTO; downstream formatting must not be able
@@ -458,10 +461,8 @@ export class ManagedBatches extends EventEmitter {
     this.store.syncIfModifiedExternally();
     const batch = this.get(scope, id);
     const failed = batch.entries.filter(entry =>
-      (!jobId || entry.jobId === jobId) &&
-      (entry.dispatchFailed || (this.ownedJob(batch, entry)?.status ?? this.terminalEvidence(batch, entry)) === "failed"),
+      (!jobId || entry.jobId === jobId) && this.entryStatus(batch, entry) === "failed",
     );
-    if (!failed.length) throw Error(jobId ? "指定的批次项未处于明确的失败状态。" : "此批次没有明确失败的任务。");
     return { endpoint: batch.endpoint, title: batch.title, entries: failed };
   }
 

@@ -1,6 +1,6 @@
 import { primitiveTextNodes, promptRoles, textNodes } from "../../workflows/conditioning.js";
 import { findApiWorkflowCycle, identifyWorkflowSource, isApiLink } from "../../workflows/graph.js";
-import { DYNAMIC_COMBO_V3, dynamicComboChoiceSlots, dynamicComboOptions, selectedDynamicComboInputs } from "../../workflows/input-schema.js";
+import { DYNAMIC_COMBO_V3, displacedDynamicWidgets, dynamicComboChoiceSlots, dynamicComboOptions, selectedDynamicComboInputs } from "../../workflows/input-schema.js";
 import { isSeedInput, isTextSamplingSeed, parseWorkflowJson, seedInteger, validateSeedForInputSpec } from "../../workflows/seed.js";
 /** Plain JSON API prompts, never executable files or Comfy frontend widget guesses. */
 export type Primitive = string | number | boolean;
@@ -408,7 +408,7 @@ export function applyOverrides(raw: unknown, overrides: unknown = {}, info?: Obj
         throw Error('参数覆盖必须是最多 256 项的对象。');
     // First check inherent local limits, then live limits after every selector is applied.
     const byKey = new Map(normalizedParameters(g).map(p => [p.key, p]));
-    const previous = new Map<string, {inputs: Record<string, unknown>;schema: ReturnType<typeof schemaInputs>}>();
+    const edits = new Map<string, { before: Record<string, unknown>; written: Set<string> }>();
     for (const [k, v] of Object.entries(overrides)) {
         const p = byKey.get(k);
         if (!p)
@@ -417,19 +417,23 @@ export function applyOverrides(raw: unknown, overrides: unknown = {}, info?: Obj
         if (err)
             throw Error(p.key + '：' + err);
         const n = g[p.nodeId]!;
-        if (!previous.has(p.nodeId) && info)
-            previous.set(p.nodeId, {inputs: {...n.inputs}, schema: schemaInputs(nodeSchema(info,n.class_type), n.inputs)});
+        if (info) {
+            let edit = edits.get(p.nodeId);
+            if (!edit) {
+                edit = { before: { ...n.inputs }, written: new Set() };
+                edits.set(p.nodeId, edit);
+            }
+            edit.written.add(p.input);
+        }
         n.inputs[p.input] = v;
     }
-    // Only when a real selector changed may obsolete fields from its formerly declared
-    // branch disappear. Explicit inactive overrides and fields never advertised remain errors.
-    for (const [id, before] of previous) {
-        const n = g[id]!, next = schemaInputs(nodeSchema(info,n.class_type), n.inputs);
-        const changed = [...before.schema.selectors].filter(k => before.inputs[k] !== n.inputs[k]);
-        for (const k of Object.keys(before.inputs)) {
-            if (!own(overrides, id + '.' + k) && own(before.schema.fields, k) && !own(next.fields, k) && changed.some(sel => k.startsWith(sel + '.')))
-                delete n.inputs[k];
-        }
+    // A parameter override can retire only a proven inactive scalar widget.
+    // Keep cables intact so validation identifies structural edits that need
+    // an explicit graph change instead of exercising a silently rewired graph.
+    for (const [id, { before, written }] of edits) {
+        const n = g[id]!;
+        for (const k of displacedDynamicWidgets(nodeSchema(info, n.class_type), before, n.inputs, written))
+            delete n.inputs[k];
     }
     g = alignInstalledModelOptions(g, info);
     const finalByKey = new Map(normalizedParameters(g, info).map(p => [p.key, p]));

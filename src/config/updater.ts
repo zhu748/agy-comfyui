@@ -7,7 +7,7 @@ import { unzipSync } from "fflate";
 import { releasePathRegistry } from "../../scripts/windows/release-paths.mjs";
 import locks from "proper-lockfile";
 import { BUNDLE_TRANSACTION_DIR, recoverBundleSwap, swapBundleEntries } from "./bundle-update.js";
-import { BUNDLE_CHECKSUMS, stageBundleChecksums } from "./bundle-checksums.js";
+import { BUNDLE_CHECKSUMS, prepareBundleLayout, sourceBundleRoots, stageBundleChecksums } from "./bundle-checksums.js";
 import { snapshotManagedInstall, managedHandoff } from "./managed-backup.js";
 import { atomicWriteJson, isWithinDir } from "./paths.js";
 import { VERSION } from "../scoped/service/common.js";
@@ -765,7 +765,7 @@ type UpdateOptions = {
   archiveUrl?: string;
   agyBin?: string;
 };
-const managedEntries = new Set([...MANAGED_SYNC_ENTRIES, "sidecars", BUNDLE_CHECKSUMS]);
+const managedEntries = new Set([...MANAGED_SYNC_ENTRIES, ...sourceBundleRoots, "sidecars", BUNDLE_CHECKSUMS]);
 export async function applyPluginUpdate(options: UpdateOptions = {}): Promise<UpdateApplyResult> {
   if (options.confirm !== true) throw Error("执行插件更新会替换当前插件文件，请传 confirm: true 明确确认。");
   let root: string;
@@ -1110,7 +1110,8 @@ async function applyCheckedUpdate(options: UpdateOptions, root: string): Promise
     }
 
     // bundle mode: sync validated entries cleanly without deleting user data/node_modules
-    const entriesToSync = [...MANAGED_SYNC_ENTRIES];
+    const sourceBundle = prepareBundleLayout(info.pluginRoot, stageDir);
+    const entriesToSync = [...new Set([...MANAGED_SYNC_ENTRIES, ...(sourceBundle ? sourceBundleRoots : [])])];
     if (fs.existsSync(path.join(info.pluginRoot, "sidecars"))) {
       entriesToSync.push("sidecars");
     }
@@ -1139,7 +1140,7 @@ async function applyCheckedUpdate(options: UpdateOptions, root: string): Promise
       previousSha: info.localCommitSha,
       newSha: check.remoteCommitSha,
       newBuildKind:check.remoteBuildKind,
-      message: `${updateLabel}已完成，${branch} · ${stagedVersion} (${remoteCommitSha.slice(0,7)})。重载 Antigravity 插件后生效。`,
+      message: `${updateLabel}已完成，${branch} · ${stagedVersion} (${remoteCommitSha.slice(0,7)})。重载 Antigravity 插件后生效。${sourceBundle ? "已同步源码与锁文件；再次构建前请在源码目录运行 npm ci。" : ""}`,
     };
   } finally {
     if (!keepStage) {

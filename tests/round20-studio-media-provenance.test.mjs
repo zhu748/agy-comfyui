@@ -109,6 +109,27 @@ test('Studio asks for a fresh exact output path before requesting the Antigravit
   assert.deepEqual(errors,[]);
 });
 
+test('Studio preserves UNC host/share and does not split literal POSIX backslashes in file panes',opts,async t=>{
+  let path=String.raw`\\nas.example\shared folder\a #1.png`;
+  const {page,f,errors}=await fixture(t,(name,args)=>{
+    if(name==='comfyui_get_media')return reply({total:Buffer.from(image,'base64').length,offset:0,mime:'image/png',data:image});
+    assert.equal(name,'comfyui_output_path');
+    assert.deepEqual(args,{jobId:'owner-job',outputId:'exact-output',openDirectory:false});
+    return reply({path});
+  });
+  const open=f.getByRole('button',{name:'Open File in Antigravity',exact:true});
+  await open.click();
+  await t.waitFor(async()=>assert.equal(await page.evaluate(()=>window.records.panes?.length),1));
+  path=String.raw`/mnt/output/a\b%literal.png`;
+  await open.click();
+  await t.waitFor(async()=>assert.equal(await page.evaluate(()=>window.records.panes?.length),2));
+  assert.deepEqual(await page.evaluate(()=>window.records.panes),[
+    {tabType:'fileView',uri:'file://nas.example/shared%20folder/a%20%231.png'},
+    {tabType:'fileView',uri:'file:///mnt/output/a%5Cb%25literal.png'},
+  ]);
+  assert.deepEqual(errors,[]);
+});
+
 test('production Studio upload tool enforces the pinned device before sending bytes', {timeout:18000}, async t=>{
   const home=await mkdtemp(join(tmpdir(),'agy-pinned-ui-upload-'));
   const a=await mock(),b=await mock();

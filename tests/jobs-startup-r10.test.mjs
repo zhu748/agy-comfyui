@@ -25,6 +25,7 @@ async function fixture(t, restored) {
   const dir = path.join(home, "native");
   const store = new PluginStore(dir);
   let queueReads = 0;
+  let historyReads = 0;
   let allowWs = !restored;
   const queueEntered = Promise.withResolvers();
   const releaseQueue = Promise.withResolvers();
@@ -41,10 +42,15 @@ async function fixture(t, restored) {
       }
       return json(res, { queue_running: [], queue_pending: [] });
     }
-    if (req.url === "/history/" + pid && req.method === "GET") return json(res, { [pid]: {
-      status: { status_str: "success", completed: true },
-      outputs: { final: { text: "completed before plugin startup" } },
-    } });
+    if (req.url === "/history/" + pid && req.method === "GET") {
+      // Let the pre-open scan's exact-history fallback fail too. Otherwise
+      // the startup scan recovers the job and masks a broken first-open retry.
+      if (++historyReads === 1 && restored) return json(res, { error: "starting" }, 503);
+      return json(res, { [pid]: {
+        status: { status_str: "success", completed: true },
+        outputs: { final: { text: "completed before plugin startup" } },
+      } });
+    }
     json(res, {}, 404);
   });
   const wss = new WebSocketServer({ server: device, path: "/ws", verifyClient() {
@@ -109,7 +115,7 @@ test("stdio first WebSocket open recovers stored native work even if the startup
   assert.equal(job.status, "completed",
     "the first open must trigger recovery without the test calling wait/find/reconcile");
   assert.equal(job.textOutputs[0].text, "completed before plugin startup");
-  assert.deepEqual(f.requests, ["GET /queue", "GET /queue", "GET /history/" + pid]);
+  assert.deepEqual(f.requests, ["GET /queue", "GET /history/" + pid, "GET /queue", "GET /history/" + pid]);
 });
 
 test("initial socket recovery does not issue a queue read in an idle stdio runtime", { timeout: 8000 }, async t => {

@@ -2266,20 +2266,25 @@ async function readOperator(dir) {
     throw Error("\u672C\u673A\u6388\u6743\u8BB0\u5F55\u683C\u5F0F\u65E0\u6548\u3002");
   return p;
 }
-async function withOperator(k, action) {
-  let dir = path7.join(dataHome(), "studios", keyOf(k));
-  if (!(await fs7.stat(path7.join(dir, "state.json"))).isFile()) throw Error("\u5DE5\u4F5C\u5BA4\u4E0D\u5B58\u5728");
+async function withOperatorLock(dir, action) {
   let release = await import_proper_lockfile3.default.lock(dir, {
     lockfilePath: path7.join(dir, "operator.lock"),
     retries: { retries: 4, minTimeout: 20, maxTimeout: 80 },
     stale: 5e3
   });
   try {
-    let file2 = path7.join(dir, "operator.json"), o = await readOperator(dir), result = await action(o);
-    return await atomic(file2, o), result;
+    return await action();
   } finally {
     await release();
   }
+}
+async function withOperator(k, action) {
+  let dir = path7.join(dataHome(), "studios", keyOf(k));
+  if (!(await fs7.stat(path7.join(dir, "state.json"))).isFile()) throw Error("\u5DE5\u4F5C\u5BA4\u4E0D\u5B58\u5728");
+  return withOperatorLock(dir, async () => {
+    let o = await readOperator(dir), result = await action(o);
+    return await atomic(path7.join(dir, "operator.json"), o), result;
+  });
 }
 
 // src/scoped/service/classic-route.ts
@@ -2778,7 +2783,99 @@ function swapBundleEntries(root, stage, allowed, selected) {
 import { createHash as createHash2 } from "node:crypto";
 import fs10 from "node:fs";
 import path10 from "node:path";
-var BUNDLE_CHECKSUMS = "SHA256SUMS.txt", maxManifestBytes = 16 * 1024 * 1024, fileStat = (file2) => fs10.lstatSync(file2, { throwIfNoEntry: !1 });
+
+// scripts/package-layout.json
+var package_layout_default = {
+  common: [
+    "plugin.json",
+    "mcp_config.json",
+    "hooks.json",
+    "sidecars",
+    "rules",
+    "skills",
+    "assets",
+    "dist",
+    "examples",
+    "release-commits.json",
+    "Install.ps1",
+    "Uninstall.ps1",
+    "scripts/install.ps1",
+    "scripts/install.cmd",
+    "scripts/uninstall.ps1",
+    "scripts/windows",
+    "LICENSE",
+    "NOTICE",
+    "README.md",
+    "THIRD_PARTY_NOTICES.md",
+    "ARCHITECTURE.md",
+    "CHANGELOG.md",
+    "docs/host",
+    "docs/reviews",
+    "docs/SCOPED-LICENSE.txt",
+    "docs/PRIOR-INVENTORY.json",
+    "docs/MCP-INVENTORY.json",
+    "docs/INTEGRATED-TOOLS.md",
+    "docs/MERGED-UI.md"
+  ],
+  sourceOnly: [
+    "src",
+    "tests",
+    "scripts",
+    "package.json",
+    "package-lock.json",
+    "tsconfig.json",
+    ".gitignore",
+    ".gitattributes",
+    ".github",
+    "docs/upstream"
+  ]
+};
+
+// src/config/bundle-checksums.ts
+var BUNDLE_CHECKSUMS = "SHA256SUMS.txt", maxManifestBytes = 16 * 1024 * 1024, fileStat = (file2) => fs10.lstatSync(file2, { throwIfNoEntry: !1 }), sourceBundleRoots = [...new Set(package_layout_default.sourceOnly.map((rel) => rel.split("/")[0]))];
+function prepareBundleLayout(root, stage) {
+  let sums = path10.join(root, BUNDLE_CHECKSUMS), stat2 = fileStat(sums), rawSource = fileStat(path10.join(root, "src/mcp/server.ts"))?.isFile() && fileStat(path10.join(root, "package.json"))?.isFile(), source = !1;
+  if (stat2) {
+    if (!stat2.isFile() || stat2.size > maxManifestBytes) throw Error("\u5F53\u524D\u5B89\u88C5\u5305\u7684 SHA256SUMS.txt \u65E0\u6CD5\u6838\u9A8C\uFF0C\u672A\u66F4\u65B0\u3002");
+    let rows = parseReleaseChecksums(fs10.readFileSync(sums, "utf8"));
+    source = rows.has("src/mcp/server.ts") || rows.has("package-lock.json");
+  }
+  if (!source && rawSource)
+    throw Error("\u5F53\u524D\u6E90\u7801\u76EE\u5F55\u7F3A\u5C11\u53EF\u6838\u9A8C\u7684\u6E90\u7801\u5305\u6E05\u5355\uFF0C\u65E0\u6CD5\u5B89\u5168\u539F\u5730\u66F4\u65B0\u3002\u8BF7\u5C06\u76EE\u6807\u63D0\u4EA4\u7684\u5B8C\u6574\u6E90\u7801\u89E3\u538B\u5230\u65B0\u76EE\u5F55\uFF0C\u6216\u4ECE\u5E72\u51C0 Git \u68C0\u51FA\u66F4\u65B0\u3002");
+  let declaration = path10.join(stage, "scripts/package-layout.json"), candidate = fileStat(declaration), mismatch = "\u76EE\u6807\u7248\u672C\u4F7F\u7528\u4E0D\u540C\u6216\u4E0D\u5B8C\u6574\u7684\u53D1\u884C\u5E03\u5C40\uFF0C\u672A\u539F\u5730\u66F4\u65B0\u3002\u8BF7\u5C06\u76EE\u6807\u7248\u672C\u7684\u5B8C\u6574\u53D1\u884C\u5305\u89E3\u538B\u5230\u65B0\u76EE\u5F55\u3002";
+  if (candidate) {
+    if (!candidate.isFile() || candidate.size > 64 * 1024) throw Error(mismatch);
+    let next;
+    try {
+      next = JSON.parse(fs10.readFileSync(declaration, "utf8"));
+    } catch {
+      throw Error(mismatch);
+    }
+    for (let key of ["common", "sourceOnly"]) {
+      let values = next?.[key];
+      if (!Array.isArray(values) || values.some((v) => typeof v != "string") || JSON.stringify([...values].sort()) !== JSON.stringify([...package_layout_default[key]].sort())) throw Error(mismatch);
+    }
+  } else {
+    let packager = path10.join(stage, "scripts/package.mjs");
+    if (fileStat(packager)?.isFile() && fs10.readFileSync(packager, "utf8").includes("./package-layout.json"))
+      throw Error(mismatch);
+  }
+  if (source)
+    for (let rel of [...package_layout_default.sourceOnly, "src/mcp/server.ts", "scripts/build.mjs", "scripts/package.mjs"]) {
+      let st = fileStat(path10.join(stage, rel));
+      if (!(["src", "tests", "scripts", ".github", "docs/upstream"].includes(rel) ? st?.isDirectory() : st?.isFile()))
+        throw Error("\u76EE\u6807\u63D0\u4EA4\u7F3A\u5C11\u5B8C\u6574\u6E90\u7801\u5305\u6761\u76EE\uFF0C\u672A\u66F4\u65B0\uFF1A" + rel);
+    }
+  else if (stat2)
+    for (let group of ["scripts", "docs"]) {
+      let dir = path10.join(stage, group);
+      if (!fileStat(dir)?.isDirectory()) continue;
+      let keep = new Set(package_layout_default.common.filter((rel) => rel.startsWith(group + "/")).map((rel) => rel.split("/")[1]));
+      for (let leaf of fs10.readdirSync(dir))
+        keep.has(leaf) || fs10.rmSync(path10.join(dir, leaf), { recursive: !0, force: !0 });
+    }
+  return source;
+}
 function stageBundleChecksums(root, stage, swap) {
   let current = path10.join(root, BUNDLE_CHECKSUMS), previous = fileStat(current);
   if (!previous) return !1;
@@ -3341,7 +3438,7 @@ function findOfficialAgyCli(explicitPath) {
   }
   return null;
 }
-var managedEntries = /* @__PURE__ */ new Set([...MANAGED_SYNC_ENTRIES, "sidecars", BUNDLE_CHECKSUMS]);
+var managedEntries = /* @__PURE__ */ new Set([...MANAGED_SYNC_ENTRIES, ...sourceBundleRoots, "sidecars", BUNDLE_CHECKSUMS]);
 async function applyPluginUpdate(options = {}) {
   if (options.confirm !== !0) throw Error("\u6267\u884C\u63D2\u4EF6\u66F4\u65B0\u4F1A\u66FF\u6362\u5F53\u524D\u63D2\u4EF6\u6587\u4EF6\uFF0C\u8BF7\u4F20 confirm: true \u660E\u786E\u786E\u8BA4\u3002");
   let root;
@@ -3603,7 +3700,7 @@ async function applyCheckedUpdate(options, root) {
         winProcessLocksRoot ? "\u5F53\u524D MCP \u670D\u52A1\u8FD0\u884C\u76EE\u5F55\u4F4D\u4E8E\u63D2\u4EF6\u5B89\u88C5\u76EE\u5F55\u5185\uFF08Windows \u65E0\u6CD5\u5378\u8F7D\u81EA\u8EAB\u5DE5\u4F5C\u76EE\u5F55\uFF09\uFF1B\u5DF2\u4E0B\u8F7D\u5E76\u6821\u9A8C\u66F4\u65B0\u5305\uFF0C\u8BF7\u5728\u5173\u95ED Antigravity \u540E\u8FD0\u884C\u4EE5\u4E0B\u5347\u7EA7\u547D\u4EE4\u3002" : !agyCli && (options.agyBin?.trim() || process.env.AGY_CLI?.trim()) ? "\u6307\u5B9A\u7684 AGY_CLI \u4E0D\u53EF\u7528\uFF0C\u672A\u56DE\u9000\u5230\u53E6\u4E00 CLI \u6216\u5378\u8F7D\uFF1B\u8BF7\u4FEE\u6B63\u8BE5\u8BBE\u7F6E\u540E\u518D\u5347\u7EA7\u3002" : "\u5F53\u524D\u4E3A\u53D7\u7BA1\u5B89\u88C5\u76EE\u5F55\uFF0C\u4E14 MCP \u8FD0\u884C\u73AF\u5883\u672A\u68C0\u6D4B\u5230 agy CLI\uFF1B\u5DF2\u4E0B\u8F7D\u5E76\u6821\u9A8C\u66F4\u65B0\u5305\uFF0C\u8BF7\u5728\u5173\u95ED Antigravity \u540E\u5728\u7EC8\u7AEF\u8FD0\u884C\u4EE5\u4E0B\u5347\u7EA7\u547D\u4EE4\u3002"
       );
     }
-    let entriesToSync = [...MANAGED_SYNC_ENTRIES];
+    let sourceBundle = prepareBundleLayout(info.pluginRoot, stageDir), entriesToSync = [.../* @__PURE__ */ new Set([...MANAGED_SYNC_ENTRIES, ...sourceBundle ? sourceBundleRoots : []])];
     fs12.existsSync(path12.join(info.pluginRoot, "sidecars")) && entriesToSync.push("sidecars"), stageBundleChecksums(info.pluginRoot, stageDir, entriesToSync) && entriesToSync.push(BUNDLE_CHECKSUMS), swapBundleEntries(info.pluginRoot, stageDir, managedEntries, entriesToSync);
     let now = (/* @__PURE__ */ new Date()).toISOString();
     return writeUpdateState(options.dataDir, {
@@ -3626,7 +3723,7 @@ async function applyCheckedUpdate(options, root) {
       previousSha: info.localCommitSha,
       newSha: check.remoteCommitSha,
       newBuildKind: check.remoteBuildKind,
-      message: `${updateLabel}\u5DF2\u5B8C\u6210\uFF0C${branch} \xB7 ${stagedVersion} (${remoteCommitSha.slice(0, 7)})\u3002\u91CD\u8F7D Antigravity \u63D2\u4EF6\u540E\u751F\u6548\u3002`
+      message: `${updateLabel}\u5DF2\u5B8C\u6210\uFF0C${branch} \xB7 ${stagedVersion} (${remoteCommitSha.slice(0, 7)})\u3002\u91CD\u8F7D Antigravity \u63D2\u4EF6\u540E\u751F\u6548\u3002${sourceBundle ? "\u5DF2\u540C\u6B65\u6E90\u7801\u4E0E\u9501\u6587\u4EF6\uFF1B\u518D\u6B21\u6784\u5EFA\u524D\u8BF7\u5728\u6E90\u7801\u76EE\u5F55\u8FD0\u884C npm ci\u3002" : ""}`
     };
   } finally {
     keepStage || fs12.rmSync(stageDir, { recursive: !0, force: !0 });

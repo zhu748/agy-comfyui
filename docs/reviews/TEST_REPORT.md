@@ -1,3 +1,28 @@
+# 第三十四轮：从检查过的意图到真实的设备操作
+
+连续审查第 20 轮。干净起点 `c36d1c7432739327f0eb73b8ae645a2dd6232088`，先以 `git ls-files` 清点 410 个版本控制条目（含 100 个 src、232 个 tests、20 个 scripts、19 个 docs、7 个已构建 dist 项）；由不同审查者分别追踪入口、持久化和设备交接，再在同一份候选上检验组合行为。下面区分源码审查、合成反例和实际设备，不以“总套件通过”代表每类宿主都已验证。
+
+| 审查分区（基线路径/入口） | 两端之间实际查了什么；本轮证据 |
+| --- | --- |
+| MCP/Agent：`src/mcp/{server,tools,scoped-registry,scoped-calls,call-scope,ui-bridge}.ts`、各 catalog/page/revision、`src/merged` 的 context/policy/projection/receipts/submissions/workflow-identity | 从 stdio 发现 45 个工具和两个资源，跟到原生、已恢复及显式旧工作室三种路由。复核可见性、翻页、返回预算、重放、调用中断；新增 `retry-source.ts`。旧读数不能指定要重试的图，且旧 UI 验证入口会忽略 includePlan。新 stdio 用例：跨修改拒绝、不触设备/不占键，同键已提交可恢复；旧 UI 不再假装生成计划。 |
+| 图与工作流：`src/workflows` 15 项（graph/convert、analyze/conditioning、params/input-schema/seed、outputs、connection-view/edge-draft、node-dependencies/parameter-page、transfer/skillpack/reference-name）；`src/scoped/library/{graph,index}.ts`；五个 examples | 沿 API/画布、嵌套子图、选择器、精确输入、种子、输出裁剪、导入与校验跟到提交。旧受限路径会直接删除不再有效的已连插口；新回归同时对照保留连线并拒绝、可证明过期的标量清退、显式新值冲突。审查 checkpoint/variation 示例，不把它们计为模型推理。 |
+| 作业、设备、Sidecar、Hook：`src/comfyui/{client,discovery,queue-readback,system-stats,ws-monitor}`；`src/jobs/{job-manager,managed-batches,batch-terminal,text-retention}`、`src/shared`、`src/store/store.ts`、`src/{sidecar,hooks}/main.ts` | 逐段核对 REST→WS 建连、数据归属、历史独立性、重启/批次抢占、索引/文本/媒体、授权通知。对已获确认的作业，/queue 不可用时走有界精确历史；对未确认的受限作业，半套标记不足以解锁后续操作，已确认编号也不被另一个编号替换。失败项重跑用与列表相同的状态语义及确切 ID 集。 |
+| 旧工作室：`src/scoped/{contracts,configure,hook}`、`engine/{index,store,transport,text-output,types}`、`service/{runtime,gate,broker,operator,watcher,common,classic-route}` | 从工作室/配置 CLI、broker、引擎预约和设备回执核对授权、幂等与恢复。验证时准许≠开始 POST 时仍准许；在第二次设备目录读取期间撤销授权，或将同名内建类换成自定义来源，均不发送。POST 已启动后撤销无需等设备答复。新客户端连接旧的同版本协调器只读可用、两种写入均拒绝；换成新属主后恢复。 |
+| Studio/内联卡：`src/ui/{studio,inline-card,media,device-queue,job-tools,job-text-output}.tsx`、rpc、batch/operator/workflow readback、workflow-editor/revision、submission-recovery、node-candidate-review、样式/i18n/icons；MCP 两个打包 HTML | Chromium 实际加载分发的 iframe，查过滤/离开/重进、慢请求、选中对象、资源打开、回执和恢复。旧 JSON/ZIP/设备同步都能在离开后发出调用；饱和 RPC 后复现，再对照不离开时仍可成功。检查同数量异 ID、原幂等键恢复、UNC 服务器及 POSIX 反斜杠，未将浏览器模拟宿主视作 Desktop。 |
+| 配置/平台/发布：`src/config/{updater,paths,bundle-checksums,bundle-update,managed-backup}`；`Install.ps1/Uninstall.ps1`、`scripts/{build,test,validate-plugin,package,package-snapshot,verify/*,windows/*}`、CI、锁文件、插件/MCP/Hook/Sidecar 清单 | 核对布局、安装目录/收据、Git/受管/便携升级差异、校验/回滚、实际 ZIP。旧源码升级可成功却留下旧 src/锁文件；旧安装 ZIP 会混入开发脚本。本版打包与升级共用受控布局；本地改动、缺源码入口、无基线、布局不兼容均拒绝。没有改系统 PATH，也没自动安装依赖。 |
+| 文档与测试：根 README/ARCHITECTURE/CHANGELOG/NOTICE/许可证、`rules/AGENTS.md`、`skills/comfyui-studio` 与 references、`docs/{host,upstream,reviews}`、examples 说明、CI 与 `tests/{scoped,real,ui,perf}` | 核对用户指引、静态及生成清单、Linux/Windows CI 条件、依赖许可证、回读措辞、旧版夹具与可选项。未重新做法律鉴定、长期内存/耐久测试或历史 ZIP 发布溯源。本轮不发布新版本。 |
+
+**可重复的验收**（全部使用临时目录；不接入真实用户资料）：
+
+- 两条支持的运行时各在独立源码副本和临时后端执行 `npm run verify`：Node 22.15.0：941 项中 933 通过、0 失败、8 条件跳过；Node 24.22.3：941 项中 933 通过、0 失败、8 条件跳过。包含类型检查、构建、全套测试、官方/Chromium 条件用例、两个 ZIP 解包发现与共同字节核验；首批全量运行发现一条旧断言仍要求失败的队列读取必须重试：当首次精确历史已能证实终态时，这是多余请求。保留原测试目的，改令首次队列和首次精确历史都不可用，继续验证首次 WS 接通后两个读数重试并完成。两线均重新从头运行。8 个跳过需要以前的 0.1.x/0.2.0 发布附件或其安装目录。没有拿替代 ZIP 假充原件。
+- 正式 AGY 1.5.28：解开安装 ZIP，由 `node scripts/windows/manage.mjs install` 在独立 HOME 驱动严格验证和安装；`agy plugin list --json` 及 `manage.mjs inspect` 核对启用、一个 MCP（comfyui）、Hook、规则、技能、完整性和正式识别。使用默认不安装 Sidecar 定义的模式；另用安装目录内的运行文件做设备独立验证。卸载后清单不再有插件。**没有登录，没有经 AGY 发起模型或工具调用。**
+- 真实 ComfyUI 0.48.0 CPU（仅回环、无第三方节点）：用安装目录跑 `tests/real/fresh20-mcp-retry-proof.mjs`。原生模板校验、初次生成、无效来源版本拒绝、精确重跑及同键重放共留下两条确切历史，两张 64×48 PNG、正确插件标记、设备队列为空。通过 MCP 调用的是安装好的 stdio server，而非宿主内聊天。
+- `tests/real/fresh20-scoped-selector-edges.mjs`：stock SaveVideo 的嵌套 H.264 CRF 连线在原图有效；选择无该插口的格式后不送图、不占键、不增加设备历史。相同标量输入可清退；设备实际多一条历史、产生 2,096 字节 H.264 MP4，独立解码检查两帧 32×32、3 fps。
+- `tests/real/fresh20-split-recovery.mjs`：后端实际完成生成；受控代理不传终态 WS、两个队列路由均返回 503，精确历史可达。用同一目录重启打包 Sidecar，恢复 56×44 PNG，与设备 /view 逐字节相等，一次 POST，无通知。旧版在相同条件下超时。另用已装 Studio HTML + Chromium 158 + 实际 stdio + CPU 点“一键运行”，设备只增一条历史，资产灯箱解码到 128×96。
+- `tests/real/selected-outputs.mjs` 验证真实目录分页、设备用户文件、输出选择、嵌套图、局部失败仍保全较早 PNG、上传同名输入不覆盖、视频/音频与离线分块回读。更新入口另以干净基线的两种完整 ZIP 和本地固定提交归档运行：逐一核验安装版 63 个、源码版 423 个有效负载的路径和本地清单哈希。与目标 ZIP 对照时，更新器再生成的 build-origin.json 按四个字段核验（末尾换行不同），其余有效负载逐字节相同，更新后的源码重建七个 dist 文件与目标逐字节相等。使用的是**本版** configure，并非宣称旧版自身已经具备新版保护。
+
+**明确边界**：未运行 Windows PowerShell 5.1/Windows Desktop、共享盘实访、AGY 真机点击、GPU/扩散模型、真实云节点或宿主通知投递。现有离线原生“更改选择器并保存默认值”没有实时设备证据，仍可能需要显式修正不合适的旧输入；本次修复的是预检/运行路径，不声称任意第三方节点都可自动改线。
+
 # 第三十三轮：从模糊消息到可核实的任务和文件
 
 连续任务第 19 轮，从干净提交 `61c3fa43a72d6a9d893a6b40434860e8bde74d85` 建立快照。基线 `git ls-files` 为 **400 项**：100 个 `src/`、20 个 `scripts/`、222 个 `tests/`、7 个已构建入口、19 个 `docs/`、32 个清单/CI/宿主脚本/规则/技能/示例/许可等。按调用链而非测试通过数分工；表中有些路径仅做了静态审阅，动态结论限于列出的场景。

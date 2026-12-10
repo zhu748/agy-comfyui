@@ -1109,20 +1109,25 @@ async function readOperator(dir) {
     throw Error("\u672C\u673A\u6388\u6743\u8BB0\u5F55\u683C\u5F0F\u65E0\u6548\u3002");
   return p;
 }
-async function withOperator(k, action) {
-  let dir = path2.join(dataHome(), "studios", keyOf(k));
-  if (!(await fs2.stat(path2.join(dir, "state.json"))).isFile()) throw Error("\u5DE5\u4F5C\u5BA4\u4E0D\u5B58\u5728");
+async function withOperatorLock(dir, action) {
   let release = await import_proper_lockfile.default.lock(dir, {
     lockfilePath: path2.join(dir, "operator.lock"),
     retries: { retries: 4, minTimeout: 20, maxTimeout: 80 },
     stale: 5e3
   });
   try {
-    let file2 = path2.join(dir, "operator.json"), o = await readOperator(dir), result = await action(o);
-    return await atomic(file2, o), result;
+    return await action();
   } finally {
     await release();
   }
+}
+async function withOperator(k, action) {
+  let dir = path2.join(dataHome(), "studios", keyOf(k));
+  if (!(await fs2.stat(path2.join(dir, "state.json"))).isFile()) throw Error("\u5DE5\u4F5C\u5BA4\u4E0D\u5B58\u5728");
+  return withOperatorLock(dir, async () => {
+    let o = await readOperator(dir), result = await action(o);
+    return await atomic(path2.join(dir, "operator.json"), o), result;
+  });
 }
 
 // src/scoped/service/classic-route.ts

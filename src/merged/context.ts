@@ -48,6 +48,12 @@ export class StudioContexts {
     const expected = mac(await this.signingSeed(), JSON.stringify([inlineWatchMeta, jobId, owner, expiry]));
     return timingSafeEqual(Buffer.from(match[2], "hex"), Buffer.from(expected, "hex"));
   }
+  // Equality evidence for an already authorized archival read. Never use
+  // this token as a capability to read or submit a job in another context.
+  async retrySourceRevision(sourceFingerprint: string, owner: string) {
+    return mac(await this.signingSeed(), JSON.stringify(['native-retry-source/v1', owner, sourceFingerprint]));
+  }
+
   private async signingSeed() {
     if (!this.seed)
       this.seed = this.loadSeed().catch((e) => {

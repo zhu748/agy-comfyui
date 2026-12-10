@@ -242,10 +242,16 @@ export class Broker {
         return method === 'ping'
           ? Promise.resolve({ ok: true, wire: WIRE, version: VERSION })
           : this.rt!.dispatch(method, a, signal);
-      // Older coordinators with the same package version cannot establish the
-      // parent of a retry receipt. A new method name makes that one operation
-      // fail closed there; never fall back to the less precise write.
-      return this.remote(ep, method === 'retry_job' ? 'internal_retry_exact_parent' : method, a, 130000, signal);
+      // A live owner with the same declared package/wire version might
+      // predate dispatch-time node authorization. Never send either of its
+      // legacy mutations from a newer peer, nor fall back if it rejects these.
+      const wireMethod = method === 'run_workflow' ? 'internal_run_guarded_dispatch'
+        : method === 'retry_job' ? 'internal_retry_guarded_dispatch' : method;
+      return this.remote(ep, wireMethod, a, 130000, signal).catch(error => {
+        if (wireMethod !== method && error instanceof Error && error.message === '未知工具。')
+          throw Error('旧工作室协调器缺少提交时信任校验；没有提交任务。请先关闭旧 MCP 客户端和 Sidecar 再重试。');
+        throw error;
+      });
     };
     const ep = await this.endpoint();
     if (this.closed || signal?.aborted) fail('协调器请求已停止。');

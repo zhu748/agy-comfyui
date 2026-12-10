@@ -4,7 +4,7 @@ import { formatJobTextView, parseJobTextView } from '../../shared/job-text-view.
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { HttpError, loopbackBase } from '../engine/transport.js';
-import { readOperator, type Operator } from './operator.js';
+import { dispatchWithOperatorTrust, readOperator, type Operator } from './operator.js';
 import { EndpointGate } from './gate.js';
 import { EventEmitter } from 'node:events';
 import { spawn } from 'node:child_process';
@@ -729,7 +729,10 @@ export class Runtime {
   async dispatch(method: string, a: Obj, signal?: AbortSignal): Promise<Obj> {
     if (this.closing) fail('正在退出。');
     if (method === 'internal_take_notice') return this.notice(signal);
-    if (method === 'internal_retry_exact_parent') method = 'retry_job';
+    if (method === 'internal_run_guarded_dispatch') method = 'run_workflow';
+    // Older peers can still use the exact-parent path when this newer owner
+    // performs the guard itself.
+    if (method === 'internal_retry_guarded_dispatch' || method === 'internal_retry_exact_parent') method = 'retry_job';
     if (signal?.aborted) fail('工作室请求已停止。');
     if (method === 'read_completion') return this.redemption(a, signal);
     if (method === 'open_session' || ['open_panel', 'studio', 'side_panel'].includes(method)) {
@@ -911,7 +914,7 @@ export class Runtime {
           scope: s.key,
           idempotencyKey: a.idempotencyKey,
           notificationTag: tag,
-        }, signal);
+        }, signal, (classes, start) => dispatchWithOperatorTrust(s.dir, classes, start));
         return { job: this.job(s, job) };
       }
       case 'find_submission': {
@@ -1024,7 +1027,7 @@ export class Runtime {
           scope: s.key,
           idempotencyKey: a.idempotencyKey,
           notificationTag: tag,
-        }, signal);
+        }, signal, (classes, start) => dispatchWithOperatorTrust(s.dir, classes, start));
         return { job: this.job(s, job) };
       }
       case 'get_outputs':

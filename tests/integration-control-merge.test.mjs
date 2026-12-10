@@ -96,7 +96,7 @@ test("adoption requires a real device ID, stays scoped and recovers late externa
 
 test("managed batches keep planned seeds, pause between items and retry only the failed job",async t=>{
   const {m,open}=await fixture(t);
-  const {call}=await open();
+  const {call,raw}=await open();
   const {workflow}=await call("import_workflow",{workflowJson:graph,name:"Controlled batch",autoValidate:false});
   const args={workflowId:workflow.id,mode:"async",managedBatch:true,startPaused:true,batchCount:3,seedStrategy:"increment",
     params:{seed:"18446744073709551613"},idempotencyKey:"managed"};
@@ -120,11 +120,24 @@ test("managed batches keep planned seeds, pause between items and retry only the
   await until(async()=> (await state()).entries[1].status==="queued",5000);
   const canceled=await call("batch_control",{action:"cancel",batchId:batch.id,confirm:true});
   assert.equal(canceled.batch.entries[2].status,"skipped");
-  const redo=await call("batch_control",{action:"retry_failed",batchId:batch.id,confirm:true,idempotencyKey:"retry-managed"});
+  // A caller saw one failed job, but the device-backed batch now has a
+  // different failed job. Equal counts do not prove the same approval.
+  const retry={action:"retry_failed",batchId:batch.id,confirm:true,idempotencyKey:"retry-managed"};
+  const refused=await raw("batch_control",{...retry,expectedFailedJobIds:[batch.entries[1].jobId]});
+  assert.equal(refused.isError,true);
+  const refusal=refused.structuredContent??JSON.parse(refused.content[0].text);
+  assert.equal(refusal.code,"BATCH_RETRY_TARGET_CHANGED");
+  assert.equal(refusal.submitted,false);
+  assert.deepEqual(refusal.actualFailedJobIds,[batch.entries[0].jobId]);
+  assert.equal((await call("find_submission",{idempotencyKey:retry.idempotencyKey})).found,false);
+  assert.equal(m.posts.length,2);
+  const expectedFailedJobIds=[batch.entries[0].jobId];
+  const redo=await call("batch_control",{...retry,expectedFailedJobIds});
   assert.equal(redo.batch.entries.length,1);
   await until(()=>m.posts[2],5000);
   assert.match(m.wirePrompts[2],/"seed":18446744073709551613(?=[,}])/);
-  assert.deepEqual((await call("batch_control",{action:"retry_failed",batchId:batch.id,confirm:true,idempotencyKey:"retry-managed"})).batch.id,redo.batch.id);
+  assert.deepEqual((await call("batch_control",{...retry,expectedFailedJobIds})).batch.id,redo.batch.id);
+  assert.equal(m.posts.length,3);
 });
 
 test("native rejection includes the stored task ID and node errors instead of reporting submission",async t=>{
