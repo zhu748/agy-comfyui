@@ -1,6 +1,6 @@
 import { promptRoles, textNodes } from "../../workflows/conditioning.js";
 import { identifyWorkflowSource, isApiLink } from "../../workflows/graph.js";
-import { DYNAMIC_COMBO_V3, dynamicComboOptions, selectedDynamicComboInputs } from "../../workflows/input-schema.js";
+import { DYNAMIC_COMBO_V3, dynamicComboChoiceSlots, dynamicComboOptions, selectedDynamicComboInputs } from "../../workflows/input-schema.js";
 import { isSeedInput, parseWorkflowJson, seedInteger, validateSeedForInputSpec } from "../../workflows/seed.js";
 /** Plain JSON API prompts, never executable files or Comfy frontend widget guesses. */
 export type Primitive = string | number | boolean;
@@ -211,13 +211,15 @@ function schemaInputs(def: Record<string, unknown> | undefined, inputs: Record<s
                 if (!Array.isArray(spec) || spec[0] !== DYNAMIC_COMBO_V3)
                     continue;
                 selectors.add(k);
-                const choices = (dynamicComboOptions(spec) ?? []).flatMap(x =>
-                    record(x) && typeof x.key === 'string' ? [x.key] : []);
+                // The picker must not advertise a duplicate or malformed branch
+                // that the same schema cannot resolve at submit time.
+                const choices = (dynamicComboChoiceSlots(spec) ?? []).filter((key): key is string => key !== undefined);
                 fields[k] = ['COMBO', { options: choices }];
                 if (!own(inputs, k) || Array.isArray(inputs[k])) continue;
                 const branch = selectedDynamicComboInputs(spec, inputs[k]);
                 if (branch) walk(branch, k, depth + 1);
-                else unresolvedSelectors.add(k);
+                else if (dynamicComboOptions(spec)?.some(option => record(option) && option.key === inputs[k]))
+                    unresolvedSelectors.add(k);
             }
         }
     };
@@ -441,10 +443,10 @@ export function applyOverrides(raw: unknown, overrides: unknown = {}, info?: Obj
         if (def && !own(fields, p.input))
             throw Error(p.key + '：当前本机节点或所选分支未声明此输入。');
         const choices = getSpec(fields[p.input]).options;
-        if (!receipt && choices && !choices.includes(v))
-            throw Error(p.key + '：当前 ComfyUI 没有该选项或模型。');
         if (unresolvedSelectors.has(p.input))
             throw Error(p.key + '：当前本机未唯一声明所选的动态分支。');
+        if (!receipt && choices && !choices.includes(v))
+            throw Error(p.key + '：当前 ComfyUI 没有该选项或模型。');
     }
     return g;
 }
@@ -499,7 +501,7 @@ export function validateWorkflow(raw: unknown, info?: ObjectInfo, options: Valid
         for (const [k, v] of Object.entries(n.inputs)) {
             const loc = prefix + '.' + k;
             const { type, options: choice, meta } = getSpec(fields[k]);
-            if (unresolvedSelectors.has(k) && choice?.includes(v)) {
+            if (unresolvedSelectors.has(k)) {
                 add(loc + '：当前本机未唯一声明所选的动态分支。');
                 continue;
             }

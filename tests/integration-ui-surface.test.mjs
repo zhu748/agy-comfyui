@@ -8,6 +8,7 @@ import { chromium } from 'playwright-core';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
 
 const root=process.env.AGY_TEST_PLUGIN_ROOT || process.env.AGY_BUNDLE_DIR || fileURLToPath(new URL('../',import.meta.url));
 const chrome=await (async()=>{for(const p of [process.env.AGY_CHROMIUM,chromium.executablePath(),'/usr/bin/chromium','/usr/bin/google-chrome'].filter(Boolean)) {
@@ -218,11 +219,14 @@ test('one Studio: unknown submission only looks up its exact idempotency key, no
 test('one Studio · real audio/video players and exact multichunk PCM asset ID; no direct network URL',opts,async t=>{
  const {video,wave}=await import('./ui/media-fixtures.mjs');
  const files={sound:{buf:Buffer.from(wave()),mime:'audio/wav'},movie:{buf:Buffer.from(video,'base64'),mime:'video/webm'}};
+ const revision=buf=>createHash('sha256').update(buf).digest('hex');
  const {frame:f,calls,errors}=await fixture(t,'studio.html',async(n,a)=>{
   if(n==='comfyui_ui_state')return oneFlow({assets:Object.entries(files).map(([name,{mime}])=>({id:name,filename:name+'.'+mime.split('/')[1],jobId:'media-job',kind:mime.split('/')[0],mimeType:mime,workflowName:'fixture'}))});
   if(n==='comfyui_get_media'){
     assert.equal(a.jobId,'media-job');const {buf,mime}=files[a.outputId],end=Math.min(buf.length,a.offset+a.limit);
-    return {mime,offset:a.offset,total:buf.length,nextOffset:end<buf.length?end:undefined,data:buf.subarray(a.offset,end).toString('base64')};}
+    const mediaRevision=revision(buf);
+    assert.equal(a.mediaRevision,a.offset>0?mediaRevision:undefined);
+    return {mime,mediaRevision,offset:a.offset,total:buf.length,nextOffset:end<buf.length?end:undefined,data:buf.subarray(a.offset,end).toString('base64')};}
   throw Error(n);
  });
  await f.getByRole('button',{name:/生成资产/}).click();
@@ -234,6 +238,16 @@ test('one Studio · real audio/video players and exact multichunk PCM asset ID; 
      else{el.addEventListener('loadedmetadata',()=>resolve(el.duration),{once:true});el.addEventListener('error',()=>reject(Error('decode')),{once:true});}
    }));assert.ok(duration>0);
    assert.match(await media.getAttribute('src'),/^blob:/);
+   const decoded=await media.evaluate(async el=>{
+     const blob=await (await fetch(el.src)).blob();
+     return new Promise((resolve,reject)=>{
+       const reader=new FileReader();
+       reader.onload=()=>resolve(reader.result);reader.onerror=()=>reject(reader.error);
+       reader.readAsDataURL(blob);
+     });
+   });
+   const {mime,buf}=files[name.split('.')[0]];
+   assert.equal(decoded,'data:'+mime+';base64,'+buf.toString('base64'));
    await f.locator('.modal-card').getByRole('button',{name:'✕',exact:true}).click();
  }
  const audioReads=calls.filter(c=>c.name==='comfyui_get_media'&&c.arguments.outputId==='sound').map(c=>c.arguments.offset);
@@ -442,7 +456,7 @@ test('archive-only forget is ID-bound and separately confirmed; never routes to 
   const buf=Buffer.from((await import('./ui/media-fixtures.mjs')).wave());
   const {frame:f,calls,errors}=await fixture(t,'studio.html',async(n,x)=>{
     if(n==='comfyui_ui_state')return oneFlow({assets:[a]});
-    if(n==='comfyui_get_media'){const stop=Math.min(x.offset+x.limit,buf.length);return {mime:a.mimeType,total:buf.length,data:buf.subarray(x.offset,stop).toString('base64'),offset:x.offset,nextOffset:stop<buf.length?stop:undefined};}
+    if(n==='comfyui_get_media'){const stop=Math.min(x.offset+x.limit,buf.length);return {mime:a.mimeType,mediaRevision:'a'.repeat(64),total:buf.length,data:buf.subarray(x.offset,stop).toString('base64'),offset:x.offset,nextOffset:stop<buf.length?stop:undefined};}
     if(n==='comfyui_forget_asset')return {forgotten:true,deletedFile:false};throw Error(n);
   });
   await f.getByRole('button',{name:/生成资产/}).click();await f.getByRole('button',{name:'voice.wav'}).click();await f.getByRole('button',{name:'仅从资产库移除…'}).click();

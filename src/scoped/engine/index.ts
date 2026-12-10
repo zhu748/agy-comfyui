@@ -1019,9 +1019,11 @@ export class JobEngine extends EventEmitter {
         this.checkTerminal(s, true);
         return;
       case 'execution_interrupted':
+        s.pendingTerminalOutputs = true;
         this.setTerminal(s, 'cancelled', 'Execution interrupted.');
         return;
       case 'execution_error':
+        s.pendingTerminalOutputs = true;
         this.setNode(s, d.node_id, d.node_type);
         this.setTerminal(
           s,
@@ -1091,6 +1093,28 @@ export class JobEngine extends EventEmitter {
       ((h.prompt[1] && h.prompt[1] !== pid) || !this.matchingMeta(s, h.prompt[3]))
     )
       return false;
+    const st = h.status;
+    const msgs = Array.isArray(st?.messages) ? st.messages : [];
+    // Official history embeds the prompt ID in terminal messages. A proxy or a
+    // partially assembled record can explicitly contradict its dictionary key.
+    // Do not apply either output descriptors or a terminal status from it.
+    const terminalTypes = ['execution_interrupted', 'execution_error', 'execution_success'];
+    if (msgs.some((m: unknown) => Array.isArray(m) && terminalTypes.includes(m[0]) &&
+        isObj(m[1]) && Object.hasOwn(m[1], 'prompt_id') && m[1].prompt_id !== pid)) return false;
+    const interrupt = msgs.find((m: any) => Array.isArray(m) && m[0] === 'execution_interrupted');
+    const issue = msgs.find((m: any) => Array.isArray(m) && m[0] === 'execution_error');
+    const success =
+      st?.completed === true ||
+      st?.status_str === 'success' ||
+      msgs.some((m: any) => Array.isArray(m) && m[0] === 'execution_success');
+    // Success/interrupt and materialization of the UI output map are separate
+    // facts. A status-only or malformed reply cannot seal later readback.
+    const historyStatus = interrupt ? 'cancelled' : st?.status_str === 'error' || issue ? 'failed' :
+      success ? 'succeeded' : undefined;
+    if (done(s.job.status) && enrich) {
+      if (historyStatus !== s.job.status || (historyStatus !== 'succeeded' &&
+          (success || !this.ownsTextHistory(s, pid, h)))) return false;
+    }
     const count = s.job.outputs.length;
     const observedOutputs = isObj(h.outputs) ? Object.entries(h.outputs) : undefined;
     const missingKnownMedia = new Set(s.job.outputs.map(o => o.id));
@@ -1104,23 +1128,13 @@ export class JobEngine extends EventEmitter {
       // Previously attributed WS media cannot be erased by a shorter
       // snapshot which claims success but omits those known outputs.
       missingKnownMedia.size === 0;
-    const st = h.status;
-    const msgs = Array.isArray(st?.messages) ? st.messages : [];
-    const interrupt = msgs.find((m: any) => Array.isArray(m) && m[0] === 'execution_interrupted');
-    const issue = msgs.find((m: any) => Array.isArray(m) && m[0] === 'execution_error');
-    const success =
-      st?.completed === true ||
-      st?.status_str === 'success' ||
-      msgs.some((m: any) => Array.isArray(m) && m[0] === 'execution_success');
-    // Success/interrupt and materialization of the UI output map are separate
-    // facts. A status-only or malformed reply cannot seal later readback.
-    const succeededHistory = success && !interrupt && st?.status_str !== 'error' && !issue;
     if (done(s.job.status)) {
       if (enrich) {
         const changed = s.job.outputs.length > count;
-        const verified = succeededHistory && verifiedOutputMap && !s.historyComplete;
+        const verified = verifiedOutputMap && !s.historyComplete;
         if (verified) {
           s.historyComplete = true;
+          delete s.pendingTerminalOutputs;
           const priorText = s.localText ?? previousText;
           if (s.textCaptureVersion === 1 &&
               priorText?.evidence !== 'authoritative_terminal_history' && this.ownsTextHistory(s, pid, h)) {
@@ -1128,7 +1142,7 @@ export class JobEngine extends EventEmitter {
           }
         }
         if (changed) {
-          if (s.job.outputs.length) delete s.job.error;
+          if (s.job.status === 'succeeded' && s.job.outputs.length) delete s.job.error;
           this.changed(s, true);
         } else if (verified) {
           // Captured text has its own revision and is intentionally not
@@ -1144,6 +1158,10 @@ export class JobEngine extends EventEmitter {
       observedOutputs && this.ownsTextHistory(s, pid, h)) {
       if (verifiedOutputMap) s.localText = completeScopedTextOutputs(s.localText, h.outputs);
       else for (const [n, v] of observedOutputs) s.localText = addScopedTextOutput(s.localText, n, v);
+    }
+    if (historyStatus === 'failed' || historyStatus === 'cancelled') {
+      if (verifiedOutputMap && this.ownsTextHistory(s, pid, h)) s.historyComplete = true;
+      else s.pendingTerminalOutputs = true;
     }
     if (interrupt) this.setTerminal(s, 'cancelled', 'Execution interrupted.');
     else if (st?.status_str === 'error' || issue) {
@@ -1408,7 +1426,11 @@ export class JobEngine extends EventEmitter {
   /** An explicit asset request can recover media if /history was published only after WS completion. */
   async refreshOutputs(scope: string, id: string): Promise<Job> {
     const s = this.owned(scope, id);
-    if (!this.closed && s.job.status === 'succeeded' && !s.historyComplete && s.server === this.base) {
+    // Only failures observed during device execution can have earlier outputs.
+    // A local admission failure, a rejected POST or a queue-only cancellation
+    // does not justify contacting the device for a nonexistent execution.
+    if (!this.closed && (s.job.status === 'succeeded' || s.pendingTerminalOutputs === true) &&
+        !s.historyComplete && s.server === this.base) {
       // History enrichment is opportunistic. Previously recorded outputs
       // remain readable metadata even when the source server is now offline.
       let pending = this.outputRefreshes.get(s);

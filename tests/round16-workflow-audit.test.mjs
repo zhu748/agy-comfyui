@@ -47,7 +47,7 @@ test("nested canvas boundaries cannot hide a dangling origin or overwrite an out
   const source = (id, width) => ({ id, type: "EmptyImage", widgets_values: [width, 64, 1, 0] });
   const sink = (id, link) => ({ id, type: "SaveImage", widgets_values: ["test"], inputs: [{ name: "images", link }] });
   const definition = {
-    id: "sub", nodes: [source(1, 64), source(2, 128), { ...sink(3, 11), type: "ImageInvert" }],
+    id: "sub", nodes: [source(1, 64), source(2, 128), { id: 3, type: "ImageInvert", inputs: [{ name: "image", link: 11 }] }],
     links: [[11, 1, 0, 3, 0, "IMAGE"], [12, 3, 0, -20, 0, "IMAGE"]],
   };
   const canvas = {
@@ -56,7 +56,7 @@ test("nested canvas boundaries cannot hide a dangling origin or overwrite an out
   };
   const valid = convertWorkflowToApi(canvas).apiPrompt;
   const invert = valid[valid["2"].inputs.images[0]];
-  assert.equal(valid[invert.inputs.images[0]].inputs.width, 64);
+  assert.equal(valid[invert.inputs.image[0]].inputs.width, 64);
   definition.links[0][1] = 404;
   assert.throws(() => convertWorkflowToApi(canvas), /link 11 refers to missing node 404/);
   definition.links[0][1] = 1;

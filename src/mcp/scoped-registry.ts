@@ -346,10 +346,18 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
         return withImage(r);
       }
       if(k==='create_receipt'&&!targetPrivate)return text(await native.issueNativeReceipt(ctx.store,raw.jobId,owner));
-      if(k==='get_media'&&!targetPrivate)return text(await native.getNativeMedia(ctx.store,raw.jobId,owner,{
-        outputId:raw.outputId,offset:raw.offset,limit:raw.limit,mediaRevision:raw.mediaRevision,signal:e.signal,
-        device:ctx.client,
-      }));
+      if(k==='get_media'&&!targetPrivate){
+        try {
+          return text(await native.getNativeMedia(ctx.store,raw.jobId,owner,{
+            outputId:raw.outputId,offset:raw.offset,limit:raw.limit,mediaRevision:raw.mediaRevision,signal:e.signal,
+            device:ctx.client,
+          }));
+        } catch (error) {
+          if (!(error instanceof native.NativeMediaContinuationError)) throw error;
+          return text({code:error.code,error:error.message,jobId:raw.jobId,outputId:raw.outputId,
+            ...(error.total === undefined ? {} : {total:error.total})},true);
+        }
+      }
       if(k==='get_preview'&&!targetPrivate)return text(await native.getNativePreview(ctx.store,raw.jobId,owner,raw));
       if(k==='output_path'&&!targetPrivate){
         const p=await native.nativeOutputPath(ctx.store,raw.jobId,owner,{outputId:raw.outputId,device:ctx.client,signal:e.signal});
@@ -720,7 +728,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       if(handlers.has(k)||k==='studio'||k==='side_panel')continue;
       const [schema,description,readOnlyHint]=definitions[k];
       const shape=k==='get_media'?(schema as Shape).extend({mediaRevision:z.string().regex(/^[0-9a-f]{64}$/).optional()
-        .describe('Native output only. Reuse the mediaRevision returned by the first chunk to pin subsequent reads.')}):
+        .describe('Native output only. Required at any nonzero offset; copy the mediaRevision returned by the first chunk.')}):
         k==='retry_job'?(schema as Shape).extend({expectedComfyUrl:expectedComfyUrlSchema}):schema as Shape;
       const snapshot=k==='snapshot'?handlers.get('ui_state')?.schema:undefined;
       const opt=snapshot?graft(snapshot,shape):shape.shape.sessionKey?shape.partial({sessionKey:true}):shape;
@@ -729,7 +737,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       if(k==='update_settings')pub=z.strictObject({baseUrl:z.string().max(180).optional(),waitTimeoutMs:z.number().int().min(1000).max(110000).optional(),notificationMode:z.literal('off').optional()});
       const purpose = k==='update_settings'?'更新可修改的地址/等待时长，或关闭通知。目录和通知路由由本机操作人单独授权。':
         k==='find_submission'?'按当前 Studio 的原幂等键查找原始提交。原生多项提交按预留顺序返回逐项本地记录，不核对实时队列。找不到也不要自动重新生成。':
-        k==='get_media'?'按任务和输出 ID 读取小块媒体。原生输出返回 mediaRevision 时，后续片段应携带原值。':
+        k==='get_media'?'按任务和输出 ID 读取小块媒体。原生后续片段必须携带首块的 mediaRevision；设备无可信版本时不返回不能续读的片段。':
         k==='retry_job'?'重跑已结束的任务。原生任务可带 expectedComfyUrl 锁定设备；使用原幂等键查询已产生的任务，不要在结果不明时盲目重试。':
         k==='debug_log'?'读取当前上下文最近的任务时间、状态和 ID；没有提示词、路径或其他上下文。':desc.replace(/本工作室/g,'当前上下文');
       publish(k,{description:purpose,inputSchema:opt,annotations:{readOnlyHint,openWorldHint:false}},(a,e)=>route(k,a,e),k==='open_session',pub);

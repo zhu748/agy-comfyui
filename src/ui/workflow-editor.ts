@@ -9,6 +9,19 @@ export type EditorParameter = WorkflowParamSpec & {
   hasChoices?: boolean;
   omittedValues?: ("currentValue" | "defaultValue")[];
 };
+
+/** Archived values are evidence from a previous run, not defaults for the
+ * current template. Only offer values that still fit a current editable key. */
+export function archivedValueFits(parameter:EditorParameter,value:unknown,guarded=false):boolean {
+  if(parameter.editable===false)return false;
+  if(!guarded && parameter.kind==='seed' && typeof value==='string')return /^(?:[0-9]{1,20}|-1|random)$/.test(value);
+  if(parameter.valueType==='string')return typeof value==='string';
+  if(parameter.valueType==='boolean')return typeof value==='boolean';
+  if(typeof value!=='number' && (typeof value!=='string'||!value.trim()))return false;
+  const n=Number(value);
+  return Number.isFinite(n) && (parameter.valueType!=='integer'||Number.isSafeInteger(n)) &&
+    (parameter.min===undefined||n>=parameter.min) && (parameter.max===undefined||n<=parameter.max);
+}
 type Page<T> = { total: number; offset: number; limit: number; nextOffset?: number; items: T[] };
 export type EditorOutput = { id: string; title: string };
 type EditorIdentity = { id: string; revision: string; scope: number };

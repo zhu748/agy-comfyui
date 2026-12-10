@@ -699,9 +699,11 @@ export class JobManager extends EventEmitter {
     if (!pending.size) return { clearedQueuedJobs: 0,
       receipt: { ...target, requestStatus: "not_needed", verificationStatus: "confirmed", reason: "queue_already_empty" } };
     try {
-      await this.client.clearPendingQueue();
+      await this.client.clearPendingQueue(() => { if (!sameTarget()) throw endpointChanged(); });
     } catch (error) {
-      return { clearedQueuedJobs: 0, error, receipt: mutationWriteFailure(target, error) };
+      const receipt = mutationWriteFailure(target, error);
+      if (receipt.requestStatus === "not_sent" && !sameTarget()) receipt.reason = "endpoint_changed";
+      return { clearedQueuedJobs: 0, error, receipt };
     }
     let clearedQueuedJobs = 0;
     const requestStatus = "acknowledged";
@@ -768,10 +770,13 @@ export class JobManager extends EventEmitter {
     const connection = this.client.getEndpointSignal?.();
     const epoch = this.identityEpoch;
     const sameTarget = () => !connection?.aborted && endpoint === this.client.getBaseUrl() && epoch === this.identityEpoch;
+    const assertBeforeDispatch = () => {
+      if (!sameTarget()) throw Error("ComfyUI endpoint changed before interrupt; no interrupt request was sent.");
+    };
     let promptId: string | undefined;
     try {
       const queue = await this.client.getQueue();
-      if (!sameTarget()) throw Error("ComfyUI endpoint changed before interrupt; no interrupt request was sent.");
+      assertBeforeDispatch();
       promptId = queue.queue_running?.[0]?.[1];
     } catch (error) {
       return {error, receipt:{endpoint,requestStatus:"not_sent",verificationStatus:"not_checked",
@@ -781,7 +786,7 @@ export class JobManager extends EventEmitter {
     const job = this.find(promptId);
     const target = {endpoint,promptId};
     try {
-      await this.client.interruptActive(promptId);
+      await this.client.interruptActive(promptId, assertBeforeDispatch);
     } catch (error) {
       const receipt = mutationWriteFailure(target,error);
       if (receipt.requestStatus === "not_sent" && !sameTarget()) receipt.reason = "endpoint_changed";
@@ -1171,19 +1176,22 @@ export class JobManager extends EventEmitter {
     opts.signal?.throwIfAborted();
     const comfyUrl = this.client.getBaseUrl();
     const endpoint = this.client.getEndpointSignal?.();
+    const epoch = this.identityEpoch;
     const signal = opts.signal && endpoint ? AbortSignal.any([opts.signal, endpoint]) : opts.signal ?? endpoint;
+    const assertReadyToDispatch = () => {
+      signal?.throwIfAborted();
+      if (epoch !== this.identityEpoch || !this.ws.getStatus().connected || this.client.getBaseUrl() !== comfyUrl)
+        throw Error("ComfyUI endpoint or WebSocket changed before submission; no prompt was sent.");
+    };
     if (opts.endpoint && comfyUrl !== opts.endpoint) throw Error("请先连接原任务所用的 ComfyUI 端点。");
     const catalog = await this.client.catalogForSubmit(opts.verifiedCatalog, signal);
     signal?.throwIfAborted();
     await this.ws.ready(5000, signal);
-    signal?.throwIfAborted();
+    assertReadyToDispatch();
     await assertNativeNodePolicy(opts.prompt, catalog, comfyUrl, {
       mediaInputs: this.client.recentInputMedia(opts.studioScope),
     });
-    if (endpoint?.aborted || this.client.getBaseUrl() !== comfyUrl)
-      throw new Error(
-        "ComfyUI endpoint changed before submission; no prompt was sent.",
-      );
+    assertReadyToDispatch();
 
     const promptId = randomUUID();
     const clientId = this.ws.getClientId();
@@ -1209,10 +1217,7 @@ export class JobManager extends EventEmitter {
       submittedAt,
       opts.studioScope,
     ) : opts.noticePlan;
-    if (endpoint?.aborted || this.client.getBaseUrl() !== comfyUrl)
-      throw new Error(
-        "ComfyUI endpoint changed before submission; no prompt was sent.",
-      );
+    assertReadyToDispatch();
     const job: ComfyJob = {
       id: jobId,
       ...(opts.managedBatchId ? { managedBatchId: opts.managedBatchId } : {}),
@@ -1253,8 +1258,9 @@ export class JobManager extends EventEmitter {
         beforeDispatch: () => {
           // Route negotiation can await HTTP. Recheck admission at the actual
           // send boundary and persist the job before execution events can arrive.
-          signal?.throwIfAborted();
+          assertReadyToDispatch();
           opts.beforeDispatch?.();
+          assertReadyToDispatch();
           this.store.reserveNewJob(job);
           dispatched = true;
           this.emit("job_updated", job);
@@ -1276,26 +1282,26 @@ export class JobManager extends EventEmitter {
       return this.store.getJob(job.id) || latest;
     } catch (err: any) {
       if (!dispatched) throw err;
+      this.store.syncIfModifiedExternally();
       const live = this.store.getJob(job.id) || job;
       if (isTerminal(live.status) || !live.pendingPromptAck) return live;
       if ([400, 401, 403, 404, 405, 413, 415, 422].includes(err?.status)) {
-        live.submissionStatus = "rejected";
-        live.submissionIssues = promptIssues(err?.body?.node_errors);
-        this.finalizeError(live, { message: String(err.message).slice(0, 1600) });
+        // A peer's verified acceptance wins even if it committed between the
+        // refresh above and the terminal write's lock acquisition.
+        this.finalizeError({ ...live, submissionStatus: "rejected", submissionIssues: promptIssues(err?.body?.node_errors) },
+          { message: String(err.message).slice(0, 1600) }, undefined, current => current.pendingPromptAck === true);
         return this.store.getJob(job.id) || live;
       }
       // Network failures can happen after a successful POST. Preserve the ID for
       // recovery/wait and never re-submit automatically or report definite failure.
       if (live.status === "queued") {
-        live.status = "unresolved";
-        live.progress = {
-          ...live.progress,
-          label: "提交回执不确定，正在核对设备任务 ID；请勿重新提交。",
-        };
-        this.persistAndNotify(live);
+        this.persistAndNotify({ ...live, status: "unresolved", progress: {
+          ...live.progress, label: "提交回执不确定，正在核对设备任务 ID；请勿重新提交。",
+        } }, observation(live));
       }
-      this.watchMissingAck(live);
-      return this.store.getJob(job.id) || live;
+      const latest = this.store.getJob(job.id) || live;
+      this.watchMissingAck(latest);
+      return latest;
     }
   }
 
@@ -2293,7 +2299,8 @@ export class JobManager extends EventEmitter {
     }
   }
 
-  private finalizeError(job: ComfyJob, error: ComfyJob["error"], historyOutputs?: unknown): void {
+  private finalizeError(job: ComfyJob, error: ComfyJob["error"], historyOutputs?: unknown,
+    mayCommit?: (live: ComfyJob) => boolean): void {
     const completedAt = new Date().toISOString();
     const startMs = Date.parse(job.startedAt || job.createdAt);
     job.status = "failed";
@@ -2305,7 +2312,7 @@ export class JobManager extends EventEmitter {
       isDeterminate: false,
       label: `执行失败: ${error?.message || "未知错误"}`,
     };
-    this.commitTerminal(job, "job_failed", [], undefined, undefined, historyOutputs);
+    this.commitTerminal(job, "job_failed", [], undefined, undefined, historyOutputs, mayCommit);
   }
 
   private finalizeCanceled(job: ComfyJob, reason: string, observed?: JobObservation, historyOutputs?: unknown): boolean {

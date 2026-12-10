@@ -1742,7 +1742,7 @@ var PluginStore = class {
   saveJob(job, observed) {
     return this.change(() => {
       let current = this.state.jobs[job.id];
-      return observed && (!current || (current.revision ?? 0) !== observed.revision || current.promptId !== observed.promptId || current.comfyUrl !== observed.comfyUrl) ? !1 : current && ["canceled", "failed", "completed"].includes(current.status) ? (job.notifiedAgent && !current.notifiedAgent && (current.notifiedAgent = !0, this.save()), !1) : (current && !current.pendingPromptAck && job.pendingPromptAck && (delete job.pendingPromptAck, job.promptId = current.promptId), current && (current.revision ?? 0) !== (job.revision ?? 0) && (job.textOutputs = current.textOutputs, job.textRetention = current.textRetention, job.observedMediaNodes = current.observedMediaNodes), job.revision = (current?.revision ?? 0) + 1, current?.notifiedAgent && (job.notifiedAgent = !0), this.state.jobs[job.id] = job, this.save(), !0);
+      return observed && (!current || (current.revision ?? 0) !== observed.revision || current.promptId !== observed.promptId || current.comfyUrl !== observed.comfyUrl) ? !1 : current && ["canceled", "failed", "completed"].includes(current.status) ? (job.notifiedAgent && !current.notifiedAgent && (current.notifiedAgent = !0, this.save()), !1) : (current && !current.pendingPromptAck && job.pendingPromptAck && (delete job.pendingPromptAck, job.promptId = current.promptId), current && (current.revision ?? 0) !== (job.revision ?? 0) && (job.textOutputs = current.textOutputs, job.textRetention = current.textRetention, job.observedMediaNodes = current.observedMediaNodes, current.historySignalAt && (job.historySignalAt = current.historySignalAt), current.status === "unresolved" && (current.historySignalAt || current.pendingAckSearchStoppedAt)) ? !1 : (job.revision = (current?.revision ?? 0) + 1, current?.notifiedAgent && (job.notifiedAgent = !0), this.state.jobs[job.id] = job, this.save(), !0));
     });
   }
   /** Serialize a text-state merge with the other runtime writer, using the real prompt identity. */
@@ -3266,18 +3266,19 @@ async function applyCheckedUpdate(options, root) {
       if (!/^100(?:644|755) blob [a-f0-9]+\t/.test(entry))
         throw new Error(`origin/${branch} \u7F3A\u5C11\u5E38\u89C4\u8FD0\u884C\u6587\u4EF6 ${rel}\uFF0C\u672A\u66F4\u65B0\u3002`);
     }
-    let branchHead = info.localCommitSha;
-    if (switching)
+    let readBranchHead = () => {
       try {
-        branchHead = runGit(info.pluginRoot, ["rev-parse", "--verify", `refs/heads/${branch}`], 5e3);
-      } catch {
-        branchHead = void 0;
+        return runGit(info.pluginRoot, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], 5e3);
+      } catch (error) {
+        if (error.status === 1) return;
+        throw error;
       }
+    }, branchHead = switching ? readBranchHead() : info.localCommitSha;
     if (branchHead && runGit(info.pluginRoot, ["merge-base", branchHead, fetched], 5e3) !== branchHead)
       throw Error(`\u672C\u5730 ${branch} \u9886\u5148\u6216\u4E0E\u5B98\u65B9\u63D0\u4EA4\u5206\u53C9\uFF0C\u65E0\u6CD5\u5FEB\u8FDB\u3002`);
-    if (runGit(info.pluginRoot, ["status", "--porcelain"], 5e3) || runGit(info.pluginRoot, ["rev-parse", "HEAD"], 5e3) !== info.localCommitSha || runGit(info.pluginRoot, ["rev-parse", "--abbrev-ref", "HEAD"], 5e3) !== info.localBranch)
+    if (runGit(info.pluginRoot, ["status", "--porcelain"], 5e3) || runGit(info.pluginRoot, ["rev-parse", "HEAD"], 5e3) !== info.localCommitSha || runGit(info.pluginRoot, ["rev-parse", "--abbrev-ref", "HEAD"], 5e3) !== info.localBranch || switching && readBranchHead() !== branchHead)
       throw Error("\u68C0\u6D4B\u540E\u672C\u5730\u5DE5\u4F5C\u533A\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u68C0\u67E5\u3002");
-    switching && (branchHead ? runGit(info.pluginRoot, ["switch", "--no-guess", "--no-overwrite-ignore", "--", branch], 25e3) : runGit(info.pluginRoot, ["switch", "--no-overwrite-ignore", "--create", branch, fetched], 25e3)), branchHead && branchHead !== fetched && runGit(info.pluginRoot, ["merge", "--ff-only", "--no-overwrite-ignore", fetched], 25e3);
+    switching ? branchHead === fetched ? runGit(info.pluginRoot, ["switch", "--no-guess", "--no-overwrite-ignore", "--", branch], 25e3) : branchHead ? runGit(info.pluginRoot, ["switch", "--no-overwrite-ignore", "--force-create", branch, fetched], 25e3) : runGit(info.pluginRoot, ["switch", "--no-overwrite-ignore", "--create", branch, fetched], 25e3) : branchHead && branchHead !== fetched && runGit(info.pluginRoot, ["merge", "--ff-only", "--no-overwrite-ignore", fetched], 25e3);
     let newVersion = validateExtractedPluginDir(info.pluginRoot), newSha = runGit(info.pluginRoot, ["rev-parse", "HEAD"], 5e3);
     if (newSha.toLowerCase() !== remoteCommitSha || newVersion !== check.remoteVersion)
       throw Error("\u66F4\u65B0\u540E\u672C\u5730\u63D0\u4EA4\u6216\u7248\u672C\u4E0E\u76EE\u6807\u4E0D\u4E00\u81F4\uFF0C\u8BF7\u6838\u5BF9\u5DE5\u4F5C\u533A\u3002");

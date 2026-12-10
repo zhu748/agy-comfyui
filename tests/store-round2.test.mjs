@@ -22,7 +22,9 @@ test('pruning preserves the owner and file of indexed media without retaining fu
  assert.equal(reopened.listJobs().length,0);
  assert.equal(reopened.getJob(base.id).promptGraph,undefined);
  assert.equal((await getNativeOutputs(reopened,base.id,'owner')).outputs[0].id,item.id);
- const r=await getNativeMedia(reopened,base.id,'owner',{outputId:item.id,offset:1,limit:2});
+ const first=await getNativeMedia(reopened,base.id,'owner',{outputId:item.id,limit:1});
+ assert.equal(first.nextOffset,1);
+ const r=await getNativeMedia(reopened,base.id,'owner',{outputId:item.id,offset:first.nextOffset,limit:2,mediaRevision:first.mediaRevision});
  assert.equal(Buffer.from(r.data,'base64').toString(),'BC');
  await assert.rejects(getNativeMedia(reopened,base.id,'other',{outputId:item.id}),/权限/);
  await forgetNativeAsset(reopened,base.id,'owner',{outputId:item.id,confirm:true});

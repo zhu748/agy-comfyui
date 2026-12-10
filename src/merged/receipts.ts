@@ -18,6 +18,13 @@ export type NativeScope =
   | string
   | { contextId?: string; conversationId?: string };
 type MediaReadOptions = { offset?: number; limit?: number; mediaRevision?: string; signal?: AbortSignal };
+export class NativeMediaContinuationError extends Error {
+  constructor(public readonly code: "MEDIA_REVISION_REQUIRED" | "MEDIA_CONTINUATION_UNVERIFIED", public readonly total?: number) {
+    super(code === "MEDIA_REVISION_REQUIRED"
+      ? "读取后续原生媒体片段须提供首块返回的 mediaRevision；请从首块重新读取。"
+      : "当前设备不提供可核实的媒体版本；未返回不能安全续读的片段。请使用原任务的完整本机输出或归档。");
+  }
+}
 const MAX_CHUNK = 384 * 1024,
   INLINE = 320 * 1024,
   LIFETIME = 48 * 3600 * 1000;
@@ -261,6 +268,8 @@ export async function getNativeMedia(
   const j = ownJob(store, jobId, scope),
     o = visible(store, j).find((x) => x.id === opts.outputId);
   if (!o) throw Error("未找到此任务的媒体。");
+  if ((opts.offset ?? 0) > 0 && opts.mediaRevision === undefined)
+    throw new NativeMediaContinuationError("MEDIA_REVISION_REQUIRED");
   if (o.localPath) {
     try {
       return await readArchive(store, j, opts.outputId, opts);
@@ -268,8 +277,11 @@ export async function getNativeMedia(
       if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
     }
   }
-  return withVerifiedNativeDeviceOutput(store,j,o,opts,(client,signal)=>
+  const part = await withVerifiedNativeDeviceOutput(store,j,o,opts,(client,signal)=>
     client.viewOutputRange(o,opts.offset,opts.limit,{mediaRevision:opts.mediaRevision,signal}));
+  if (part.nextOffset !== undefined && part.mediaRevision === undefined)
+    throw new NativeMediaContinuationError("MEDIA_CONTINUATION_UNVERIFIED", part.total);
+  return part;
 }
 
 /** Studio's inline archive follows the same exact-record and inode rules as
@@ -326,6 +338,7 @@ async function withVerifiedNativeDeviceOutput<T>(
   assertSelected();
   const tuple = entry?.prompt,
     metadata = Array.isArray(tuple) ? tuple[3] : undefined;
+  const knownNodes = new Set(o.nodeIds ?? (o.nodeId === undefined ? [] : [o.nodeId]));
   if (
     (Array.isArray(tuple) && tuple[1] !== j.promptId) ||
     (j.origin !== "external" && metadata?.agy_job_id && metadata.agy_job_id !== j.id) ||
@@ -334,7 +347,8 @@ async function withVerifiedNativeDeviceOutput<T>(
       (r) =>
         r.type === o.type &&
         r.filename === o.filename &&
-        r.subfolder === o.subfolder,
+        r.subfolder === o.subfolder &&
+        (!knownNodes.size || (r.nodeIds ?? [r.nodeId]).some(id => id !== undefined && knownNodes.has(id))),
     )
   )
     throw Error("原设备的历史未确认此任务输出。");

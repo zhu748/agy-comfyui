@@ -122,7 +122,19 @@ test("the updater keeps using the canonical install even if the named alias move
   });
   const applied = await applyPluginUpdate({ confirm: true, expectedCommitSha: sha, pluginRoot: alias, ...urls });
   assert.equal(switched, true);
-  assert.equal(applied.pluginRoot, await fs.realpath(first));
+  // GetFinalPathNameByHandle and realpath can spell the same Windows temp
+  // directory differently (RUNNER~1 vs runneradmin). Prove which directory
+  // the receipt denotes, not which spelling a particular API chose.
+  const identity = async name => {
+    const entry = await fs.stat(name, { bigint: true });
+    assert.ok(entry.isDirectory());
+    return [entry.dev, entry.ino];
+  };
+  const [reported, original, moved, aliasNow] =
+    await Promise.all([applied.pluginRoot, first, second, alias].map(identity));
+  assert.notDeepEqual(original, moved, "the two installations must be distinct");
+  assert.deepEqual(aliasNow, moved, "the junction now points to the other installation");
+  assert.deepEqual(reported, original, "the update receipt must identify the originally locked installation");
   assert.equal(await fs.readFile(path.join(first, "plugin.json"), "utf8"), meta("1.2.4"));
   assert.equal(await fs.readFile(path.join(second, "plugin.json"), "utf8"), meta("1.2.2"));
 });

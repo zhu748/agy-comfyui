@@ -21,7 +21,8 @@ import { batchReadback, type BatchView } from "./batch-readback.js";
 import { BatchPreview, draftReadback, type DraftReadback, type ValidationReply } from "./workflow-readback.js";
 import { controlReadback, controlReceipt, type OperatorAction } from "./operator-readback.js";
 import { workflowRevision, workflowRevisionRefusal } from "./workflow-revision.js";
-import { useWorkflowEditor, type EditorParameter } from "./workflow-editor.js";
+import { archivedValueFits, useWorkflowEditor, type EditorParameter } from "./workflow-editor.js";
+import { parseAsset } from "../merged/projection.js";
 import { JobTextPreviews } from "./job-text-output.js";
 import { DeviceQueueDrawer, isQueueAttachReceipt, useDeviceQueuePeek, type QueueAttachSelection } from "./device-queue.js";
 import { NodeCandidateReview } from "./node-candidate-review.js";
@@ -245,6 +246,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   // Workflow selection & editing
   const [wfSearch, setWfSearch] = useState("");
   const [wfCategory, setWfCategory] = useState("all");
+  const [syncingComfy,setSyncingComfy] = useState(false), syncLock=useRef(false);
   const scopeEpoch=useRef(0);
   const skillRead=useRef(0);
   const [flowDetail,setFlowDetail]=useState<UiWorkflowSummary|null>(null);
@@ -670,6 +672,9 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const formReady=!!formIdentity && draftIdentity===formIdentity && (!pagedWorkflow || !!editor.page);
   const archivePending=!!pagedWorkflow && !!selectedWf && applyAssetParams.current?.id===selectedWf.id;
   const archiveBlocked=archivePending || archiveGap?.form===formIdentity;
+  const warnUnmatchedArchive = (count:number) => setArchiveGap({form:formIdentity,message:lang==="en"
+    ? `${count} archived values could not be matched exactly. They have not been applied.`
+    : `${count} 个归档参数未能与当前模板精确匹配，未套用。`});
   const editingBlocked=savingDefaults || archiveBlocked || clearOutputsConfirm ||
     pagedWorkflow && !!editor.window && (editor.windowLoading || !!editor.windowError ||
       editor.window.kind==="outputs" && editor.outputs?.catalogState==="unavailable");
@@ -679,16 +684,18 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     if (!selectedWf || !formIdentity) {setDraftIdentity('');return;}
     skillRead.current++;setSkillLoaded(false);uploadEpoch.current++;editEpoch.current++;setUploadBlocks({});setSkillOpen(false);setSkillPath("SKILL.md");setSkillContent('');
     editedSpecs.current.clear();setEditorValues(new Map());setArchiveGap(null);
-    const draft: Record<string, unknown> = {};
+    const draft: Record<string, unknown> = Object.create(null);
     for (const p of pagedWorkflow ? [] : selectedWf.params) {
       draft[p.key] = p.currentValue ?? p.defaultValue ?? "";
     }
     const restore=applyAssetParams.current;
     if(!pagedWorkflow && restore?.id===selectedWf.id){
-      for(const p of selectedWf.params)if(Object.hasOwn(restore.values,p.key)){
+      for(const p of selectedWf.params)if(Object.hasOwn(restore.values,p.key) && archivedValueFits(p,restore.values[p.key],selectedWf.guarded)){
         draft[p.key]=restore.values[p.key];editedSpecs.current.set(p.key,p);
       }
-      if(!(selectedWf.guarded||selectedWf.lazyDetails)||flowDetail?.id===selectedWf.id)applyAssetParams.current=null;
+      applyAssetParams.current=null;
+      const omitted=Object.keys(restore.values).length-editedSpecs.current.size;
+      if(omitted>0)warnUnmatchedArchive(omitted);
     }
     setParamDraft(draft);setDraftIdentity(formIdentity);
   }, [formIdentity]);
@@ -708,7 +715,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         const exactKeys=keys.slice(offset,offset+16);
         const response=await editor.read({kind:"parameters",exactKeys,offset:0,limit:16},abort.signal);
         for(const parameter of response.parameterPage?.items??[]){
-          if(parameter.editable!==false && exactKeys.includes(parameter.key))valid.set(parameter.key,parameter);
+          if(exactKeys.includes(parameter.key) && archivedValueFits(parameter,restore.values[parameter.key]))valid.set(parameter.key,parameter);
         }
       }
       if(abort.signal.aborted || !editor.current() || applyAssetParams.current!==restore)return;
@@ -716,9 +723,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       for(const [key] of edits)editedSpecs.current.set(key,valid.get(key)!);
       applyAssetParams.current=null;
       setParamDraft(value=>({...value,...Object.fromEntries(edits)}));
-      if(edits.length<entries.length)setArchiveGap({form:formIdentity,message:lang==="en"
-        ? `${entries.length-edits.length} archived values could not be matched exactly. They have not been applied.`
-        : `${entries.length-edits.length} 个归档参数未能与当前模板精确匹配，未套用。`});
+      if(edits.length<entries.length)warnUnmatchedArchive(entries.length-edits.length);
     })().catch(error=>{
       if(abort.signal.aborted || !editor.current() || applyAssetParams.current!==restore)return;
       applyAssetParams.current=null;
@@ -873,7 +878,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         if(useNew || !app.getHostCapabilities()?.message?.image)throw Error('当前对话不支持附图。');
         const out=job.outputs.find(o=>o.kind==='image' && (!selectedOutput || o.id===selectedOutput)) as (ComfyJob["outputs"][number]&{outputId?:string})|undefined;
         if(!out)throw Error('此任务没有可发送的图片。');
-        const blob=selected?.blob ?? await readBlob(app,job.id,out.outputId||out.id,undefined,MAX_CHAT_IMAGE);
+        const blob=selected?.blob ?? await readBlob(app,job.id,out.outputId||out.id,undefined,{cap:MAX_CHAT_IMAGE});
         if(!blob.type.startsWith('image/'))throw Error('输出不是可附加图片。');
         const data=toBase64(new Uint8Array(await blob.arrayBuffer()));
         if(!permitted())return;
@@ -941,13 +946,23 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   };
 
   const handleSyncFromComfy = async () => {
-    if (!appRef.current) return;
+    const app=appRef.current, endpoint=studioEndpoint(telemetry.current);
+    if (!app || !endpoint || syncLock.current) return;
+    const scope=scopeEpoch.current,visit=deviceVisit.current,navigation=visibleTab.current.revision;
+    const sameView=()=>appRef.current===app && scope===scopeEpoch.current;
+    const current=()=>sameView() && visit===deviceVisit.current && navigation===visibleTab.current.revision;
+    syncLock.current=true;setSyncingComfy(true);
     try {
-      const res = await callServerJson<{ found: number; importedCount: number; failed?: string[]; interrupted?: boolean }>(
-        appRef.current,
+      const res = await callServerJson<{ comfyUrl?:string; found: number; importedCount: number; failed?: string[]; interrupted?: boolean }>(
+        app,
         "comfyui_ui_workflow_action",
-        { action: "sync_all_comfy_userdata" },
+        { action: "sync_all_comfy_userdata",expectedComfyUrl:endpoint },
       );
+      if (!current()) { if(sameView())await loadSnapshot();return; }
+      if (res.comfyUrl!==endpoint || !Number.isSafeInteger(res.found) || !Number.isSafeInteger(res.importedCount) ||
+        res.importedCount<0 || res.found<res.importedCount)
+        throw Error(lang==='en'?"The sync reply did not confirm the original device and import totals. Check the workflow library before retrying."
+          :"同步回执未确认原设备和导入数。请先检查工作流库，再决定是否重试。");
       const summary = lang === "en"
         ? `Imported ${res.importedCount} of ${res.found} ComfyUI workflows.`
         : `已导入 ${res.importedCount} 个工作流，共发现 ${res.found} 个 ComfyUI 文件。`;
@@ -956,8 +971,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         + (res.interrupted ? (lang === "en" ? " Device changed during sync." : " 同步期间已切换设备。") : ""));
       await loadSnapshot();
     } catch (err: any) {
-      setStatusBanner(err?.message || String(err));
-    }
+      if(current())setStatusBanner(err?.message || String(err));
+    } finally {syncLock.current=false;setSyncingComfy(false);}
   };
 
   const mediaRead=useRef<AbortController|null>(null), currentBlob=useRef<{assetId:string;blob:Blob}|null>(null);
@@ -1115,8 +1130,11 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     const ac=mediaRead.current=new AbortController();
     // UI archive IDs are global. The chunk reader also checks the exact
     // parent job and its own output ID; no filenames or filesystem paths.
-    const outputId=(asset as AssetRecord & {outputId?:string}).outputId || asset.id;
-    void readBlob(app,asset.jobId,outputId,ac.signal).then(blob=>{
+    const projected=asset as AssetRecord & {outputId?:string;guarded?:boolean};
+    const outputId=projected.outputId || asset.id;
+    const legacy=parseAsset(asset.id);
+    const legacyOutput=projected.guarded===true && legacy?.jobId===asset.jobId && legacy.outputId===outputId;
+    void readBlob(app,asset.jobId,outputId,ac.signal,{allowUnpinnedLegacyOutput:legacyOutput}).then(blob=>{
       if(ac.signal.aborted||lightboxIdentity.current!==asset.id)return;
       currentBlob.current={assetId:asset.id,blob};setLightboxDataUrl(URL.createObjectURL(blob));
     }).catch(e=>{if(!ac.signal.aborted&&lightboxIdentity.current===asset.id)setStatusBanner(e instanceof Error?e.message:String(e));});
@@ -2399,7 +2417,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                 </select>
               </div>
               <div class="toolbar-group" style={{ flexWrap: "wrap" }}>
-                <button class="btn primary sm" onClick={() => void handleSyncFromComfy()}>
+                <button class="btn primary sm" disabled={syncingComfy || !studioEndpoint(state)} onClick={() => void handleSyncFromComfy()}>
                   <IconRefresh size={12} />
                   {t(lang, "syncComfyWf")}
                 </button>
@@ -2641,6 +2659,14 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                       </span>
                     </div>
 
+                    {archiveGap?.form===formIdentity && (
+                      <p role="status">{archiveGap.message}{" "}
+                        <button class="btn sm" onClick={()=>setArchiveGap(null)}>
+                          {lang==="en"?"Continue without the unmatched values":"不套用未匹配项，继续编辑"}
+                        </button>
+                      </p>
+                    )}
+
                     {pagedWorkflow && (
                       <div class="panel-section">
                         <p class="muted">
@@ -2675,13 +2701,6 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                         </p>}
                         {editor.page?.items.length===0 && <p class="muted">{lang==="en"?"No parameters on this page.":"此页无匹配参数。"}</p>}
                         {archivePending && <p role="status">{lang==="en"?"Checking archived inputs…":"正在核对归档参数…"}</p>}
-                        {archiveGap?.form===formIdentity && (
-                          <p role="status">{archiveGap.message}{" "}
-                            <button class="btn sm" onClick={()=>setArchiveGap(null)}>
-                              {lang==="en"?"Continue without the unmatched values":"不套用未匹配项，继续编辑"}
-                            </button>
-                          </p>
-                        )}
                         {editor.window?.kind==="choices" && (
                           <div class="panel-section">
                             <div class="row">
@@ -3422,18 +3441,16 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                         <button
                           class="btn sm"
                           onClick={() => {
-                            if (a.paramsSummary) {
-                              applyAssetParams.current = {
-                                id: a.workflowId!,
-                                values: a.paramsSummary,
-                              };
-                              setAssetParamEpoch((n) => n + 1);
-                            }
+                            const values=a.paramsSummary;
+                            const next=values && Object.keys(values).length ? {id:a.workflowId!,values} : null;
+                            if(next || applyAssetParams.current) setAssetParamEpoch(n=>n+1);
+                            applyAssetParams.current=next;
                             setSelectedWfId(a.workflowId!);
                             setTab("workflows");
                           }}
                         >
-                          {t(lang, "reuseParams")}
+                          {a.paramsSummary && Object.keys(a.paramsSummary).length ? t(lang,"reuseParams")
+                            : lang==="en"?"Open workflow":"打开关联工作流"}
                         </button>
                       )}
                       {confirmDelete?.id===a.id && confirmDelete.visit===pageVisit.current.stamp ? (

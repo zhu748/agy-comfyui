@@ -888,26 +888,35 @@ async function applyCheckedUpdate(options: UpdateOptions, root: string): Promise
     }
     // A maintainer's local main may contain additional commits; 'merge --ff-only'
     // would print Already up to date and we would misreport a successful update.
-    let branchHead = info.localCommitSha;
-    if (switching) {
-      try { branchHead = runGit(info.pluginRoot,["rev-parse","--verify",`refs/heads/${branch}`],5000); }
-      catch { branchHead = undefined; }
-    }
+    const readBranchHead = () => {
+      try { return runGit(info.pluginRoot,["rev-parse","--verify","--quiet",`refs/heads/${branch}`],5000); }
+      catch (error) {
+        if ((error as {status?:number}).status === 1) return undefined; // branch does not exist
+        throw error;
+      }
+    };
+    const branchHead = switching ? readBranchHead() : info.localCommitSha;
     if (branchHead && runGit(info.pluginRoot, ["merge-base", branchHead, fetched],5000) !== branchHead)
       throw Error(`本地 ${branch} 领先或与官方提交分叉，无法快进。`);
     if (runGit(info.pluginRoot,["status","--porcelain"],5000) ||
         runGit(info.pluginRoot,["rev-parse","HEAD"],5000) !== info.localCommitSha ||
-        runGit(info.pluginRoot,["rev-parse","--abbrev-ref","HEAD"],5000) !== info.localBranch)
+        runGit(info.pluginRoot,["rev-parse","--abbrev-ref","HEAD"],5000) !== info.localBranch ||
+        (switching && readBranchHead() !== branchHead))
       throw Error("检测后本地工作区已变化，请重新检查。");
     if (switching) {
-      if (branchHead) runGit(info.pluginRoot,["switch","--no-guess","--no-overwrite-ignore","--",branch],25000);
+      // A switch to the old tip followed by a merge leaves the user on the
+      // wrong branch if Git refuses to overwrite a local file. Let Git move
+      // the selected ref only after a successful checkout of the final tip.
+      // The ancestry and ref checks above restrict --force-create to a
+      // checked fast-forward; there is no forced checkout or data removal.
+      if (branchHead === fetched) runGit(info.pluginRoot,["switch","--no-guess","--no-overwrite-ignore","--",branch],25000);
+      else if (branchHead) runGit(info.pluginRoot,["switch","--no-overwrite-ignore","--force-create",branch,fetched],25000);
       else runGit(info.pluginRoot,["switch","--no-overwrite-ignore","--create",branch,fetched],25000);
-    }
-    // Fast-forwarding normally overwrites ignored files when the incoming ref
-    // tracks the same path. Treat those files as operator data, not disposable
-    // build output.
-    if (branchHead && branchHead !== fetched)
+    } else if (branchHead && branchHead !== fetched) {
+      // Fast-forwarding normally overwrites ignored files when the incoming
+      // ref tracks the same path. Treat those files as operator data.
       runGit(info.pluginRoot, ["merge", "--ff-only", "--no-overwrite-ignore", fetched], 25000);
+    }
     const newVersion = validateExtractedPluginDir(info.pluginRoot);
     const newSha = runGit(info.pluginRoot, ["rev-parse", "HEAD"], 5000);
     if (newSha.toLowerCase() !== remoteCommitSha || newVersion !== check.remoteVersion)

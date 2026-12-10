@@ -89,6 +89,8 @@ export interface StoredJob {
   textCaptureVersion?: 1;
   effectiveParams?: Record<string, unknown>;
   historyComplete?: boolean;
+  /** Device execution failed or was interrupted; late history may contain earlier node outputs. */
+  pendingTerminalOutputs?: true;
   queuedCancel?: boolean;
   notificationTag?: string;
 }

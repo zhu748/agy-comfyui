@@ -164,6 +164,20 @@ try {
   assert.deepEqual(await (await read(desktopRoute)).json(),graph);
   assert.deepEqual(await (await read('/api/history')).json(),{});
   console.log('PASS real pinned Studio Desktop-save action: wrong displayed device wrote no file; correct action returned exact revision, full userdata graph matched, zero jobs.');
+  const directory=await call('ui_workflow_action',{action:'list_comfy_userdata',expectedComfyUrl:endpoint});
+  assert.equal(directory.comfyUrl,endpoint);
+  const desktopFile=desktopPath.slice('workflows/'.length);
+  assert.ok(directory.files.includes(desktopFile));
+  const imported=await call('import_workflow',{fromComfyUserData:desktopFile,expectedComfyUrl:directory.comfyUrl,
+    name:'Pinned Desktop round trip',autoValidate:true});
+  assert.equal(imported.imported,true); assert.equal(imported.comfyUrl,endpoint);
+  assert.equal(imported.validation.valid,true);
+  const desktopCopy=await call('ui_workflow_action',{action:'save_comfy_userdata',workflowId:imported.workflow.id,
+    expectedComfyUrl:endpoint,expectedWorkflowUpdatedAt:imported.workflow.updatedAt,format:'original',confirm:true});
+  assert.notEqual(desktopCopy.savedPath,desktopPath);
+  assert.deepEqual(await (await read('/api/userdata/'+encodeURIComponent(desktopCopy.savedPath))).json(),graph);
+  assert.deepEqual(await (await read('/api/history')).json(),{});
+  console.log('PASS real Desktop list → endpoint-pinned import → separate userdata file: original graph content preserved and no device job.');
   const args={workflowId:workflow.id,outputNodes:['2','4'],params:{'1.width':96}};
   const plan=(await call('validate_workflow',{...args,includePlan:true})).executionPlan;
   assert.equal(plan.nodeCountAfterSelection,4); assert.equal(plan.nodeCountBeforeSelection,5);
@@ -272,6 +286,21 @@ try {
   const fromMedia=Buffer.from(await (await read('/api/view?'+new URLSearchParams({filename:mr.filename,subfolder:mr.subfolder,type:mr.type}))).arrayBuffer());
   assert.equal(fromMedia.readUInt32BE(16),w); assert.equal(fromMedia.readUInt32BE(20),h);
   assert.deepEqual(imageScript("from PIL import Image; import io,sys; im=Image.open(io.BytesIO(sys.stdin.buffer.read())); assert im.mode=='RGB'; sys.stdout.buffer.write(im.tobytes())",fromMedia),two);
+  // This backend and all its history are private to this test. A blank target
+  // must not widen scope, and removing one history row must leave its siblings.
+  const clear={action:'clear_history',confirm:true,expectedComfyUrl:endpoint};
+  const refused=await client.callTool({name:'comfyui_control',arguments:{...clear,promptId:''}});
+  assert.equal(refused.isError,true);
+  assert.equal((refused.structuredContent??JSON.parse(refused.content[0].text)).receipt.requestStatus,'not_sent');
+  const fullIds=Object.keys(afterMedia).sort();
+  assert.ok(fullIds.length>1);
+  assert.deepEqual(Object.keys(await (await read('/api/history')).json()).sort(),fullIds);
+  const removed=await call('control',{...clear,promptId:mediaJob.promptId});
+  assert.equal(removed.scope,'one_prompt'); assert.equal(removed.deletedPromptId,mediaJob.promptId);
+  assert.equal(removed.receipt.endpoint,endpoint); assert.equal(removed.receipt.requestStatus,'acknowledged');
+  assert.equal(removed.receipt.verificationStatus,'confirmed');
+  assert.deepEqual(Object.keys(await (await read('/api/history')).json()).sort(),fullIds.filter(x=>x!==mediaJob.promptId));
+  console.log('PASS real history: blank prompt ID made no change, exact delete removed one fixture row and preserved '+(fullIds.length-1)+' siblings.');
   await stopDevice(); // Range reads must now come from the archive, not an online device.
   const {outputs:clips}=await call('get_outputs',{jobId:clip.id,includeImageBlocks:false});
   assert.equal(clips.length,1); assert.equal(clips[0].kind,'video'); assert.equal(clips[0].jobId,clip.id);

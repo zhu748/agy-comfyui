@@ -1,3 +1,28 @@
+# 第二十二轮：发行包和真实设备的独立验收
+
+基线 `48dc9385596f3fcfbaf513757f6c327da793d03a`。以 `git ls-files` 盘点 **327 个跟踪条目**：`src/` 97（含库说明）、`scripts/` 18、`tests/` 154、`dist/` 7。五组独立核查分别负责工具、工作流、原生运行时、Studio、发布，另行核查兼容协调器并做集成回归。下表区分代码阅读、自动化和实机证据，不把每个文件都说成在真实宿主上运行过。
+
+| 实际检查的路径 / 入口 | 重点场景与可复验依据 |
+| --- | --- |
+| `src/mcp/` 的 server、两套路由及作用域、tools、UI bridge、队列/边/目录/参数/文字分页助手；`src/merged/` 的上下文、投影、目录与节点许可、提交、回执与 UI 事件 | 编译后的 MCP stdio 握手，工具及两个 UI 资源；`round22-mcp-device-actions` 核对精确/全设备删除的写入与回读、拒绝空目标、userdata 在途切机与批次中断、媒体无版本/弱 ETag／跨节点、分段版本变动。旧作用域和幂等路由另由原集成套件复验。 |
+| `src/workflows/{graph,convert,analyze,conditioning,input-schema,params,parameter-page,seed,outputs,connection-view,edge-draft,node-dependencies,transfer,skillpack,reference-name}`；`src/scoped/library/{graph,index}`、`src/comfyui/discovery` | 画布连线、子图/输出枝、控件/动态选项、模型和媒体输入、目录发现与预设包。新 `round22-workflow-input-proof` 经 stdio 检查不可还原的图不入库/不入队，完整的命名图仍可导入。旧回归检查设备锁、挂载点、类型/种子范围、预设路径与输出。 |
+| `src/comfyui/{client,queue-readback,system-stats,ws-monitor}`、`src/jobs/{job-manager,managed-batches,batch-terminal,text-retention}`、`src/{store,shared,sidecar}/` | `round22-runtime-dispatch-recovery` 五个新反例在基线均失败：真实本机 HTTP/WS 夹具核对派发前停止，两个写者竞争确认或结束线索。另查批次恢复、媒体归档、清队列/中断和 Sidecar 重启/通知作用域；这里的并发用例是协议替身，不是 GPU。 |
+| `src/scoped/engine/{index,store,types,transport,text-output}`、`src/scoped/service/{broker,classic-route,common,gate,operator,runtime,watcher}`、`src/scoped/contracts` | 阅读选主、写锁、会话证据、按任务通知、HTTP/WS 和落盘；`round22-scoped-outputs` 在真实 stdio 重启后取回失败/中断作业的早期产物和文字，排除错号/缺标记/不同终态，保留原失败原因，确认 HTTP 拒绝不会多查。兼容运行时、Broker 与通知既有测试一起复验。 |
+| `src/ui/` Studio、inline-card、device-queue、媒体、参数编辑/版本/读回、节点候选、作业和批次、提交恢复、RPC、文本/样式；`src/hooks/main`、`src/scoped/hook`、`hooks.json` | Chromium 在 MCP Apps 面板夹具中检查多段媒体取证、音视频可播放且字节与样本逐字相同、归档漏项确认、A→B→A 不承认旧同步；检查卡片订阅和 Hook 去重。不是已登录的 AGY 桌面 UI。 |
+| `src/config/`、`src/scoped/configure`、根与 `scripts/` 安装/卸载脚本、`scripts/{windows,verify,build*,test*,validate*,package*}`，CI、package/lock、plugin/MCP/hook/sidecar 清单；README、规则/Skill、示例/宿主说明、许可证与历史清单 | `round22-install-branch` 通过编译的 configure 和本机 Git 夹具，验证既有分支切换失败时不改原分支、提交和忽略文件，正常路径落在已核实 SHA；该回归已接入 Windows CI。此次是 Linux 实测；未将 CI 配置视作 Windows 实测或远程 CI 通过。 |
+
+**验收结果**
+
+**全量 681 项：673 通过、0 失败、8 条件跳过。** Linux Node 24.22.3、Chromium 158.0.8127.0；类型检查、重新编译、严格插件检查、两种 ZIP 的逐项哈希和运行文件一致性，以及分别隔离解包后的 MCP 握手均通过。最初集成回归出现 4 个失败：3 个归档/设备/存储测试按旧合同从任意偏移读取，1 个浏览器测试提供无版本 PCM。改为从首段取得真实版本、传入续读并保持原字节断言；浏览器进一步对比完整音视频字节。没有通过移除负例或放宽生产版校验来消除失败。8 个跳过都需要未提供的历史正式包或已发布旧协调器。
+
+**Windows CI 回流**：[已发布基线的 windows-package 作业](https://github.com/zhu748/agy-comfyui/actions/runs/48514735515/job/149041753385)中，目录别名在检查期间移走的测试把 Windows 的 `RUNNER~1` 短名和长名拿来比字符串。这里改为比较文件系统设备号和文件编号（BigInt），另验证两套安装确实不同、别名现指向第二套、回执仍指向第一套，且第一套更新、第二套原样。Linux 完整套件包含该用例；**修正后的原生 Windows CI 仍待推送后运行**，不能把 Linux 的通过当作 Windows 通过。
+
+**官方 AGY 安装识别**：官方 Linux CLI 1.5.28 在空 profile 中从独立解包的安装 ZIP 安装；其列表显示唯一启用的 `agy-comfyui`、MCP 为 `comfyui`；安装管理器核对完整性与宿主识别状态，无 Sidecar 定义。安装的 MCP 文件逐字节与 ZIP 相同；卸载后再次查宿主名单确认消失。本轮未登录或运行 AGY 助手调用。**真实 ComfyUI 独立验收**：使用 [官方 0.48.0 固定源码](https://github.com/Comfy-Org/ComfyUI/tree/96489a738aa2b10cf8505d63348543d5d9e0595a) 的 CPU、禁用所有自定义节点。读取 1,119 个节点、27 个模型分类；新增 Desktop 列表→设备锁定导入→另一个文件的原图逐项相同，期间无任务。空提示 ID 不改历史，随后只删 1 个测试条目，另 3 个没有改变。关后端仍读回该作业的图片并逐像素核对（13×7）。额外复验 PNG/FLAC、三帧 64×48 H.264（2,123 字节分五段），与实机产生的字节一致。它们是 SDK 对设备的独立实测，不是 AGY 模型回合。
+
+复验：在隔离 profile 和后端目录设置 `AGY_TEST_CLI`、`AGY_CLI`、`AGY_REQUIRE_CLI=1`、`AGY_CHROMIUM`、`AGY_TEST_UPSTREAM_DIR`、`AGY_ROUND18_REAL_URL` 后运行 `npm run verify`；从单独解开的 ZIP 执行 `node scripts/windows/manage.mjs install`、`agy plugin list --json`、`manage.mjs inspect`。设备端使用 `AGY_BUNDLE_DIR=/已安装目录 node tests/real/selected-outputs.mjs /path/to/ComfyUI /path/to/python`。真实 Windows GUI/PowerShell、GPU 权重推理、自定义前端控件/第三方节点及未提供的历史正式包仍未覆盖。
+
+---
+
 # 第二十一轮：从公开工具到官方安装识别
 
 基线 `bcf3e902df397e8a39005087034b3bf774f12178`。从 **320 个 Git 跟踪条目**盘点：`src/` 96 项（含库说明）、`scripts/` 18、`tests/` 148、`dist/` 7；其余为配置、宿主协议、说明、工作流示例与归属文件。五组独立检查 MCP、工作流、原生运行时、Studio 和打包；另行复查兼容引擎／协调器及组合后的发行入口。下表是实际覆盖，不是逐行正确性声明。

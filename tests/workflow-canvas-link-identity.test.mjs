@@ -50,7 +50,7 @@ test("canvas conversion checks every followed virtual input socket", () => {
 test("subgraph expansion cannot reconnect an orphan cable or hide a borrowed pointer", () => {
   const subgraph = {
     id: "sub", nodes: [
-      { ...sink(1, 11), type: "ImageInvert" }, source(2, 64), sink(3, 12),
+      { id: 1, type: "ImageInvert", inputs: [{ name: "image", link: 11 }] }, source(2, 64), sink(3, 12),
     ],
     links: [[11, -10, 0, 1, 0, "IMAGE"], [12, 2, 0, 3, 0, "IMAGE"], [13, 1, 0, -20, 0, "IMAGE"]],
   };
@@ -60,7 +60,7 @@ test("subgraph expansion cannot reconnect an orphan cable or hide a borrowed poi
     definitions: { subgraphs: [subgraph] },
   };
   const api = convertWorkflowToApi(canvas).apiPrompt;
-  assert.deepEqual(api[api["3"].inputs.images[0]].inputs.images, ["1", 0]);
+  assert.deepEqual(api[api["3"].inputs.images[0]].inputs.image, ["1", 0]);
   subgraph.nodes[0].inputs[0].link = 12;
   assert.throws(() => convertWorkflowToApi(canvas), /link 12 does not target node 1 input slot 0/);
   subgraph.nodes[0].inputs[0].link = null;

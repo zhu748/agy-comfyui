@@ -15,8 +15,7 @@ import { DYNAMIC_COMBO_V3, selectedDynamicComboInputs } from "./input-schema.js"
 
 /**
  * Fallback widget lists for common built-in ComfyUI nodes when offline / without /object_info.
- * Entries ending in `:ctrl` denote control_after_generate widgets present in UI widgets_values
- * that do not exist as API inputs.
+ * Entries ending in `:ctrl` or `:upload` are optional legacy UI-only slots, not API inputs.
  */
 const BUILTIN_WIDGET_FALLBACKS: Record<string, string[]> = {
   KSampler: ["seed", "seed:ctrl", "steps", "cfg", "sampler_name", "scheduler", "denoise"],
@@ -45,7 +44,7 @@ const BUILTIN_WIDGET_FALLBACKS: Record<string, string[]> = {
   LTXVConditioning: ["frame_rate"],
   ModelSamplingFlux: ["max_shift", "base_shift", "width", "height"],
   ModelSamplingSD3: ["shift"],
-  ModelSamplingAuraFlow: ["shift"],
+  ModelSamplingAuraFlow: ["shift", "sampling"],
   ModelSamplingDiscrete: ["sampling", "zsnr"],
   SamplerCustom: ["add_noise", "noise_seed", "noise_seed:ctrl", "cfg"],
   SamplerCustomAdvanced: [],
@@ -83,17 +82,18 @@ const BUILTIN_WIDGET_FALLBACKS: Record<string, string[]> = {
   EmptyHunyuanLatentVideo: ["width", "height", "length", "batch_size"],
   EmptyLTXVLatentVideo: ["width", "height", "length", "batch_size"],
   EmptyWanLatentVideo: ["width", "height", "length", "batch_size"],
+  ImageInvert: [], // Core input is an IMAGE socket, not a serialized API widget.
   ImageScale: ["upscale_method", "width", "height", "crop"],
   ImageScaleBy: ["upscale_method", "scale_by"],
   LatentUpscale: ["upscale_method", "width", "height", "crop"],
   LatentUpscaleBy: ["upscale_method", "scale_by"],
   VAEDecodeTiled: ["tile_size", "overlap", "temporal_size", "temporal_overlap"],
   VAEEncodeTiled: ["tile_size", "overlap", "temporal_size", "temporal_overlap"],
-  LoadImage: ["image", "upload"],
-  LoadImageMask: ["image", "channel", "upload"],
-  LoadVideo: ["file", "upload"],
-  LoadAudio: ["audio", "upload"],
-  CreateVideo: ["fps"],
+  LoadImage: ["image", "image:upload"],
+  LoadImageMask: ["image", "channel", "image:upload"],
+  LoadVideo: ["file", "file:upload"],
+  LoadAudio: ["audio", "audio:upload"],
+  CreateVideo: ["fps", "bit_depth", "color_space", "chroma_subsampling", "codec"],
   VHS_LoadVideo: ["video", "force_rate", "force_size", "custom_width", "custom_height", "frame_load_cap", "skip_first_frames", "select_every_nth"],
   VHS_VideoCombine: ["frame_rate", "loop_count", "filename_prefix", "format", "pingpong", "save_output"],
   SaveImage: ["filename_prefix"],
@@ -106,7 +106,7 @@ const BUILTIN_WIDGET_FALLBACKS: Record<string, string[]> = {
   SaveAudioMP3: ["filename_prefix", "quality"],
   SaveAudioOpus: ["filename_prefix", "quality"],
   SaveVideo: ["filename_prefix", "format", "codec"],
-  PrimitiveInt: ["value"],
+  PrimitiveInt: ["value", "value:ctrl"],
   PrimitiveFloat: ["value"],
   PrimitiveString: ["value"],
   PrimitiveStringMultiline: ["value"],
@@ -124,6 +124,16 @@ const BUILTIN_WIDGET_FALLBACKS: Record<string, string[]> = {
 };
 
 const CONTROL_WIDGET_INPUTS = new Set(["seed", "noise_seed", "rand_seed"]);
+const GENERATE_CONTROL_VALUES = new Set<unknown>(["fixed", "increment", "decrement", "randomize"]);
+const UPLOAD_WIDGET_VALUES = new Set<unknown>(["image", "audio", "video", "upload control"]);
+
+// Current editors can omit UI-only slots entirely; only consume an actual
+// legacy marker, not the next API widget. Older KSampler canvases used
+// booleans for the generate control (the frontend migrates these on load).
+function isGenerateControlSlot(node: UiNode, value: unknown): boolean {
+  return GENERATE_CONTROL_VALUES.has(value) ||
+    ((node.type === "KSampler" || node.type === "KSamplerAdvanced") && typeof value === "boolean");
+}
 
 const INPUT_SECTIONS = ["required", "optional"] as const;
 
@@ -179,6 +189,7 @@ function positionalWidgetInputs(
 ): Record<string, any> {
   const out: Record<string, any> = Object.create(null);
   let cursor = 0;
+  let trailingUploadSlots = 0;
   const read = (schema: Record<string, any>, inputOrder: unknown, prefix = "", depth = 0) => {
     if (depth > 12) throw new Error(`Workflow node ${node.id} (${node.type}): dynamic widgets are nested too deeply. Export the API workflow instead.`);
     for (const section of INPUT_SECTIONS) {
@@ -202,13 +213,26 @@ function positionalWidgetInputs(
           if (!wrapped) read(branch, undefined, key, depth + 1);
           continue;
         }
-        if (options?.control_after_generate === true ||
-          (type === "INT" && CONTROL_WIDGET_INPUTS.has(name) && options?.control_after_generate !== false)) cursor++;
-        if (options?.image_upload === true || options?.video_upload === true || options?.audio_upload === true) cursor++;
+        const control = options?.control_after_generate;
+        if ((control === true || typeof control === "string" && control !== "" ||
+          type === "INT" && CONTROL_WIDGET_INPUTS.has(name) && control !== false) &&
+          isGenerateControlSlot(node, values[cursor])) cursor++;
+        if (options?.image_upload === true || options?.video_upload === true || options?.audio_upload === true) {
+          if (UPLOAD_WIDGET_VALUES.has(values[cursor])) cursor++;
+          else trailingUploadSlots++;
+        }
       }
     }
   };
   read(def.input, def.input_order);
+  // Older media widgets may serialize their non-API button after the node's
+  // own inputs (for example the LoadImageMask channel), or alongside its combo.
+  while (trailingUploadSlots > 0 && UPLOAD_WIDGET_VALUES.has(values[cursor])) {
+    trailingUploadSlots--;
+    cursor++;
+  }
+  if (cursor < values.length)
+    throw apiExportRequired(node, "the device schema does not account for every serialized widget");
   return out;
 }
 
@@ -538,7 +562,7 @@ export function convertWorkflowToApi(
 
     // 1. Resolve all widget values first
     const def = objectInfo?.[node.type];
-    const widgetNames = BUILTIN_WIDGET_FALLBACKS[node.type];
+    const widgetNames = Object.hasOwn(BUILTIN_WIDGET_FALLBACKS, node.type) ? BUILTIN_WIDGET_FALLBACKS[node.type] : undefined;
 
     if (Array.isArray(node.widgets_values) && isRecord(def?.input)) {
       Object.assign(inputs, positionalWidgetInputs(def, node, node.widgets_values));
@@ -546,10 +570,18 @@ export function convertWorkflowToApi(
       let wIdx = 0;
       for (const wName of widgetNames) {
         if (wIdx >= node.widgets_values.length) break;
-        const val = node.widgets_values[wIdx++];
-        if (wName.endsWith(":ctrl") || wName === "upload") continue;
-        inputs[wName] = val;
+        const value = node.widgets_values[wIdx];
+        if (wName.endsWith(":ctrl")) {
+          if (isGenerateControlSlot(node, value)) wIdx++;
+        } else if (wName.endsWith(":upload")) {
+          if (UPLOAD_WIDGET_VALUES.has(value)) wIdx++;
+        } else {
+          inputs[wName] = value;
+          wIdx++;
+        }
       }
+      if (wIdx < node.widgets_values.length)
+        throw apiExportRequired(node, "the known layout does not account for every serialized widget");
     } else if (
       node.widgets_values &&
       !Array.isArray(node.widgets_values) &&
@@ -559,13 +591,15 @@ export function convertWorkflowToApi(
       Object.assign(inputs, node.widgets_values as Record<string, unknown>);
     } else if (Array.isArray(node.widgets_values)) {
       // Fallback: map UI widget inputs declared on the node itself when widgetNames is unavailable
-      const widgetInputs = (node.inputs || []).filter((i) => i.widget?.name);
-      for (let i = 0; i < widgetInputs.length && i < node.widgets_values.length; i += 1) {
-        const wName = widgetInputs[i]?.widget?.name || widgetInputs[i].name;
-        if (wName && !(wName in inputs)) {
-          inputs[wName] = node.widgets_values[i];
-        }
-      }
+      const values = node.widgets_values;
+      const widgetNames = (node.inputs || []).flatMap(input =>
+        typeof input.widget?.name === "string" && input.widget.name ? [input.widget.name] : []);
+      // Without a live definition or a reviewed built-in layout, a shorter
+      // socket list cannot locate unnamed/unserialized extension controls.
+      if (values.length && (widgetNames.length !== values.length || new Set(widgetNames).size !== widgetNames.length))
+        throw apiExportRequired(node, "cannot identify all serialized widget positions");
+      for (let i = 0; i < values.length; i += 1)
+        inputs[widgetNames[i]] = values[i];
     }
 
     // 2. Resolve graph links (these override any local widget value for linked sockets)

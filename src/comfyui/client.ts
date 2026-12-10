@@ -584,8 +584,8 @@ export class ComfyClient {
     return this.queueMutation("/api/jobs/" + encodeURIComponent(promptId) + "/cancel", {}, true, beforeDispatch);
   }
 
-  async clearPendingQueue(): Promise<void> {
-    await this.queueMutation("/queue", { clear: true });
+  async clearPendingQueue(beforeDispatch?: () => void): Promise<void> {
+    await this.queueMutation("/queue", { clear: true }, false, beforeDispatch);
   }
 
   private async queueMutation(route: string, body: Record<string, unknown>, targeted = false, beforeDispatch?: () => void): Promise<boolean> {
@@ -638,8 +638,8 @@ export class ComfyClient {
     }
   }
 
-  async interruptActive(promptId?: string): Promise<void> {
-    await this.queueMutation("/interrupt", promptId ? { prompt_id: promptId } : {});
+  async interruptActive(promptId?: string, beforeDispatch?: () => void): Promise<void> {
+    await this.queueMutation("/interrupt", promptId ? { prompt_id: promptId } : {}, false, beforeDispatch);
   }
 
   async freeMemory(unloadModels = true, freeMemory = true): Promise<void> {

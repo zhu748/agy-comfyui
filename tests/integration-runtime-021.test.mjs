@@ -148,7 +148,21 @@ test("running individual cancel refuses unavailable targeting on old devices, ne
   assert.equal(store.getJob(j.id).status, "running");
 });
 test("mixed extension output collections keep recognized video/audio/image, normalized duplicates retain all node IDs; unavailable local copy falls back to verified, same-device byte ranges", async (t) => {
-  const { m, run, jm, store, client } = await setup(t);
+  const bytes = Buffer.alloc(120000, 7);
+  const { m, run, jm, store, client } = await setup(t, {
+    onView: (req, res, url) => {
+      const range = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? "");
+      if (!range || url.searchParams.get("filename") !== "clip.mkv") return false;
+      const start = Number(range[1]), end = Math.min(Number(range[2]), bytes.length - 1);
+      res.writeHead(206, {
+        etag: '"fixture-clip-v1"',
+        "content-range": `bytes ${start}-${end}/${bytes.length}`,
+        "content-length": end - start + 1,
+      });
+      res.end(bytes.subarray(start, end + 1));
+      return true;
+    },
+  });
   const out = (filename, subfolder = "") => ({
     filename,
     subfolder,
@@ -172,7 +186,6 @@ test("mixed extension output collections keep recognized video/audio/image, norm
     ["video", "audio", "audio", "image"],
   );
   assert.deepEqual(all[0].nodeIds, ["x", "y"]);
-  const bytes = Buffer.alloc(120000, 7);
   m.media.set("clip.mkv", bytes);
   client.streamMedia = async () => {
     throw Error("local archive temporarily unavailable");
@@ -191,10 +204,15 @@ test("mixed extension output collections keep recognized video/audio/image, norm
     }),
     /权限/,
   );
+  const head = await getNativeMedia(store, j.id, "my-context", {
+    outputId: id, limit: 100,
+  });
+  assert.match(head.mediaRevision, /^[a-f0-9]{64}$/);
   const b = await getNativeMedia(store, j.id, "my-context", {
     outputId: id,
-    offset: 100,
+    offset: head.nextOffset,
     limit: 10000,
+    mediaRevision: head.mediaRevision,
   });
   assert.equal(b.total, bytes.length);
   assert.equal(b.offset, 100);

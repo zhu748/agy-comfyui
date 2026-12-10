@@ -16,7 +16,8 @@ export function inlineMediaDataUrl(value:unknown,kind:"image"|"video"|"audio"):s
   const body=value.slice(prefix[0].length);
   return body.length>0 && body.length%4===0 && /^[A-Za-z0-9+/]+={0,2}$/.test(body) ? value : undefined;
 }
-export async function readBlob(app:App,jobId:string,outputId?:string,signal?:AbortSignal,cap=outputId?32*1024*1024:2*1024*1024){
+export async function readBlob(app:App,jobId:string,outputId?:string,signal?:AbortSignal,
+  {cap=outputId?32*1024*1024:2*1024*1024,allowUnpinnedLegacyOutput=false}: {cap?:number;allowUnpinnedLegacyOutput?:boolean}={}){
   const parts:Uint8Array<ArrayBuffer>[]=[];let pos=0,total=-1,mime='',frame='';
   let mediaRevision:string|undefined;
   while(pos===0||pos<total){
@@ -26,13 +27,21 @@ export async function readBlob(app:App,jobId:string,outputId?:string,signal?:Abo
       {jobId,offset:pos,limit,...(outputId?{outputId,...(mediaRevision?{mediaRevision}:{})}:frame?{frameId:frame}:{})},signal);
     if(!Number.isSafeInteger(x.total)||x.total<1||x.total>cap)throw Error('媒体超过本面板预览上限（'+Math.round(cap/1048576)+' MiB），可从本地输出目录查看。');
     if(x.offset!==pos||typeof x.data!=='string'||x.data.length>4*Math.ceil(limit/3)+4)throw Error('媒体片段位置或大小无效。');
-    if(!pos){total=x.total;mime=x.mime?.toLowerCase();frame=typeof x.frameId==='string'?x.frameId:'';mediaRevision=x.mediaRevision;}
-    if(!MEDIA.test(mime)||(!outputId&&!mime.startsWith('image/'))||x.total!==total||x.mime?.toLowerCase()!==mime||
+    const partMime=typeof x.mime==='string'?x.mime.toLowerCase():'';
+    if(!pos){
+      total=x.total;mime=partMime;frame=typeof x.frameId==='string'?x.frameId:'';
+      if(x.mediaRevision!==undefined && (typeof x.mediaRevision!=='string'||!/^[0-9a-f]{64}$/.test(x.mediaRevision)))
+        throw Error('设备返回了无效的媒体版本。');
+      mediaRevision=x.mediaRevision;
+    }
+    if(!MEDIA.test(mime)||(!outputId&&!mime.startsWith('image/'))||x.total!==total||partMime!==mime||
       (!outputId&&pos&&x.frameId!==frame)||(outputId&&pos&&x.mediaRevision!==mediaRevision))throw Error('媒体或预览帧已变化，请重试。');
     const bytes=Uint8Array.from(atob(x.data), c=>c.charCodeAt(0));
     if(!bytes.length||bytes.length>limit||bytes.length+pos>total)throw Error('媒体片段长度不一致。');
     parts.push(bytes);pos+=bytes.length;
     if(pos<total&&(x.nextOffset!==pos||(!outputId&&!frame)))throw Error('不支持稳定续读媒体。');
+    if(pos<total&&outputId&&!mediaRevision&&!allowUnpinnedLegacyOutput)
+      throw Error('未取得稳定的媒体版本；无法安全拼接预览。可打开原始输出文件。');
   }
   return new Blob(parts,{type:mime});
 }

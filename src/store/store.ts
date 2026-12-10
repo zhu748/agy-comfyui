@@ -682,6 +682,14 @@ export class PluginStore {
         job.textOutputs = current.textOutputs;
         job.textRetention = current.textRetention;
         job.observedMediaNodes = current.observedMediaNodes;
+        // The first end hint starts a bounded recovery window. A late progress
+        // write cannot erase it or restart the deadline after a peer saw it.
+        if (current.historySignalAt) job.historySignalAt = current.historySignalAt;
+        if (current.status === "unresolved" && (current.historySignalAt || current.pendingAckSearchStoppedAt)) {
+          // Do not reopen an expired recovery window merely because an older
+          // queued/running snapshot arrived. Exact history/ACK can still resolve it.
+          return false;
+        }
       }
       job.revision = (current?.revision ?? 0) + 1;
       if (current?.notifiedAgent) job.notifiedAgent = true;

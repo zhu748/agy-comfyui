@@ -7282,8 +7282,8 @@ var ComfyClient = class {
   async cancelRunningPrompt(promptId, beforeDispatch) {
     return this.queueMutation("/api/jobs/" + encodeURIComponent(promptId) + "/cancel", {}, true, beforeDispatch);
   }
-  async clearPendingQueue() {
-    await this.queueMutation("/queue", { clear: true });
+  async clearPendingQueue(beforeDispatch) {
+    await this.queueMutation("/queue", { clear: true }, false, beforeDispatch);
   }
   async queueMutation(route, body, targeted = false, beforeDispatch) {
     let dispatched = false;
@@ -7334,8 +7334,8 @@ var ComfyClient = class {
       throw new ComfyQueueMutationError(state, message + noGlobal, void 0, cause);
     }
   }
-  async interruptActive(promptId) {
-    await this.queueMutation("/interrupt", promptId ? { prompt_id: promptId } : {});
+  async interruptActive(promptId, beforeDispatch) {
+    await this.queueMutation("/interrupt", promptId ? { prompt_id: promptId } : {}, false, beforeDispatch);
   }
   async freeMemory(unloadModels = true, freeMemory = true) {
     await this.requestJson("/free", {
@@ -7950,6 +7950,18 @@ function branchInputs(branch) {
   if (inputs !== null && typeof inputs === "object" && !Array.isArray(inputs))
     return inputs;
 }
+function dynamicComboChoiceSlots(spec) {
+  const options = dynamicComboOptions(spec);
+  if (!options) return;
+  const counts = /* @__PURE__ */ new Map();
+  const rows = options.map((option) => {
+    const key = own(option, "key");
+    if (typeof key !== "string") return;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+    return { key, option };
+  });
+  return rows.map((row) => row && counts.get(row.key) === 1 && branchInputs(row.option) ? row.key : void 0);
+}
 function selectedDynamicComboInputs(spec, value) {
   if (typeof value !== "string") return;
   const options = dynamicComboOptions(spec);
@@ -8167,12 +8179,13 @@ function schemaInputs(def, inputs) {
         if (!Array.isArray(spec) || spec[0] !== DYNAMIC_COMBO_V3)
           continue;
         selectors.add(k);
-        const choices = (dynamicComboOptions(spec) ?? []).flatMap((x) => record(x) && typeof x.key === "string" ? [x.key] : []);
+        const choices = (dynamicComboChoiceSlots(spec) ?? []).filter((key) => key !== void 0);
         fields2[k] = ["COMBO", { options: choices }];
         if (!own2(inputs, k) || Array.isArray(inputs[k])) continue;
         const branch = selectedDynamicComboInputs(spec, inputs[k]);
         if (branch) walk(branch, k, depth + 1);
-        else unresolvedSelectors.add(k);
+        else if (dynamicComboOptions(spec)?.some((option) => record(option) && option.key === inputs[k]))
+          unresolvedSelectors.add(k);
       }
     }
   };
@@ -8395,10 +8408,10 @@ function applyOverrides(raw, overrides = {}, info, options = {}) {
     if (def && !own2(fields2, p.input))
       throw Error(p.key + "\uFF1A\u5F53\u524D\u672C\u673A\u8282\u70B9\u6216\u6240\u9009\u5206\u652F\u672A\u58F0\u660E\u6B64\u8F93\u5165\u3002");
     const choices = getSpec(fields2[p.input]).options;
-    if (!receipt && choices && !choices.includes(v))
-      throw Error(p.key + "\uFF1A\u5F53\u524D ComfyUI \u6CA1\u6709\u8BE5\u9009\u9879\u6216\u6A21\u578B\u3002");
     if (unresolvedSelectors.has(p.input))
       throw Error(p.key + "\uFF1A\u5F53\u524D\u672C\u673A\u672A\u552F\u4E00\u58F0\u660E\u6240\u9009\u7684\u52A8\u6001\u5206\u652F\u3002");
+    if (!receipt && choices && !choices.includes(v))
+      throw Error(p.key + "\uFF1A\u5F53\u524D ComfyUI \u6CA1\u6709\u8BE5\u9009\u9879\u6216\u6A21\u578B\u3002");
   }
   return g;
 }
@@ -8454,7 +8467,7 @@ function validateWorkflow(raw, info, options = {}) {
     for (const [k, v] of Object.entries(n.inputs)) {
       const loc = prefix + "." + k;
       const { type, options: choice, meta } = getSpec(fields2[k]);
-      if (unresolvedSelectors.has(k) && choice?.includes(v)) {
+      if (unresolvedSelectors.has(k)) {
         add(loc + "\uFF1A\u5F53\u524D\u672C\u673A\u672A\u552F\u4E00\u58F0\u660E\u6240\u9009\u7684\u52A8\u6001\u5206\u652F\u3002");
         continue;
       }
@@ -9352,9 +9365,13 @@ var JobManager = class _JobManager extends EventEmitter2 {
       receipt: { ...target, requestStatus: "not_needed", verificationStatus: "confirmed", reason: "queue_already_empty" }
     };
     try {
-      await this.client.clearPendingQueue();
+      await this.client.clearPendingQueue(() => {
+        if (!sameTarget()) throw endpointChanged();
+      });
     } catch (error) {
-      return { clearedQueuedJobs: 0, error, receipt: mutationWriteFailure(target, error) };
+      const receipt = mutationWriteFailure(target, error);
+      if (receipt.requestStatus === "not_sent" && !sameTarget()) receipt.reason = "endpoint_changed";
+      return { clearedQueuedJobs: 0, error, receipt };
     }
     let clearedQueuedJobs = 0;
     const requestStatus = "acknowledged";
@@ -9424,10 +9441,13 @@ var JobManager = class _JobManager extends EventEmitter2 {
     const connection = this.client.getEndpointSignal?.();
     const epoch = this.identityEpoch;
     const sameTarget = () => !connection?.aborted && endpoint === this.client.getBaseUrl() && epoch === this.identityEpoch;
+    const assertBeforeDispatch = () => {
+      if (!sameTarget()) throw Error("ComfyUI endpoint changed before interrupt; no interrupt request was sent.");
+    };
     let promptId;
     try {
       const queue = await this.client.getQueue();
-      if (!sameTarget()) throw Error("ComfyUI endpoint changed before interrupt; no interrupt request was sent.");
+      assertBeforeDispatch();
       promptId = queue.queue_running?.[0]?.[1];
     } catch (error) {
       return { error, receipt: {
@@ -9442,7 +9462,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
     const job = this.find(promptId);
     const target = { endpoint, promptId };
     try {
-      await this.client.interruptActive(promptId);
+      await this.client.interruptActive(promptId, assertBeforeDispatch);
     } catch (error) {
       const receipt = mutationWriteFailure(target, error);
       if (receipt.requestStatus === "not_sent" && !sameTarget()) receipt.reason = "endpoint_changed";
@@ -9773,19 +9793,22 @@ var JobManager = class _JobManager extends EventEmitter2 {
     opts.signal?.throwIfAborted();
     const comfyUrl = this.client.getBaseUrl();
     const endpoint = this.client.getEndpointSignal?.();
+    const epoch = this.identityEpoch;
     const signal = opts.signal && endpoint ? AbortSignal.any([opts.signal, endpoint]) : opts.signal ?? endpoint;
+    const assertReadyToDispatch = () => {
+      signal?.throwIfAborted();
+      if (epoch !== this.identityEpoch || !this.ws.getStatus().connected || this.client.getBaseUrl() !== comfyUrl)
+        throw Error("ComfyUI endpoint or WebSocket changed before submission; no prompt was sent.");
+    };
     if (opts.endpoint && comfyUrl !== opts.endpoint) throw Error("\u8BF7\u5148\u8FDE\u63A5\u539F\u4EFB\u52A1\u6240\u7528\u7684 ComfyUI \u7AEF\u70B9\u3002");
     const catalog = await this.client.catalogForSubmit(opts.verifiedCatalog, signal);
     signal?.throwIfAborted();
     await this.ws.ready(5e3, signal);
-    signal?.throwIfAborted();
+    assertReadyToDispatch();
     await assertNativeNodePolicy(opts.prompt, catalog, comfyUrl, {
       mediaInputs: this.client.recentInputMedia(opts.studioScope)
     });
-    if (endpoint?.aborted || this.client.getBaseUrl() !== comfyUrl)
-      throw new Error(
-        "ComfyUI endpoint changed before submission; no prompt was sent."
-      );
+    assertReadyToDispatch();
     const promptId = randomUUID2();
     const clientId = this.ws.getClientId();
     const jobId = opts.reservedJobId || `job_${Date.now().toString(36)}_${randomUUID2().slice(0, 6)}`;
@@ -9804,10 +9827,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       submittedAt,
       opts.studioScope
     ) : opts.noticePlan;
-    if (endpoint?.aborted || this.client.getBaseUrl() !== comfyUrl)
-      throw new Error(
-        "ComfyUI endpoint changed before submission; no prompt was sent."
-      );
+    assertReadyToDispatch();
     const job = {
       id: jobId,
       ...opts.managedBatchId ? { managedBatchId: opts.managedBatchId } : {},
@@ -9845,8 +9865,9 @@ var JobManager = class _JobManager extends EventEmitter2 {
         front: opts.front,
         catalog,
         beforeDispatch: () => {
-          signal?.throwIfAborted();
+          assertReadyToDispatch();
           opts.beforeDispatch?.();
+          assertReadyToDispatch();
           this.store.reserveNewJob(job);
           dispatched = true;
           this.emit("job_updated", job);
@@ -9864,24 +9885,27 @@ var JobManager = class _JobManager extends EventEmitter2 {
       return this.store.getJob(job.id) || latest;
     } catch (err) {
       if (!dispatched) throw err;
+      this.store.syncIfModifiedExternally();
       const live = this.store.getJob(job.id) || job;
       if (isTerminal(live.status) || !live.pendingPromptAck) return live;
       if ([400, 401, 403, 404, 405, 413, 415, 422].includes(err?.status)) {
-        live.submissionStatus = "rejected";
-        live.submissionIssues = promptIssues(err?.body?.node_errors);
-        this.finalizeError(live, { message: String(err.message).slice(0, 1600) });
+        this.finalizeError(
+          { ...live, submissionStatus: "rejected", submissionIssues: promptIssues(err?.body?.node_errors) },
+          { message: String(err.message).slice(0, 1600) },
+          void 0,
+          (current) => current.pendingPromptAck === true
+        );
         return this.store.getJob(job.id) || live;
       }
       if (live.status === "queued") {
-        live.status = "unresolved";
-        live.progress = {
+        this.persistAndNotify({ ...live, status: "unresolved", progress: {
           ...live.progress,
           label: "\u63D0\u4EA4\u56DE\u6267\u4E0D\u786E\u5B9A\uFF0C\u6B63\u5728\u6838\u5BF9\u8BBE\u5907\u4EFB\u52A1 ID\uFF1B\u8BF7\u52FF\u91CD\u65B0\u63D0\u4EA4\u3002"
-        };
-        this.persistAndNotify(live);
+        } }, observation(live));
       }
-      this.watchMissingAck(live);
-      return this.store.getJob(job.id) || live;
+      const latest = this.store.getJob(job.id) || live;
+      this.watchMissingAck(latest);
+      return latest;
     }
   }
   async waitForJob(jobId, options = {}) {
@@ -10745,7 +10769,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       logger.warn("job-manager", "ComfyUI text output could not be retained.");
     }
   }
-  finalizeError(job, error, historyOutputs) {
+  finalizeError(job, error, historyOutputs, mayCommit) {
     const completedAt = (/* @__PURE__ */ new Date()).toISOString();
     const startMs = Date.parse(job.startedAt || job.createdAt);
     job.status = "failed";
@@ -10757,7 +10781,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       isDeterminate: false,
       label: `\u6267\u884C\u5931\u8D25: ${error?.message || "\u672A\u77E5\u9519\u8BEF"}`
     };
-    this.commitTerminal(job, "job_failed", [], void 0, void 0, historyOutputs);
+    this.commitTerminal(job, "job_failed", [], void 0, void 0, historyOutputs, mayCommit);
   }
   finalizeCanceled(job, reason, observed, historyOutputs) {
     const completedAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -12334,9 +12358,11 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
         this.checkTerminal(s, true);
         return;
       case "execution_interrupted":
+        s.pendingTerminalOutputs = true;
         this.setTerminal(s, "cancelled", "Execution interrupted.");
         return;
       case "execution_error":
+        s.pendingTerminalOutputs = true;
         this.setNode(s, d.node_id, d.node_type);
         this.setTerminal(
           s,
@@ -12384,6 +12410,17 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
       return done(s.job.status);
     if (Array.isArray(h2.prompt) && (h2.prompt[1] && h2.prompt[1] !== pid || !this.matchingMeta(s, h2.prompt[3])))
       return false;
+    const st = h2.status;
+    const msgs = Array.isArray(st?.messages) ? st.messages : [];
+    const terminalTypes = ["execution_interrupted", "execution_error", "execution_success"];
+    if (msgs.some((m) => Array.isArray(m) && terminalTypes.includes(m[0]) && isObj(m[1]) && Object.hasOwn(m[1], "prompt_id") && m[1].prompt_id !== pid)) return false;
+    const interrupt = msgs.find((m) => Array.isArray(m) && m[0] === "execution_interrupted");
+    const issue = msgs.find((m) => Array.isArray(m) && m[0] === "execution_error");
+    const success = st?.completed === true || st?.status_str === "success" || msgs.some((m) => Array.isArray(m) && m[0] === "execution_success");
+    const historyStatus = interrupt ? "cancelled" : st?.status_str === "error" || issue ? "failed" : success ? "succeeded" : void 0;
+    if (done(s.job.status) && enrich) {
+      if (historyStatus !== s.job.status || historyStatus !== "succeeded" && (success || !this.ownsTextHistory(s, pid, h2))) return false;
+    }
     const count = s.job.outputs.length;
     const observedOutputs = isObj(h2.outputs) ? Object.entries(h2.outputs) : void 0;
     const missingKnownMedia = new Set(s.job.outputs.map((o) => o.id));
@@ -12396,25 +12433,20 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     const verifiedOutputMap = !!observedOutputs && observedOutputs.every(([n, v]) => nodeOk(n) && isObj(v)) && // Previously attributed WS media cannot be erased by a shorter
     // snapshot which claims success but omits those known outputs.
     missingKnownMedia.size === 0;
-    const st = h2.status;
-    const msgs = Array.isArray(st?.messages) ? st.messages : [];
-    const interrupt = msgs.find((m) => Array.isArray(m) && m[0] === "execution_interrupted");
-    const issue = msgs.find((m) => Array.isArray(m) && m[0] === "execution_error");
-    const success = st?.completed === true || st?.status_str === "success" || msgs.some((m) => Array.isArray(m) && m[0] === "execution_success");
-    const succeededHistory = success && !interrupt && st?.status_str !== "error" && !issue;
     if (done(s.job.status)) {
       if (enrich) {
         const changed = s.job.outputs.length > count;
-        const verified = succeededHistory && verifiedOutputMap && !s.historyComplete;
+        const verified = verifiedOutputMap && !s.historyComplete;
         if (verified) {
           s.historyComplete = true;
+          delete s.pendingTerminalOutputs;
           const priorText = s.localText ?? previousText;
           if (s.textCaptureVersion === 1 && priorText?.evidence !== "authoritative_terminal_history" && this.ownsTextHistory(s, pid, h2)) {
             s.localText = completeScopedTextOutputs(priorText, h2.outputs);
           }
         }
         if (changed) {
-          if (s.job.outputs.length) delete s.job.error;
+          if (s.job.status === "succeeded" && s.job.outputs.length) delete s.job.error;
           this.changed(s, true);
         } else if (verified) {
           void this.save(s).catch(() => {
@@ -12426,6 +12458,10 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     if (s.textCaptureVersion === 1 && (interrupt || st?.status_str === "error" || issue || success) && observedOutputs && this.ownsTextHistory(s, pid, h2)) {
       if (verifiedOutputMap) s.localText = completeScopedTextOutputs(s.localText, h2.outputs);
       else for (const [n, v] of observedOutputs) s.localText = addScopedTextOutput(s.localText, n, v);
+    }
+    if (historyStatus === "failed" || historyStatus === "cancelled") {
+      if (verifiedOutputMap && this.ownsTextHistory(s, pid, h2)) s.historyComplete = true;
+      else s.pendingTerminalOutputs = true;
     }
     if (interrupt) this.setTerminal(s, "cancelled", "Execution interrupted.");
     else if (st?.status_str === "error" || issue) {
@@ -12641,7 +12677,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
   /** An explicit asset request can recover media if /history was published only after WS completion. */
   async refreshOutputs(scope, id) {
     const s = this.owned(scope, id);
-    if (!this.closed && s.job.status === "succeeded" && !s.historyComplete && s.server === this.base) {
+    if (!this.closed && (s.job.status === "succeeded" || s.pendingTerminalOutputs === true) && !s.historyComplete && s.server === this.base) {
       let pending = this.outputRefreshes.get(s);
       if (!pending) {
         pending = this.history(s, true, this.httpMs, this.recoveryAbort.signal).then(() => {
@@ -15700,6 +15736,10 @@ var PluginStore = class {
         job.textOutputs = current.textOutputs;
         job.textRetention = current.textRetention;
         job.observedMediaNodes = current.observedMediaNodes;
+        if (current.historySignalAt) job.historySignalAt = current.historySignalAt;
+        if (current.status === "unresolved" && (current.historySignalAt || current.pendingAckSearchStoppedAt)) {
+          return false;
+        }
       }
       job.revision = (current?.revision ?? 0) + 1;
       if (current?.notifiedAgent) job.notifiedAgent = true;

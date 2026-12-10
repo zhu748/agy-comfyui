@@ -95,7 +95,11 @@ test("archive streams a real response and publishes only the complete file direc
   assert.equal(asset.sizeBytes, first.length + last.length);
   assert.deepEqual(fs.readFileSync(asset.localPath), Buffer.concat([first, last]));
   assert.deepEqual(staging(f.root), []);
-  const bytes = await getNativeMedia(f.store, id, "scope", { outputId: asset.id, offset: first.length - 1, limit: 2 });
+  const head = await getNativeMedia(f.store, id, "scope", { outputId: asset.id, limit: 1 });
+  assert.match(head.mediaRevision, /^[a-f0-9]{64}$/);
+  const bytes = await getNativeMedia(f.store, id, "scope", {
+    outputId: asset.id, offset: first.length - 1, limit: 2, mediaRevision: head.mediaRevision,
+  });
   assert.deepEqual(Buffer.from(bytes.data, "base64"), Buffer.from([7, 9]));
 });
 
