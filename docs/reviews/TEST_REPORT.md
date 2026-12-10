@@ -1,3 +1,41 @@
+# 第十七轮：全仓矩阵与联合宿主验收
+
+**已验证**：在基线 `f29b781` 上完成本轮代码审查、修复及复验。Linux Node 24.22.3、Chromium 158、官方 AGY CLI 1.5.28：全量 `npm run verify` 共 **568 项，559 通过，0 失败，9 条件跳过**；含 7 份新测试文件、20 项回归，另有不在默认套件中执行的独立真实 CPU 程序。类型检查、编译、清单、两份 ZIP 的逐项哈希、共同文件字节和独立解包 MCP 握手通过。首次并行集成遇到两处任务身份/兼容状态断言失败，修正后在同一构建上复测，未放宽原断言。
+
+**不能据此宣告**「已登录的真实 AGY → 插件工具 → 真实 ComfyUI → 原对话收到结果」完成。下面三种结果分别记录，没有把不同调用者拼成一个成功案例。
+
+| 实际调用者 / 安装环境 | 路径与观察 |
+| --- | --- |
+| **官方 AGY 发起真实回合：未通过认证前置条件** | 官方 Linux CLI 在无用户凭据、已安装插件且真实 CPU 后端运行的隔离配置中，以 `agy --print` 发起仅用插件的请求。实际提示需要登录，受限时长内未登录；结构化结果为 `authentication failed or timed out`、0 回合，ComfyUI 历史 0 → 0。没有发出工具调用。CLI 的 `mcp list --tools`、`mcp get` 均非此版本支持的调用入口；安装/列出插件不是执行。没有索取凭据或绕过登录。 |
+| **官方 AGY 安装，但直接 stdio 调用** | 本轮候选包由官方 CLI 受管安装，从其插件清单取出**真实安装路径**，运行已装包里的 smoke。连接真实 ComfyUI 0.48.0，导入/预检/提交一次，返回 128×96 PNG；同键找回原任务。最终代码打入 ZIP 后再做一次隔离的官方安装，从清单解析安装路径，并将下行的 SDK 脚本指向该目录；多输出、离线读档及随安装包交付的色卡校验器再次通过。两次卸载仅影响临时配置。这里不是已登录 AGY 代理或桌面 UI 驱动。 |
+| **SDK 驱动的独立真实后端测试** | `tests/real/selected-outputs.mjs` 起自己的回环服务和临时目录，官方 [ComfyUI 0.48.0](https://github.com/Comfy-Org/ComfyUI/tree/96489a738aa2b10cf8505d63348543d5d9e0595a)、Python 3.12.16、PyTorch 2.9.1+cpu，禁用自定义节点。从发行入口经 `/api` 预检五节点图并选择两种输出；设备历史确有四节点和两个输出，未选的另一存图分支不存在。改宽后 PNG 是 96×72，同键重放仍只一条历史。停掉设备后拼回 PNG/FLAC，与先前直接从设备取得的 **683/8,890 字节**一一相等。另发一条独立带随机标记的色卡，核对 `host-proof check` 设备侧检验确实能读取官方后端数据；其调用者仍是 SDK。不是 GPU 性能或画质验收。 |
+
+### 分区覆盖矩阵
+
+按开始时 Git 跟踪的 92 个 `src/` 条目（含库说明）、14 个发行脚本、宿主清单/入口、示例、CI、规则/技能和文档分区。原生/兼容路径、真实进程和前端均在范围内；“无新增改动”表示审查和现有回归没有证实新问题，不表示证明该区域无缺陷。
+
+| 源码与用户入口 | 检查场景、裁决、证据与边界 |
+| --- | --- |
+| MCP `src/mcp/{server,tools,scoped-registry,scoped-calls,catalog-page,ui-bridge}.ts`、job-text/choice/receipt 助手、`src/scoped/contracts.ts` | 核对 public schema、私有旧 wire、作用域分派、原图/已存图、两种 UI 资源、错误与进度。SDK 注入一次可选通知发送故障，基线在设备接受后错误退出；修复保持原任务。stdio 回归旧输出过滤/分页、媒体图片块限额，单来源直取一页；两库和权限检查保留。没有新增公开写工具。 |
+| 工作流及设备发现 `src/workflows/`、`src/scoped/library/`、`src/comfyui/{client,discovery,system-stats}.ts`、`src/merged/{node-policy,projection,workflow-identity}.ts` | 核对 UI/API 转图、子图/槽位、输出裁剪、Seed、别名、节点信任、候选与有界包体。原并列条件追踪、列表输入推荐、根路径返回 SPA、媒体返回网页四项在原基线复现；修复后同协议测试通过。端点选择探测只读；不宣称支持所有模型或第三方节点实现。 |
+| 设备队列、任务与存储 `src/comfyui/{ws-monitor,queue-readback}.ts`、`src/jobs/`、`src/store/`、`src/shared/`、`src/merged/{submissions,receipts}.ts` | 查提交预留、稳定键、批次调度/暂停、WS 帧、单任务取消、写盘认领、文字和媒体范围。用重复队列行、矛盾标记、未 ACK 任务、缺字段消息分别核对零误取消、零伪完成。检查已提交但未核实、裁切归档和跨任务读控制；没有实测断电恢复或外部客户端任意竞争。 |
+| 兼容引擎、服务、Sidecar、Hooks `src/scoped/{engine,service}/`、`src/sidecar/main.ts`、`src/{hooks/main,scoped/hook}.ts` | 检查 broker 读/写重放、取消的正/负证据、旧档持久化和补读、变更唤醒，以及 Sidecar 认领/回执/重新核权。只以可归属的设备历史和结构有效的队列确认取消，隐藏特定任务媒体后立即唤醒其 watcher。进程/回环夹具覆盖重启、断线、Hook 绑定与通知边界；没有登录态原会话实际收件。 |
+| Studio/任务卡 `src/ui/`、`src/merged/{context,guarded-ui,ui-events}.ts` | Chromium 打开编译 HTML，在模拟宿主里操作队列、精确任务、预览/媒体、默认参数编辑、设备、通知目标和内联卡降级/销毁。3 个新增用例在旧产物均失败；修复后及既有 71 项相关回归全部通过。未将模拟宿主算作实际 AGY Desktop。 |
+| 配置、包与说明 `src/config/`、`src/scoped/configure.ts`、`src/merged/directory-policy.ts`、`scripts/`、根 PS、清单、`.github/workflows/ci.yml`、`docs/`、`examples/`、`rules/`、`skills/` | 查路径与授权、更新事务/备份、插件/Sidecar 清单、工作流示例、Windows 入口和 CI。4 条回归覆盖过时索引下的并发授权、收据副本、缺 Hook 更新包、嵌套安装目录重定向。105 个依赖包/82 份去重声明核对未变。历史原始 ZIP、旧 broker、未受管上游安装夹具未提供；真实 Windows/PowerShell 5.1、桌面 UI、GPU/权重、自定义 Python 节点与侧车原对话送达仍需实机。 |
+
+### 可复验的下一步
+
+1. 在已登录的 AGY 和真实 ComfyUI **同一台机器**上，从已核对的安装包运行 `node scripts/windows/host-proof.mjs prepare http://127.0.0.1:8188`，端口换为实际回环端口。命令只生成提示，不调用模型、不写设备。
+2. 愿意生成一张 128×96 色卡时，在真实 AGY 会话粘贴生成的请求，确认工具轨迹依次使用本插件的连接、校验、生成、等待、列输出及读媒体。只运行一次；不强制放行，也不改用终端或其他客户端提交。
+3. 在本机用提示结尾给出的 `check` 命令，填回该会话收到的 `JOB_ID` 和 `PROMPT_ID`。校验器只读取相应历史和输出，核对随机标记、插件任务身份、实际节点/输入、PNG 校验与像素，输出 SHA-256。**同一次宿主工具记录与设备校验同时匹配**才可通过这一项；只要认证、工具调用、原会话读回或文件不一致就仍是待验。无需分享账号密码、登录链接、其他工作流或整个历史。
+
+```bash
+AGY_REQUIRE_CLI=1 AGY_CLI=/path/to/agy AGY_TEST_CLI=/path/to/agy AGY_CHROMIUM=/path/to/chromium npm run verify
+node tests/real/selected-outputs.mjs /path/to/ComfyUI /path/to/its/venv/bin/python
+```
+
+---
+
 # 第十六轮：发行入口与覆盖矩阵
 
 **基线** `d9e6061`。依照 `git ls-files` 把本轮开始时的 92 个 `src/` 条目（含一份库说明）、14 个发行脚本、清单、CI、技能与文档映射到下面的操作面；已构建的 `dist/` 和供应商依赖不重复计作源码。5 个独立分区分别检查并修改；另做跨进程存储和发行入口集成。下表说明审查了什么、哪些行为实际跑过，而不是把全套通过数当作全覆盖。

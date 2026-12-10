@@ -26,15 +26,20 @@ function grantRoot(value:string, store:PluginStore):string {
 }
 /** Atomic merge in the existing v1 store; no copied/migrated data, writes only on CLI invocation. */
 export function configureDirectories(store:PluginStore, entries:Partial<Record<Kind,string|null>>) {
-  const settings=store.getSettings(), next:Partial<PluginSettings>={};
+  const next:Partial<PluginSettings>={};
   for(const [k,v] of Object.entries(entries)) {
     const key=directoryFields[k as Kind];
     next[key]=v===null?undefined:grantRoot(v!,store);
   }
-  const merged={...settings,...next};
-  for(const [i,a] of Object.values(directoryFields).entries()) for(const b of Object.values(directoryFields).slice(i+1))
-    if(merged[a]&&merged[b]&&overlap(merged[a]!,merged[b]!))throw Error("不同用途的授权目录不能重叠。");
-  store.updateSettings(next);
+  // Check the merged grants from the same fresh index that is committed.
+  // Separate CLI processes can otherwise each validate against a stale index.
+  store.updateSettings(next, merged => {
+    const fields = Object.values(directoryFields);
+    for (const [i, a] of fields.entries()) for (const b of fields.slice(i + 1)) {
+      if (merged[a] && merged[b] && overlap(merged[a], merged[b]))
+        throw Error("不同用途的授权目录不能重叠。");
+    }
+  });
 }
 function selected(store:PluginStore,kind:Kind):string {
   store.syncIfModifiedExternally();

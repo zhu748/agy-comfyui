@@ -7,6 +7,13 @@ const conditioningPass = new Set(['ConditioningCombine', 'ConditioningConcat', '
 // These core transforms carry the text forward through output 0. Other inputs
 // (style, control or latent data) are not sources of positive/negative text.
 const conditioningSinglePass = new Set(['ControlNetApply', 'StyleModelApply', 'ReferenceLatent']);
+// These ComfyUI transforms preserve the positive/negative conditioning at
+// output slots 0/1. They are not samplers: an unused or re-routed output must
+// not claim a canonical prompt alias from the actual sampler inputs.
+const pairedConditioningPass = new Set([
+    'ControlNetApplyAdvanced', 'InpaintModelConditioning', 'InstructPixToPixConditioning', 'SD_4XUpscale_Conditioning',
+    'LTXVConditioning', 'WanImageToVideo', 'WanFirstLastFrameToVideo', 'WanVaceToVideo', 'WanCameraImageToVideo',
+]);
 export const textNodes = new Set(['CLIPTextEncode', 'CLIPTextEncodeSDXL', 'CLIPTextEncodeSDXLRefiner', 'CLIPTextEncodeFlux']);
 /** Trace text that actually contributes to each conditioning role; a zeroed branch
  * deliberately stops the trace because changes to its upstream text have no effect. */
@@ -20,7 +27,7 @@ export function promptRoles(g: WorkflowInputs): Map<string, Set<PromptRole>> {
     for (const n of Object.values(g))
         for (const k of ['positive', 'negative'] as const) {
             const v = n?.inputs?.[k];
-            if (isApiLink(v) && !['ControlNetApplyAdvanced', 'InpaintModelConditioning'].includes(n.class_type))
+            if (isApiLink(v) && !pairedConditioningPass.has(n.class_type))
                 stack.push([v[0], v[1], k]);
         }
     for (const n of Object.values(g)) {
@@ -40,13 +47,13 @@ export function promptRoles(g: WorkflowInputs): Map<string, Set<PromptRole>> {
         const n = Object.hasOwn(g, id) ? g[id] : undefined;
         if (!n?.inputs)
             continue;
-        if (textNodes.has(n.class_type)) {
+        if (textNodes.has(n.class_type) && slot === 0) {
             const s = found.get(id) ?? new Set<PromptRole>();
             s.add(role);
             found.set(id, s);
             continue;
         }
-        if (conditioningPass.has(n.class_type)) {
+        if (conditioningPass.has(n.class_type) && slot === 0) {
             for (const [k, v] of Object.entries(n.inputs))
                 if (k.startsWith('conditioning') && isApiLink(v))
                     stack.push([v[0], v[1], role]);
@@ -55,7 +62,7 @@ export function promptRoles(g: WorkflowInputs): Map<string, Set<PromptRole>> {
             const v = n.inputs.conditioning;
             if (isApiLink(v)) stack.push([v[0], v[1], role]);
         }
-        else if (['ControlNetApplyAdvanced', 'InpaintModelConditioning'].includes(n.class_type) && slot < 2) {
+        else if (pairedConditioningPass.has(n.class_type) && slot < 2) {
             const v = n.inputs[slot === 0 ? 'positive' : 'negative'];
             if (isApiLink(v))
                 stack.push([v[0], v[1], role]);

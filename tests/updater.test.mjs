@@ -74,6 +74,7 @@ function makeArchiveZip(version, markerContent = "updated-content") {
   const enc = (s) => new Uint8Array(Buffer.from(s, "utf8"));
   const files = {
     "agy-comfyui-main/plugin.json": enc(JSON.stringify({ name: "agy-comfyui", version }, null, 2)),
+    "agy-comfyui-main/hooks.json": enc("{}"),
     "agy-comfyui-main/mcp_config.json": enc(
       JSON.stringify({ mcpServers: { comfyui: { command: "node", args: ["${PLUGIN_ROOT}/dist/mcp-server.mjs"] } } }),
     ),
@@ -96,6 +97,7 @@ function writeMinimalPluginDir(dir, version) {
     fs.writeFileSync(p, txt, "utf8");
   };
   write("plugin.json", JSON.stringify({ name: "agy-comfyui", version }, null, 2));
+  write("hooks.json", "{}");
   write("mcp_config.json", JSON.stringify({ mcpServers: { comfyui: { command: "node", args: ["${PLUGIN_ROOT}/dist/mcp-server.mjs"] } } }));
   write("dist/mcp-server.mjs", "// initial\n");
   write("dist/ui/studio.html", "<!doctype html><html><body>initial</body></html>");
@@ -471,7 +473,7 @@ describe("GitHub main-branch update detection & self-updater", () => {
     const nonExecDir = path.join(tmp, "bin-nonexec");
     const validDir = path.join(tmp, "bin-valid");
     const overrideBin = path.join(tmp, "override-agy");
-    const pluginDir = path.join(tmp, "plugin");
+    const pluginDir = path.join(tmp, ".gemini", "config", "plugins", "agy-comfyui");
     const dataDir = path.join(tmp, "data");
     const cwdLog = path.join(tmp, "cwds.log");
     fs.mkdirSync(brokenDir, { recursive: true });
@@ -542,6 +544,7 @@ describe("GitHub main-branch update detection & self-updater", () => {
       const managedZip = Buffer.from(
         zipSync({
           "agy-comfyui-main/plugin.json": enc(JSON.stringify({ name: "agy-comfyui", version: "0.2.4" })),
+          "agy-comfyui-main/hooks.json": enc("{}"),
           "agy-comfyui-main/mcp_config.json": enc(JSON.stringify({ mcpServers: { comfyui: { command: "node", args: ["${PLUGIN_ROOT}/dist/mcp-server.mjs"] } } })),
           "agy-comfyui-main/dist/mcp-server.mjs": enc("// managed-updated\n"),
           "agy-comfyui-main/dist/ui/studio.html": enc("<!doctype html><html><body>Studio</body></html>"),

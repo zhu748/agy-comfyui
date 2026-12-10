@@ -32,6 +32,7 @@ export type BuildKind = "official" | "experimental" | "unknown";
 const REQUIRED_RUNTIME_FILES = [
   "plugin.json",
   "mcp_config.json",
+  "hooks.json",
   "dist/mcp-server.mjs",
   "dist/ui/studio.html",
   "dist/ui/inline-card.html",
@@ -488,10 +489,22 @@ async function fetchBoundedBuffer(url: string, maxBytes: number, timeoutMs: numb
   return Buffer.concat(chunks, total);
 }
 
+// Receipt managers address the official installation in the current profile,
+// not the checkout from which their script is run. A copied managed tree must
+// never be allowed to uninstall a different, same-version active installation.
+function isStandardManagedPath(root: string): boolean {
+  const target = path.join(os.homedir(), ".gemini", "config", "plugins", UPDATE_REPO_NAME);
+  try {
+    return path.relative(fs.realpathSync(target), fs.realpathSync(root)) === "";
+  } catch { return false; }
+}
+
 function buildManualCommands(info: LocalInstallInfo, branch: string, commit?: string): string[] {
   if (info.installMode === "git") {
     return [`node "${path.join(info.pluginRoot,"dist","scoped","configure.mjs")}" --update --branch "${branch}"`];
   }
+  if (info.installMode === "managed" && !isStandardManagedPath(info.pluginRoot))
+    return ["当前目录不是本机配置中的标准受管安装；请从实际安装目录重新检测，不要在此副本执行受管卸载。"];
   return [
     `下载并解压 ${UPDATE_REPO_URL}/archive/${commit ?? `refs/heads/${encodeURIComponent(branch)}`}.zip`,
     info.installMode === "managed"
@@ -836,6 +849,8 @@ async function applyCheckedUpdate(options: UpdateOptions): Promise<UpdateApplyRe
   if (!check.remoteCommitSha)
     throw Error(`无法确认官方 ${branch} 分支的完整提交 ID，请稍后重新检查。`);
   const remoteCommitSha = check.remoteCommitSha;
+  if (info.installMode === "managed" && !isStandardManagedPath(info.pluginRoot))
+    throw Error("当前目录不是本机配置中的标准受管安装；未执行受管卸载或覆盖。");
 
   if (info.installMode === "git") {
     if (info.dirty !== false) {

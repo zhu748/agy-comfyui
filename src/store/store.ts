@@ -246,7 +246,10 @@ export class PluginStore {
     return this.state.notificationEpoch || "pre-0.2.1";
   }
 
-  updateSettings(patch: Partial<PluginSettings>): PluginSettings {
+  updateSettings(
+    patch: Partial<PluginSettings>,
+    validate?: (settings: Readonly<PluginSettings>) => void,
+  ): PluginSettings {
     return this.change(() => {
       const next: PluginSettings = {
         ...this.state.settings,
@@ -255,6 +258,7 @@ export class PluginStore {
           ? patch.extraAllowedDirs
           : this.state.settings.extraAllowedDirs,
       };
+      validate?.(next);
       if (next.notifyMode !== this.state.settings.notifyMode)
         this.state.notificationEpoch = randomUUID();
       this.state.settings = next;

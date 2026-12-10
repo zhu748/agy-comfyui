@@ -9,6 +9,7 @@ export const newestFirst=(a:CatalogRow,b:CatalogRow)=>{
 export async function mergeCatalogPage(native:CatalogRow[], reader:((offset:number,limit:number)=>Promise<CatalogPage>)|undefined, start:number, size:number):Promise<CatalogPage>{
   native.sort(newestFirst);
   if(!reader)return {rows:native.slice(start,start+size),total:native.length};
+  if(!native.length)return reader(start,size);
   // A moving archive could shift the partition between requests. Restart once or ask
   // for a fresh page; never silently assemble a mixed-version page with skipped records.
   for (let attempt=0;attempt<2;attempt++){

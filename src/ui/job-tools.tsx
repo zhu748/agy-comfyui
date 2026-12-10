@@ -135,6 +135,19 @@ export function RetryJob({
 }
 
 type JobResponse = { job: ComfyJob; notificationDelivery?: string };
+const settled = (job: ComfyJob) => job.status === "completed" || job.status === "failed" || job.status === "canceled";
+function displayedJob(summary: ComfyJob | undefined, exact: ComfyJob | undefined) {
+  if (!summary || !exact) return exact ?? summary;
+  // Native revisions are comparable. For older/legacy rows, an exact
+  // terminal or unresolved observation is more useful than cached progress.
+  if (Number.isSafeInteger(summary.revision) && Number.isSafeInteger(exact.revision)) {
+    return summary.revision! > exact.revision! ? summary : exact;
+  }
+  if (settled(exact)) return exact;
+  if (settled(summary)) return summary;
+  if (exact.status === "unresolved" || summary.status === "unresolved") return exact;
+  return summary.status === "running" && exact.status === "running" ? summary : exact;
+}
 type DetailProps = {
   app: App;
   id: string;
@@ -162,6 +175,7 @@ export function JobDetails({ app, id, summary, lang, onClose, onAsset }: DetailP
       if (r.job?.id !== id) throw Error("返回任务与所选任务不符。");
       if (ac.signal.aborted) return;
       setReply(r);
+      setAssets([]);
       if (r.job.status === "completed" || r.job.outputs?.length) {
         const x = await callServerJson<{ jobId?: string; assets?: AssetRecord[] }>(
           app,
@@ -185,7 +199,7 @@ export function JobDetails({ app, id, summary, lang, onClose, onAsset }: DetailP
     summary?.status === "failed",
     summary?.status === "canceled",
   ]);
-  const job = summary ?? reply?.job;
+  const job = displayedJob(summary?.id===id ? summary : undefined, reply?.job);
   const textJob=reply?.job?.id===id && reply.job.textOutputs?.length ? reply.job : job;
   const show = lang === "en";
   const p = job?.progress;
@@ -202,7 +216,7 @@ export function JobDetails({ app, id, summary, lang, onClose, onAsset }: DetailP
     }
   }
   for (const a of assets) all.set(a.id, a);
-  const evidence = summary?.notificationDelivery ?? reply?.job.notificationDelivery;
+  const evidence = job?.notificationDelivery ?? reply?.job.notificationDelivery;
   const projected: Record<string, string> = {
     attempted: "claimed",
     accepted: "accepted-by-agentapi",

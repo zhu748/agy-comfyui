@@ -44,8 +44,11 @@ const ARCHIVE_HISTORY_LIMIT = 2;
 const ARCHIVE_BATCH = 16;
 const ARCHIVE_RECHECK_MS = 30000;
 type RecoveryOptions = { target?: IndexedStoredJob; offline?: boolean; explicit?: boolean; scope?: string };
+type HistoryObservation = 'terminal' | 'present' | 'absent' | 'unverified';
 const idOk = (x: unknown): x is string =>
   typeof x === 'string' && /^[a-zA-Z0-9._-]{1,160}$/.test(x) && x !== '.' && x !== '..';
+const validQueueRows = (value: unknown) =>
+  Array.isArray(value) && value.every(row => Array.isArray(row) && idOk(row[1]));
 // Node IDs are not paths. Exported ComfyUI subgraphs may use colon-delimited identifiers.
 const nodeOk = (x: unknown): x is string =>
   typeof x === 'string' &&
@@ -974,9 +977,9 @@ export class JobEngine extends EventEmitter {
     }
     this.changed(s);
   }
-  private async history(s: IndexedStoredJob, enrich = false, timeoutMs = this.httpMs, signal?: AbortSignal): Promise<boolean> {
+  private async history(s: IndexedStoredJob, enrich = false, timeoutMs = this.httpMs, signal?: AbortSignal): Promise<HistoryObservation> {
     if (!s.job.promptId || (done(s.job.status) && !enrich) || s.server !== this.base)
-      return done(s.job.status);
+      return done(s.job.status) ? 'terminal' : 'unverified';
     const pid = s.job.promptId;
     const result = await json(
       s.server,
@@ -985,22 +988,27 @@ export class JobEngine extends EventEmitter {
       timeoutMs,
       12 * 1024 * 1024,
     );
-    if (signal?.aborted) return done(s.job.status);
-    const entry = isObj(result) && Object.hasOwn(result, pid) ? result[pid] : null;
+    if (signal?.aborted || this.base !== s.server || s.job.promptId !== pid)
+      return done(s.job.status) ? 'terminal' : 'unverified';
+    if (!isObj(result)) return 'unverified';
+    // A sole exact HTTP query cannot establish absence if the proxy returned
+    // some other record, an array, or a present but nonterminal/mismatched row.
+    if (!Object.hasOwn(result, pid)) return Object.keys(result).length ? 'unverified' : 'absent';
+    const entry = result[pid];
     // An explicit output refresh can run after a terminal save or restart,
     // when partial WS text is no longer in memory. Preserve those earlier
     // observations if the newly materialized history omits a text node.
     const previousText = enrich && s.textCaptureVersion === 1 &&
       isObj(entry?.outputs) && this.ownsTextHistory(s, pid, entry)
       ? s.localText ?? await this.store.readText(s.job.id) : undefined;
-    if (signal?.aborted) return done(s.job.status);
+    if (signal?.aborted) return done(s.job.status) ? 'terminal' : 'unverified';
     return this.applyHistory(
       s,
       pid,
       entry,
       enrich,
       previousText,
-    );
+    ) ? 'terminal' : 'present';
   }
   private ownsTextHistory(s: IndexedStoredJob, pid: string, h: unknown): boolean {
     if (!isObj(h) || !Array.isArray(h.prompt)) return false;
@@ -1109,7 +1117,7 @@ export class JobEngine extends EventEmitter {
         const remain = deadline - Date.now();
         if (remain <= 0) break;
         try {
-          if (await this.history(s, false, Math.max(1, Math.min(this.httpMs, 550, remain)))) return;
+          if (await this.history(s, false, Math.max(1, Math.min(this.httpMs, 550, remain))) === 'terminal') return;
         } catch {
           /* one bounded window, even if HTTP itself stalls */
         }
@@ -1177,6 +1185,7 @@ export class JobEngine extends EventEmitter {
       }
       if (!current()) return;
       const valid = Array.isArray(queue?.queue_running) && Array.isArray(queue?.queue_pending);
+      const provesAbsence = validQueueRows(queue?.queue_running) && validQueueRows(queue?.queue_pending);
       type QueueRow = { pid: string; meta: unknown; state: 'running' | 'queued' };
       const byPid = new Map<string, QueueRow | null>(), byJobMarker = new Map<string, QueueRow | null>();
       const index = (map: Map<string, QueueRow | null>, id: string, row: QueueRow) => {
@@ -1288,17 +1297,20 @@ export class JobEngine extends EventEmitter {
         await this.recoveryHistory(archive, async () => {
           if (!unchanged(s)) return;
           if (archive) this.archiveCheckedAt.set(s, Date.now());
+          let history: HistoryObservation;
           try {
-            if (await this.history(s, false, archive ? Math.min(this.httpMs, 2000) : this.httpMs, signal)) return;
+            history = await this.history(s, false, archive ? Math.min(this.httpMs, 2000) : this.httpMs, signal);
           } catch {
             return;
           }
-          if (!valid || !unchanged(s)) return;
-          if (absent.has(s) && s.job.cancelRequested && s.queuedCancel && s.job.status !== 'running') {
+          if (history === 'terminal' || !provesAbsence || !unchanged(s)) return;
+          if (history === 'absent' && absent.has(s) && s.job.cancelRequested && s.queuedCancel && s.job.status !== 'running') {
             this.setTerminal(s, 'cancelled', 'Job removed from queue.');
             return;
           }
-          const error = 'Not in the current ComfyUI queue or history; it may have been cleared. No generation was repeated.';
+          const error = history === 'absent' && absent.has(s)
+            ? 'Not in the current ComfyUI queue or history; it may have been cleared. No generation was repeated.'
+            : 'ComfyUI queue or history did not verify this job. No generation was repeated.';
           if (s.job.status !== 'unknown' || s.job.error !== error) {
             s.job.status = 'unknown';
             s.job.error = error;
@@ -1427,12 +1439,12 @@ export class JobEngine extends EventEmitter {
       const queue = await json(s.server, '/queue', { signal }, this.httpMs, 24 * 1024 * 1024);
       if (done(s.job.status)) return 'terminal';
       checkPreDispatch();
-      if (!Array.isArray(queue?.queue_running) || !Array.isArray(queue?.queue_pending))
+      if (!validQueueRows(queue?.queue_running) || !validQueueRows(queue?.queue_pending))
         throw Error('Cannot verify live queue ownership. No cancellation was sent.');
       const running = queue.queue_running.filter(mentions), pending = queue.queue_pending.filter(mentions);
       const live = [...running, ...pending];
       if (!live.length) {
-        if (await this.history(s, false, this.httpMs, signal)) return 'terminal';
+        if (await this.history(s, false, this.httpMs, signal) === 'terminal') return 'terminal';
         checkPreDispatch();
         throw Error('No live queue entry confirms this job identity. No cancellation was sent.');
       }

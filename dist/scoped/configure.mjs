@@ -1477,14 +1477,14 @@ var PluginStore = class {
   getNotificationEpoch() {
     return this.state.notificationEpoch || "pre-0.2.1";
   }
-  updateSettings(patch) {
+  updateSettings(patch, validate) {
     return this.change(() => {
       let next = {
         ...this.state.settings,
         ...patch,
         extraAllowedDirs: Array.isArray(patch.extraAllowedDirs) ? patch.extraAllowedDirs : this.state.settings.extraAllowedDirs
       };
-      return next.notifyMode !== this.state.settings.notifyMode && (this.state.notificationEpoch = randomUUID()), this.state.settings = next, logger.setDebug(next.debugLogging), this.save(), { ...next };
+      return validate?.(next), next.notifyMode !== this.state.settings.notifyMode && (this.state.notificationEpoch = randomUUID()), this.state.settings = next, logger.setDebug(next.debugLogging), this.save(), { ...next };
     });
   }
   getAuthorizedDirs() {
@@ -1912,15 +1912,17 @@ function grantRoot(value, store) {
   return real;
 }
 function configureDirectories(store, entries) {
-  let settings = store.getSettings(), next = {};
+  let next = {};
   for (let [k, v] of Object.entries(entries)) {
     let key = directoryFields[k];
     next[key] = v === null ? void 0 : grantRoot(v, store);
   }
-  let merged = { ...settings, ...next };
-  for (let [i, a] of Object.values(directoryFields).entries()) for (let b of Object.values(directoryFields).slice(i + 1))
-    if (merged[a] && merged[b] && overlap(merged[a], merged[b])) throw Error("\u4E0D\u540C\u7528\u9014\u7684\u6388\u6743\u76EE\u5F55\u4E0D\u80FD\u91CD\u53E0\u3002");
-  store.updateSettings(next);
+  store.updateSettings(next, (merged) => {
+    let fields = Object.values(directoryFields);
+    for (let [i, a] of fields.entries()) for (let b of fields.slice(i + 1))
+      if (merged[a] && merged[b] && overlap(merged[a], merged[b]))
+        throw Error("\u4E0D\u540C\u7528\u9014\u7684\u6388\u6743\u76EE\u5F55\u4E0D\u80FD\u91CD\u53E0\u3002");
+  });
 }
 
 // src/merged/node-policy.ts
@@ -2647,6 +2649,7 @@ var release_commits_default = {
 var UPDATE_REPO_OWNER = "zhu748", UPDATE_REPO_NAME = "agy-comfyui", UPDATE_BRANCH = "main", UPDATE_REPO_URL = `https://github.com/${UPDATE_REPO_OWNER}/${UPDATE_REPO_NAME}`, DEFAULT_MANIFEST_URL = `https://raw.githubusercontent.com/${UPDATE_REPO_OWNER}/${UPDATE_REPO_NAME}/${UPDATE_BRANCH}/plugin.json`, DEFAULT_COMMIT_URL = `https://api.github.com/repos/${UPDATE_REPO_OWNER}/${UPDATE_REPO_NAME}/commits/${UPDATE_BRANCH}`, DEFAULT_ARCHIVE_URL = `https://github.com/${UPDATE_REPO_OWNER}/${UPDATE_REPO_NAME}/archive/refs/heads/${UPDATE_BRANCH}.zip`, MAX_JSON_BYTES = 1024 * 1024, MAX_ARCHIVE_BYTES = 64 * 1024 * 1024, FETCH_TIMEOUT_MS = 12e3, ARCHIVE_TIMEOUT_MS = 45e3, RELEASE_COMMITS_URL = `${DEFAULT_MANIFEST_URL.substring(0, DEFAULT_MANIFEST_URL.lastIndexOf("/"))}/release-commits.json`, BUILD_ORIGIN = "dist/build-origin.json", COMMIT_ID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i, UPDATE_BRANCH_NAME = /^(?!-)(?!.*(?:\.\.|\/\.|\.lock(?:\/|$)))[a-zA-Z0-9][a-zA-Z0-9._-]*(?:\/[a-zA-Z0-9][a-zA-Z0-9._-]*)*$/, REQUIRED_RUNTIME_FILES = [
   "plugin.json",
   "mcp_config.json",
+  "hooks.json",
   "dist/mcp-server.mjs",
   "dist/ui/studio.html",
   "dist/ui/inline-card.html",
@@ -2910,8 +2913,16 @@ async function fetchBoundedBuffer(url, maxBytes, timeoutMs, headers = {}) {
   }
   return Buffer.concat(chunks, total);
 }
+function isStandardManagedPath(root) {
+  let target = path11.join(os3.homedir(), ".gemini", "config", "plugins", UPDATE_REPO_NAME);
+  try {
+    return path11.relative(fs11.realpathSync(target), fs11.realpathSync(root)) === "";
+  } catch {
+    return !1;
+  }
+}
 function buildManualCommands(info, branch, commit) {
-  return info.installMode === "git" ? [`node "${path11.join(info.pluginRoot, "dist", "scoped", "configure.mjs")}" --update --branch "${branch}"`] : [
+  return info.installMode === "git" ? [`node "${path11.join(info.pluginRoot, "dist", "scoped", "configure.mjs")}" --update --branch "${branch}"`] : info.installMode === "managed" && !isStandardManagedPath(info.pluginRoot) ? ["\u5F53\u524D\u76EE\u5F55\u4E0D\u662F\u672C\u673A\u914D\u7F6E\u4E2D\u7684\u6807\u51C6\u53D7\u7BA1\u5B89\u88C5\uFF1B\u8BF7\u4ECE\u5B9E\u9645\u5B89\u88C5\u76EE\u5F55\u91CD\u65B0\u68C0\u6D4B\uFF0C\u4E0D\u8981\u5728\u6B64\u526F\u672C\u6267\u884C\u53D7\u7BA1\u5378\u8F7D\u3002"] : [
     `\u4E0B\u8F7D\u5E76\u89E3\u538B ${UPDATE_REPO_URL}/archive/${commit ?? `refs/heads/${encodeURIComponent(branch)}`}.zip`,
     info.installMode === "managed" ? `\u5148\u9000\u51FA Antigravity \u5E76\u4ECE\u5176\u4ED6\u76EE\u5F55\u6267\u884C node "${path11.join(info.pluginRoot, "scripts", "windows", "manage.mjs")}" uninstall\uFF0C\u518D\u5728\u65B0\u89E3\u538B\u76EE\u5F55\u8FD0\u884C .\\Install.ps1${info.receiptSidecar ? " -WithSidecar" : ""}\uFF0C\u968F\u540E\u91CD\u8F7D Antigravity` : "\u5C06\u65B0\u7248\u672C\u76EE\u5F55\u8986\u76D6\u63D2\u4EF6\u76EE\u5F55\u540E\u91CD\u8F7D Antigravity"
   ];
@@ -3137,6 +3148,8 @@ async function applyCheckedUpdate(options) {
   if (!check.remoteCommitSha)
     throw Error(`\u65E0\u6CD5\u786E\u8BA4\u5B98\u65B9 ${branch} \u5206\u652F\u7684\u5B8C\u6574\u63D0\u4EA4 ID\uFF0C\u8BF7\u7A0D\u540E\u91CD\u65B0\u68C0\u67E5\u3002`);
   let remoteCommitSha = check.remoteCommitSha;
+  if (info.installMode === "managed" && !isStandardManagedPath(info.pluginRoot))
+    throw Error("\u5F53\u524D\u76EE\u5F55\u4E0D\u662F\u672C\u673A\u914D\u7F6E\u4E2D\u7684\u6807\u51C6\u53D7\u7BA1\u5B89\u88C5\uFF1B\u672A\u6267\u884C\u53D7\u7BA1\u5378\u8F7D\u6216\u8986\u76D6\u3002");
   if (info.installMode === "git") {
     if (info.dirty !== !1)
       throw new Error("\u5F53\u524D Git \u5DE5\u4F5C\u533A\u5B58\u5728\u672A\u63D0\u4EA4\u7684\u672C\u5730\u4FEE\u6539\uFF0C\u5DF2\u4E2D\u6B62\u66F4\u65B0\uFF1B\u8BF7\u5148\u63D0\u4EA4\u66F4\u6539\u6216\u59A5\u5584\u4FDD\u5B58\u540E\u6062\u590D\u5E72\u51C0\u7684\u5DE5\u4F5C\u533A\u3002");

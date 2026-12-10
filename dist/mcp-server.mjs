@@ -43312,7 +43312,7 @@ async function probeComfyEndpoint(url2, timeoutMs = 1500) {
       } catch {
         continue;
       }
-      if (route.endsWith("/system_stats") && data?.system && typeof data.system === "object" && Array.isArray(data.devices) || route.endsWith("/queue") && Array.isArray(data?.queue_running) && Array.isArray(data?.queue_pending))
+      if (route.endsWith("/system_stats") && data?.system && typeof data.system === "object" && !Array.isArray(data.system) && Array.isArray(data.devices) || route.endsWith("/queue") && Array.isArray(data?.queue_running) && Array.isArray(data?.queue_pending))
         return { reachable: true, latencyMs: Date.now() - start };
     }
     return { reachable: false, error: "Not a recognized ComfyUI API" };
@@ -43500,6 +43500,12 @@ var ComfyQueueMutationError = class extends ComfyClientError {
     this.name = "ComfyQueueMutationError";
   }
 };
+var ComfyQueueIdentityError = class extends ComfyQueueMutationError {
+  constructor() {
+    super("not_sent", "ComfyUI queue identity is ambiguous or conflicts with this job; no cancel was sent.");
+    this.name = "ComfyQueueIdentityError";
+  }
+};
 var UserDataSaveUnconfirmedError = class extends ComfyClientError {
   constructor(targetPath, status2) {
     super("ComfyUI \u672A\u786E\u8BA4\u76EE\u6807\u5DE5\u4F5C\u6D41\u5DF2\u4FDD\u5B58\u3002\u8BF7\u5148\u5728\u539F\u8BBE\u5907\u6838\u5BF9\u76EE\u6807\u6587\u4EF6\u3002", status2);
@@ -43514,6 +43520,8 @@ var MAX_MEDIA_BYTES = 256 * 1024 * 1024;
 var MAX_USERDATA_LIST_BYTES = 8 * 1024 * 1024;
 var MAX_USERDATA_WORKFLOW_BYTES = 32 * 1024 * 1024;
 var MAX_USERDATA_WORKFLOWS = 200;
+var contentMime = (res) => res.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+var isHtml = (mime) => mime === "text/html" || mime === "application/xhtml+xml";
 var ComfyClient = class {
   baseUrl;
   allowRemote;
@@ -43717,15 +43725,37 @@ var ComfyClient = class {
     this.apiPrefix = response.url === this.baseUrl + "/api" + route ? "/api" : "";
     this.routeKnown = true;
   }
-  async getSystemStats(signal) {
+  async readCoreRoute(route, signal, validate2, invalidMessage, remember) {
     const revision = this.endpointRevision;
-    const response = await this.requestRaw("/system_stats", { signal });
-    const stats = await this.readJsonResponse(response, "/system_stats");
-    if (!stats?.system || typeof stats.system !== "object" || !Array.isArray(stats.devices))
-      throw new Error("Endpoint did not return ComfyUI system_stats");
-    const projected = projectComfySystemStats(stats);
-    this.rememberApiMount("/system_stats", response, revision);
-    return projected;
+    const endpoint = this.getEndpointSignal();
+    const timeout = AbortSignal.timeout(15e3);
+    const active2 = AbortSignal.any(signal ? [signal, endpoint, timeout] : [endpoint, timeout]);
+    const rootUrl = this.baseUrl + route;
+    const response = await this.requestRaw(route, { signal: active2 });
+    let current = response;
+    let value = await this.readJsonResponse(response, route);
+    active2.throwIfAborted();
+    if (!validate2(value) && !this.routeKnown && !this.baseUrl.endsWith("/api") && response.url === rootUrl) {
+      const alternate = await this.requestRaw("/api" + route, { signal: active2 }, 15e3, false);
+      if (alternate.ok) {
+        current = alternate;
+        value = await this.readJsonResponse(alternate, route);
+      } else {
+        await alternate.body?.cancel().catch(() => {
+        });
+      }
+      active2.throwIfAborted();
+    }
+    if (!validate2(value)) throw new ComfyClientError(invalidMessage);
+    if (remember) this.rememberApiMount(route, current, revision);
+    return value;
+  }
+  async getSystemStats(signal) {
+    const stats = await this.readCoreRoute("/system_stats", signal, (value) => {
+      const row = value;
+      return !!row?.system && typeof row.system === "object" && !Array.isArray(row.system) && Array.isArray(row.devices);
+    }, "Endpoint did not return ComfyUI system_stats", true);
+    return projectComfySystemStats(stats);
   }
   async getFeatures(signal) {
     try {
@@ -43761,7 +43791,10 @@ var ComfyClient = class {
     return this.getObjectInfo(void 0, signal);
   }
   async getModelTypes(signal) {
-    return this.requestJson("/models", { signal });
+    const types2 = await this.requestJson("/models", { signal });
+    if (!Array.isArray(types2) || types2.some((type) => typeof type !== "string"))
+      throw new ComfyClientError("Endpoint did not return a valid ComfyUI model folder list.");
+    return types2;
   }
   async getModels(folder, signal) {
     const models = await this.requestJson(`/models/${encodeURIComponent(folder)}`, { signal });
@@ -43773,14 +43806,11 @@ var ComfyClient = class {
     return this.readQueue(signal, false);
   }
   async readQueue(signal, prepareWrite) {
-    const revision = this.endpointRevision;
-    const response = await this.requestRaw("/queue", { signal });
-    const queue = await this.readJsonResponse(response, "/queue");
     const usable = (rows) => Array.isArray(rows) && rows.every((row) => Array.isArray(row) && typeof row[1] === "string" && !!row[1]);
-    if (!usable(queue?.queue_running) || !usable(queue?.queue_pending))
-      throw new ComfyClientError("Endpoint did not return a valid ComfyUI queue.");
-    if (prepareWrite) this.rememberApiMount("/queue", response, revision);
-    return queue;
+    return this.readCoreRoute("/queue", signal, (value) => {
+      const row = value;
+      return usable(row?.queue_running) && usable(row?.queue_pending);
+    }, "Endpoint did not return a valid ComfyUI queue.", prepareWrite);
   }
   async getHistory(promptId, maxItems, signal) {
     if (maxItems !== void 0 && (!Number.isSafeInteger(maxItems) || maxItems < 1))
@@ -43838,7 +43868,7 @@ var ComfyClient = class {
    * - If present in pending queue, removes that specific item from queue_pending.
    * - If actively executing, uses a dedicated per-job cancel route, never a global interrupt.
    */
-  async cancelPrompt(promptId) {
+  async cancelPrompt(promptId, guard = {}) {
     const revision = this.endpointRevision;
     let queue;
     try {
@@ -43848,30 +43878,33 @@ var ComfyClient = class {
     }
     if (this.endpointRevision !== revision)
       throw new ComfyQueueMutationError("not_sent", "ComfyUI endpoint changed before cancel; no cancel was sent.");
-    const pendingMatch = queue.queue_pending?.find(
+    const pending = queue.queue_pending.filter(
       (item) => item?.[1] === promptId
     );
-    if (pendingMatch) {
-      await this.queueMutation("/queue", { delete: [promptId] });
+    const running = queue.queue_running.filter(
+      (item) => item?.[1] === promptId
+    );
+    const live = pending[0] ?? running[0];
+    if (pending.length + running.length > 1 || live && guard.matchesRow?.(live) === false)
+      throw new ComfyQueueIdentityError();
+    if (pending.length) {
+      await this.queueMutation("/queue", { delete: [promptId] }, false, guard.beforeDispatch);
       return { action: "deleted_pending", requestStatus: "acknowledged" };
     }
-    const runningMatch = queue.queue_running?.find(
-      (item) => item?.[1] === promptId
-    );
-    if (runningMatch) {
-      const canceled = await this.cancelRunningPrompt(promptId);
+    if (running.length) {
+      const canceled = await this.cancelRunningPrompt(promptId, guard.beforeDispatch);
       return { action: canceled ? "interrupted_running" : "not_found", requestStatus: "acknowledged" };
     }
     return { action: "not_found", requestStatus: "not_needed" };
   }
   /** The device checks the prompt ID at dispatch, even if it just finished. */
-  async cancelRunningPrompt(promptId) {
-    return this.queueMutation("/api/jobs/" + encodeURIComponent(promptId) + "/cancel", {}, true);
+  async cancelRunningPrompt(promptId, beforeDispatch) {
+    return this.queueMutation("/api/jobs/" + encodeURIComponent(promptId) + "/cancel", {}, true, beforeDispatch);
   }
   async clearPendingQueue() {
     await this.queueMutation("/queue", { clear: true });
   }
-  async queueMutation(route, body, targeted = false) {
+  async queueMutation(route, body, targeted = false, beforeDispatch) {
     let dispatched = false;
     const noGlobal = targeted ? "\uFF1B\u672A\u8C03\u7528\u5168\u5C40\u4E2D\u65AD\u3002" : "";
     try {
@@ -43880,6 +43913,7 @@ var ComfyClient = class {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body)
       }, targeted ? 1e4 : 15e3, !targeted, () => {
+        beforeDispatch?.();
         dispatched = true;
       });
       const status2 = response.status;
@@ -44006,7 +44040,7 @@ var ComfyClient = class {
         throw Error("\u5A92\u4F53\u7248\u672C\u5DF2\u53D8\u5316\u6216\u65E0\u6CD5\u6838\u5B9E\uFF1B\u8BF7\u4ECE\u9996\u5757\u91CD\u65B0\u8BFB\u53D6\u3002");
       }
     };
-    if (res.headers.get("content-type")?.toLowerCase().includes("text/html")) {
+    if (isHtml(contentMime(res))) {
       await res.body?.cancel().catch(() => {
       });
       throw Error("\u8BBE\u5907\u8FD4\u56DE\u4E86\u9875\u9762\uFF0C\u65E0\u6CD5\u8BFB\u53D6\u5A92\u4F53\u5206\u7247\u3002");
@@ -44076,7 +44110,12 @@ var ComfyClient = class {
         res.status
       );
     }
-    const headerMime = res.headers.get("content-type")?.split(";")[0]?.trim();
+    const headerMime = contentMime(res);
+    if (isHtml(headerMime)) {
+      await res.body?.cancel().catch(() => {
+      });
+      throw new ComfyClientError("ComfyUI returned a page instead of media.", res.status);
+    }
     return {
       res,
       mimeType: headerMime && /^(?:image|audio|video)\/[a-zA-Z0-9.+-]+$/.test(headerMime) && headerMime !== "image/svg+xml" && headerMime.split("/")[0] === guessMimeType(ref.filename).split("/")[0] ? headerMime : guessMimeType(ref.filename)
@@ -44455,6 +44494,7 @@ var BINARY_PREVIEW_IMAGE_WITH_METADATA = 4;
 var MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024;
 var MAX_BINARY_TEXT_READ_BYTES = TEXT_OUTPUT_LIMITS.maxUnits * 3 + 4;
 var promptIdPattern = /^[A-Za-z0-9_-]{1,128}$/;
+var validNodeStates = /* @__PURE__ */ new Set(["pending", "running", "finished", "error"]);
 function readBinaryId(frame, offset, limit) {
   if (frame.length - offset < 4) return;
   const length = frame.readUInt32BE(offset);
@@ -44830,133 +44870,116 @@ var ComfyWsMonitor = class extends EventEmitter2 {
       return;
     }
     const type = msg?.type;
-    const data = msg?.data ?? {};
+    const data = msg?.data;
+    if (!data || typeof data !== "object" || Array.isArray(data)) return;
+    const explicitPrompt = Object.hasOwn(data, "prompt_id");
+    const exactPrompt = typeof data.prompt_id === "string" && promptIdPattern.test(data.prompt_id) ? data.prompt_id : void 0;
+    const promptId = exactPrompt ?? (!explicitPrompt ? this.unambiguous() : void 0);
+    const nodeId = (value) => typeof value === "number" && Number.isSafeInteger(value) ? String(value) : isTextOutputNodeId(value) ? value : void 0;
+    const nodeIds = (value) => Array.isArray(value) ? value.slice(0, 2500).map(nodeId).filter((id2) => id2 !== void 0) : [];
+    const clip = (value, cap) => typeof value === "string" ? value.slice(0, cap) : void 0;
+    const timestamp = typeof data.timestamp === "number" && Number.isFinite(data.timestamp) ? data.timestamp : void 0;
     switch (type) {
       case "feature_flags":
-        if (data && typeof data === "object" && !Array.isArray(data)) {
-          this.serverFeatures = data;
-          this.emit("feature_flags", data);
-        }
+        this.serverFeatures = data;
+        this.emit("feature_flags", data);
         break;
       case "status": {
-        const remaining = Number(data?.status?.exec_info?.queue_remaining ?? 0);
-        this.queueRemaining = Number.isFinite(remaining) ? remaining : 0;
-        this.emit("status", {
-          queueRemaining: this.queueRemaining,
-          sid: typeof data?.sid === "string" ? data.sid : void 0
-        });
+        const sid = typeof data.sid === "string" ? data.sid : void 0;
+        if (sid && sid !== this.clientId) {
+          this.lastError = "ComfyUI returned a different WebSocket client identifier.";
+          this.ws?.terminate();
+          return;
+        }
+        const remaining = data.status?.exec_info?.queue_remaining ?? data.exec_info?.queue_remaining;
+        if (!Number.isSafeInteger(remaining) || remaining < 0) break;
+        this.queueRemaining = remaining;
+        this.emit("status", { queueRemaining: remaining, sid });
         break;
       }
-      case "execution_start": {
-        const promptId = String(data.prompt_id || "");
-        if (promptId) {
+      case "execution_start":
+        if (exactPrompt) {
           this.runningRevision++;
-          this.runningIds.add(promptId);
-          this.emit("execution_start", {
-            promptId,
-            timestamp: typeof data.timestamp === "number" ? data.timestamp : void 0
-          });
+          this.runningIds.add(exactPrompt);
+          this.emit("execution_start", { promptId: exactPrompt, timestamp });
         }
         break;
-      }
-      case "execution_cached": {
-        const promptId = String(data.prompt_id || "");
-        if (promptId) {
-          this.emit("execution_cached", {
-            promptId,
-            nodes: Array.isArray(data.nodes) ? data.nodes.map(String) : [],
-            timestamp: typeof data.timestamp === "number" ? data.timestamp : void 0
-          });
-        }
+      case "execution_cached":
+        if (exactPrompt) this.emit("execution_cached", { promptId: exactPrompt, nodes: nodeIds(data.nodes), timestamp });
         break;
-      }
       case "executing": {
-        const promptId = typeof data.prompt_id === "string" ? data.prompt_id : this.unambiguous();
-        const nodeId = data.node === null || data.node === void 0 ? null : String(data.node);
-        if (promptId && nodeId === null) {
-          this.finishPrompt(promptId);
-        } else if (promptId && nodeId !== null) {
+        const id2 = data.node === null ? null : nodeId(data.node);
+        if (!promptId || id2 === void 0) break;
+        if (id2 === null) this.finishPrompt(promptId);
+        else {
           this.runningRevision++;
           this.runningIds.add(promptId);
         }
-        this.emit("executing", {
-          promptId,
-          nodeId,
-          displayNodeId: typeof data.display_node === "string" ? data.display_node : void 0
-        });
+        this.emit("executing", { promptId, nodeId: id2, displayNodeId: nodeId(data.display_node) });
         break;
       }
       case "progress": {
-        const promptId = typeof data.prompt_id === "string" ? data.prompt_id : this.unambiguous();
-        const value = Number(data.value ?? 0), max2 = Number(data.max ?? 0);
-        if (!Number.isFinite(value) || !Number.isFinite(max2) || value < 0 || max2 < 0)
-          break;
-        this.emit("progress", {
-          promptId,
-          nodeId: data.node !== void 0 ? String(data.node) : void 0,
-          value,
-          max: max2
-        });
+        const { value, max: max2 } = data;
+        if (promptId && Number.isFinite(value) && Number.isFinite(max2) && value >= 0 && max2 >= value)
+          this.emit("progress", { promptId, nodeId: nodeId(data.node), value, max: max2 });
         break;
       }
       case "progress_state": {
-        const promptId = String(data.prompt_id || this.unambiguous() || "");
-        if (promptId && data.nodes && typeof data.nodes === "object") {
-          this.emit("progress_state", { promptId, nodes: data.nodes });
+        if (!promptId || !data.nodes || typeof data.nodes !== "object" || Array.isArray(data.nodes)) break;
+        const nodes = /* @__PURE__ */ Object.create(null);
+        let count = 0;
+        for (const id2 in data.nodes) {
+          if (!Object.hasOwn(data.nodes, id2)) continue;
+          if (++count > 2500) break;
+          const entry = data.nodes[id2];
+          if (!nodeId(id2) || !entry || typeof entry !== "object" || Array.isArray(entry) || entry.prompt_id !== void 0 && entry.prompt_id !== promptId || !validNodeStates.has(entry.state) || !Number.isFinite(entry.value) || !Number.isFinite(entry.max) || entry.value < 0 || entry.max < entry.value) continue;
+          nodes[id2] = {
+            value: entry.value,
+            max: entry.max,
+            state: entry.state,
+            display_node_id: nodeId(entry.display_node_id),
+            real_node_id: nodeId(entry.real_node_id)
+          };
         }
+        if (Object.keys(nodes).length) this.emit("progress_state", { promptId, nodes });
         break;
       }
       case "executed": {
-        const promptId = String(data.prompt_id || this.unambiguous() || "");
-        if (promptId) {
-          this.emit("executed", {
-            promptId,
-            nodeId: String(data.node ?? ""),
-            displayNodeId: typeof data.display_node === "string" ? data.display_node : void 0,
-            output: data.output && typeof data.output === "object" ? data.output : {}
-          });
-        }
+        const id2 = nodeId(data.node);
+        if (promptId && id2 && data.output && typeof data.output === "object" && !Array.isArray(data.output))
+          this.emit("executed", { promptId, nodeId: id2, displayNodeId: nodeId(data.display_node), output: data.output });
         break;
       }
-      case "execution_success": {
-        const promptId = String(data.prompt_id || this.unambiguous() || "");
-        this.finishPrompt(promptId);
+      case "execution_success":
         if (promptId) {
-          this.emit("execution_success", {
-            promptId,
-            timestamp: typeof data.timestamp === "number" ? data.timestamp : void 0
-          });
+          this.finishPrompt(promptId);
+          this.emit("execution_success", { promptId, timestamp });
         }
         break;
-      }
-      case "execution_error": {
-        const promptId = String(data.prompt_id || this.unambiguous() || "");
-        this.finishPrompt(promptId);
+      case "execution_error":
         if (promptId) {
+          this.finishPrompt(promptId);
           this.emit("execution_error", {
             promptId,
-            nodeId: data.node_id !== void 0 ? String(data.node_id) : void 0,
-            nodeType: typeof data.node_type === "string" ? data.node_type : void 0,
-            exceptionMessage: typeof data.exception_message === "string" ? data.exception_message : void 0,
-            exceptionType: typeof data.exception_type === "string" ? data.exception_type : void 0,
-            traceback: Array.isArray(data.traceback) ? data.traceback.map(String) : void 0
+            nodeId: nodeId(data.node_id),
+            nodeType: clip(data.node_type, 160),
+            exceptionMessage: clip(data.exception_message, 1600),
+            exceptionType: clip(data.exception_type, 160),
+            traceback: Array.isArray(data.traceback) ? data.traceback.slice(-24).filter((line2) => typeof line2 === "string").map((line2) => line2.slice(0, 400)) : void 0
           });
         }
         break;
-      }
-      case "execution_interrupted": {
-        const promptId = String(data.prompt_id || this.unambiguous() || "");
-        this.finishPrompt(promptId);
+      case "execution_interrupted":
         if (promptId) {
+          this.finishPrompt(promptId);
           this.emit("execution_interrupted", {
             promptId,
-            nodeId: data.node_id !== void 0 ? String(data.node_id) : void 0,
-            nodeType: typeof data.node_type === "string" ? data.node_type : void 0,
-            executed: Array.isArray(data.executed) ? data.executed.map(String) : void 0
+            nodeId: nodeId(data.node_id),
+            nodeType: clip(data.node_type, 160),
+            executed: Array.isArray(data.executed) ? nodeIds(data.executed) : void 0
           });
         }
         break;
-      }
       default:
         break;
     }
@@ -45328,6 +45351,17 @@ function findApiConnectedComponents(apiPrompt) {
 // src/workflows/conditioning.ts
 var conditioningPass = /* @__PURE__ */ new Set(["ConditioningCombine", "ConditioningConcat", "ConditioningAverage", "ConditioningSetArea", "ConditioningSetAreaPercentage", "ConditioningSetMask", "ConditioningSetTimestepRange", "FluxGuidance"]);
 var conditioningSinglePass = /* @__PURE__ */ new Set(["ControlNetApply", "StyleModelApply", "ReferenceLatent"]);
+var pairedConditioningPass = /* @__PURE__ */ new Set([
+  "ControlNetApplyAdvanced",
+  "InpaintModelConditioning",
+  "InstructPixToPixConditioning",
+  "SD_4XUpscale_Conditioning",
+  "LTXVConditioning",
+  "WanImageToVideo",
+  "WanFirstLastFrameToVideo",
+  "WanVaceToVideo",
+  "WanCameraImageToVideo"
+]);
 var textNodes = /* @__PURE__ */ new Set(["CLIPTextEncode", "CLIPTextEncodeSDXL", "CLIPTextEncodeSDXLRefiner", "CLIPTextEncodeFlux"]);
 function promptRoles(g) {
   const found = /* @__PURE__ */ new Map(), used = /* @__PURE__ */ new Set();
@@ -45335,7 +45369,7 @@ function promptRoles(g) {
   for (const n of Object.values(g))
     for (const k of ["positive", "negative"]) {
       const v = n?.inputs?.[k];
-      if (isApiLink(v) && !["ControlNetApplyAdvanced", "InpaintModelConditioning"].includes(n.class_type))
+      if (isApiLink(v) && !pairedConditioningPass.has(n.class_type))
         stack.push([v[0], v[1], k]);
     }
   for (const n of Object.values(g)) {
@@ -45354,20 +45388,20 @@ function promptRoles(g) {
     const n = Object.hasOwn(g, id2) ? g[id2] : void 0;
     if (!n?.inputs)
       continue;
-    if (textNodes.has(n.class_type)) {
+    if (textNodes.has(n.class_type) && slot === 0) {
       const s = found.get(id2) ?? /* @__PURE__ */ new Set();
       s.add(role);
       found.set(id2, s);
       continue;
     }
-    if (conditioningPass.has(n.class_type)) {
+    if (conditioningPass.has(n.class_type) && slot === 0) {
       for (const [k, v] of Object.entries(n.inputs))
         if (k.startsWith("conditioning") && isApiLink(v))
           stack.push([v[0], v[1], role]);
     } else if (conditioningSinglePass.has(n.class_type) && slot === 0) {
       const v = n.inputs.conditioning;
       if (isApiLink(v)) stack.push([v[0], v[1], role]);
-    } else if (["ControlNetApplyAdvanced", "InpaintModelConditioning"].includes(n.class_type) && slot < 2) {
+    } else if (pairedConditioningPass.has(n.class_type) && slot < 2) {
       const v = n.inputs[slot === 0 ? "positive" : "negative"];
       if (isApiLink(v))
         stack.push([v[0], v[1], role]);
@@ -46285,7 +46319,7 @@ function mutationWriteFailure(target, error62) {
     ...target,
     requestStatus,
     verificationStatus: "not_checked",
-    reason: requestStatus === "not_sent" ? "preflight_failed" : requestStatus === "rejected" ? "write_rejected" : "write_unconfirmed",
+    reason: error62 instanceof ComfyQueueIdentityError ? "target_identity_conflict" : requestStatus === "not_sent" ? "preflight_failed" : requestStatus === "rejected" ? "write_rejected" : "write_unconfirmed",
     diagnostic: mutationDiagnostic(requestStatus === "not_sent" ? "preflight" : "write", error62)
   };
 }
@@ -46478,7 +46512,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
     return task;
   }
   async matchAck(j) {
-    const matches = (row, pid) => Array.isArray(row) && row[1] === pid && typeof pid === "string" && row[3]?.agy_job_id === j.id && row[3]?.client_id === j.clientId;
+    const matches = (row, pid) => provesNativePrompt(j, row, pid);
     const epoch = this.identityEpoch;
     const selection = this.client.getEndpointSignal?.();
     const sameTarget = () => !selection?.aborted && epoch === this.identityEpoch && this.current(j);
@@ -46486,11 +46520,14 @@ var JobManager = class _JobManager extends EventEmitter3 {
     try {
       const q = await this.client.getQueue();
       if (!sameTarget()) return;
-      for (const row of [
-        ...q.queue_running || [],
-        ...q.queue_pending || []
-      ])
-        if (matches(row, row?.[1])) candidates.add(row[1]);
+      const seen = /* @__PURE__ */ new Set(), duplicates = /* @__PURE__ */ new Set();
+      for (const rows of [q.queue_running, q.queue_pending]) for (const row of rows ?? []) {
+        const pid = row[1];
+        if (seen.has(pid)) duplicates.add(pid);
+        seen.add(pid);
+        if (matches(row, pid)) candidates.add(pid);
+      }
+      if ([...candidates].some((pid) => duplicates.has(pid))) return;
     } catch {
     }
     if (!sameTarget()) return;
@@ -46600,11 +46637,12 @@ var JobManager = class _JobManager extends EventEmitter3 {
     const epoch = this.identityEpoch;
     const sameTarget = () => !connection?.aborted && endpoint === this.client.getBaseUrl() && epoch === this.identityEpoch;
     const endpointChanged = () => Error("ComfyUI endpoint changed before queue clear; no clear request was sent.");
-    let pendingIds;
+    const pending = /* @__PURE__ */ new Map();
     try {
       const queue = await this.client.getQueue();
       if (!sameTarget()) throw endpointChanged();
-      pendingIds = new Set(queueIds(queue.queue_pending));
+      for (const row of queue.queue_pending) pending.set(row[1], pending.has(row[1]) ? null : row);
+      for (const row of queue.queue_running) if (pending.has(row[1])) pending.set(row[1], null);
     } catch (error62) {
       return {
         clearedQueuedJobs: 0,
@@ -46618,7 +46656,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
         }
       };
     }
-    if (!pendingIds.size) return {
+    if (!pending.size) return {
       clearedQueuedJobs: 0,
       receipt: { ...target, requestStatus: "not_needed", verificationStatus: "confirmed", reason: "queue_already_empty" }
     };
@@ -46641,8 +46679,9 @@ var JobManager = class _JobManager extends EventEmitter3 {
       this.store.syncIfModifiedExternally();
       const jobs = this.store.listJobs().filter((j) => !isTerminal2(j.status));
       for (const job2 of jobs) {
-        if (!this.current(job2) || !pendingIds.has(job2.promptId) || active2.has(job2.promptId)) continue;
-        if (job2.pendingPromptAck) {
+        if (!this.current(job2) || !pending.has(job2.promptId) || active2.has(job2.promptId)) continue;
+        const original = pending.get(job2.promptId);
+        if (!original || !matchesNativePrompt(job2, original) || job2.pendingPromptAck) {
           incomplete = true;
           continue;
         }
@@ -46668,7 +46707,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
         else if (!isTerminal2(this.store.getJob(job2.id)?.status ?? "unresolved")) incomplete = true;
       }
       assertSame();
-      const originalStillActive = [...pendingIds].some((id2) => active2.has(id2));
+      const originalStillActive = [...pending.keys()].some((id2) => active2.has(id2));
       const verificationStatus = originalStillActive ? "still_active" : incomplete ? "inconclusive" : "confirmed";
       const reason = originalStillActive ? "original_prompts_still_present" : incomplete ? "target_not_verified" : "queue_readback_confirmed";
       return { clearedQueuedJobs, receipt: { ...target, requestStatus, verificationStatus, reason } };
@@ -47416,13 +47455,23 @@ var JobManager = class _JobManager extends EventEmitter3 {
     const sameEndpoint = () => !connection?.aborted && this.current(job2) && epoch === this.identityEpoch;
     const assertSame = () => {
       this.store.syncIfModifiedExternally();
-      if (!sameEndpoint() || readLive().promptId !== target.promptId)
+      const live = this.store.getJob(job2.id);
+      if (!sameEndpoint() || !live || live.promptId !== target.promptId || live.comfyUrl !== job2.comfyUrl || live.studioScope !== job2.studioScope || live.clientId !== job2.clientId || live.origin !== job2.origin)
         throw Error("ComfyUI endpoint or prompt identity changed before cancel readback.");
+    };
+    const beforeDispatch = () => {
+      assertSame();
+      const live = readLive();
+      if (isTerminal2(live.status) || live.pendingPromptAck)
+        throw Error("Job is no longer an acknowledged active target.");
     };
     const before = observation(job2);
     let result3;
     try {
-      result3 = await this.client.cancelPrompt(job2.promptId);
+      result3 = await this.client.cancelPrompt(job2.promptId, {
+        matchesRow: (row) => matchesNativePrompt(job2, row),
+        beforeDispatch
+      });
     } catch (error62) {
       const receipt = mutationWriteFailure(target, error62);
       if (receipt.requestStatus === "not_sent" && !sameEndpoint()) receipt.reason = "endpoint_changed";
@@ -47451,8 +47500,13 @@ var JobManager = class _JobManager extends EventEmitter3 {
     const verifyQueue = async () => {
       const q = await this.client.getQueue();
       assertSame();
-      if (q.queue_running.some((row) => row[1] === job2.promptId)) return "running";
-      if (q.queue_pending.some((row) => row[1] === job2.promptId)) return "pending";
+      const running = q.queue_running.filter((row2) => row2[1] === job2.promptId);
+      const pending = q.queue_pending.filter((row2) => row2[1] === job2.promptId);
+      const row = running[0] ?? pending[0];
+      if (running.length + pending.length > 1 || row && !matchesNativePrompt(job2, row))
+        throw Error("ComfyUI queue does not confirm a unique target for this job.");
+      if (running.length) return "running";
+      if (pending.length) return "pending";
     };
     try {
       assertSame();
@@ -47463,8 +47517,10 @@ var JobManager = class _JobManager extends EventEmitter3 {
         if (isTerminal2(readLive().status)) return observe("confirmed", "target_terminal");
         const live = readLive();
         if (active2 === "running" && !hasHistory) {
+          const current = await verifyQueue();
+          if (current !== "running") return current ? observe("still_active", "target_still_active") : observe("inconclusive", "target_not_verified");
           try {
-            const canceled = await this.client.cancelRunningPrompt(job2.promptId);
+            const canceled = await this.client.cancelRunningPrompt(job2.promptId, beforeDispatch);
             result3 = { action: canceled ? "interrupted_running" : "not_found", requestStatus: "acknowledged" };
           } catch (error62) {
             const receipt = mutationWriteFailure(target, error62);
@@ -47568,7 +47624,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
       }
       if (!sameTarget()) return;
       const observed = this.store.listJobs().filter(
-        (j) => this.current(j) && !j.historySignalAt && !isTerminal2(j.status) && j.status !== "unresolved"
+        (j) => this.current(j) && !j.historySignalAt && !j.pendingPromptAck && !isTerminal2(j.status) && j.status !== "unresolved"
       ).map((j) => ({
         id: j.id,
         revision: j.revision ?? 0,
@@ -47582,13 +47638,10 @@ var JobManager = class _JobManager extends EventEmitter3 {
       } catch {
         return;
       }
-      const runningIds = new Set(
-        (queue.queue_running || []).map((q) => String(q?.[1] || ""))
-      );
-      const pendingOrder = /* @__PURE__ */ new Map();
-      pendingInExecutionOrder(queue).forEach((q, idx) => {
-        if (q?.[1]) pendingOrder.set(String(q[1]), idx + 1);
-      });
+      const located = /* @__PURE__ */ new Map();
+      const index = (row, position) => located.set(row[1], located.has(row[1]) ? null : { row, position });
+      for (const row of queue.queue_running) index(row, 0);
+      pendingInExecutionOrder(queue).forEach((row, idx) => index(row, idx + 1));
       for (const before of observed) {
         if (!sameTarget()) return;
         this.store.syncIfModifiedExternally();
@@ -47596,7 +47649,8 @@ var JobManager = class _JobManager extends EventEmitter3 {
         if (!live || !this.current(live) || isTerminal2(live.status) || (live.revision ?? 0) !== before.revision || live.promptId !== before.promptId || live.comfyUrl !== before.comfyUrl)
           continue;
         const job2 = { ...live };
-        if (runningIds.has(job2.promptId)) {
+        const entry = located.get(job2.promptId);
+        if (entry && matchesNativePrompt(job2, entry.row) && entry.position === 0) {
           if (job2.status !== "running") {
             job2.status = "running";
             job2.startedAt = job2.startedAt || (/* @__PURE__ */ new Date()).toISOString();
@@ -47609,8 +47663,8 @@ var JobManager = class _JobManager extends EventEmitter3 {
           }
           continue;
         }
-        if (pendingOrder.has(job2.promptId)) {
-          const pos = pendingOrder.get(job2.promptId);
+        if (entry && matchesNativePrompt(job2, entry.row) && entry.position > 0) {
+          const pos = entry.position;
           if (job2.status !== "queued" || job2.progress.queuePosition !== pos) {
             job2.status = "queued";
             job2.progress = {
@@ -47648,23 +47702,25 @@ var JobManager = class _JobManager extends EventEmitter3 {
     try {
       const history = await this.client.getHistory(job2.promptId);
       if (endpoint?.aborted || epoch !== this.identityEpoch || !this.current(job2)) return;
-      const entry = history?.[job2.promptId];
+      const entry = history && Object.hasOwn(history, job2.promptId) ? history[job2.promptId] : void 0;
       if (!entry) {
         if (updateExternalQueue && job2.origin === "external") {
           const observed = { revision: job2.revision ?? 0, promptId: job2.promptId, comfyUrl: job2.comfyUrl };
           const queue = await this.client.getQueue();
           if (endpoint?.aborted || epoch !== this.identityEpoch || !this.current(job2)) return;
-          const running = queue.queue_running?.some((row) => row[1] === job2.promptId);
+          const running = queue.queue_running.filter((row) => row[1] === job2.promptId);
           const pending = pendingInExecutionOrder(queue);
           const rank = pending.findIndex((row) => row[1] === job2.promptId);
-          if (running && job2.status !== "running") {
+          const matches = running.length + pending.filter((row) => row[1] === job2.promptId).length;
+          if (matches !== 1 || !matchesNativePrompt(job2, running[0] ?? pending[rank])) return;
+          if (running.length && job2.status !== "running") {
             this.persistAndNotify({
               ...job2,
               status: "running",
               startedAt: job2.startedAt || (/* @__PURE__ */ new Date()).toISOString(),
               progress: { ...job2.progress, queuePosition: 0, label: "\u5916\u90E8\u4EFB\u52A1\u6B63\u5728\u8FD0\u884C" }
             }, observed);
-          } else if (!running && rank >= 0 && (job2.status !== "queued" || job2.progress.queuePosition !== rank + 1)) {
+          } else if (!running.length && rank >= 0 && (job2.status !== "queued" || job2.progress.queuePosition !== rank + 1)) {
             this.persistAndNotify({ ...job2, status: "queued", progress: { ...job2.progress, queuePosition: rank + 1, label: "\u5916\u90E8\u4EFB\u52A1\u6392\u961F\u4E2D" } }, observed);
           }
         }
@@ -47679,10 +47735,13 @@ var JobManager = class _JobManager extends EventEmitter3 {
     const live = this.store.getJob(job2.id);
     if (!entry || !live || live.promptId !== job2.promptId || !this.current(live) || isTerminal2(live.status)) return;
     job2 = live;
-    const row = entry.prompt;
-    const meta3 = Array.isArray(row) ? row[3] : void 0;
-    if (Array.isArray(row) && row[1] && row[1] !== job2.promptId || job2.origin !== "external" && meta3?.agy_job_id && meta3.agy_job_id !== job2.id || meta3?.client_id && meta3.client_id !== job2.clientId)
-      return;
+    if (!matchesNativePrompt(job2, entry.prompt)) return;
+    if (job2.pendingPromptAck) {
+      if (!provesNativePrompt(job2, entry.prompt, job2.promptId)) return;
+      const verified = this.store.acknowledgePrompt(job2, job2.promptId);
+      if (!verified || isTerminal2(verified.status)) return;
+      job2 = verified;
+    }
     const statusStr = String(entry?.status?.status_str || "");
     const messages = Array.isArray(entry?.status?.messages) ? entry.status.messages : [];
     if (interruptedInHistory(entry)) {
@@ -48002,6 +48061,14 @@ var JobManager = class _JobManager extends EventEmitter3 {
     }
   }
 };
+function matchesNativePrompt(job2, row) {
+  if (!Array.isArray(row)) return row == null;
+  const meta3 = row[3];
+  return row[1] === job2.promptId && (!job2.clientId || meta3?.client_id == null || meta3.client_id === job2.clientId) && (job2.origin === "external" || meta3?.agy_job_id == null || meta3.agy_job_id === job2.id);
+}
+function provesNativePrompt(job2, row, pid) {
+  return Array.isArray(row) && typeof pid === "string" && row[1] === pid && !!job2.clientId && row[3]?.client_id === job2.clientId && row[3]?.agy_job_id === job2.id;
+}
 function coversObservedMedia(job2, refs) {
   if (!job2.observedMediaNodes?.length) return true;
   const matched = new Set(refs.flatMap((ref) => ref.nodeIds ?? [ref.nodeId]));
@@ -48267,13 +48334,14 @@ var PluginStore = class {
   getNotificationEpoch() {
     return this.state.notificationEpoch || "pre-0.2.1";
   }
-  updateSettings(patch) {
+  updateSettings(patch, validate2) {
     return this.change(() => {
       const next = {
         ...this.state.settings,
         ...patch,
         extraAllowedDirs: Array.isArray(patch.extraAllowedDirs) ? patch.extraAllowedDirs : this.state.settings.extraAllowedDirs
       };
+      validate2?.(next);
       if (next.notifyMode !== this.state.settings.notifyMode)
         this.state.notificationEpoch = randomUUID4();
       this.state.settings = next;
@@ -48976,6 +49044,7 @@ var newestFirst = (a, b) => {
 async function mergeCatalogPage(native, reader, start, size) {
   native.sort(newestFirst);
   if (!reader) return { rows: native.slice(start, start + size), total: native.length };
+  if (!native.length) return reader(start, size);
   for (let attempt = 0; attempt < 2; attempt++) {
     let stale = false;
     const first = await reader(0, start ? 1 : size), total = first.total + native.length;
@@ -49440,6 +49509,7 @@ var ARCHIVE_HISTORY_LIMIT = 2;
 var ARCHIVE_BATCH = 16;
 var ARCHIVE_RECHECK_MS = 3e4;
 var idOk = (x) => typeof x === "string" && /^[a-zA-Z0-9._-]{1,160}$/.test(x) && x !== "." && x !== "..";
+var validQueueRows = (value) => Array.isArray(value) && value.every((row) => Array.isArray(row) && idOk(row[1]));
 var nodeOk = (x) => typeof x === "string" && /^[a-zA-Z0-9._:-]{1,240}$/.test(x) && ![".", "..", "__proto__", "prototype", "constructor"].includes(x);
 var classOk = (x) => typeof x === "string" && x.trim().length > 0 && x.length <= 200 && !/[\/\\\x00-\x1f\x7f]/.test(x) && ![".", "..", "__proto__", "prototype", "constructor"].includes(x);
 var requireScope = (v) => {
@@ -50227,7 +50297,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
   }
   async history(s, enrich = false, timeoutMs = this.httpMs, signal) {
     if (!s.job.promptId || done(s.job.status) && !enrich || s.server !== this.base)
-      return done(s.job.status);
+      return done(s.job.status) ? "terminal" : "unverified";
     const pid = s.job.promptId;
     const result3 = await json(
       s.server,
@@ -50236,17 +50306,20 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
       timeoutMs,
       12 * 1024 * 1024
     );
-    if (signal?.aborted) return done(s.job.status);
-    const entry = isObj(result3) && Object.hasOwn(result3, pid) ? result3[pid] : null;
+    if (signal?.aborted || this.base !== s.server || s.job.promptId !== pid)
+      return done(s.job.status) ? "terminal" : "unverified";
+    if (!isObj(result3)) return "unverified";
+    if (!Object.hasOwn(result3, pid)) return Object.keys(result3).length ? "unverified" : "absent";
+    const entry = result3[pid];
     const previousText = enrich && s.textCaptureVersion === 1 && isObj(entry?.outputs) && this.ownsTextHistory(s, pid, entry) ? s.localText ?? await this.store.readText(s.job.id) : void 0;
-    if (signal?.aborted) return done(s.job.status);
+    if (signal?.aborted) return done(s.job.status) ? "terminal" : "unverified";
     return this.applyHistory(
       s,
       pid,
       entry,
       enrich,
       previousText
-    );
+    ) ? "terminal" : "present";
   }
   ownsTextHistory(s, pid, h2) {
     if (!isObj(h2) || !Array.isArray(h2.prompt)) return false;
@@ -50330,7 +50403,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
         const remain = deadline - Date.now();
         if (remain <= 0) break;
         try {
-          if (await this.history(s, false, Math.max(1, Math.min(this.httpMs, 550, remain)))) return;
+          if (await this.history(s, false, Math.max(1, Math.min(this.httpMs, 550, remain))) === "terminal") return;
         } catch {
         }
       }
@@ -50391,6 +50464,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
       }
       if (!current()) return;
       const valid = Array.isArray(queue?.queue_running) && Array.isArray(queue?.queue_pending);
+      const provesAbsence = validQueueRows(queue?.queue_running) && validQueueRows(queue?.queue_pending);
       const byPid = /* @__PURE__ */ new Map(), byJobMarker = /* @__PURE__ */ new Map();
       const index = (map2, id2, row) => {
         map2.set(id2, map2.has(id2) ? null : row);
@@ -50471,17 +50545,18 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
         await this.recoveryHistory(archive2, async () => {
           if (!unchanged(s)) return;
           if (archive2) this.archiveCheckedAt.set(s, Date.now());
+          let history;
           try {
-            if (await this.history(s, false, archive2 ? Math.min(this.httpMs, 2e3) : this.httpMs, signal)) return;
+            history = await this.history(s, false, archive2 ? Math.min(this.httpMs, 2e3) : this.httpMs, signal);
           } catch {
             return;
           }
-          if (!valid || !unchanged(s)) return;
-          if (absent.has(s) && s.job.cancelRequested && s.queuedCancel && s.job.status !== "running") {
+          if (history === "terminal" || !provesAbsence || !unchanged(s)) return;
+          if (history === "absent" && absent.has(s) && s.job.cancelRequested && s.queuedCancel && s.job.status !== "running") {
             this.setTerminal(s, "cancelled", "Job removed from queue.");
             return;
           }
-          const error62 = "Not in the current ComfyUI queue or history; it may have been cleared. No generation was repeated.";
+          const error62 = history === "absent" && absent.has(s) ? "Not in the current ComfyUI queue or history; it may have been cleared. No generation was repeated." : "ComfyUI queue or history did not verify this job. No generation was repeated.";
           if (s.job.status !== "unknown" || s.job.error !== error62) {
             s.job.status = "unknown";
             s.job.error = error62;
@@ -50595,12 +50670,12 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
       const queue = await json(s.server, "/queue", { signal }, this.httpMs, 24 * 1024 * 1024);
       if (done(s.job.status)) return "terminal";
       checkPreDispatch();
-      if (!Array.isArray(queue?.queue_running) || !Array.isArray(queue?.queue_pending))
+      if (!validQueueRows(queue?.queue_running) || !validQueueRows(queue?.queue_pending))
         throw Error("Cannot verify live queue ownership. No cancellation was sent.");
       const running = queue.queue_running.filter(mentions), pending = queue.queue_pending.filter(mentions);
       const live = [...running, ...pending];
       if (!live.length) {
-        if (await this.history(s, false, this.httpMs, signal)) return "terminal";
+        if (await this.history(s, false, this.httpMs, signal) === "terminal") return "terminal";
         checkPreDispatch();
         throw Error("No live queue entry confirms this job identity. No cancellation was sent.");
       }
@@ -51147,6 +51222,11 @@ var Runtime = class {
       this.bus.emit("wake");
     }
   }
+  bumpJob(s, id2, notify = false) {
+    s.jobRev.set(id2, (s.jobRev.get(id2) || 0) + 1);
+    s.bus.emit("job:" + id2);
+    this.bump(s, notify);
+  }
   dir(k) {
     return path12.join(this.base, "studios", keyOf(k));
   }
@@ -51199,9 +51279,7 @@ var Runtime = class {
             phases.set(j.id, j.status);
             log("job:" + j.status, j.id);
           }
-          s.jobRev.set(j.id, (s.jobRev.get(j.id) || 0) + 1);
-          s.bus.emit("job:" + j.id);
-          this.bump(s, phaseChanged && terminal(j.status));
+          this.bumpJob(s, j.id, phaseChanged && terminal(j.status));
         });
         engine.on("connection", () => {
           const snap = engine.connection(), n = String(snap.ws);
@@ -51975,7 +52053,7 @@ var Runtime = class {
         const k = hid(j.id, a.outputId);
         if (!s.state.hidden.includes(k)) s.state.hidden.push(k);
         await this.persist(s);
-        this.bump(s);
+        this.bumpJob(s, j.id);
         return { forgotten: true, upstreamFileDeleted: false };
       }
       case "output_path": {
@@ -52662,13 +52740,17 @@ async function callScoped(broker, k, raw, extra, integrated = false) {
       );
     const a = checked.data, token = extra._meta?.progressToken;
     let out2;
-    if (k === "wait_job" || k === "run_workflow" && a.mode === "sync") {
+    if (k === "wait_job" && token === void 0) {
+      out2 = await broker.call("wait_job", a, extra.signal);
+    } else if (k === "wait_job" || k === "run_workflow" && a.mode === "sync") {
       const run = k === "run_workflow" ? await broker.call("run_workflow", a, extra.signal) : await broker.call("get_job", a, extra.signal);
       const jobId = run.job.id;
-      const timeoutMs = a.timeoutMs ?? (await broker.call("get_settings", { sessionKey: a.sessionKey }, extra.signal)).settings.waitTimeoutMs;
-      if (token === void 0 || terminal(run.job.status) || run.job.status === "unknown")
-        out2 = await broker.call("wait_job", { sessionKey: a.sessionKey, jobId, timeoutMs }, extra.signal);
+      if (terminal(run.job.status) || run.job.status === "unknown")
+        out2 = { job: run.job, timedOut: false };
+      else if (token === void 0)
+        out2 = await broker.call("wait_job", { sessionKey: a.sessionKey, jobId, timeoutMs: a.timeoutMs }, extra.signal);
       else {
+        const timeoutMs = a.timeoutMs ?? (await broker.call("get_settings", { sessionKey: a.sessionKey }, extra.signal)).settings.waitTimeoutMs;
         const until = Date.now() + timeoutMs;
         let j = run.job, rev2, instance, seq = 0, prev = "";
         while (!terminal(j.status) && j.status !== "unknown" && Date.now() < until && !extra.signal.aborted) {
@@ -52691,12 +52773,17 @@ async function callScoped(broker, k, raw, extra, integrated = false) {
             j.nodeType || j.nodeId,
             j.step !== void 0 ? j.step + "/" + j.totalSteps : ""
           ].filter(Boolean).join(" \xB7 ");
-          if (msg !== prev) {
-            await extra.sendNotification({
-              method: "notifications/progress",
-              params: { progressToken: token, progress: ++seq, message: msg }
-            });
-            prev = msg;
+          const changeKey = JSON.stringify([j.status, j.nodeId, j.nodeType, j.step, j.totalSteps]);
+          if (changeKey !== prev) {
+            try {
+              await extra.sendNotification({
+                method: "notifications/progress",
+                params: { progressToken: token, progress: ++seq, message: msg }
+              });
+            } catch {
+              extra.signal.throwIfAborted();
+            }
+            prev = changeKey;
           }
         }
         const full = (await broker.call("get_job", { sessionKey: a.sessionKey, jobId }, extra.signal)).job;
@@ -56984,7 +57071,7 @@ function describePort(raw, node2, inputName, catalog) {
     return { ...result3, required: required2, declaration: "literal_only" };
   const type = Array.isArray(spec) ? spec[0] : void 0;
   const meta3 = Array.isArray(spec) ? spec[1] : void 0;
-  if (typeof type !== "string" || !types.has(type) || own4(def, "input_is_list") === true || ["is_list", "isList", "input_is_list", "rawLink", "lazy"].some((flag) => own4(meta3, flag) === true))
+  if (typeof type !== "string" || !types.has(type) || own4(def, "is_input_list") === true || own4(def, "input_is_list") === true || ["is_list", "isList", "input_is_list", "rawLink", "lazy"].some((flag) => own4(meta3, flag) === true))
     return { ...result3, required: required2, declaration: "unknown_socket" };
   if (scalars.has(type) && current.state !== "linked" && own4(meta3, "forceInput") !== true && own4(meta3, "defaultInput") !== true)
     return { ...result3, required: required2, declaredType: type, declaration: "literal_only" };
@@ -57972,6 +58059,7 @@ var UPDATE_BRANCH_NAME = /^(?!-)(?!.*(?:\.\.|\/\.|\.lock(?:\/|$)))[a-zA-Z0-9][a-
 var REQUIRED_RUNTIME_FILES = [
   "plugin.json",
   "mcp_config.json",
+  "hooks.json",
   "dist/mcp-server.mjs",
   "dist/ui/studio.html",
   "dist/ui/inline-card.html",
@@ -58297,10 +58385,20 @@ async function fetchBoundedBuffer(url2, maxBytes, timeoutMs, headers = {}) {
   }
   return Buffer.concat(chunks, total);
 }
+function isStandardManagedPath(root) {
+  const target = path24.join(os4.homedir(), ".gemini", "config", "plugins", UPDATE_REPO_NAME);
+  try {
+    return path24.relative(fs22.realpathSync(target), fs22.realpathSync(root)) === "";
+  } catch {
+    return false;
+  }
+}
 function buildManualCommands(info, branch, commit) {
   if (info.installMode === "git") {
     return [`node "${path24.join(info.pluginRoot, "dist", "scoped", "configure.mjs")}" --update --branch "${branch}"`];
   }
+  if (info.installMode === "managed" && !isStandardManagedPath(info.pluginRoot))
+    return ["\u5F53\u524D\u76EE\u5F55\u4E0D\u662F\u672C\u673A\u914D\u7F6E\u4E2D\u7684\u6807\u51C6\u53D7\u7BA1\u5B89\u88C5\uFF1B\u8BF7\u4ECE\u5B9E\u9645\u5B89\u88C5\u76EE\u5F55\u91CD\u65B0\u68C0\u6D4B\uFF0C\u4E0D\u8981\u5728\u6B64\u526F\u672C\u6267\u884C\u53D7\u7BA1\u5378\u8F7D\u3002"];
   return [
     `\u4E0B\u8F7D\u5E76\u89E3\u538B ${UPDATE_REPO_URL}/archive/${commit ?? `refs/heads/${encodeURIComponent(branch)}`}.zip`,
     info.installMode === "managed" ? `\u5148\u9000\u51FA Antigravity \u5E76\u4ECE\u5176\u4ED6\u76EE\u5F55\u6267\u884C node "${path24.join(info.pluginRoot, "scripts", "windows", "manage.mjs")}" uninstall\uFF0C\u518D\u5728\u65B0\u89E3\u538B\u76EE\u5F55\u8FD0\u884C .\\Install.ps1${info.receiptSidecar ? " -WithSidecar" : ""}\uFF0C\u968F\u540E\u91CD\u8F7D Antigravity` : `\u5C06\u65B0\u7248\u672C\u76EE\u5F55\u8986\u76D6\u63D2\u4EF6\u76EE\u5F55\u540E\u91CD\u8F7D Antigravity`
@@ -58597,6 +58695,8 @@ async function applyCheckedUpdate(options2) {
   if (!check2.remoteCommitSha)
     throw Error(`\u65E0\u6CD5\u786E\u8BA4\u5B98\u65B9 ${branch} \u5206\u652F\u7684\u5B8C\u6574\u63D0\u4EA4 ID\uFF0C\u8BF7\u7A0D\u540E\u91CD\u65B0\u68C0\u67E5\u3002`);
   const remoteCommitSha = check2.remoteCommitSha;
+  if (info.installMode === "managed" && !isStandardManagedPath(info.pluginRoot))
+    throw Error("\u5F53\u524D\u76EE\u5F55\u4E0D\u662F\u672C\u673A\u914D\u7F6E\u4E2D\u7684\u6807\u51C6\u53D7\u7BA1\u5B89\u88C5\uFF1B\u672A\u6267\u884C\u53D7\u7BA1\u5378\u8F7D\u6216\u8986\u76D6\u3002");
   if (info.installMode === "git") {
     if (info.dirty !== false) {
       throw new Error("\u5F53\u524D Git \u5DE5\u4F5C\u533A\u5B58\u5728\u672A\u63D0\u4EA4\u7684\u672C\u5730\u4FEE\u6539\uFF0C\u5DF2\u4E2D\u6B62\u66F4\u65B0\uFF1B\u8BF7\u5148\u63D0\u4EA4\u66F4\u6539\u6216\u59A5\u5584\u4FDD\u5B58\u540E\u6062\u590D\u5E72\u51C0\u7684\u5DE5\u4F5C\u533A\u3002");
@@ -62724,6 +62824,11 @@ function combinedRegistry(server, broker, ctx) {
         }
         if (targetPrivate && ((k === "validate_workflow" || k === "ui_workflow_action" && raw.action === "validate") && (raw.batchCount ?? 1) > 1 || raw.loadArea !== void 0 || raw.outputNodes || raw.managedBatch || raw.startPaused || raw.seedStrategy || raw.seedKey || raw.front || raw.paramOverrides)) throw Error("\u5DF2\u6062\u590D\u7684\u65E7\u6D41\u7A0B\u8BF7\u5BFC\u5165\u5F53\u524D\u5DE5\u4F5C\u6D41\u5E93\u540E\u518D\u4F7F\u7528\u589E\u5F3A\u8FD0\u884C\u9009\u9879\u3002");
         if (targetPrivate && ["update_workflow", "delete_workflow"].includes(k)) throw Error("\u5DF2\u6062\u590D\u7684\u65E7\u6D41\u7A0B\u4E3A\u53EA\u8BFB\u8D44\u6599\uFF0C\u8BF7\u5148\u5BFC\u5165\u5F53\u524D\u5DE5\u4F5C\u6D41\u5E93\u540E\u518D\u4FEE\u6539\u6216\u5220\u9664\u3002");
+        if (k === "get_outputs" && legacyJob(raw.jobId)) {
+          await broker.call("get_outputs", { sessionKey: requiredKey(key2), jobId: raw.jobId }, e.signal);
+          e.signal.throwIfAborted();
+          return merged(k, raw, e, key2, scope.contextId);
+        }
         if (targetPrivate && appAction) {
           const value = await guardedUiAction(k, raw, requiredKey(key2), broker, e);
           if (!value) throw Error("\u6B64\u64CD\u4F5C\u4E0D\u9002\u7528\u4E8E\u5DF2\u6062\u590D\u7684\u65E7\u8D44\u6599\uFF1B\u672A\u4FEE\u6539\u6216\u63D0\u4EA4\u4EFB\u4F55\u4EFB\u52A1\u3002");
@@ -62844,7 +62949,6 @@ function combinedRegistry(server, broker, ctx) {
             }, true);
           }
         }
-        if (k === "get_outputs" && legacyJob(raw.jobId)) await broker.call("get_outputs", { sessionKey: requiredKey(key2), jobId: raw.jobId }, e.signal);
         if (["list_jobs", "list_workflows", "get_outputs", "ui_state", "snapshot"].includes(k))
           return merged(k, raw, e, key2, scope.contextId);
         if (k === "ui_workflow_action" && raw.action === "run") {
@@ -62876,7 +62980,6 @@ function combinedRegistry(server, broker, ctx) {
           if (k === "cancel_job") args = { jobId: raw.jobId };
           if (k === "watch_job") args = { jobId: raw.jobId, after: raw.afterRevision ?? raw.after, timeoutMs: raw.timeoutMs ?? raw.waitMs, serverInstanceId: raw.serverInstanceId };
           if (k === "wait_job") args = { jobId: raw.jobId, timeoutMs: raw.timeoutMs ?? (raw.timeoutSec ? Math.min(11e4, raw.timeoutSec * 1e3) : void 0) };
-          if (k === "get_outputs") args = { jobId: raw.jobId, includeImage: raw.includeImage ?? raw.includeImageBlocks ?? true };
           const r = await privateCall(k, args);
           if (k === "get_job" && raw.textView !== void 0) {
             if (r.isError && !r.structuredContent?.status) return r;
@@ -62922,10 +63025,6 @@ function combinedRegistry(server, broker, ctx) {
             return text2(workflow2);
           }
           if (k === "watch_job" && raw.includePreview === true) Object.assign(d, { previewUnavailable: true, previewTool: "comfyui_get_preview" });
-          if (k === "get_outputs") {
-            const j = (await broker.call("get_job", { sessionKey: key2, jobId: raw.jobId }, e.signal)).job;
-            d.assets = projectAssets(j);
-          }
           const reply = text2(d);
           reply.content.push(...r.content.filter((x) => x.type !== "text"));
           return reply;

@@ -207,6 +207,7 @@ export async function probeComfyEndpoint(
         (route.endsWith("/system_stats") &&
           data?.system &&
           typeof data.system === "object" &&
+          !Array.isArray(data.system) &&
           Array.isArray(data.devices)) ||
         (route.endsWith("/queue") &&
           Array.isArray(data?.queue_running) &&

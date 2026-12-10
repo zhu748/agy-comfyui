@@ -1,0 +1,132 @@
+// Opt-in acceptance against an installed, trusted ComfyUI checkout; does not use a running device.
+// node tests/real/selected-outputs.mjs /path/to/ComfyUI /path/to/its/python
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, rm } from 'node:fs/promises';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { randomUUID } from 'node:crypto';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+
+assert.equal(process.argv.length, 4, 'Usage: node tests/real/selected-outputs.mjs COMFY_DIR PYTHON');
+const [deviceDir, python] = process.argv.slice(2).map(p => path.resolve(p));
+const root = fileURLToPath(new URL('../../', import.meta.url));
+const bundleDir = path.resolve(process.env.AGY_BUNDLE_DIR || root);
+const bundle = path.join(bundleDir, 'dist/mcp-server.mjs');
+const { prepare, check } = await import(pathToFileURL(path.join(bundleDir,'scripts/windows/host-proof.mjs')).href);
+const home = await mkdtemp(path.join(os.tmpdir(), 'agy-real-cpu-'));
+let proc, closed;
+const client = new Client({ name:'selected-outputs-acceptance', version:'1' });
+async function stopDevice() {
+  if (!proc || !closed) return;
+  if (proc.exitCode === null && proc.signalCode === null) proc.kill();
+  const hard = setTimeout(() => proc.kill('SIGKILL'), 2000);
+  try { await closed; } finally { clearTimeout(hard); }
+}
+try {
+  const listener = net.createServer(); listener.listen(0, '127.0.0.1'); await once(listener, 'listening');
+  const port = listener.address().port;
+  await new Promise((resolve, reject) => listener.close(e => e ? reject(e) : resolve()));
+  const url = 'http://127.0.0.1:' + port;
+  const env = {...process.env, HOME:home, USERPROFILE:home, XDG_CONFIG_HOME:home, XDG_CACHE_HOME:home};
+  proc = spawn(python, [path.join(deviceDir,'main.py'),'--cpu','--listen','127.0.0.1','--port',String(port),
+    '--base-directory',home,'--disable-all-custom-nodes','--disable-auto-launch'], {
+    cwd:deviceDir, env, stdio:['ignore','pipe','pipe'],
+  });
+  let log = '', ready = false;
+  const receive = chunk => {
+    log = (log + chunk).slice(-16384);
+    // Require our own child's successful bind, never use a different service on the same port.
+    if(log.includes('To see the GUI go to: ' + url)) ready = true;
+  };
+  proc.stdout.on('data',receive); proc.stderr.on('data',receive);
+  closed = new Promise(resolve => {
+    proc.once('error', error => { log += '\n' + error.message; resolve(); });
+    proc.once('close', resolve);
+  });
+  const until = Date.now()+120000;
+  while(!ready && Date.now()<until && proc.pid && proc.exitCode===null && proc.signalCode===null) await delay(100);
+  assert.ok(ready, 'Isolated CPU backend did not start:\n' + log);
+  const read = async route => {
+    const response=await fetch(url+route,{signal:AbortSignal.timeout(10000)});
+    assert.equal(response.status,200,route);
+    return response;
+  };
+  assert.deepEqual(await (await read('/history')).json(), {});
+  await client.connect(new StdioClientTransport({command:process.execPath,args:[bundle],stderr:'pipe',env:{
+    ...env,AGY_COMFYUI_NO_POINTER:'1',AGY_COMFYUI_PREFLIGHT:'1',AGY_COMFYUI_NATIVE_HOST:'',
+    AGY_COMFY_HOME:path.join(home,'legacy'), AGY_COMFYUI_DATA_DIR:path.join(home,'native'),
+  }}));
+  const call=async (name,args={})=>{
+    const r=await client.callTool({name:'comfyui_'+name,arguments:args}); assert.ok(!r.isError,name+': '+r.content[0]?.text);
+    return r.structuredContent ?? JSON.parse(r.content[0].text);
+  };
+  const endpoint=url+'/api';
+  assert.equal((await call('connect',{url:endpoint,autoDetect:false})).connected,true);
+  const graph={
+    '1':{class_type:'EmptyImage',inputs:{width:80,height:72,batch_size:1,color:12345}},
+    '2':{class_type:'SaveImage',inputs:{images:['1',0],filename_prefix:'selected/image'}},
+    '3':{class_type:'EmptyAudio',inputs:{duration:1,sample_rate:16000,channels:1}},
+    '4':{class_type:'SaveAudioAdvanced',inputs:{audio:['3',0],filename_prefix:'selected/audio',format:'flac'}},
+    '5':{class_type:'SaveImage',inputs:{images:['1',0],filename_prefix:'excluded/image'}},
+  };
+  const {workflow}=await call('import_workflow',{name:'Test selected outputs',workflowJson:graph});
+  const args={workflowId:workflow.id,outputNodes:['2','4'],params:{'1.width':96}};
+  const plan=(await call('validate_workflow',{...args,includePlan:true})).executionPlan;
+  assert.equal(plan.nodeCountAfterSelection,4); assert.equal(plan.nodeCountBeforeSelection,5);
+  assert.equal(plan.outputSelection.status,'verified'); assert.deepEqual(plan.outputSelection.outputIds,['2','4']);
+  const req={...args,expectedComfyUrl:endpoint,expectedWorkflowUpdatedAt:plan.workflowUpdatedAt,
+    idempotencyKey:'real-selected-outputs',mode:'async'};
+  const {job}=await call('run_workflow',req);
+  assert.equal((await call('wait_job',{jobId:job.id,timeoutSec:30})).job.status,'completed');
+  const replay=await call('run_workflow',req); assert.equal(replay.replayed,true); assert.equal(replay.job.id,job.id);
+  const history=await (await read('/history')).json(); assert.deepEqual(Object.keys(history),[job.promptId]);
+  const entry=history[job.promptId]; assert.deepEqual(Object.keys(entry.prompt[2]).sort(),['1','2','3','4']);
+  assert.deepEqual(Object.keys(entry.outputs).sort(),['2','4']);
+  const expected={};
+  for (const [node,key,kind] of [['2','images','image'],['4','audio','audio']]) {
+    const [r]=entry.outputs[node][key], q=new URLSearchParams({filename:r.filename,subfolder:r.subfolder,type:r.type});
+    expected[kind]=Buffer.from(await (await read('/view?'+q)).arrayBuffer());
+  }
+  assert.equal(expected.image.readUInt32BE(16),96); assert.equal(expected.image.readUInt32BE(20),72);
+  assert.equal(expected.audio.toString('ascii',0,4),'fLaC');
+  // Exercise the operator's read-only checker too. This job is sent by an SDK
+  // client, not by Antigravity: verifying its device half is not host acceptance.
+  const nonce=randomUUID().replaceAll('-','');
+  const prepared=JSON.parse(prepare(endpoint,nonce).split('\n').find(line=>line.startsWith('{')));
+  const hostPlan=await call('validate_workflow',{workflowJson:prepared,includePlan:true});
+  assert.equal(hostPlan.valid,true); assert.equal(hostPlan.executionPlan.comfyUrl,endpoint);
+  const checkerJob=(await call('run_workflow',{workflowJson:prepared,mode:'async',expectedComfyUrl:endpoint,idempotencyKey:'host-'+nonce})).job;
+  assert.equal((await call('wait_job',{jobId:checkerJob.id,timeoutSec:30})).job.status,'completed');
+  const proof=await check(endpoint,nonce,checkerJob.id,checkerJob.promptId);
+  assert.deepEqual([proof.width,proof.height],[128,96]);
+  console.log('PASS device half of host-proof: exact job marker, selected graph and 128x96 stock RGB PNG, all pixels; not an AGY turn.');
+  await stopDevice(); // Range reads must now come from the archive, not an online device.
+  const {outputs}=await call('get_outputs',{jobId:job.id,includeImageBlocks:false});
+  assert.deepEqual(outputs.map(r=>r.kind).sort(),['audio','image']);
+  for(const row of outputs) {
+    assert.equal(row.jobId,job.id);
+    const chunks=[]; let offset=0,revision;
+    while(offset!==undefined) {
+      const chunk=await call('get_media',{jobId:row.jobId,outputId:row.outputId,offset,limit:512,
+        ...(revision?{mediaRevision:revision}:{})});
+      assert.equal(chunk.offset,offset); assert.equal(chunk.total,expected[row.kind].length);
+      assert.match(chunk.mediaRevision,/^[0-9a-f]{64}$/); revision??=chunk.mediaRevision; assert.equal(chunk.mediaRevision,revision);
+      const bytes=Buffer.from(chunk.data,'base64'); assert.ok(bytes.length>0);
+      assert.equal(chunk.nextOffset,offset+bytes.length<chunk.total?offset+bytes.length:undefined);
+      chunks.push(bytes); offset=chunk.nextOffset;
+    }
+    assert.deepEqual(Buffer.concat(chunks),expected[row.kind]);
+  }
+  console.log('PASS isolated CPU /api: 2 selected outputs, 1 excluded; 1 history entry after replay; offline archive equals device PNG/FLAC ('+
+    expected.image.length+'/'+expected.audio.length+' B).');
+} finally {
+  await client.close().catch(()=>{});
+  await stopDevice();
+  await rm(home,{recursive:true,force:true,maxRetries:3,retryDelay:80});
+}

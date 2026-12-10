@@ -83,6 +83,13 @@ export class ComfyQueueMutationError extends ComfyClientError {
   }
 }
 
+export class ComfyQueueIdentityError extends ComfyQueueMutationError {
+  constructor() {
+    super("not_sent", "ComfyUI queue identity is ambiguous or conflicts with this job; no cancel was sent.");
+    this.name = "ComfyQueueIdentityError";
+  }
+}
+
 export class UserDataSaveUnconfirmedError extends ComfyClientError {
   constructor(public readonly targetPath: string, status?: number) {
     super("ComfyUI 未确认目标工作流已保存。请先在原设备核对目标文件。", status);
@@ -105,6 +112,8 @@ const MAX_MEDIA_BYTES = 256 * 1024 * 1024;
 const MAX_USERDATA_LIST_BYTES = 8 * 1024 * 1024;
 const MAX_USERDATA_WORKFLOW_BYTES = 32 * 1024 * 1024;
 const MAX_USERDATA_WORKFLOWS = 200;
+const contentMime = (res: Response) => res.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+const isHtml = (mime?: string) => mime === "text/html" || mime === "application/xhtml+xml";
 
 export class ComfyClient {
   private baseUrl: string;
@@ -359,19 +368,41 @@ export class ComfyClient {
     this.routeKnown = true;
   }
 
-  async getSystemStats(signal?: AbortSignal): Promise<ComfySystemStats> {
+  private async readCoreRoute<T>(route: "/system_stats" | "/queue", signal: AbortSignal | undefined,
+    validate: (value: unknown) => value is T, invalidMessage: string, remember: boolean): Promise<T> {
     const revision = this.endpointRevision;
-    const response = await this.requestRaw("/system_stats", { signal });
-    const stats = await this.readJsonResponse<ComfySystemStats>(response, "/system_stats");
-    if (
-      !stats?.system ||
-      typeof stats.system !== "object" ||
-      !Array.isArray(stats.devices)
-    )
-      throw new Error("Endpoint did not return ComfyUI system_stats");
-    const projected = projectComfySystemStats(stats);
-    this.rememberApiMount("/system_stats", response, revision);
-    return projected;
+    const endpoint = this.getEndpointSignal();
+    const timeout = AbortSignal.timeout(15000);
+    const active = AbortSignal.any(signal ? [signal, endpoint, timeout] : [endpoint, timeout]);
+    const rootUrl = this.baseUrl + route;
+    const response = await this.requestRaw(route, { signal: active });
+    let current = response;
+    let value: unknown = await this.readJsonResponse(response, route);
+    active.throwIfAborted();
+    // SPA proxies can return their 200 landing page for arbitrary root paths.
+    // requestRaw has already handled a root HTTP 404; only try the alternate
+    // here after rejecting a successful *root* response's ComfyUI shape.
+    if (!validate(value) && !this.routeKnown && !this.baseUrl.endsWith("/api") && response.url === rootUrl) {
+      const alternate = await this.requestRaw("/api" + route, { signal: active }, 15000, false);
+      if (alternate.ok) {
+        current = alternate;
+        value = await this.readJsonResponse(alternate, route);
+      } else {
+        await alternate.body?.cancel().catch(() => {});
+      }
+      active.throwIfAborted();
+    }
+    if (!validate(value)) throw new ComfyClientError(invalidMessage);
+    if (remember) this.rememberApiMount(route, current, revision);
+    return value;
+  }
+
+  async getSystemStats(signal?: AbortSignal): Promise<ComfySystemStats> {
+    const stats = await this.readCoreRoute("/system_stats", signal, (value): value is ComfySystemStats => {
+      const row = value as Partial<ComfySystemStats> | undefined;
+      return !!row?.system && typeof row.system === "object" && !Array.isArray(row.system) && Array.isArray(row.devices);
+    }, "Endpoint did not return ComfyUI system_stats", true);
+    return projectComfySystemStats(stats);
   }
 
   async getFeatures(signal?: AbortSignal): Promise<Record<string, unknown>> {
@@ -413,7 +444,10 @@ export class ComfyClient {
   }
 
   async getModelTypes(signal?: AbortSignal): Promise<string[]> {
-    return this.requestJson<string[]>("/models", { signal });
+    const types = await this.requestJson<unknown>("/models", { signal });
+    if (!Array.isArray(types) || types.some(type => typeof type !== "string"))
+      throw new ComfyClientError("Endpoint did not return a valid ComfyUI model folder list.");
+    return types;
   }
 
   async getModels(folder: string, signal?: AbortSignal): Promise<string[]> {
@@ -428,15 +462,12 @@ export class ComfyClient {
   }
 
   private async readQueue(signal: AbortSignal | undefined, prepareWrite: boolean): Promise<ComfyQueueResponse> {
-    const revision = this.endpointRevision;
-    const response = await this.requestRaw("/queue", { signal });
-    const queue = await this.readJsonResponse<ComfyQueueResponse>(response, "/queue");
     const usable = (rows: unknown) => Array.isArray(rows) &&
       rows.every(row => Array.isArray(row) && typeof row[1] === "string" && !!row[1]);
-    if (!usable(queue?.queue_running) || !usable(queue?.queue_pending))
-      throw new ComfyClientError("Endpoint did not return a valid ComfyUI queue.");
-    if (prepareWrite) this.rememberApiMount("/queue", response, revision);
-    return queue;
+    return this.readCoreRoute("/queue", signal, (value): value is ComfyQueueResponse => {
+      const row = value as Partial<ComfyQueueResponse> | undefined;
+      return usable(row?.queue_running) && usable(row?.queue_pending);
+    }, "Endpoint did not return a valid ComfyUI queue.", prepareWrite);
   }
 
   async getHistory(promptId?: string, maxItems?: number, signal?: AbortSignal): Promise<Record<string, any>> {
@@ -512,7 +543,10 @@ export class ComfyClient {
    * - If present in pending queue, removes that specific item from queue_pending.
    * - If actively executing, uses a dedicated per-job cancel route, never a global interrupt.
    */
-  async cancelPrompt(promptId: string): Promise<{
+  async cancelPrompt(promptId: string, guard: {
+    matchesRow?: (row: ComfyQueueResponse["queue_pending"][number]) => boolean;
+    beforeDispatch?: () => void;
+  } = {}): Promise<{
     action: "deleted_pending" | "interrupted_running" | "not_found";
     requestStatus: "acknowledged" | "not_needed";
   }> {
@@ -525,19 +559,21 @@ export class ComfyClient {
     }
     if (this.endpointRevision !== revision)
       throw new ComfyQueueMutationError("not_sent", "ComfyUI endpoint changed before cancel; no cancel was sent.");
-    const pendingMatch = queue.queue_pending?.find(
+    const pending = queue.queue_pending.filter(
       (item) => item?.[1] === promptId,
     );
-    if (pendingMatch) {
-      await this.queueMutation("/queue", { delete: [promptId] });
+    const running = queue.queue_running.filter(
+      (item) => item?.[1] === promptId,
+    );
+    const live = pending[0] ?? running[0];
+    if (pending.length + running.length > 1 || (live && guard.matchesRow?.(live) === false))
+      throw new ComfyQueueIdentityError();
+    if (pending.length) {
+      await this.queueMutation("/queue", { delete: [promptId] }, false, guard.beforeDispatch);
       return { action: "deleted_pending", requestStatus: "acknowledged" };
     }
-
-    const runningMatch = queue.queue_running?.find(
-      (item) => item?.[1] === promptId,
-    );
-    if (runningMatch) {
-      const canceled = await this.cancelRunningPrompt(promptId);
+    if (running.length) {
+      const canceled = await this.cancelRunningPrompt(promptId, guard.beforeDispatch);
       return { action: canceled ? "interrupted_running" : "not_found", requestStatus: "acknowledged" };
     }
 
@@ -545,15 +581,15 @@ export class ComfyClient {
   }
 
   /** The device checks the prompt ID at dispatch, even if it just finished. */
-  async cancelRunningPrompt(promptId: string): Promise<boolean> {
-    return this.queueMutation("/api/jobs/" + encodeURIComponent(promptId) + "/cancel", {}, true);
+  async cancelRunningPrompt(promptId: string, beforeDispatch?: () => void): Promise<boolean> {
+    return this.queueMutation("/api/jobs/" + encodeURIComponent(promptId) + "/cancel", {}, true, beforeDispatch);
   }
 
   async clearPendingQueue(): Promise<void> {
     await this.queueMutation("/queue", { clear: true });
   }
 
-  private async queueMutation(route: string, body: Record<string, unknown>, targeted = false): Promise<boolean> {
+  private async queueMutation(route: string, body: Record<string, unknown>, targeted = false, beforeDispatch?: () => void): Promise<boolean> {
     let dispatched = false;
     const noGlobal = targeted ? "；未调用全局中断。" : "";
     try {
@@ -561,7 +597,10 @@ export class ComfyClient {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
-      }, targeted ? 10000 : 15000, !targeted, () => { dispatched = true; });
+      }, targeted ? 10000 : 15000, !targeted, () => {
+        beforeDispatch?.();
+        dispatched = true;
+      });
       const status = response.status;
       if (!response.ok) {
         // Keep the original HTTP status and a bounded body for internal callers,
@@ -726,7 +765,7 @@ export class ComfyClient {
         throw Error("媒体版本已变化或无法核实；请从首块重新读取。");
       }
     };
-    if (res.headers.get("content-type")?.toLowerCase().includes("text/html")) {
+    if (isHtml(contentMime(res))) {
       await res.body?.cancel().catch(() => {});
       throw Error("设备返回了页面，无法读取媒体分片。");
     }
@@ -809,7 +848,13 @@ export class ComfyClient {
         res.status,
       );
     }
-    const headerMime = res.headers.get("content-type")?.split(";")[0]?.trim();
+    const headerMime = contentMime(res);
+    // Do not infer image/video/audio from a plausible filename when the
+    // requested /view returned a proxy page instead of artifact bytes.
+    if (isHtml(headerMime)) {
+      await res.body?.cancel().catch(() => {});
+      throw new ComfyClientError("ComfyUI returned a page instead of media.", res.status);
+    }
     return {
       res,
       mimeType:

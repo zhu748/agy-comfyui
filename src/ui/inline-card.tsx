@@ -102,12 +102,12 @@ function InlineJobCard() {
           if (res.job?.id !== id) throw new Error("宿主返回了不同的任务编号；未展示该结果。");
           failures = 0;
           readOnly = !!res.progressOnly;
+          if (readOnly) setOutputMedia(null);
           setProgressOnly(readOnly);
           revision = Number.isInteger(res.revision) ? res.revision : undefined;
           // A job-scoped result can refresh the meter, not replace the original
           // job data or confer access to previews, assets or controls.
-          current = res.progressOnly && current?.id === id
-            ? { ...current, ...res.job } : res.job;
+          current = res.progressOnly ? { ...res.job, workflowName: current?.workflowName || "" } : res.job;
           setJob(current);
           setErrorMsg(null);
           if (res.ws) setWs(res.ws);
@@ -155,8 +155,11 @@ function InlineJobCard() {
         setErrorMsg(null);
         setActionMessage(null);
         setJob(data || null);
-      } else if (data) setJob(data);
-      if(initialProgressOnly){readOnly=true;setProgressOnly(true);}
+      } else if (data) {
+        setJob(data);
+        if (data.status !== "completed") setOutputMedia(null);
+      }
+      if(initialProgressOnly){readOnly=true;setProgressOnly(true);setOutputMedia(null);}
       if (watchProof) proof = watchProof;
       start();
     };
@@ -181,6 +184,7 @@ function InlineJobCard() {
       ready = false;
       targetVisit.current++;
       stopWatch();
+      appRef.current = null;
       document.removeEventListener("visibilitychange", start);
       window.removeEventListener("pagehide", close);
     };
@@ -227,7 +231,7 @@ function InlineJobCard() {
   };
 
   const handleAction = async (action: "cancel" | "recheck") => {
-    if (!appRef.current || !job || actionLock.current) return;
+    if (!appRef.current || !job || progressOnly || actionLock.current) return;
     actionLock.current = true;
     setBusy(true);
     const target = job.id;
@@ -277,8 +281,8 @@ function InlineJobCard() {
   };
 
   const pct = job?.status === "unresolved" ? null : job?.progress.percent;
-  const imgSrc =
-    (outputMedia?.kind === "image" ? outputMedia.dataUrl : null) || job?.preview?.dataUrl;
+  const visibleMedia = progressOnly ? null : outputMedia;
+  const imgSrc = progressOnly ? null : (visibleMedia?.kind === "image" ? visibleMedia.dataUrl : null) || job?.preview?.dataUrl;
 
   return (
     <div class="inline-wrap">
@@ -337,17 +341,17 @@ function InlineJobCard() {
           </span>
         </div>
 
-        {outputMedia?.kind === "video" && (
+        {visibleMedia?.kind === "video" && (
           <div class="inline-media-stage">
-            <video src={outputMedia.dataUrl} controls />
+            <video src={visibleMedia.dataUrl} controls />
           </div>
         )}
-        {outputMedia?.kind === "audio" && (
+        {visibleMedia?.kind === "audio" && (
           <div class="panel-section" style={{ marginTop: "10px", padding: "8px 10px" }}>
-            <audio src={outputMedia.dataUrl} controls style={{ width: "100%" }} />
+            <audio src={visibleMedia.dataUrl} controls style={{ width: "100%" }} />
           </div>
         )}
-        {imgSrc && outputMedia?.kind !== "video" && outputMedia?.kind !== "audio" && (
+        {imgSrc && visibleMedia?.kind !== "video" && visibleMedia?.kind !== "audio" && (
           <div class="inline-media-stage">
             <img src={imgSrc} alt={job?.workflowName || "preview"} />
           </div>
@@ -355,7 +359,7 @@ function InlineJobCard() {
 
         {job && !progressOnly && <JobTextPreviews items={job.textOutputs} status={job.status} maxItems={20} maxUnits={500} />}
 
-        {job?.error && <div class="error-callout">错误: {job.error.message}</div>}
+        {!progressOnly && job?.error && <div class="error-callout">错误: {job.error.message}</div>}
 
         {actionMessage && <div class="panel-section" role="status">{actionMessage}</div>}
         {errorMsg && (

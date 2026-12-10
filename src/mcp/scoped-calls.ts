@@ -35,19 +35,23 @@ export async function callScoped(broker: Broker, k: ToolName, raw: Obj, extra: S
     const a = checked.data as Obj,
       token = extra._meta?.progressToken;
     let out: Obj;
-    if (k === 'wait_job' || (k === 'run_workflow' && a.mode === 'sync')) {
+    if (k === 'wait_job' && token === undefined) {
+      // Let the coordinator apply the default timeout atomically with starting
+      // the wait. No preliminary get_job/get_settings round trips are needed.
+      out = await broker.call('wait_job', a, extra.signal);
+    } else if (k === 'wait_job' || (k === 'run_workflow' && a.mode === 'sync')) {
       const run =
         k === 'run_workflow'
           ? await broker.call('run_workflow', a, extra.signal)
           : await broker.call('get_job', a, extra.signal);
       const jobId = run.job.id;
-      const timeoutMs =
-        a.timeoutMs ??
-        (await broker.call('get_settings', { sessionKey: a.sessionKey }, extra.signal)).settings
-          .waitTimeoutMs;
-      if (token === undefined || terminal(run.job.status) || run.job.status === 'unknown')
-        out = await broker.call('wait_job', { sessionKey: a.sessionKey, jobId, timeoutMs }, extra.signal);
+      if (terminal(run.job.status) || run.job.status === 'unknown')
+        out = {job:run.job,timedOut:false};
+      else if (token === undefined)
+        out = await broker.call('wait_job', { sessionKey: a.sessionKey, jobId, timeoutMs:a.timeoutMs }, extra.signal);
       else {
+        const timeoutMs = a.timeoutMs ??
+          (await broker.call('get_settings', { sessionKey: a.sessionKey }, extra.signal)).settings.waitTimeoutMs;
         const until = Date.now() + timeoutMs;
         let j = run.job,
           rev: number | undefined,
@@ -84,12 +88,19 @@ export async function callScoped(broker: Broker, k: ToolName, raw: Obj, extra: S
           ]
             .filter(Boolean)
             .join(' · ');
-          if (msg !== prev) {
-            await extra.sendNotification({
-              method: 'notifications/progress',
-              params: { progressToken: token, progress: ++seq, message: msg },
-            });
-            prev = msg;
+          const changeKey = JSON.stringify([j.status, j.nodeId, j.nodeType, j.step, j.totalSteps]);
+          if (changeKey !== prev) {
+            try {
+              await extra.sendNotification({
+                method: 'notifications/progress',
+                params: { progressToken: token, progress: ++seq, message: msg },
+              });
+            } catch {
+              // Progress is advisory. A failed notification is not failed
+              // execution; preserve the original wait and final job receipt.
+              extra.signal.throwIfAborted();
+            }
+            prev = changeKey;
           }
         }
         const full = (await broker.call('get_job', { sessionKey: a.sessionKey, jobId }, extra.signal)).job;

@@ -185,7 +185,7 @@ function describePort(raw: unknown, node: GraphNode, inputName: string, catalog:
     return { ...result, required, declaration: "literal_only" };
   const type: unknown = Array.isArray(spec) ? spec[0] : undefined;
   const meta: unknown = Array.isArray(spec) ? spec[1] : undefined;
-  if (typeof type !== "string" || !types.has(type) || own(def, "input_is_list") === true ||
+  if (typeof type !== "string" || !types.has(type) || own(def, "is_input_list") === true || own(def, "input_is_list") === true ||
       ["is_list", "isList", "input_is_list", "rawLink", "lazy"].some(flag => own(meta, flag) === true))
     return { ...result, required, declaration: "unknown_socket" };
   if (scalars.has(type) && current.state !== "linked" && own(meta, "forceInput") !== true && own(meta, "defaultInput") !== true)

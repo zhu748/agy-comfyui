@@ -15,6 +15,7 @@ const MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024;
 // complete boundary and disclose that any undisclosed bytes existed.
 const MAX_BINARY_TEXT_READ_BYTES = TEXT_OUTPUT_LIMITS.maxUnits * 3 + 4;
 const promptIdPattern = /^[A-Za-z0-9_-]{1,128}$/;
+const validNodeStates = new Set(["pending", "running", "finished", "error"]);
 
 function readBinaryId(frame: Buffer, offset: number, limit: number) {
   if (frame.length - offset < 4) return;
@@ -517,178 +518,134 @@ export class ComfyWsMonitor extends EventEmitter {
       return;
     }
     const type = msg?.type;
-    const data = msg?.data ?? {};
+    const data = msg?.data;
+    if (!data || typeof data !== "object" || Array.isArray(data)) return;
+    const explicitPrompt = Object.hasOwn(data, "prompt_id");
+    const exactPrompt = typeof data.prompt_id === "string" && promptIdPattern.test(data.prompt_id)
+      ? data.prompt_id as string : undefined;
+    // Legacy frames can omit prompt_id; explicit but invalid values must
+    // not be treated as evidence for whichever prompt happens to be running.
+    const promptId = exactPrompt ?? (!explicitPrompt ? this.unambiguous() : undefined);
+    const nodeId = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value)
+      ? String(value) : isTextOutputNodeId(value) ? value : undefined;
+    const nodeIds = (value: unknown) => Array.isArray(value)
+      ? value.slice(0, 2500).map(nodeId).filter((id): id is string => id !== undefined) : [];
+    const clip = (value: unknown, cap: number) => typeof value === "string" ? value.slice(0, cap) : undefined;
+    const timestamp = typeof data.timestamp === "number" && Number.isFinite(data.timestamp) ? data.timestamp : undefined;
 
     switch (type) {
       case "feature_flags":
-        if (data && typeof data === "object" && !Array.isArray(data)) {
-          this.serverFeatures = data;
-          this.emit("feature_flags", data);
-        }
+        this.serverFeatures = data;
+        this.emit("feature_flags", data);
         break;
 
       case "status": {
-        const remaining = Number(data?.status?.exec_info?.queue_remaining ?? 0);
-        this.queueRemaining = Number.isFinite(remaining) ? remaining : 0;
-        this.emit("status", {
-          queueRemaining: this.queueRemaining,
-          sid: typeof data?.sid === "string" ? data.sid : undefined,
-        });
+        const sid = typeof data.sid === "string" ? data.sid : undefined;
+        if (sid && sid !== this.clientId) {
+          this.lastError = "ComfyUI returned a different WebSocket client identifier.";
+          this.ws?.terminate();
+          return;
+        }
+        const remaining = data.status?.exec_info?.queue_remaining ?? data.exec_info?.queue_remaining;
+        if (!Number.isSafeInteger(remaining) || remaining < 0) break;
+        this.queueRemaining = remaining;
+        this.emit("status", { queueRemaining: remaining, sid });
         break;
       }
 
-      case "execution_start": {
-        const promptId = String(data.prompt_id || "");
-        if (promptId) {
+      case "execution_start":
+        if (exactPrompt) {
           this.runningRevision++;
-          this.runningIds.add(promptId);
-          this.emit("execution_start", {
-            promptId,
-            timestamp:
-              typeof data.timestamp === "number" ? data.timestamp : undefined,
-          });
+          this.runningIds.add(exactPrompt);
+          this.emit("execution_start", { promptId: exactPrompt, timestamp });
         }
         break;
-      }
 
-      case "execution_cached": {
-        const promptId = String(data.prompt_id || "");
-        if (promptId) {
-          this.emit("execution_cached", {
-            promptId,
-            nodes: Array.isArray(data.nodes) ? data.nodes.map(String) : [],
-            timestamp:
-              typeof data.timestamp === "number" ? data.timestamp : undefined,
-          });
-        }
+      case "execution_cached":
+        if (exactPrompt) this.emit("execution_cached", { promptId: exactPrompt, nodes: nodeIds(data.nodes), timestamp });
         break;
-      }
 
       case "executing": {
-        const promptId =
-          typeof data.prompt_id === "string"
-            ? data.prompt_id
-            : this.unambiguous();
-        const nodeId =
-          data.node === null || data.node === undefined
-            ? null
-            : String(data.node);
-        if (promptId && nodeId === null) {
-          this.finishPrompt(promptId);
-        } else if (promptId && nodeId !== null) {
+        // ComfyUI explicitly sends node:null at end. A missing or untyped
+        // node must not become that terminal hint.
+        const id = data.node === null ? null : nodeId(data.node);
+        if (!promptId || id === undefined) break;
+        if (id === null) this.finishPrompt(promptId);
+        else {
           this.runningRevision++;
           this.runningIds.add(promptId);
         }
-        this.emit("executing", {
-          promptId,
-          nodeId,
-          displayNodeId:
-            typeof data.display_node === "string"
-              ? data.display_node
-              : undefined,
-        });
+        this.emit("executing", { promptId, nodeId: id, displayNodeId: nodeId(data.display_node) });
         break;
       }
 
       case "progress": {
-        const promptId =
-          typeof data.prompt_id === "string"
-            ? data.prompt_id
-            : this.unambiguous();
-        const value = Number(data.value ?? 0), max = Number(data.max ?? 0);
-        if (!Number.isFinite(value) || !Number.isFinite(max) || value < 0 || max < 0)
-          break;
-        this.emit("progress", {
-          promptId,
-          nodeId: data.node !== undefined ? String(data.node) : undefined,
-          value,
-          max,
-        });
+        const { value, max } = data;
+        if (promptId && Number.isFinite(value) && Number.isFinite(max) && value >= 0 && max >= value)
+          this.emit("progress", { promptId, nodeId: nodeId(data.node), value, max });
         break;
       }
 
       case "progress_state": {
-        const promptId = String(data.prompt_id || this.unambiguous() || "");
-        if (promptId && data.nodes && typeof data.nodes === "object") {
-          this.emit("progress_state", { promptId, nodes: data.nodes });
+        if (!promptId || !data.nodes || typeof data.nodes !== "object" || Array.isArray(data.nodes)) break;
+        const nodes: ComfyWsEventMap["progress_state"][0]["nodes"] = Object.create(null);
+        let count = 0;
+        for (const id in data.nodes) {
+          if (!Object.hasOwn(data.nodes, id)) continue;
+          if (++count > 2500) break;
+          const entry = data.nodes[id];
+          if (!nodeId(id) || !entry || typeof entry !== "object" || Array.isArray(entry) ||
+            (entry.prompt_id !== undefined && entry.prompt_id !== promptId) ||
+            !validNodeStates.has(entry.state) || !Number.isFinite(entry.value) ||
+            !Number.isFinite(entry.max) || entry.value < 0 || entry.max < entry.value) continue;
+          nodes[id] = { value: entry.value, max: entry.max, state: entry.state,
+            display_node_id: nodeId(entry.display_node_id), real_node_id: nodeId(entry.real_node_id) };
         }
+        if (Object.keys(nodes).length) this.emit("progress_state", { promptId, nodes });
         break;
       }
 
       case "executed": {
-        const promptId = String(data.prompt_id || this.unambiguous() || "");
-        if (promptId) {
-          this.emit("executed", {
-            promptId,
-            nodeId: String(data.node ?? ""),
-            displayNodeId:
-              typeof data.display_node === "string"
-                ? data.display_node
-                : undefined,
-            output: (data.output && typeof data.output === "object"
-              ? data.output
-              : {}) as Record<string, unknown>,
-          });
-        }
+        const id = nodeId(data.node);
+        if (promptId && id && data.output && typeof data.output === "object" && !Array.isArray(data.output))
+          this.emit("executed", { promptId, nodeId: id, displayNodeId: nodeId(data.display_node), output: data.output });
         break;
       }
 
-      case "execution_success": {
-        const promptId = String(data.prompt_id || this.unambiguous() || "");
-        this.finishPrompt(promptId);
+      case "execution_success":
         if (promptId) {
-          this.emit("execution_success", {
-            promptId,
-            timestamp:
-              typeof data.timestamp === "number" ? data.timestamp : undefined,
-          });
+          this.finishPrompt(promptId);
+          this.emit("execution_success", { promptId, timestamp });
         }
         break;
-      }
 
-      case "execution_error": {
-        const promptId = String(data.prompt_id || this.unambiguous() || "");
-        this.finishPrompt(promptId);
+      case "execution_error":
         if (promptId) {
+          this.finishPrompt(promptId);
           this.emit("execution_error", {
             promptId,
-            nodeId:
-              data.node_id !== undefined ? String(data.node_id) : undefined,
-            nodeType:
-              typeof data.node_type === "string" ? data.node_type : undefined,
-            exceptionMessage:
-              typeof data.exception_message === "string"
-                ? data.exception_message
-                : undefined,
-            exceptionType:
-              typeof data.exception_type === "string"
-                ? data.exception_type
-                : undefined,
+            nodeId: nodeId(data.node_id),
+            nodeType: clip(data.node_type, 160),
+            exceptionMessage: clip(data.exception_message, 1600),
+            exceptionType: clip(data.exception_type, 160),
             traceback: Array.isArray(data.traceback)
-              ? data.traceback.map(String)
+              ? data.traceback.slice(-24).filter((line: unknown): line is string => typeof line === "string").map((line: string) => line.slice(0, 400))
               : undefined,
           });
         }
         break;
-      }
 
-      case "execution_interrupted": {
-        const promptId = String(data.prompt_id || this.unambiguous() || "");
-        this.finishPrompt(promptId);
+      case "execution_interrupted":
         if (promptId) {
+          this.finishPrompt(promptId);
           this.emit("execution_interrupted", {
             promptId,
-            nodeId:
-              data.node_id !== undefined ? String(data.node_id) : undefined,
-            nodeType:
-              typeof data.node_type === "string" ? data.node_type : undefined,
-            executed: Array.isArray(data.executed)
-              ? data.executed.map(String)
-              : undefined,
+            nodeId: nodeId(data.node_id),
+            nodeType: clip(data.node_type, 160),
+            executed: Array.isArray(data.executed) ? nodeIds(data.executed) : undefined,
           });
         }
         break;
-      }
 
       default:
         break;

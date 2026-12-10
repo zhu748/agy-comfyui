@@ -14,7 +14,7 @@ import { callScoped, type ScopedCallContext } from './scoped-calls.js';
 import { checkNativeTicket } from '../scoped/service/classic-route.js';
 import { callScopes, visibleJob, visibleAsset } from './call-scope.js';
 import { StudioContexts, inlineWatchMeta } from '../merged/context.js';
-import { projectJob,projectJobStatus,projectFlow,projectAssets,parseAsset } from '../merged/projection.js';
+import { projectJob,projectJobStatus,projectFlow,parseAsset } from '../merged/projection.js';
 import { studioTextPreview } from './job-text-preview.js';
 import { mergeCatalogPage, type CatalogPage } from './catalog-page.js';
 import { assertNativeNodePolicy } from '../merged/node-policy.js';
@@ -321,6 +321,14 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       }
       if(targetPrivate && ((k==='validate_workflow'||k==='ui_workflow_action'&&raw.action==='validate') && (raw.batchCount??1)>1 || raw.loadArea!==undefined || raw.outputNodes || raw.managedBatch || raw.startPaused || raw.seedStrategy || raw.seedKey || raw.front || raw.paramOverrides))throw Error('已恢复的旧流程请导入当前工作流库后再使用增强运行选项。');
       if(targetPrivate && ['update_workflow','delete_workflow'].includes(k))throw Error('已恢复的旧流程为只读资料，请先导入当前工作流库后再修改或删除。');
+      if(k==='get_outputs' && legacyJob(raw.jobId)){
+        // Check ownership and let the scoped engine enrich missing history first.
+        // Only the filtered/page-limited catalog below controls what gets returned.
+        // Explicit sessionKey callers still use the original compatibility tool.
+        await broker.call('get_outputs',{sessionKey:requiredKey(key),jobId:raw.jobId},e.signal);
+        e.signal.throwIfAborted();
+        return merged(k,raw,e,key,scope.contextId);
+      }
       if(targetPrivate && appAction){
         const value=await guardedUiAction(k,raw,requiredKey(key),broker,e);
         if(!value)throw Error('此操作不适用于已恢复的旧资料；未修改或提交任何任务。');return value;
@@ -411,7 +419,6 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
             nextStep:'请用原幂等键查询重试记录。'},true);
         }
       }
-      if(k==='get_outputs'&&legacyJob(raw.jobId))await broker.call('get_outputs',{sessionKey:requiredKey(key),jobId:raw.jobId},e.signal);
       if(['list_jobs','list_workflows','get_outputs','ui_state','snapshot'].includes(k))
         return merged(k,raw,e,key,scope.contextId);
       if(k==='ui_workflow_action'&&raw.action==='run'){
@@ -445,7 +452,6 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
         if(k==='cancel_job')args={jobId:raw.jobId};
         if(k==='watch_job')args={jobId:raw.jobId,after:raw.afterRevision??raw.after,timeoutMs:raw.timeoutMs??raw.waitMs,serverInstanceId:raw.serverInstanceId};
         if(k==='wait_job')args={jobId:raw.jobId,timeoutMs:raw.timeoutMs??(raw.timeoutSec?Math.min(110000,raw.timeoutSec*1000):undefined)};
-        if(k==='get_outputs')args={jobId:raw.jobId,includeImage:raw.includeImage??raw.includeImageBlocks??true};
         const r=await privateCall(k,args);
         if(k==='get_job' && raw.textView!==undefined){
           if(r.isError && !r.structuredContent?.status)return r;
@@ -484,7 +490,6 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
           return text(workflow);
         }
         if(k==='watch_job'&&raw.includePreview===true)Object.assign(d,{previewUnavailable:true,previewTool:'comfyui_get_preview'});
-        if(k==='get_outputs'){const j=(await broker.call('get_job',{sessionKey:key,jobId:raw.jobId},e.signal)).job;d.assets=projectAssets(j);}
         const reply=text(d);reply.content.push(...r.content.filter(x=>x.type!=='text'));return reply;
       }
       if(k==='get_settings'){

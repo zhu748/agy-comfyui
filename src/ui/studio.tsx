@@ -341,7 +341,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   // Settings draft
   const legacyKey = useRef<HTMLInputElement>(null);
   const [migrationBusy, setMigrationBusy] = useState(false);
-  const [notifyApproval,setNotifyApproval]=useState(false);
+  const [notifyApproval,setNotifyApproval]=useState<PluginSettings["notifyMode"]>();
+  const [savingSettings,setSavingSettings]=useState(false), settingsSaveLock=useRef(false);
   const [settingsDraft, setSettingsDraft] = useState<Partial<PluginSettings>>({});
 
   // Main-branch update check & apply
@@ -1437,13 +1438,22 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     if (!promptId) return;
     await attachPromptId({mode:"manual",promptId});
   };
-  const saveSettings=async(confirmed=false)=>{
-    const app=appRef.current;if(!app)return;
+  const saveSettings=async(approvedMode?:PluginSettings["notifyMode"])=>{
+    const app=appRef.current;if(!app || settingsSaveLock.current)return;
+    const mode=settingsDraft.notifyMode;
     const wait=settingsDraft.defaultTimeoutSec;
     if(wait!==undefined && (!Number.isSafeInteger(wait)||wait<1||wait>86400)){setStatusBanner('等待超时须为 1–86400 的整数秒。');return;}
-    if(!confirmed && settingsDraft.notifyMode && settingsDraft.notifyMode!=='none' && settingsDraft.notifyMode!==state?.settings.notifyMode){setNotifyApproval(true);return;}
-    try{await callServerJson(app,'comfyui_ui_settings_action',{action:'save',settings:settingsDraft});setSettingsDraft({});setNotifyApproval(false);setStatusBanner('设置已保存。');await loadSnapshot();}
-    catch(e){setStatusBanner(String(e));setNotifyApproval(false);}
+    if(mode && mode!=='none' && mode!==telemetry.current?.settings.notifyMode &&
+      (approvedMode!==mode || notifyApproval!==mode)){setNotifyApproval(mode);return;}
+    const submitted=settingsDraft;
+    settingsSaveLock.current=true;setSavingSettings(true);
+    try{
+      await callServerJson(app,'comfyui_ui_settings_action',{action:'save',settings:submitted});
+      await loadSnapshot();
+      if(appRef.current!==app)return;
+      setSettingsDraft(current=>current===submitted?{}:current);setStatusBanner('设置已保存。');
+    }catch(e){if(appRef.current===app)setStatusBanner(String(e));}
+    finally{settingsSaveLock.current=false;setSavingSettings(false);setNotifyApproval(undefined);}
   };
   const wsConnected = state?.ws.connected;
   const activeSettings: PluginSettings = {
@@ -3659,6 +3669,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                   <label>{t(lang, "settingsApiUrl")}</label>
                   <input
                     class="input mono"
+                    aria-label={t(lang, "settingsApiUrl")}
+                    disabled={savingSettings}
                     value={activeSettings.comfyUrl || ""}
                     onInput={(e) =>
                       setSettingsDraft((s) => ({
@@ -3677,6 +3689,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                     min={1}
                     max={86400}
                     step={1}
+                    disabled={savingSettings}
                     value={
                       Number.isNaN(activeSettings.defaultTimeoutSec)
                         ? ""
@@ -3696,13 +3709,15 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                     class="select"
                     aria-label={t(lang, "settingsNotify")}
                     value={activeSettings.notifyMode || "none"}
-                    onChange={(e) =>
+                    disabled={savingSettings}
+                    onChange={(e) => {
+                      setNotifyApproval(undefined);
                       setSettingsDraft((s) => ({
                         ...s,
                         notifyMode: (e.target as HTMLSelectElement)
                           .value as PluginSettings["notifyMode"],
-                      }))
-                    }
+                      }));
+                    }}
                   >
                     <option value="none">none — 仅后台记录与原生任务返回唤醒 (默认)</option>
                     <option value="sidecar_send_message">
@@ -3717,6 +3732,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                   <input
                     type="checkbox"
                     checked={Boolean(activeSettings.debugLogging)}
+                    disabled={savingSettings}
                     onChange={(e) =>
                       setSettingsDraft((s) => ({
                         ...s,
@@ -3730,13 +3746,16 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                 {notifyApproval && (
                   <div class="panel-section" role="group" aria-label="开启 Agent 完成通知" style={{ marginTop: 0 }}>
                     <p style={{ margin: "0 0 8px", fontSize: "12px" }}>
-                      完成后可能唤起模型或启动额外对话。仍需本机操作人授权和有效绑定，已保存不等于已投递。
+                      {notifyApproval === "sidecar_new_conversation"
+                        ? "完成后 Sidecar 可能启动新对话并唤起模型。"
+                        : "完成后 Sidecar 可能续接原对话并唤起模型。"}
+                      仍需本机操作人授权和有效绑定，已保存不等于已投递。
                     </p>
                     <div class="toolbar-group">
-                      <button class="btn sm" onClick={() => setNotifyApproval(false)}>
+                      <button class="btn sm" disabled={savingSettings} onClick={() => setNotifyApproval(undefined)}>
                         暂不开启
                       </button>
-                      <button class="btn primary sm" onClick={() => void saveSettings(true)}>
+                      <button class="btn primary sm" disabled={savingSettings} onClick={() => void saveSettings(notifyApproval)}>
                         确认保存完成通知策略
                       </button>
                     </div>
@@ -3746,7 +3765,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                 <div class="toolbar-group" style={{ marginTop: "2px", gap: "8px" }}>
                   <button
                     class="btn primary sm"
-                    disabled={notifyApproval}
+                    disabled={!!notifyApproval || savingSettings}
                     onClick={() => void saveSettings()}
                   >
                     {t(lang, "settingsSave")}

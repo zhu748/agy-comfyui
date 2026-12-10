@@ -156,6 +156,11 @@ export class Runtime {
       this.bus.emit('wake');
     }
   }
+  private bumpJob(s: Session, id: string, notify = false) {
+    s.jobRev.set(id, (s.jobRev.get(id) || 0) + 1);
+    s.bus.emit('job:' + id);
+    this.bump(s, notify);
+  }
   private dir(k: string) {
     return path.join(this.base, 'studios', keyOf(k));
   }
@@ -207,9 +212,7 @@ export class Runtime {
             phases.set(j.id, j.status);
             log('job:' + j.status, j.id);
           }
-          s.jobRev.set(j.id, (s.jobRev.get(j.id) || 0) + 1);
-          s.bus.emit('job:' + j.id);
-          this.bump(s, phaseChanged && terminal(j.status));
+          this.bumpJob(s, j.id, phaseChanged && terminal(j.status));
         });
         engine.on('connection', () => {
           const snap = engine.connection(),
@@ -1062,7 +1065,9 @@ export class Runtime {
         const k = hid(j.id, a.outputId);
         if (!s.state.hidden.includes(k)) s.state.hidden.push(k);
         await this.persist(s);
-        this.bump(s);
+        // A job watch projects the same visible output list; publish its
+        // new revision as well as the Studio-wide catalog revision.
+        this.bumpJob(s, j.id);
         return { forgotten: true, upstreamFileDeleted: false };
       }
       case 'output_path': {

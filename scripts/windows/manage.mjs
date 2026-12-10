@@ -356,6 +356,9 @@ async function install({ sidecar, checkOnly, validateOnly }) {
       const p = join(source, rel),
         dest = join(stage, rel);
       if (!(await stat(p))) continue;
+      // Several allowed entries are nested (e.g. scripts/windows). Checking
+      // only the leaf with walk() would miss a redirected ancestor.
+      await refuseLinks(p);
       await walk(p);
       await mkdir(dirname(dest), { recursive: true });
       await cp(p, dest, { recursive: true, errorOnExist: true, force: false, verbatimSymlinks: true });

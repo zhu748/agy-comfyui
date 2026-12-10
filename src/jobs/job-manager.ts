@@ -5,7 +5,7 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import locks from "proper-lockfile";
-import { ComfyClientError, ComfyQueueMutationError, type ComfyClient, type ComfyQueueResponse } from "../comfyui/client.js";
+import { ComfyClientError, ComfyQueueIdentityError, ComfyQueueMutationError, type ComfyClient, type ComfyQueueResponse } from "../comfyui/client.js";
 import type { ComfyWsMonitor } from "../comfyui/ws-monitor.js";
 import { safePart, safeSub } from "../scoped/engine/transport.js";
 import {
@@ -192,7 +192,7 @@ export interface QueueMutationReceipt {
   reason: "preflight_failed" | "endpoint_changed" | "submission_unresolved" | "queue_already_empty" |
     "write_unconfirmed" | "write_rejected" | "verification_failed" | "original_prompts_still_present" |
     "queue_readback_confirmed" | "target_already_terminal" | "target_not_in_queue" | "target_declined" |
-    "target_terminal" | "target_still_active" | "target_not_verified" | "pending_removal_observed" | "no_running_target";
+    "target_terminal" | "target_still_active" | "target_not_verified" | "target_identity_conflict" | "pending_removal_observed" | "no_running_target";
   endpoint: string;
   jobId?: string;
   promptId?: string;
@@ -227,7 +227,8 @@ function mutationDiagnostic(phase: "preflight" | "write" | "verify", error: unkn
 function mutationWriteFailure(target: MutationTarget, error: unknown): QueueMutationReceipt {
   const requestStatus = error instanceof ComfyQueueMutationError ? error.requestStatus : "unconfirmed";
   return { ...target, requestStatus, verificationStatus: "not_checked",
-    reason: requestStatus === "not_sent" ? "preflight_failed" : requestStatus === "rejected" ? "write_rejected" : "write_unconfirmed",
+    reason: error instanceof ComfyQueueIdentityError ? "target_identity_conflict" :
+      requestStatus === "not_sent" ? "preflight_failed" : requestStatus === "rejected" ? "write_rejected" : "write_unconfirmed",
     diagnostic: mutationDiagnostic(requestStatus === "not_sent" ? "preflight" : "write", error) };
 }
 
@@ -474,12 +475,7 @@ export class JobManager extends EventEmitter {
   private async matchAck(j: ComfyJob) {
     // Only use device rows that name BOTH the original local reservation and client.
     // A neighboring job's time, position, name, or identical graph is not proof.
-    const matches = (row: any, pid: string) =>
-      Array.isArray(row) &&
-      row[1] === pid &&
-      typeof pid === "string" &&
-      row[3]?.agy_job_id === j.id &&
-      row[3]?.client_id === j.clientId;
+    const matches = (row: unknown, pid: string) => provesNativePrompt(j, row, pid);
     const epoch = this.identityEpoch;
     const selection = this.client.getEndpointSignal?.();
     const sameTarget = () => !selection?.aborted && epoch === this.identityEpoch && this.current(j);
@@ -487,11 +483,16 @@ export class JobManager extends EventEmitter {
     try {
       const q = await this.client.getQueue();
       if (!sameTarget()) return;
-      for (const row of [
-        ...(q.queue_running || []),
-        ...(q.queue_pending || []),
-      ])
-        if (matches(row, row?.[1])) candidates.add(row[1]);
+      const seen = new Set<string>(), duplicates = new Set<string>();
+      for (const rows of [q.queue_running, q.queue_pending]) for (const row of rows ?? []) {
+        const pid = row[1];
+        if (seen.has(pid)) duplicates.add(pid);
+        seen.add(pid);
+        if (matches(row, pid)) candidates.add(pid);
+      }
+      // Conflicting queue rows are not a unique acknowledgement, even if
+      // just one of them happens to carry our request marker.
+      if ([...candidates].some(pid => duplicates.has(pid))) return;
     } catch {
       /* queue can be empty/offline even though exact history was written */
     }
@@ -658,17 +659,18 @@ export class JobManager extends EventEmitter {
     const epoch = this.identityEpoch;
     const sameTarget = () => !connection?.aborted && endpoint === this.client.getBaseUrl() && epoch === this.identityEpoch;
     const endpointChanged = () => Error("ComfyUI endpoint changed before queue clear; no clear request was sent.");
-    let pendingIds: Set<string>;
+    const pending = new Map<string, ComfyQueueResponse["queue_pending"][number] | null>();
     try {
       const queue = await this.client.getQueue();
       if (!sameTarget()) throw endpointChanged();
-      pendingIds = new Set(queueIds(queue.queue_pending));
+      for (const row of queue.queue_pending) pending.set(row[1], pending.has(row[1]) ? null : row);
+      for (const row of queue.queue_running) if (pending.has(row[1])) pending.set(row[1], null);
     } catch (error) {
       return { clearedQueuedJobs: 0, error,
         receipt: { ...target, requestStatus: "not_sent", verificationStatus: "not_checked",
           reason: sameTarget() ? "preflight_failed" : "endpoint_changed", diagnostic: mutationDiagnostic("preflight", error) } };
     }
-    if (!pendingIds.size) return { clearedQueuedJobs: 0,
+    if (!pending.size) return { clearedQueuedJobs: 0,
       receipt: { ...target, requestStatus: "not_needed", verificationStatus: "confirmed", reason: "queue_already_empty" } };
     try {
       await this.client.clearPendingQueue();
@@ -689,8 +691,12 @@ export class JobManager extends EventEmitter {
       this.store.syncIfModifiedExternally();
       const jobs = this.store.listJobs().filter(j => !isTerminal(j.status));
       for (const job of jobs) {
-        if (!this.current(job) || !pendingIds.has(job.promptId) || active.has(job.promptId)) continue;
-        if (job.pendingPromptAck) { incomplete = true; continue; }
+        if (!this.current(job) || !pending.has(job.promptId) || active.has(job.promptId)) continue;
+        const original = pending.get(job.promptId);
+        if (!original || !matchesNativePrompt(job, original) || job.pendingPromptAck) {
+          incomplete = true;
+          continue;
+        }
         const before = observation(job);
         const history = await this.client.getHistory(job.promptId);
         assertSame();
@@ -710,7 +716,7 @@ export class JobManager extends EventEmitter {
         else if (!isTerminal(this.store.getJob(job.id)?.status ?? "unresolved")) incomplete = true;
       }
       assertSame();
-      const originalStillActive = [...pendingIds].some(id => active.has(id));
+      const originalStillActive = [...pending.keys()].some(id => active.has(id));
       const verificationStatus = originalStillActive ? "still_active" : incomplete ? "inconclusive" : "confirmed";
       const reason = originalStillActive ? "original_prompts_still_present" : incomplete ? "target_not_verified" : "queue_readback_confirmed";
       return { clearedQueuedJobs, receipt: { ...target, requestStatus, verificationStatus, reason } };
@@ -1554,13 +1560,24 @@ export class JobManager extends EventEmitter {
     const sameEndpoint = () => !connection?.aborted && this.current(job) && epoch === this.identityEpoch;
     const assertSame = () => {
       this.store.syncIfModifiedExternally();
-      if (!sameEndpoint() || readLive().promptId !== target.promptId)
+      const live = this.store.getJob(job.id);
+      if (!sameEndpoint() || !live || live.promptId !== target.promptId || live.comfyUrl !== job.comfyUrl ||
+        live.studioScope !== job.studioScope || live.clientId !== job.clientId || live.origin !== job.origin)
         throw Error("ComfyUI endpoint or prompt identity changed before cancel readback.");
+    };
+    const beforeDispatch = () => {
+      assertSame();
+      const live = readLive();
+      if (isTerminal(live.status) || live.pendingPromptAck)
+        throw Error("Job is no longer an acknowledged active target.");
     };
     const before = observation(job);
     let result: Awaited<ReturnType<ComfyClient["cancelPrompt"]>>;
     try {
-      result = await this.client.cancelPrompt(job.promptId);
+      result = await this.client.cancelPrompt(job.promptId, {
+        matchesRow: row => matchesNativePrompt(job, row),
+        beforeDispatch,
+      });
     } catch (error) {
       const receipt = mutationWriteFailure(target, error);
       if (receipt.requestStatus === "not_sent" && !sameEndpoint()) receipt.reason = "endpoint_changed";
@@ -1593,8 +1610,13 @@ export class JobManager extends EventEmitter {
     const verifyQueue = async () => {
       const q = await this.client.getQueue();
       assertSame();
-      if (q.queue_running.some(row=>row[1]===job.promptId)) return "running";
-      if (q.queue_pending.some(row=>row[1]===job.promptId)) return "pending";
+      const running = q.queue_running.filter(row => row[1] === job.promptId);
+      const pending = q.queue_pending.filter(row => row[1] === job.promptId);
+      const row = running[0] ?? pending[0];
+      if (running.length + pending.length > 1 || (row && !matchesNativePrompt(job, row)))
+        throw Error("ComfyUI queue does not confirm a unique target for this job.");
+      if (running.length) return "running";
+      if (pending.length) return "pending";
     };
 
     try {
@@ -1610,8 +1632,11 @@ export class JobManager extends EventEmitter {
         if (active === "running" && !hasHistory) {
           // The pending-only deletion raced the start. This is a separate
           // state-checked request for the same prompt, on the per-ID endpoint.
+          const current = await verifyQueue();
+          if (current !== "running") return current ? observe("still_active", "target_still_active")
+            : observe("inconclusive", "target_not_verified");
           try {
-            const canceled = await this.client.cancelRunningPrompt(job.promptId);
+            const canceled = await this.client.cancelRunningPrompt(job.promptId, beforeDispatch);
             result = {action:canceled?"interrupted_running":"not_found",requestStatus:"acknowledged"};
           } catch (error) {
             const receipt = mutationWriteFailure(target,error);
@@ -1739,6 +1764,7 @@ export class JobManager extends EventEmitter {
           (j) =>
             this.current(j) &&
             !j.historySignalAt &&
+            !j.pendingPromptAck &&
             !isTerminal(j.status) &&
             j.status !== "unresolved",
         )
@@ -1757,13 +1783,12 @@ export class JobManager extends EventEmitter {
         return; // server offline
       }
 
-      const runningIds = new Set(
-        (queue.queue_running || []).map((q) => String(q?.[1] || "")),
-      );
-      const pendingOrder = new Map<string, number>();
-      pendingInExecutionOrder(queue).forEach((q, idx) => {
-        if (q?.[1]) pendingOrder.set(String(q[1]), idx + 1);
-      });
+      type Located = { row: ComfyQueueResponse["queue_pending"][number]; position: number };
+      const located = new Map<string, Located | null>();
+      const index = (row: Located["row"], position: number) =>
+        located.set(row[1], located.has(row[1]) ? null : { row, position });
+      for (const row of queue.queue_running) index(row, 0);
+      pendingInExecutionOrder(queue).forEach((row, idx) => index(row, idx + 1));
 
       for (const before of observed) {
         if (!sameTarget()) return;
@@ -1780,7 +1805,8 @@ export class JobManager extends EventEmitter {
           continue;
         // Clone before mutation; stale observations must not even alter an in-memory object.
         const job = { ...live };
-        if (runningIds.has(job.promptId)) {
+        const entry = located.get(job.promptId);
+        if (entry && matchesNativePrompt(job, entry.row) && entry.position === 0) {
           if (job.status !== "running") {
             job.status = "running";
             job.startedAt = job.startedAt || new Date().toISOString();
@@ -1793,8 +1819,8 @@ export class JobManager extends EventEmitter {
           }
           continue;
         }
-        if (pendingOrder.has(job.promptId)) {
-          const pos = pendingOrder.get(job.promptId)!;
+        if (entry && matchesNativePrompt(job, entry.row) && entry.position > 0) {
+          const pos = entry.position;
           if (job.status !== "queued" || job.progress.queuePosition !== pos) {
             job.status = "queued";
             job.progress = {
@@ -1844,19 +1870,21 @@ export class JobManager extends EventEmitter {
     try {
       const history = await this.client.getHistory(job.promptId);
       if (endpoint?.aborted || epoch !== this.identityEpoch || !this.current(job)) return;
-      const entry = history?.[job.promptId];
+      const entry = history && Object.hasOwn(history, job.promptId) ? history[job.promptId] : undefined;
       if (!entry) {
         if (updateExternalQueue && job.origin === "external") {
           const observed = {revision: job.revision ?? 0, promptId: job.promptId, comfyUrl: job.comfyUrl};
           const queue = await this.client.getQueue();
           if (endpoint?.aborted || epoch !== this.identityEpoch || !this.current(job)) return;
-          const running = queue.queue_running?.some(row => row[1] === job.promptId);
+          const running = queue.queue_running.filter(row => row[1] === job.promptId);
           const pending = pendingInExecutionOrder(queue);
           const rank = pending.findIndex(row => row[1] === job.promptId);
-          if (running && job.status !== "running") {
+          const matches = running.length + pending.filter(row => row[1] === job.promptId).length;
+          if (matches !== 1 || !matchesNativePrompt(job, running[0] ?? pending[rank])) return;
+          if (running.length && job.status !== "running") {
             this.persistAndNotify({...job, status:"running", startedAt:job.startedAt || new Date().toISOString(),
               progress:{...job.progress, queuePosition:0, label:"外部任务正在运行"}}, observed);
-          } else if (!running && rank >= 0 && (job.status !== "queued" || job.progress.queuePosition !== rank + 1)) {
+          } else if (!running.length && rank >= 0 && (job.status !== "queued" || job.progress.queuePosition !== rank + 1)) {
             this.persistAndNotify({...job, status:"queued", progress:{...job.progress, queuePosition:rank+1, label:"外部任务排队中"}}, observed);
           }
         }
@@ -1873,14 +1901,16 @@ export class JobManager extends EventEmitter {
     const live = this.store.getJob(job.id);
     if (!entry || !live || live.promptId !== job.promptId || !this.current(live) || isTerminal(live.status)) return;
     job = live;
-    const row = entry.prompt;
-    const meta = Array.isArray(row) ? row[3] : undefined;
-    if (
-      (Array.isArray(row) && row[1] && row[1] !== job.promptId) ||
-      (job.origin !== "external" && meta?.agy_job_id && meta.agy_job_id !== job.id) ||
-      (meta?.client_id && meta.client_id !== job.clientId)
-    )
-      return;
+    if (!matchesNativePrompt(job, entry.prompt)) return;
+    if (job.pendingPromptAck) {
+      // An exact history URL is not proof that a preallocated prompt ID
+      // was accepted. For an unacknowledged job require the original client
+      // and request marker, then make the recovered acceptance durable.
+      if (!provesNativePrompt(job, entry.prompt, job.promptId)) return;
+      const verified = this.store.acknowledgePrompt(job, job.promptId);
+      if (!verified || isTerminal(verified.status)) return;
+      job = verified;
+    }
 
     const statusStr = String(entry?.status?.status_str || "");
     const messages = Array.isArray(entry?.status?.messages)
@@ -2256,6 +2286,21 @@ export class JobManager extends EventEmitter {
       }
     }
   }
+}
+
+/** Legacy devices can omit queue/history metadata for an already acknowledged
+ * identity. An explicit conflicting identity is never a match. */
+function matchesNativePrompt(job: ComfyJob, row: unknown): boolean {
+  if (!Array.isArray(row)) return row == null;
+  const meta = row[3];
+  return row[1] === job.promptId &&
+    (!job.clientId || meta?.client_id == null || meta.client_id === job.clientId) &&
+    (job.origin === "external" || meta?.agy_job_id == null || meta.agy_job_id === job.id);
+}
+
+function provesNativePrompt(job: ComfyJob, row: unknown, pid: string): boolean {
+  return Array.isArray(row) && typeof pid === "string" && row[1] === pid &&
+    !!job.clientId && row[3]?.client_id === job.clientId && row[3]?.agy_job_id === job.id;
 }
 
 function coversObservedMedia(job: ComfyJob, refs: ComfyMediaRef[]): boolean {
