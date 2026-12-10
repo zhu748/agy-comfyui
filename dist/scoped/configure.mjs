@@ -1730,6 +1730,15 @@ var PluginStore = class {
       return this.state.jobs[job.id] = { ...job, revision: 1 }, this.save(), this.state.jobs[job.id];
     });
   }
+  /** Admission is insert-only. A peer may have committed the same reservation
+   * while this submission was awaiting the catalog, socket or route probe. */
+  reserveNewJob(job) {
+    this.change(() => {
+      if (Object.hasOwn(this.state.jobs, job.id))
+        throw Error("Reserved submission already exists. Refusing to issue another prompt.");
+      this.state.jobs[job.id] = { ...job, revision: 1 }, this.save(), job.revision = 1;
+    });
+  }
   saveJob(job, observed) {
     return this.change(() => {
       let current = this.state.jobs[job.id];
@@ -2511,6 +2520,29 @@ function unzipSync(data, opts) {
   return files;
 }
 
+// scripts/windows/release-paths.mjs
+var deviceName = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])$/i;
+function assertReleasePath(name) {
+  if (typeof name != "string" || Buffer.byteLength(name) > 2048)
+    throw Error("Non-portable release path: invalid name length");
+  let parts = name.split("/");
+  if (parts.length > 64 || parts.some((part) => !part || Buffer.byteLength(part) > 255 || part === "." || part === ".." || /[<>:"\\|?*\u0000-\u001f\u007f]/u.test(part) || /[ .]$/.test(part) || deviceName.test(part.split(".", 1)[0].trimEnd())))
+    throw Error("Non-portable release path: " + JSON.stringify(name));
+}
+function releasePathRegistry() {
+  let seen = /* @__PURE__ */ new Map();
+  return (name, kind = "file") => {
+    assertReleasePath(name);
+    let parts = name.split("/");
+    for (let i = 1; i <= parts.length; i++) {
+      let spelling = parts.slice(0, i).join("/"), key = spelling.normalize("NFC").toUpperCase(), entryKind = i === parts.length ? kind : "directory", prior = seen.get(key);
+      if (prior && (prior.spelling !== spelling || prior.kind !== entryKind))
+        throw Error("Conflicting release paths: " + JSON.stringify(prior.spelling) + " and " + JSON.stringify(name));
+      prior || seen.set(key, { spelling, kind: entryKind });
+    }
+  };
+}
+
 // src/config/updater.ts
 var import_proper_lockfile5 = __toESM(require_proper_lockfile(), 1);
 
@@ -2586,18 +2618,24 @@ function stageBundleChecksums(root, stage, swap) {
   if (!previous) return !1;
   let invalid = "\u5F53\u524D\u5B89\u88C5\u5305\u7684 SHA256SUMS.txt \u65E0\u6CD5\u6838\u9A8C\uFF0C\u672A\u66F4\u65B0\u3002\u8BF7\u4ECE\u5B8C\u6574\u53D1\u884C\u5305\u91CD\u65B0\u89E3\u538B\u3002";
   if (!previous.isFile() || previous.size > maxManifestBytes) throw Error(invalid);
-  let baseline = /* @__PURE__ */ new Map();
+  let baseline = /* @__PURE__ */ new Map(), baselinePaths = releasePathRegistry();
+  baselinePaths(BUNDLE_CHECKSUMS);
   for (let line of fs10.readFileSync(current, "utf8").split(/\r?\n/)) {
     if (!line) continue;
     let row = /^([a-f0-9]{64})  (.+)$/.exec(line);
-    if (!row || !portableRelative(row[2]) || row[2] === BUNDLE_CHECKSUMS || baseline.has(row[2])) throw Error(invalid);
+    if (!row || row[2].toUpperCase() === BUNDLE_CHECKSUMS || baseline.has(row[2])) throw Error(invalid);
+    try {
+      baselinePaths(row[2]);
+    } catch {
+      throw Error(invalid);
+    }
     baseline.set(row[2], row[1]);
   }
   if (!baseline.has("plugin.json")) throw Error(invalid);
   let selected = new Set(swap.filter((rel) => fileStat(path10.join(stage, rel))));
   for (let name of baseline.keys()) selected.has(name.split("/")[0]) && baseline.delete(name);
   let visit = (rel) => {
-    if (!portableRelative(rel)) throw Error("\u66F4\u65B0\u5305\u5305\u542B\u65E0\u6548\u7684\u6821\u9A8C\u8DEF\u5F84\uFF0C\u672A\u66F4\u65B0\u3002");
+    assertReleasePath(rel);
     let full = path10.join(stage, rel), st = fs10.lstatSync(full);
     if (st.isDirectory())
       for (let leaf of fs10.readdirSync(full)) visit(rel + "/" + leaf);
@@ -2607,14 +2645,14 @@ function stageBundleChecksums(root, stage, swap) {
       throw Error("\u66F4\u65B0\u5305\u5305\u542B\u975E\u666E\u901A\u6587\u4EF6\uFF0C\u672A\u66F4\u65B0\u3002");
   };
   for (let rel of selected) visit(rel);
+  let nextPaths = releasePathRegistry();
+  nextPaths(BUNDLE_CHECKSUMS);
+  for (let rel of baseline.keys()) nextPaths(rel);
   let sums = [...baseline.keys()].sort().map((rel) => `${baseline.get(rel)}  ${rel}`).join(`
 `) + `
 `;
   if (Buffer.byteLength(sums) > maxManifestBytes) throw Error("\u66F4\u65B0\u5305\u7684\u6587\u4EF6\u6821\u9A8C\u6E05\u5355\u8FC7\u5927\uFF0C\u672A\u66F4\u65B0\u3002");
   return atomicWriteFile(path10.join(stage, BUNDLE_CHECKSUMS), sums), !0;
-}
-function portableRelative(name) {
-  return !/[\u0000-\u001f\\:]/.test(name) && !name.split("/").some((part) => !part || part === "." || part === "..");
 }
 
 // src/config/managed-backup.ts
@@ -2851,7 +2889,10 @@ function runGit(pluginRoot, args, timeoutMs = 25e3) {
   }).trim();
 }
 function detectInstallInfo(pluginRootInput, dataDir) {
-  let pluginRoot = resolvePluginRoot(pluginRootInput), currentVersion = VERSION;
+  return inspectPluginRoot(resolvePluginRoot(pluginRootInput), dataDir);
+}
+function inspectPluginRoot(pluginRoot, dataDir) {
+  let currentVersion = VERSION;
   try {
     let meta = JSON.parse(fs12.readFileSync(path12.join(pluginRoot, "plugin.json"), "utf8"));
     typeof meta?.version == "string" && meta.version.trim() && (currentVersion = meta.version.trim());
@@ -2970,7 +3011,10 @@ function buildManualCommands(info, branch, commit) {
   ];
 }
 async function checkPluginUpdate(options = {}) {
-  let info = detectInstallInfo(options.pluginRoot, options.dataDir), { branch, manifestUrl, customManifest, commitUrl } = resolveUpdateEndpoints(options), remoteCommitSha, remoteCommitMessage, remoteCommitDate, remoteCommitUrl, commitCheckNote;
+  return checkUpdateForInstall(options, detectInstallInfo(options.pluginRoot, options.dataDir));
+}
+async function checkUpdateForInstall(options, info) {
+  let { branch, manifestUrl, customManifest, commitUrl } = resolveUpdateEndpoints(options), remoteCommitSha, remoteCommitMessage, remoteCommitDate, remoteCommitUrl, commitCheckNote;
   try {
     let commitBuf = await fetchBoundedBuffer(commitUrl, MAX_JSON_BYTES, FETCH_TIMEOUT_MS, {
       Accept: "application/vnd.github+json"
@@ -3039,33 +3083,25 @@ async function checkPluginUpdate(options = {}) {
     manualCommands: buildManualCommands(info, branch, remoteCommitSha)
   };
 }
-function sanitizeZipRelativePath(rawEntry) {
-  if (!rawEntry || rawEntry.includes("\0") || rawEntry.includes("\\")) return null;
-  let clean = rawEntry.replace(/^\/+/, "");
-  return !clean || clean.endsWith("/") || clean.split("/").some((seg) => !seg || seg === "." || seg === ".." || seg.includes(":")) ? null : clean;
-}
 function extractArchiveToStage(zipBuf, stageDir) {
-  let expanded = 0, entries = 0, names = /* @__PURE__ */ new Set(), unpacked = unzipSync(new Uint8Array(zipBuf), { filter: (entry) => {
-    let file2 = entry.name.endsWith("/") ? entry.name.slice(0, -1) : entry.name;
-    if (file2.startsWith("/") || !sanitizeZipRelativePath(file2) || names.has(file2))
-      throw Error("\u66F4\u65B0\u538B\u7F29\u5305\u5305\u542B\u65E0\u6548\u6216\u91CD\u590D\u7684\u8DEF\u5F84\uFF0C\u672A\u5B89\u88C5\u3002");
-    if (names.add(file2), expanded += entry.originalSize, ++entries > 1e4 || entry.originalSize > 48 * 1024 * 1024 || expanded > 192 * 1024 * 1024)
+  let expanded = 0, entries = 0, regularFiles = 0, names = /* @__PURE__ */ new Set(), register = releasePathRegistry(), unpacked = unzipSync(new Uint8Array(zipBuf), { filter: (entry) => {
+    let directory = entry.name.endsWith("/"), name = directory ? entry.name.slice(0, -1) : entry.name;
+    if (expanded += entry.originalSize, ++entries > 1e4 || entry.originalSize > 48 * 1024 * 1024 || expanded > 192 * 1024 * 1024)
       throw Error("\u66F4\u65B0\u5305\u7684\u89E3\u538B\u5927\u5C0F\u6216\u6761\u76EE\u6570\u8D85\u8FC7\u4E0A\u9650\uFF0C\u672A\u5B89\u88C5\u3002");
-    return !entry.name.endsWith("/");
-  } }), keys = Object.keys(unpacked).map((k) => sanitizeZipRelativePath(k)).filter((k) => !!k);
-  if (!keys.length) throw new Error("\u4E0B\u8F7D\u7684 main \u5206\u652F\u538B\u7F29\u5305\u4E3A\u7A7A\u3002");
-  let firstSegments = new Set(keys.map((k) => k.split("/")[0])), stripRoot = firstSegments.size === 1 && keys.every((k) => k.includes("/")) && keys.some((k) => k === `${[...firstSegments][0]}/plugin.json`), prefix = stripRoot ? `${[...firstSegments][0]}/` : "";
-  for (let [rawName, data] of Object.entries(unpacked)) {
-    let clean = sanitizeZipRelativePath(rawName);
-    if (!clean) continue;
-    let rel = stripRoot ? clean.slice(prefix.length) : clean;
-    if (!rel || rel === ".git" || rel.startsWith(".git/")) continue;
-    let dest = path12.resolve(stageDir, rel), base = path12.resolve(stageDir);
-    if (dest !== base && !dest.startsWith(base + path12.sep))
-      throw new Error(`\u53D1\u73B0\u8D8A\u754C\u538B\u7F29\u6761\u76EE: ${rawName}`);
-    fs12.mkdirSync(path12.dirname(dest), { recursive: !0 }), fs12.writeFileSync(dest, data);
+    if (names.has(name)) throw Error("\u66F4\u65B0\u538B\u7F29\u5305\u5305\u542B\u91CD\u590D\u7684\u8DEF\u5F84\uFF0C\u672A\u5B89\u88C5\u3002");
+    return register(name, directory ? "directory" : "file"), names.add(name), directory || regularFiles++, !directory;
+  } }), keys = Object.keys(unpacked);
+  if (keys.length !== regularFiles) throw Error("\u66F4\u65B0\u538B\u7F29\u5305\u672A\u80FD\u5B8C\u6574\u89E3\u7801\uFF0C\u672A\u5B89\u88C5\u3002");
+  if (!keys.length) throw Error("\u4E0B\u8F7D\u7684\u5206\u652F\u538B\u7F29\u5305\u4E3A\u7A7A\u3002");
+  let first = keys[0].split("/")[0], prefix = keys.every((k) => k.startsWith(first + "/")) && Object.hasOwn(unpacked, first + "/plugin.json") ? first + "/" : "";
+  for (let [name, data] of Object.entries(unpacked)) {
+    let rel = name.slice(prefix.length);
+    if (rel.split("/")[0].toLowerCase() === ".git") continue;
+    let dest = path12.resolve(stageDir, rel);
+    if (!isWithinDir(stageDir, dest) || dest === path12.resolve(stageDir))
+      throw Error("\u53D1\u73B0\u8D8A\u754C\u538B\u7F29\u6761\u76EE: " + JSON.stringify(name));
+    fs12.mkdirSync(path12.dirname(dest), { recursive: !0 }), fs12.writeFileSync(dest, data, { flag: "wx" });
   }
-  return stageDir;
 }
 function validateExtractedPluginDir(dir) {
   for (let rel of REQUIRED_RUNTIME_FILES) {
@@ -3142,13 +3178,20 @@ async function applyPluginUpdate(options = {}) {
     lockfilePath: root + ".agy-comfyui-update.lock"
   });
   try {
-    return recoverBundleSwap(root, managedEntries), await applyCheckedUpdate(options);
+    recoverBundleSwap(root, managedEntries);
+    let manifest = JSON.parse(fs12.readFileSync(path12.join(root, "plugin.json"), "utf8"));
+    if (manifest?.name !== UPDATE_REPO_NAME || typeof manifest.version != "string" || !parseSemver(manifest.version))
+      throw Error("\u5F53\u524D\u5B89\u88C5\u7684 plugin.json \u4E0D\u53EF\u6838\u9A8C\uFF0C\u672A\u66F4\u65B0\u3002");
+    return await applyCheckedUpdate(options, root);
   } finally {
     await release();
   }
 }
-async function applyCheckedUpdate(options) {
-  let check = await checkPluginUpdate(options), info = detectInstallInfo(check.pluginRoot, options.dataDir), { archiveUrl } = resolveUpdateEndpoints(options), branch = check.branch;
+async function applyCheckedUpdate(options, root) {
+  let before = inspectPluginRoot(root, options.dataDir), check = await checkUpdateForInstall(options, before), info = inspectPluginRoot(root, options.dataDir);
+  if (info.currentVersion !== before.currentVersion || info.installMode !== before.installMode || info.localCommitSha !== before.localCommitSha || info.localBranch !== before.localBranch || info.dirty !== before.dirty || info.receiptSidecar !== before.receiptSidecar)
+    throw Error("\u68C0\u6D4B\u540E\u672C\u5730\u5B89\u88C5\u5DF2\u53D8\u5316\uFF0C\u672A\u66F4\u65B0\u3002\u8BF7\u91CD\u65B0\u68C0\u67E5\u3002");
+  let { archiveUrl } = resolveUpdateEndpoints(options), branch = check.branch;
   if (options.expectedCommitSha !== void 0 && (!COMMIT_ID.test(options.expectedCommitSha) || options.expectedCommitSha.toLowerCase() !== check.remoteCommitSha))
     throw Error(`\u68C0\u6D4B\u540E ${branch} \u7684\u76EE\u6807\u63D0\u4EA4\u5DF2\u53D8\u5316\u6216\u65E0\u6CD5\u786E\u8BA4\uFF0C\u8BF7\u91CD\u65B0\u68C0\u6D4B\u540E\u518D\u66F4\u65B0\u3002`);
   let updateLabel = check.remoteBuildKind === "experimental" ? "\u5B9E\u9A8C\u7248\u672C\u66F4\u65B0" : "\u63D2\u4EF6\u66F4\u65B0";

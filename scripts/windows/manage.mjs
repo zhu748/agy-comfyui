@@ -11,6 +11,7 @@ import { join, dirname, resolve, relative, isAbsolute, delimiter } from "node:pa
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { verifyRuntime } from "./verify-runtime.mjs";
+import { releasePathRegistry } from "./release-paths.mjs";
 
 const id = "agy-comfyui";
 const source = fileURLToPath(new URL("../../", import.meta.url));
@@ -141,10 +142,11 @@ async function refuseLinks(p) {
   }
 }
 async function walk(root, skipReceipt = false) {
-  const files = Object.create(null);
+  const files = Object.create(null), register = releasePathRegistry();
   async function scan(loc, rel) {
     const s = await lstat(loc);
     if (s.isSymbolicLink()) fail("Refusing symbolic link or junction: " + loc);
+    if (rel) register(rel, s.isDirectory() ? "directory" : "file");
     if (s.isDirectory()) {
       if (rel) files[rel + "/"] = "directory";
       for (const name of (await readdir(loc)).sort()) {
@@ -281,7 +283,7 @@ async function uninstall(checkOnly) {
       ". Your external data, host Sidecar preference and ComfyUI were not modified by this script.",
   );
 }
-async function checkReleasedFiles(stage, inputs) {
+async function checkReleasedFiles(inputs, actual) {
   const sums = join(source, "SHA256SUMS.txt"),
     s = await stat(sums);
   if (!s) {
@@ -296,26 +298,25 @@ async function checkReleasedFiles(stage, inputs) {
   }
   if (!s.isFile() || s.isSymbolicLink() || s.size > 16 * 1024 * 1024)
     fail("Invalid release SHA256SUMS.txt");
-  const expected = Object.create(null);
+  const expected = Object.create(null), register = releasePathRegistry();
+  register("SHA256SUMS.txt");
   for (const row of (await readFile(sums, "utf8")).split(/\r?\n/)) {
     if (!row) continue;
     const m = /^([a-f0-9]{64})  (.+)$/.exec(row);
     if (
       !m ||
-      m[2].includes("\\") ||
-      m[2].includes(":") ||
-      m[2].split("/").some((part) => !part || part === "." || part === "..") ||
+      m[2] === "SHA256SUMS.txt" ||
       Object.hasOwn(expected, m[2])
     )
       fail("Invalid or duplicate release checksum entry.");
+    register(m[2]);
     expected[m[2]] = m[1];
   }
   const selected = Object.create(null);
   for (const [k, v] of Object.entries(expected)) {
     if (inputs.some((p) => k === p || k.startsWith(p + "/"))) selected[k] = v;
   }
-  const actual = await walk(stage),
-    regular = Object.fromEntries(Object.entries(actual).filter(([k]) => !k.endsWith("/"))),
+  const regular = Object.fromEntries(Object.entries(actual).filter(([k]) => !k.endsWith("/"))),
     delta = diff(selected, regular);
   if (delta.length)
     fail(
@@ -363,7 +364,8 @@ async function install({ sidecar, checkOnly, validateOnly }) {
       await mkdir(dirname(dest), { recursive: true });
       await cp(p, dest, { recursive: true, errorOnExist: true, force: false, verbatimSymlinks: true });
     }
-    await checkReleasedFiles(stage, inputs);
+    const files = await walk(stage); // Also validate a manually rebuilt source without sums.
+    await checkReleasedFiles(inputs, files);
     const report = JSON.parse(await agy(["plugin", "validate", stage, "--strict", "--json"]));
     if (
       report.name !== id ||
@@ -385,7 +387,7 @@ async function install({ sidecar, checkOnly, validateOnly }) {
       );
       return;
     }
-    const files = await walk(stage);
+    if (diff(files, await walk(stage)).length) fail("Staged release changed during validation; nothing installed.");
     await writeFile(
       join(stage, receiptName),
       JSON.stringify({ marker, id, version: meta.version, sidecarDefinition: sidecar, files }, null, 2) +

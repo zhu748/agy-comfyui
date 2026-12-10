@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gatherPackageEntries, preparePackageEntry, gitPackagePaths } from './package-snapshot.mjs';
 import { createHash } from 'node:crypto';
+import { releasePathRegistry } from './windows/release-paths.mjs';
 import { execFileSync } from 'node:child_process';
 const root = fileURLToPath(new URL('..', import.meta.url)),
   args = process.argv.slice(2);
@@ -89,6 +90,14 @@ try {
 } catch { /* Building from an extracted source package requires no Git. */ }
 const sources=new Map(snapshot);
 for (const p of sourceOnly) await gatherPackageEntries(root,p,sources,allowed);
+for (const entries of [snapshot, sources]) {
+  const register = releasePathRegistry();
+  register('SHA256SUMS.txt');
+  for (const name of entries.keys()) {
+    if (name === 'SHA256SUMS.txt') throw Error('Reserved release checksum filename');
+    register(name);
+  }
+}
 // A rejected source-only entry must not replace last run's install ZIP.
 await pack('agy-comfyui-' + ver + '.zip', snapshot);
 await pack('agy-comfyui-' + ver + '-source.zip', sources);

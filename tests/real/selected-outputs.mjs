@@ -81,6 +81,18 @@ try {
   const wrong=await client.callTool({name:'comfyui_list_models',arguments:{type:'checkpoints',expectedRevision:catalog.revision}});
   assert.equal(wrong.isError,true); assert.equal((wrong.structuredContent??JSON.parse(wrong.content[0].text)).code,'MODEL_CATALOG_CHANGED');
   console.log('PASS live ComfyUI model catalog: '+expectedFolders.length+' folders match /api/models; a folder token cannot pin checkpoint names.');
+  const info=await (await read('/api/object_info')).json();
+  const category='audio', keys=Object.keys(info).filter(k=>info[k].category?.toLowerCase().startsWith(category)).sort();
+  assert.ok(keys.length>3);
+  const firstNodes=await call('list_nodes',{category,limit:3,expectedComfyUrl:endpoint});
+  assert.equal(firstNodes.totalInstalled,Object.keys(info).length); assert.equal(firstNodes.matched,keys.length);
+  assert.deepEqual(firstNodes.nodes.map(n=>n.classType),keys.slice(0,3)); assert.equal(firstNodes.nextOffset,3);
+  const nextNodes=await call('list_nodes',{category,limit:3,offset:firstNodes.nextOffset,
+    expectedRevision:firstNodes.revision,expectedComfyUrl:endpoint});
+  assert.deepEqual(nextNodes.nodes.map(n=>n.classType),keys.slice(3,6));
+  const otherCategory=await client.callTool({name:'comfyui_list_nodes',arguments:{category:'image',expectedRevision:firstNodes.revision}});
+  assert.equal(otherCategory.isError,true); assert.equal((otherCategory.structuredContent??JSON.parse(otherCategory.content[0].text)).code,'NODE_CATALOG_CHANGED');
+  console.log('PASS real /api/object_info: '+firstNodes.totalInstalled+' classes, '+keys.length+' in audio category; exact first two pages and cross-filter refusal.');
   const graph={
     '1':{class_type:'EmptyImage',inputs:{width:80,height:72,batch_size:1,color:12345}},
     '2':{class_type:'SaveImage',inputs:{images:['1',0],filename_prefix:'selected/image'}},
@@ -116,6 +128,19 @@ try {
   assert.deepEqual(await (await read('/history')).json(),{});
   console.log('PASS real SaveAudioAdvanced /object_info: pinned MP3 continuation, crossed Opus pin refused, saved Opus parameter choices match the device; zero jobs.');
   const {workflow}=await call('import_workflow',{name:'Test selected outputs',workflowJson:graph});
+  // The Studio button submits this exact pinned action. Verify the official
+  // service actually wrote our private fixture, not just a successful tool reply.
+  const push={action:'save_comfy_userdata',workflowId:workflow.id,confirm:true,expectedWorkflowUpdatedAt:workflow.updatedAt,expectedComfyUrl:endpoint};
+  const desktopPath='workflows/Test_selected_outputs.json', desktopRoute='/api/userdata/'+encodeURIComponent(desktopPath);
+  const wrongPush=await client.callTool({name:'comfyui_ui_workflow_action',arguments:{...push,expectedComfyUrl:url}});
+  assert.equal(wrongPush.isError,true);
+  assert.equal((wrongPush.structuredContent??JSON.parse(wrongPush.content[0].text)).code,'COMFY_ENDPOINT_MISMATCH');
+  const missing=await fetch(url+desktopRoute); assert.equal(missing.status,404); await missing.body?.cancel();
+  const saved=await call('ui_workflow_action',push); assert.equal(saved.ok,true); assert.equal(saved.comfyUrl,endpoint);
+  assert.equal(saved.savedPath,desktopPath); assert.equal(saved.workflowUpdatedAt,workflow.updatedAt);
+  assert.deepEqual(await (await read(desktopRoute)).json(),graph);
+  assert.deepEqual(await (await read('/api/history')).json(),{});
+  console.log('PASS real pinned Studio Desktop-save action: wrong displayed device wrote no file; correct action returned exact revision, full userdata graph matched, zero jobs.');
   const args={workflowId:workflow.id,outputNodes:['2','4'],params:{'1.width':96}};
   const plan=(await call('validate_workflow',{...args,includePlan:true})).executionPlan;
   assert.equal(plan.nodeCountAfterSelection,4); assert.equal(plan.nodeCountBeforeSelection,5);
@@ -176,6 +201,54 @@ try {
   ].join('\n')],{input:deviceVideo,encoding:'utf8',timeout:15000});
   assert.equal(decoded.status,0,decoded.error?.message??decoded.stderr);
   assert.deepEqual(JSON.parse(decoded.stdout),['h264',64,48,6,1,3]);
+  // Exercise the public upload entry point against the real multipart service.
+  // Two different, patterned RGB fixtures under the same requested name force
+  // ComfyUI (not the client) to choose a non-clobber name. Trust its exact receipt.
+  function imageScript(code, input) {
+    const out=spawnSync(python,['-c',code],{input,timeout:15000});
+    assert.equal(out.status,0,out.error?.message??out.stderr.toString());
+    return out.stdout;
+  }
+  const w=13,h=7;
+  function pattern(shift) {
+    const rgb=Buffer.alloc(w*h*3);
+    for(let y=0;y<h;y++) for(let x=0;x<w;x++) {
+      const i=(y*w+x)*3;
+      rgb[i]=(x*17+y+shift)%256; rgb[i+1]=(x+y*29+shift)%256; rgb[i+2]=(x*7+y*11+shift)%256;
+    }
+    return rgb;
+  }
+  const pngFor=rgb=>imageScript("from PIL import Image; import sys; Image.frombytes('RGB',(13,7),sys.stdin.buffer.read()).save(sys.stdout.buffer,'PNG')",rgb);
+  const [one,two]=[pattern(3),pattern(37)], [png1,png2]=[pngFor(one),pngFor(two)];
+  const filename='agy-acceptance-pattern.png';
+  const wrongName='wrong-endpoint-pattern.png';
+  const noUpload=await client.callTool({name:'comfyui_upload_media',arguments:{filename:wrongName,base64:png1.toString('base64'),expectedComfyUrl:url}});
+  assert.equal(noUpload.isError,true);
+  assert.equal((noUpload.structuredContent??JSON.parse(noUpload.content[0].text)).code,'COMFY_ENDPOINT_MISMATCH');
+  const absent=await fetch(url+'/api/view?'+new URLSearchParams({filename:wrongName,type:'input'}));
+  assert.equal(absent.status,404); await absent.body?.cancel();
+  const upload=async(bytes)=>(await call('upload_media',{filename,base64:bytes.toString('base64'),overwrite:false,expectedComfyUrl:endpoint})).uploaded;
+  const receipt1=await upload(png1), receipt2=await upload(png2);
+  assert.deepEqual(receipt1,{name:filename,type:'input',subfolder:''});
+  assert.equal(receipt2.type,'input'); assert.equal(receipt2.subfolder,''); assert.notEqual(receipt2.name,receipt1.name);
+  const fromInput=async r=>Buffer.from(await (await read('/api/view?'+new URLSearchParams({filename:r.name,subfolder:r.subfolder,type:r.type}))).arrayBuffer());
+  assert.deepEqual(await fromInput(receipt1),png1); assert.deepEqual(await fromInput(receipt2),png2);
+  const mediaGraph={'1':{class_type:'LoadImage',inputs:{image:receipt2.name}},
+    '2':{class_type:'SaveImage',inputs:{images:['1',0],filename_prefix:'selected/uploaded-pattern'}}};
+  const mediaRequest={workflowJson:mediaGraph,outputNodes:['2'],expectedComfyUrl:endpoint};
+  const mp=await call('validate_workflow',{...mediaRequest,includePlan:true});
+  assert.equal(mp.valid,true,JSON.stringify(mp.errors)); assert.equal(mp.liveValidated,true);
+  const beforeMedia=Object.keys(await (await read('/api/history')).json()).sort();
+  const mediaJob=(await call('run_workflow',{...mediaRequest,mode:'async',idempotencyKey:'real-upload-pattern'})).job;
+  assert.equal((await call('wait_job',{jobId:mediaJob.id,timeoutSec:30})).job.status,'completed');
+  const afterMedia=await (await read('/api/history')).json(),mediaRow=afterMedia[mediaJob.promptId];
+  assert.deepEqual(Object.keys(afterMedia).sort(),[...beforeMedia,mediaJob.promptId].sort());
+  assert.equal(mediaRow.prompt[2]['1'].inputs.image,receipt2.name);
+  assert.equal(mediaRow.prompt[3].agy_job_id,mediaJob.id);
+  const [mr]=mediaRow.outputs['2'].images;
+  const fromMedia=Buffer.from(await (await read('/api/view?'+new URLSearchParams({filename:mr.filename,subfolder:mr.subfolder,type:mr.type}))).arrayBuffer());
+  assert.equal(fromMedia.readUInt32BE(16),w); assert.equal(fromMedia.readUInt32BE(20),h);
+  assert.deepEqual(imageScript("from PIL import Image; import io,sys; im=Image.open(io.BytesIO(sys.stdin.buffer.read())); assert im.mode=='RGB'; sys.stdout.buffer.write(im.tobytes())",fromMedia),two);
   await stopDevice(); // Range reads must now come from the archive, not an online device.
   const {outputs:clips}=await call('get_outputs',{jobId:clip.id,includeImageBlocks:false});
   assert.equal(clips.length,1); assert.equal(clips[0].kind,'video'); assert.equal(clips[0].jobId,clip.id);
@@ -193,6 +266,10 @@ try {
     assert.deepEqual(Buffer.concat(chunks),expectedBytes);
     return chunks.length;
   }
+  const {outputs:patternFiles}=await call('get_outputs',{jobId:mediaJob.id,includeImageBlocks:false});
+  assert.equal(patternFiles.length,1); assert.equal(patternFiles[0].kind,'image'); assert.equal(patternFiles[0].jobId,mediaJob.id);
+  await assertArchived(patternFiles[0],fromMedia);
+  console.log('PASS real public upload twice under one name: both original byte streams retained; runner used device-renamed input, all '+(w*h)+' RGB pixels and offline output archive match.');
   const pieces=await assertArchived(clips[0],deviceVideo);
   console.log('PASS SDK-driven stock MP4/H.264 re-encode: 3 decoded 64x48 frames at 6 fps; '+
     deviceVideo.length+' B recovered offline in '+pieces+' revision-pinned chunks.');

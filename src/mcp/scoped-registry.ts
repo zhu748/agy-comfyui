@@ -176,6 +176,8 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       return text({code:'JOB_TEXT_READ_ONLY',error:'textView 仅读取已保存的本地文字；不能同时要求联网核对。'},true);
     if(k==='get_media' && raw.mediaRevision!==undefined && (explicit || legacyJob(raw.jobId)))
       return text({code:'MEDIA_REVISION_UNSUPPORTED',error:'旧工作区不提供归档媒体版本。'},true);
+    if(k==='upload_media' && explicit && raw.expectedComfyUrl!==undefined)
+      return text({code:'MEDIA_UPLOAD_PIN_UNSUPPORTED',submitted:false,error:'旧工作区使用独立设备设置；原生设备锁不适用。未上传。'},true);
     if(explicit && has(k)){
       // Previous programmatic clients retain exact input/output semantics.
       if(!KEY.test(raw.sessionKey||''))throw Error('旧工作区密钥无效。');
@@ -352,7 +354,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       }));
       if(k==='get_preview'&&!targetPrivate)return text(await native.getNativePreview(ctx.store,raw.jobId,owner,raw));
       if(k==='output_path'&&!targetPrivate){
-        const p=await native.nativeOutputPath(ctx.store,raw.jobId,owner,{outputId:raw.outputId,device:ctx.client});
+        const p=await native.nativeOutputPath(ctx.store,raw.jobId,owner,{outputId:raw.outputId,device:ctx.client,signal:e.signal});
         if(raw.openDirectory){
           e.signal.throwIfAborted();
           const dir=path.dirname(p.path);

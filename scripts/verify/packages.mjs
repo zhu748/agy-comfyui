@@ -8,18 +8,24 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {unzipSync} from 'fflate';
 import {verifyRuntime} from '../windows/verify-runtime.mjs';
+import {releasePathRegistry} from '../windows/release-paths.mjs';
 const root=fileURLToPath(new URL('../../',import.meta.url));
 const version=JSON.parse(await fs.readFile(path.join(root,'plugin.json'),'utf8')).version;
 const base=path.join(root,'release','agy-comfyui-'+version);
 const sha=b=>createHash('sha256').update(b).digest('hex');
 async function checked(file){
-  const entries=unzipSync(await fs.readFile(file));
+  const register=releasePathRegistry(),members=new Set();
+  const entries=unzipSync(await fs.readFile(file),{filter:({name})=>{
+    assert.ok(!name.endsWith('/')&&!members.has(name), 'unexpected or duplicate ZIP member');
+    register(name); members.add(name); return true;
+  }});
+  assert.equal(Object.keys(entries).length,members.size,'ZIP members did not decode one-to-one');
   const lines=Buffer.from(entries['SHA256SUMS.txt']).toString('utf8').trimEnd().split('\n');
   const names=new Set();
   for(const line of lines){
     const match=/^([a-f0-9]{64})  (.+)$/.exec(line);
-    assert.ok(match && !match[2].includes('\\') && !match[2].includes(':') &&
-      !match[2].split('/').some(p=>!p || p==='.' || p==='..') && !names.has(match[2]), 'invalid checksum row');
+    assert.ok(match && match[2]!=='SHA256SUMS.txt' && Object.hasOwn(entries,match[2]) &&
+      !names.has(match[2]), 'invalid checksum row');
     const [,h,name]=match;names.add(name);assert.equal(sha(entries[name]),h,name);
   }
   assert.deepEqual([...names].sort(),Object.keys(entries).filter(n=>n!=='SHA256SUMS.txt').sort());

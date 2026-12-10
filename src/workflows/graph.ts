@@ -183,6 +183,13 @@ function socketTypesMatch(a: SocketType, b: SocketType): boolean {
   return String(a).split(",").some(t => accepted.has(t.trim()));
 }
 
+function canvasLinkId(value: unknown): number | undefined {
+  if (typeof value !== "number" && !(typeof value === "string" && /^\d+$/.test(value)))
+    return;
+  const id = Number(value);
+  if (Number.isSafeInteger(id) && id >= 0) return id;
+}
+
 export function canvasLinkForInput(
   node: UiNode,
   slot: number,
@@ -190,7 +197,8 @@ export function canvasLinkForInput(
 ): UiGraphLink | undefined {
   const linkId = node.inputs?.[slot]?.link;
   if (linkId == null) return;
-  const link = linkMap.get(Number(linkId));
+  const exactId = canvasLinkId(linkId);
+  const link = exactId === undefined ? undefined : linkMap.get(exactId);
   if (!link) throw Error(`Canvas link ${linkId} is missing or invalid. Export Workflow (API) from ComfyUI to resolve the graph.`);
   if (link.targetNodeId !== String(node.id) || link.targetSlot !== slot)
     throw Error(`Canvas link ${linkId} does not target node ${node.id} input slot ${slot}. Correct the connections in ComfyUI or export Workflow (API).`);
@@ -198,23 +206,45 @@ export function canvasLinkForInput(
 }
 
 /** Both ends of the canvas link table refer to real, identified sockets.
- * Check inverse target pointers as well, so a stale row cannot be silently
- * dropped or revived. Older exports may omit the source's output list. */
+ * Do not guess which origin/target to use if either stored pointer contradicts
+ * it. Older exports can omit the source output list, or a socket's links. */
 export function checkCanvasLinks(
   nodes: Map<string, UiNode>, links: Map<number, UiGraphLink>, inSubgraph: boolean,
 ) {
+  const sourcePointers = new Map<UiNode, Map<number, Set<number>>>();
+  const repair = "Correct the connections in ComfyUI or export Workflow (API).";
   for (const node of nodes.values()) {
     for (let slot = 0; slot < (node.inputs?.length ?? 0); slot++)
       canvasLinkForInput(node, slot, links);
+    if (!Array.isArray(node.outputs)) continue;
+    for (const [slot, output] of node.outputs.entries()) {
+      if (!output || !Object.hasOwn(output, "links")) continue;
+      const raw = output.links;
+      if (raw !== null && !Array.isArray(raw))
+        throw Error(`Invalid canvas output link list on node ${node.id} slot ${slot}. ${repair}`);
+      const ids = new Set<number>();
+      for (const pointer of raw ?? []) {
+        const exactId = canvasLinkId(pointer);
+        const link = exactId === undefined ? undefined : links.get(exactId);
+        if (!link || link.originNodeId !== String(node.id) || link.originSlot !== slot || ids.has(link.id))
+          throw Error(`Canvas output link on node ${node.id} slot ${slot} does not identify a unique matching origin. ${repair}`);
+        ids.add(link.id);
+      }
+      const pointers = sourcePointers.get(node) ?? new Map<number, Set<number>>();
+      pointers.set(slot, ids);
+      sourcePointers.set(node, pointers);
+    }
   }
   const subgraphOutputSlots = new Set<number>();
-  const repair = "Correct the connections in ComfyUI or export Workflow (API).";
   for (const link of links.values()) {
     const source = nodes.get(link.originNodeId);
     if (!source && !(inSubgraph && link.originNodeId === "-10"))
       throw Error(`Canvas link ${link.id} refers to missing node ${link.originNodeId}. ${repair}`);
     if (Array.isArray(source?.outputs) && !source.outputs[link.originSlot])
       throw Error(`Canvas link ${link.id} refers to missing output slot ${link.originSlot} on node ${link.originNodeId}. ${repair}`);
+    const pointers = source && sourcePointers.get(source)?.get(link.originSlot);
+    if (pointers && !pointers.has(link.id))
+      throw Error(`Canvas link ${link.id} is absent from node ${link.originNodeId} output slot ${link.originSlot}. ${repair}`);
     const target = nodes.get(link.targetNodeId);
     if (!target) {
       if (!(inSubgraph && link.targetNodeId === "-20"))

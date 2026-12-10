@@ -15,6 +15,28 @@ export function dynamicComboOptions(spec: unknown): readonly unknown[] | undefin
   if (Array.isArray(options) && options.length <= MAX_BRANCHES) return options;
 }
 
+function branchInputs(branch: unknown): Record<string, unknown> | undefined {
+  const inputs = own(branch, "inputs");
+  if (inputs === undefined) return {};
+  if (inputs !== null && typeof inputs === "object" && !Array.isArray(inputs))
+    return inputs as Record<string, unknown>;
+}
+
+/** Keep wire indices (including rejected entries) so a cursor advances past bad
+ * rows. An option is usable iff execution can resolve one well-formed branch. */
+export function dynamicComboChoiceSlots(spec: unknown): readonly (string | undefined)[] | undefined {
+  const options = dynamicComboOptions(spec);
+  if (!options) return;
+  const counts = new Map<string, number>();
+  const rows = options.map(option => {
+    const key = own(option, "key");
+    if (typeof key !== "string") return;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+    return { key, option };
+  });
+  return rows.map(row => row && counts.get(row.key) === 1 && branchInputs(row.option) ? row.key : undefined);
+}
+
 /** A selector is usable only if the exact active key has one definition.
  * Empty leaves may omit their input object. Never pick a first duplicate. */
 export function selectedDynamicComboInputs(spec: unknown, value: unknown): Record<string, unknown> | undefined {
@@ -28,10 +50,7 @@ export function selectedDynamicComboInputs(spec: unknown, value: unknown): Recor
     branch = option;
   }
   if (branch === undefined) return;
-  const inputs = own(branch, "inputs");
-  if (inputs === undefined) return {};
-  if (inputs !== null && typeof inputs === "object" && !Array.isArray(inputs))
-    return inputs as Record<string, unknown>;
+  return branchInputs(branch);
 }
 
 /** Read the schema of one executable input. A dotted field under a dynamic

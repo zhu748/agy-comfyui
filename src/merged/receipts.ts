@@ -1,5 +1,5 @@
 import { deviceOutputFile } from "./directory-policy.js";
-import { ComfyClient } from "../comfyui/client.js";
+import { ComfyClient, ComfyResponseTooLargeError } from "../comfyui/client.js";
 import { assertAllowedComfyUrl } from "../comfyui/discovery.js";
 import { extractMediaRefsFromOutputMap } from "../jobs/job-manager.js";
 // Project-owned MCP capabilities for an existing native job. Receipts contain no
@@ -115,7 +115,7 @@ function rawOutput(store: PluginStore, j: ComfyJob, id: string) {
     throw Error("归档路径已移动或不属于此任务。");
   return { o, candidate };
 }
-function range(total: number, opts: { offset?: number; limit?: number }) {
+function range(total: number, opts: { offset?: number; limit?: number }, maximum = MAX_CHUNK) {
   const offset = opts.offset ?? 0,
     limit = opts.limit ?? MAX_CHUNK;
   if (
@@ -124,7 +124,7 @@ function range(total: number, opts: { offset?: number; limit?: number }) {
     offset >= total ||
     !Number.isInteger(limit) ||
     limit < 1 ||
-    limit > MAX_CHUNK
+    limit > maximum
   )
     throw Error("无效媒体分片范围。");
   const end = Math.min(total, offset + limit);
@@ -146,7 +146,7 @@ async function readArchive(
   store: PluginStore,
   j: ComfyJob,
   id: string,
-  opts: MediaReadOptions & { requireWholeFile?: true },
+  opts: MediaReadOptions & { requireWholeFile?: true; inlineLimit?: number },
 ) {
   opts.signal?.throwIfAborted();
   const { o, candidate } = rawOutput(store, j, id);
@@ -172,9 +172,9 @@ async function readArchive(
       throw Error("归档媒体版本已变化；请从首块重新读取。");
     const total = Number(st.size);
     if (!Number.isSafeInteger(total)) throw Error("无效归档媒体大小。");
-    const { offset, end, nextOffset } = range(total, opts);
+    const { offset, end, nextOffset } = range(total, opts, opts.inlineLimit);
     if (opts.requireWholeFile && (offset!==0 || nextOffset!==undefined))
-      throw Error("完整媒体超过内联大小上限。");
+      throw new ComfyResponseTooLargeError(opts.limit??MAX_CHUNK,total);
     const b = Buffer.alloc(end - offset);
     for (let pos = 0; pos < b.length; ) {
       const r = await handle.read(b, pos, b.length - pos, offset + pos);
@@ -272,6 +272,15 @@ export async function getNativeMedia(
     client.viewOutputRange(o,opts.offset,opts.limit,{mediaRevision:opts.mediaRevision,signal}));
 }
 
+/** Studio's inline archive follows the same exact-record and inode rules as
+ * canonical media readback. The larger app-only cap never expands chunk RPCs. */
+export async function readNativeArchiveInlineMedia(
+  store:PluginStore, job:ComfyJob, outputId:string, limit:number, signal?:AbortSignal,
+) {
+  if(!Number.isSafeInteger(limit)||limit<1||limit>700*1024)throw Error("无效的工作室内联媒体读取大小。");
+  return readArchive(store,job,outputId,{limit,signal,inlineLimit:limit,requireWholeFile:true});
+}
+
 /** Studio's bounded full-file fallback carries the same history evidence as
  * the model-facing chunked reader. The caller already authorizes the job. */
 export async function readNativeDeviceInlineMedia(
@@ -298,6 +307,7 @@ async function withVerifiedNativeDeviceOutput<T>(
   const selected = currentUrl();
   if (
     !j.comfyUrl ||
+    j.comfyEndpointInferred ||
     o.type !== "output" ||
     assertAllowedComfyUrl(j.comfyUrl, false) !==
       assertAllowedComfyUrl(selected, false)
@@ -336,7 +346,7 @@ export async function nativeOutputPath(
   store: PluginStore,
   jobId: string,
   scope: NativeScope,
-  opts: { outputId: string; device?: ComfyClient },
+  opts: { outputId: string; device?: ComfyClient; signal?: AbortSignal },
 ) {
   const j = ownJob(store, jobId, scope), o=visible(store,j).find(x=>x.id===opts.outputId);
   if(!o) throw Error("未找到此任务的本机输出。");
@@ -348,9 +358,7 @@ export async function nativeOutputPath(
   }
   // Directory grant is for locating an owned, known formal output only; no
   // arbitrary pathname argument, media read, temp/input, upload, or removal.
-  if(!j.comfyUrl || assertAllowedComfyUrl(j.comfyUrl,false)!==assertAllowedComfyUrl(opts.device?.getBaseUrl() ?? store.getSettings().comfyUrl,false))
-    throw Error("请先连接生成此输出的原本机设备。");
-  return {path:deviceOutputFile(store,o)};
+  return withVerifiedNativeDeviceOutput(store,j,o,opts,async()=>({path:deviceOutputFile(store,o)}));
 }
 export function forgetNativeAsset(
   store: PluginStore,

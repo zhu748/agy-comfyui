@@ -634,6 +634,18 @@ export class PluginStore {
     });
   }
 
+  /** Admission is insert-only. A peer may have committed the same reservation
+   * while this submission was awaiting the catalog, socket or route probe. */
+  reserveNewJob(job: ComfyJob): void {
+    this.change(() => {
+      if (Object.hasOwn(this.state.jobs, job.id))
+        throw Error("Reserved submission already exists. Refusing to issue another prompt.");
+      this.state.jobs[job.id] = { ...job, revision: 1 };
+      this.save();
+      job.revision = 1;
+    });
+  }
+
   saveJob(
     job: ComfyJob,
     observed?: { revision: number; promptId: string; comfyUrl?: string },

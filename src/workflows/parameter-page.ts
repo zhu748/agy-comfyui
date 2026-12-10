@@ -1,6 +1,6 @@
 import type { ParamKind, WorkflowParamSpec } from "../shared/types.js";
 import { seedInteger } from "./seed.js";
-import { parameterInputLookup, type resolveWorkflowInputSpec } from "./input-schema.js";
+import { DYNAMIC_COMBO_V3, dynamicComboChoiceSlots, parameterInputLookup, type resolveWorkflowInputSpec } from "./input-schema.js";
 
 export const WORKFLOW_PARAMETER_PAGE_LIMITS = Object.freeze({
   searchLength: 160,
@@ -117,16 +117,19 @@ function ownValue(object: unknown, key: string): unknown {
 function parameterChoices(param: WorkflowParamSpec, input: ReturnType<typeof resolveWorkflowInputSpec>, catalog?: Record<string, unknown>): {
   source?: WorkflowParameterPageItem["choiceSource"];
   values?: readonly unknown[];
-  dynamicKeys?: boolean;
 } {
   const { spec, dynamicPath } = input;
   if (spec !== undefined) {
     if (!Array.isArray(spec)) return { source: "live" };
     const [type, metadata] = spec;
     if (Array.isArray(type)) return { source: "live", values: type };
-    const options = type === "COMBO" || type === "COMFY_DYNAMICCOMBO_V3" ? ownValue(metadata, "options") : undefined;
+    if (type === DYNAMIC_COMBO_V3) {
+      const values = dynamicComboChoiceSlots(spec);
+      return values ? { source: "live", values } : { source: "unavailable" };
+    }
+    const options = type === "COMBO" ? ownValue(metadata, "options") : undefined;
     return Array.isArray(options)
-      ? { source: "live", values: options, dynamicKeys: type === "COMFY_DYNAMICCOMBO_V3" }
+      ? { source: "live", values: options }
       : { source: "live" };
   }
   if (dynamicPath) return { source: "unavailable" };
@@ -214,8 +217,7 @@ function projectParameterPage<T>(
         if (row.choiceCount) row.choiceValuesOmitted = "prompt";
       } else if (options.includeChoices) {
         const window = choices.values.slice(choiceOffset, choiceOffset + choiceLimit);
-        const literals = choices.dynamicKeys ? window.map(option => ownValue(option, "key")) : window;
-        const available = literals.filter(value => boundedLiteral(value, choiceBytes, true));
+        const available = window.filter(value => boundedLiteral(value, choiceBytes, true));
         const end = choiceOffset + window.length;
         row.choicePage = {
           offset: choiceOffset,
@@ -337,8 +339,7 @@ export function workflowEditorChoices(
   if (param.kind === "positive_prompt" || param.kind === "negative_prompt")
     return { key, total, offset, limit, items: [], omittedCount: 0, source, ...(total ? { choiceValuesOmitted: "prompt" as const } : {}) };
   const window = choices.values?.slice(offset, offset + limit) ?? [];
-  const literals = choices.dynamicKeys ? window.map(option => ownValue(option, "key")) : window;
-  const items = literals.filter(value => boundedLiteral(value, WORKFLOW_PARAMETER_PAGE_LIMITS.choiceBytes, true));
+  const items = window.filter(value => boundedLiteral(value, WORKFLOW_PARAMETER_PAGE_LIMITS.choiceBytes, true));
   const end = offset + window.length;
   return { key, total, offset, limit, items, omittedCount: window.length - items.length, source, ...(end < total ? { nextOffset: end } : {}) };
 }

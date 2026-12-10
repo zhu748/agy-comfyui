@@ -1,5 +1,5 @@
 import { promptRoles, textNodes } from "./conditioning.js";
-import { parameterInputLookup } from "./input-schema.js";
+import { DYNAMIC_COMBO_V3, dynamicComboChoiceSlots, parameterInputLookup } from "./input-schema.js";
 import { isApiLink } from "./graph.js";
 import { isSeedInput, seedInteger, seedValue, type SeedTarget } from "./seed.js";
 import { randomInt } from "node:crypto";
@@ -772,15 +772,8 @@ function resolveChoicesFromObjectInfoSpec(spec: unknown): string[] | undefined {
   if (typeStr === "COMBO" && opts && typeof opts === "object" && Array.isArray((opts as any).options)) {
     return (opts as any).options.slice(0, 500).map((v: unknown) => String(v));
   }
-  if (typeStr === "COMFY_DYNAMICCOMBO_V3" && opts && typeof opts === "object" && Array.isArray((opts as any).options)) {
-    const choices: string[] = [];
-    for (const option of (opts as any).options) {
-      if (typeof option?.key !== "string") continue;
-      choices.push(option.key);
-      if (choices.length === 500) break;
-    }
-    return choices;
-  }
+  if (typeStr === DYNAMIC_COMBO_V3)
+    return dynamicComboChoiceSlots(spec)?.filter((value): value is string => value !== undefined).slice(0, 500);
   return undefined;
 }
 

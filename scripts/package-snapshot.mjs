@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { lstat, readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { deflateRawSync } from 'node:zlib';
+import { assertReleasePath } from './windows/release-paths.mjs';
 
 const table = Array.from({ length: 256 }, (_, x) => {
   for (let i = 0; i < 8; i++) x = x & 1 ? 0xedb88320 ^ (x >>> 1) : x >>> 1;
@@ -42,4 +43,5 @@ export async function gatherPackageEntries(root,relative,snapshot,allowed) {
   if (st.isDirectory()) {
     for (const e of await readdir(full)) await gatherPackageEntries(root,relative+'/'+e,snapshot,allowed);
   } else if (st.isFile()) snapshot.set(relative,preparePackageEntry(await readFile(full)));
+  else throw Error("Unsupported release entry: "+JSON.stringify(relative));
 }

@@ -647,16 +647,25 @@ test(
         '{"sidecars":{"agy-comfyui/comfyui-watcher":{"enabled":true,"projectId":"existing-project"}}}\n';
       await fs.writeFile(config, conf);
       const before = await fs.readFile(path.join(installed, "dist/mcp-server.mjs"));
-      for (const [script, pattern] of [
-        ["Install.ps1", /Existing plugin/],
-        ["Uninstall.ps1", /No valid owner receipt/],
+      const hasPowerShell = invoke(ps, ["-NoProfile", "-NonInteractive", "-Command", "$PSVersionTable.PSVersion.ToString()"]).status === 0;
+      // The refusal belongs to the shipped manager, so cover it on every OS
+      // with the real unmanaged tree. Exercise the PowerShell launchers *as
+      // well* when available; never substitute Node and claim Windows coverage.
+      for (const [action, script, pattern] of [
+        ["install", "Install.ps1", /Existing plugin/],
+        ["uninstall", "Uninstall.ps1", /No valid owner receipt/],
       ]) {
-        const result = invoke(ps, ["-NoProfile", "-NonInteractive", "-File", path.join(root, script)]);
-        assert.notEqual(result.status, 0);
-        assert.match(trim(result), pattern);
-        assert.deepEqual(await fs.readFile(path.join(installed, "dist/mcp-server.mjs")), before);
-        assert.equal(await fs.readFile(sentinel, "utf8"), "do not remove");
-        assert.equal(await fs.readFile(config, "utf8"), conf);
+        const commands = [[process.execPath, [path.join(root, "scripts/windows/manage.mjs"), action]]];
+        if (hasPowerShell) commands.push([ps, ["-NoProfile", "-NonInteractive", "-File", path.join(root, script)]]);
+        for (const [program, argv] of commands) {
+          const result = invoke(program, argv);
+          assert.notEqual(result.status, 0);
+          assert.match(trim(result), pattern);
+          assert.deepEqual(await fs.readFile(path.join(installed, "dist/mcp-server.mjs")), before);
+          assert.equal(await fs.readFile(sentinel, "utf8"), "do not remove");
+          assert.equal(await fs.readFile(config, "utf8"), conf);
+        }
       }
+      t.diagnostic(hasPowerShell ? "unmanaged upstream: manager and PowerShell launchers" : "unmanaged upstream: manager only; no PowerShell launcher available");
     }),
 );

@@ -14,13 +14,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { listDirectoryModels,nativeUploadPath,readNativeUpload,readWorkflowFile } from "../merged/directory-policy.js";
-import { nativeOutputPath, readNativeCatalogImage, readNativeDeviceInlineMedia } from "../merged/receipts.js";
+import { nativeOutputPath, readNativeArchiveInlineMedia, readNativeCatalogImage, readNativeDeviceInlineMedia } from "../merged/receipts.js";
 import { waitForStudioChange } from '../merged/ui-events.js';
 import { studioWorkflowRow } from "./studio-workflow-summary.js";
 import { queueAttachPromptId, queueAttachReceipts } from "./queue-attach-receipt.js";
 import { edgeSaveProofs, isEdgeSaveProof } from "./edge-save-proof.js";
 import { leadingPendingQueue, projectedQueueNumber, QUEUE_READBACK_LIMITS, summarizeQueueGraph } from "../comfyui/queue-readback.js";
 import { readLocalNodeCandidates } from "./node-catalog-snapshot.js";
+import { isCatalogClass, liveNodeCatalog, nodeCatalogChanged } from "./live-node-catalog.js";
 import { modelCatalogChanged, modelCatalogPage, modelCatalogRevision } from "./model-catalog-page.js";
 import { callScope,visibleAsset,visibleJob } from "./call-scope.js";
 import { checkNativeNodePolicy } from "../merged/node-policy.js";
@@ -778,6 +779,21 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
   const editorRevisionKey=randomBytes(32);
   const checkCurrent = (serial: number) => {
     if (serial !== epoch.value) throw Error('连接选择已被较新的操作取代；未改动端点。');
+  };
+
+  const pinUploadDevice = (expected?: string) => {
+    const endpoint = ctx.client.getBaseUrl(), selection = ctx.client.getEndpointSignal(), serial = epoch.value;
+    const mismatch = endpointMismatch(expected,endpoint);
+    if(mismatch)return mismatch;
+    return {
+      endpoint,
+      signal: (request:AbortSignal)=>AbortSignal.any([request,selection]),
+      check: (request:AbortSignal)=>{
+        request.throwIfAborted();
+        if(selection.aborted || endpoint!==ctx.client.getBaseUrl() || serial!==epoch.value)
+          throw Error("上传派发前连接已切换；未发送本次上传。");
+      },
+    };
   };
 
   async function syncUserDataWorkflows(signal: AbortSignal) {
@@ -1545,11 +1561,13 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Search Installed ComfyUI Nodes",
       description:
-        "Search installed ComfyUI node types and custom nodes with bounded results. Use nextOffset to continue; nodeType returns one bounded schema. Use choicePage with nodeType to search/page an input’s exact enum or dynamic branch keys. For later choice pages, reuse the returned revision as expectedRevision to avoid mixing catalogs.",
+        "Search installed ComfyUI node types and custom nodes with bounded results. Use nextOffset and the returned revision as expectedRevision to continue on the same device and filters; nodeType returns one bounded schema. Use choicePage with nodeType to search/page an input’s exact enum or dynamic branch keys. For later choice pages, reuse the returned revision as expectedRevision to avoid mixing catalogs.",
       inputSchema: z.strictObject({
-        search: z.string().optional().describe("Substring match against node type, display name, or category"),
-        category: z.string().optional().describe("Exact or prefix category filter"),
-        nodeType: z.string().optional().describe("Fetch a bounded schema or choice page for this exact node class"),
+        search: z.string().max(512).optional().describe("Substring match against node type, display name, or category"),
+        category: z.string().max(512).optional().describe("Exact or prefix category filter"),
+        nodeType: z.string().max(256).refine(isCatalogClass).optional().describe("Fetch a bounded schema or choice page for this exact node class"),
+        expectedComfyUrl: expectedComfyUrlSchema,
+        expectedRevision: z.string().regex(/^[a-f0-9]{64}$/).optional().describe("Reuse the full-catalog revision when paging with the same filters. For choice pages use choicePage.expectedRevision."),
         choicePage: z.strictObject({
           path: z.array(z.string().min(1).max(256)).min(1).max(17).describe('Exact input name, then alternating selected dynamic branch key and child input, e.g. ["format","mp4","codec"]. Dots in names are literal.'),
           search: z.string().max(256).optional(), offset: z.number().int().min(0).max(1000000).optional(),
@@ -1561,19 +1579,26 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         limit: z.number().int().min(1).max(150).optional().default(40),
       }),
     },
-    async ({ search, category, nodeType, maxChoices, choicePage, offset,limit }, extra) => {
+    async ({ search, category, nodeType, maxChoices, choicePage, offset,limit,expectedRevision,expectedComfyUrl }, extra) => {
       if (choicePage && !nodeType) return jsonTextResult({code:"NODE_TYPE_REQUIRED", error:"choicePage needs an exact nodeType."}, [], true);
+      if (expectedRevision!==undefined && nodeType)
+        return jsonTextResult({code:"NODE_CATALOG_OPTION_CONFLICT",error:"The full-catalog revision can only continue a node listing. Use expectedComfyUrl for an exact schema, or choicePage.expectedRevision for a choice page."},[],true);
       const serial = epoch.value, endpoint = ctx.client.getBaseUrl(), selection = ctx.client.getEndpointSignal();
-      const checkCatalogEndpoint = () => {
-        if (selection.aborted || endpoint !== ctx.client.getBaseUrl() || serial !== epoch.value)
-          throw Error("读取节点期间连接已切换；请重试查看当前设备的节点。");
-      };
+      const mismatch=endpointMismatch(expectedComfyUrl,endpoint);
+      if(mismatch)return jsonTextResult(mismatch,[],true);
+      const changed=()=>selection.aborted || endpoint!==ctx.client.getBaseUrl() || serial!==epoch.value;
+      const signal=AbortSignal.any([selection,extra.signal]);
+      let info: Record<string,unknown>;
+      try {
+        info=await ctx.client.getObjectInfo(nodeType,signal);
+      } catch(error) {
+        extra.signal.throwIfAborted();
+        if(changed())return jsonTextResult(nodeCatalogChanged(!!choicePage),[],true);
+        throw error;
+      }
+      extra.signal.throwIfAborted();
+      if(changed())return jsonTextResult(nodeCatalogChanged(!!choicePage),[],true);
       if (nodeType) {
-        const info = await ctx.client.getObjectInfo(nodeType, extra.signal);
-        checkCatalogEndpoint();
-        if (!info || typeof info !== "object" || Array.isArray(info)) {
-          return jsonTextResult({ code: "CATALOG_UNAVAILABLE", error: "ComfyUI did not return a node catalog." }, [], true);
-        }
         if (!Object.hasOwn(info, nodeType)) return jsonTextResult({
           code: choicePage?.expectedRevision ? "NODE_CHOICES_CHANGED" : "NODE_NOT_FOUND", nodeType,
           error: choicePage?.expectedRevision ? "This node is no longer reported on this device. Drop the previous choice page and search for the current node." :
@@ -1588,47 +1613,9 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         if (result.code) return jsonTextResult({code:result.code, error:result.error, nodeType}, [], true);
         return jsonTextResult({[nodeType]:result.schema, ...result.metadata});
       }
-      const all = await ctx.client.getObjectInfo(undefined, extra.signal);
-      checkCatalogEndpoint();
-      if (!all || typeof all !== "object" || Array.isArray(all)) {
-        return jsonTextResult({ code: "CATALOG_UNAVAILABLE", error: "ComfyUI did not return a node catalog." }, [], true);
-      }
-      const q = search?.toLowerCase();
-      const cat = category?.toLowerCase();
-      const matches: Array<{
-        classType: string;
-        displayName?: string;
-        category?: string;
-        outputNode?: boolean;
-      }> = [];
+      const page=liveNodeCatalog(info,{search,category,offset,limit,expectedRevision},{key:editorRevisionKey,endpoint,epoch:serial});
+      return jsonTextResult(page,[],'code' in page);
 
-      for (const [cls, def] of Object.entries<any>(all)) {
-        const disp = String(def?.display_name || "");
-        const nodeCat = String(def?.category || "");
-        if (cat && !nodeCat.toLowerCase().startsWith(cat)) continue;
-        if (
-          q &&
-          !cls.toLowerCase().includes(q) &&
-          !disp.toLowerCase().includes(q) &&
-          !nodeCat.toLowerCase().includes(q)
-        ) {
-          continue;
-        }
-        matches.push({
-          classType: cls,
-          displayName: disp || undefined,
-          category: nodeCat || undefined,
-          outputNode: Boolean(def?.output_node),
-        });
-      }
-
-      const nodes = matches.slice(offset, offset + limit);
-      return jsonTextResult({
-        totalInstalled: Object.keys(all).length,
-        matched: matches.length,
-        nodes, offset, total: matches.length,
-        ...(offset + nodes.length < matches.length ? { nextOffset: offset + nodes.length } : {}),
-      });
     },
   );
 
@@ -2869,16 +2856,19 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Upload Media to ComfyUI Input",
       description:
-        "Upload a local image, video, or audio file from an authorized workspace or plugin directory into ComfyUI input/ without overwriting existing files unless overwrite=true.",
+        "Upload a local image, video, or audio file from an authorized workspace or plugin directory into ComfyUI input/ without overwriting existing files unless overwrite=true. Pass expectedComfyUrl from connect or the execution plan to refuse a changed device.",
       inputSchema: z.strictObject({
         filePath: z.string().optional(),
         base64: z.string().optional(),
         filename: z.string().optional(),
         subfolder: z.string().optional(),
         overwrite: z.boolean().optional().default(false),
+        expectedComfyUrl: expectedComfyUrlSchema,
       }),
     },
-    async ({ filePath, base64, filename, subfolder, overwrite },extra) => {
+    async ({ filePath, base64, filename, subfolder, overwrite,expectedComfyUrl },extra) => {
+      const route=pinUploadDevice(expectedComfyUrl);
+      if('error' in route)return jsonTextResult(route,[],true);
       let buffer: Buffer;
       let targetName: string;
       if(filePath!==undefined&&base64!==undefined)throw Error("Provide exactly one of filePath or base64.");
@@ -2901,15 +2891,16 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         );
       }
 
-      extra.signal.throwIfAborted();
+      route.check(extra.signal);
       const uploaded = await ctx.client.uploadMedia(buffer, targetName, {
         studioScope:callScope()?.contextId,
         subfolder,
         type: "input",
         overwrite,
-        signal: extra.signal,
+        signal: route.signal(extra.signal),
+        beforeDispatch:()=>route.check(extra.signal),
       });
-      return jsonTextResult({ uploaded });
+      return jsonTextResult({ uploaded,comfyUrl:route.endpoint });
     },
   );
 
@@ -3216,49 +3207,34 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         return jsonTextResult({ error: "Asset not found." }, [], true);
       }
 
-      let buffer: Buffer | undefined;
-      let mimeType = media.mimeType || guessMimeType(media.filename);
-      if (media.localPath && fs.existsSync(media.localPath)) {
-        const safePath = assertPathAuthorized(media.localPath, [ctx.store.paths.outputsDir]);
-        const stat = fs.statSync(safePath);
-        if (stat.size <= MAX_APP_MEDIA_BYTES) {
-          buffer = fs.readFileSync(safePath);
-        } else {
-          return jsonTextResult({
-            tooLargeForInline: true,
-            sizeBytes: stat.size,
-            localPath: media.localPath,
-            filename: media.filename,
-            mimeType,
-          });
+      const owner = targetAsset ? ctx.store.getJob(targetAsset.jobId) : fallbackJob;
+      if (!owner || !visibleJob(owner))
+        return jsonTextResult({ error: "未找到此任务的本地归档或已确认的所属设备；未读取同名资产。" }, [], true);
+      const mimeType=media.mimeType || guessMimeType(media.filename);
+      try {
+        if(media.localPath){
+          try{
+            const local=await readNativeArchiveInlineMedia(ctx.store,owner,media.id,MAX_APP_MEDIA_BYTES,extra.signal);
+            return jsonTextResult({filename:local.filename,mimeType:local.mime,sizeBytes:local.total,
+              localPath:media.localPath,dataUrl:`data:${local.mime};base64,${local.data}`});
+          }catch(error){
+            // Missing archive can fall back; changed/unauthorized identity may
+            // not be converted into a successful same-name media read.
+            if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;
+          }
         }
-      } else {
-        const owner = targetAsset ? ctx.store.getJob(targetAsset.jobId) : fallbackJob;
-        if (!owner || !visibleJob(owner))
-          return jsonTextResult({ error: "未找到此任务的本地归档或已确认的所属设备；未读取同名资产。" }, [], true);
-        try {
-          // Preview is not an archive download. Enforce the inline cap during
-          // the transfer, not after buffering an entire video just to reject it.
-          const viewed = await readNativeDeviceInlineMedia(ctx.store,owner,media.id,ctx.client,MAX_APP_MEDIA_BYTES,extra.signal);
-          mimeType = viewed.mimeType || mimeType;
-          buffer = viewed.buffer;
-        } catch (error) {
-          if (!(error instanceof ComfyResponseTooLargeError)) throw error;
-          return jsonTextResult({
-            tooLargeForInline: true,
-            ...(error.sizeBytes === undefined ? {} : { sizeBytes:error.sizeBytes }),
-            filename: media.filename, mimeType,
-          });
-        }
+        const viewed=await readNativeDeviceInlineMedia(ctx.store,owner,media.id,ctx.client,MAX_APP_MEDIA_BYTES,extra.signal);
+        const mime=viewed.mimeType || mimeType;
+        return jsonTextResult({filename:media.filename,mimeType:mime,sizeBytes:viewed.buffer.length,
+          dataUrl:`data:${mime};base64,${viewed.buffer.toString("base64")}`});
+      }catch(error){
+        if (!(error instanceof ComfyResponseTooLargeError)) throw error;
+        return jsonTextResult({
+          tooLargeForInline: true,
+          ...(error.sizeBytes === undefined ? {} : { sizeBytes:error.sizeBytes }),
+          filename: media.filename, mimeType,
+        });
       }
-
-      return jsonTextResult({
-        filename: media.filename,
-        mimeType,
-        sizeBytes: buffer.length,
-        localPath: media.localPath,
-        dataUrl: `data:${mimeType};base64,${buffer.toString("base64")}`,
-      });
     },
   );
 
@@ -3328,7 +3304,8 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         const asset = assetId ? ctx.store.getAsset(assetId) : undefined;
         const job = jobId ? ctx.store.getJob(jobId) : undefined;
         if(asset && job && (job.studioScope || job.conversationId)) {
-          const selected=await nativeOutputPath(ctx.store,job.id,callScope()??{}, {outputId:asset.id,device:ctx.client});
+          const selected=await nativeOutputPath(ctx.store,job.id,callScope()??{}, {outputId:asset.id,device:ctx.client,signal:extra.signal});
+          extra.signal.throwIfAborted();
           const dir=path.dirname(selected.path);
           await openLocalFolder(dir); return jsonTextResult({ok:true,openedDir:dir});
         }
@@ -3474,6 +3451,8 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       }
 
       if (args.action === "upload_media") {
+        const route=pinUploadDevice(args.expectedComfyUrl);
+        if('error' in route)return jsonTextResult(route,[],true);
         if (!args.mediaBase64 || !args.filename) {
           return jsonTextResult({ error: "Missing mediaBase64 or filename" }, [], true);
         }
@@ -3481,16 +3460,18 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         if (buf.length > 48 * 1024 * 1024) {
           return jsonTextResult({ error: "File too large for inline UI upload (max 48 MiB)." }, [], true);
         }
+        route.check(extra.signal);
         const uploaded = await ctx.client.uploadMedia(buf, path.basename(args.filename), {
           studioScope:callScope()?.contextId,
           type: "input",
           overwrite: false,
-          signal: extra.signal,
+          signal: route.signal(extra.signal),
+          beforeDispatch:()=>route.check(extra.signal),
         });
         const comfyRef = uploaded.subfolder
           ? `${uploaded.subfolder}/${uploaded.name}`
           : uploaded.name;
-        return jsonTextResult({ ok: true, uploaded, comfyRef });
+        return jsonTextResult({ ok: true, uploaded, comfyRef,comfyUrl:route.endpoint });
       }
 
       if (args.action === "validate") {

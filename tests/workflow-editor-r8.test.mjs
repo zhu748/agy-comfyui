@@ -84,10 +84,10 @@ test('exact choice pages read only their window, even after the 500th choice', (
   assert.deepEqual(indices, [610, 611]);
 });
 
-test('legacy choice enrichment does not map or copy past its 500-value cap', () => {
-  const makeOptions = dynamic => {
+test('legacy enum enrichment reads only 500 items; dynamic selectors also honor their execution bound', () => {
+  const makeOptions = (dynamic, count = 5000) => {
     const seen = [];
-    const options = new Proxy(Array.from({ length: 5000 }, (_, i) => dynamic ? { key: String(i) } : String(i)), {
+    const options = new Proxy(Array.from({ length: count }, (_, i) => dynamic ? { key: String(i) } : String(i)), {
       get(target, key, receiver) {
         if (typeof key === 'string' && /^\d+$/.test(key)) seen.push(Number(key));
         return Reflect.get(target, key, receiver);
@@ -95,8 +95,8 @@ test('legacy choice enrichment does not map or copy past its 500-value cap', () 
     });
     return { options, seen };
   };
-  for (const type of ['LEGACY', 'COMBO', 'COMFY_DYNAMICCOMBO_V3']) {
-    const { options, seen } = makeOptions(type === 'COMFY_DYNAMICCOMBO_V3');
+  for (const type of ['LEGACY', 'COMBO']) {
+    const { options, seen } = makeOptions(false);
     const spec = type === 'LEGACY' ? [options] : [type, { options }];
     const parameters = [parameter('model', { inputName: 'file' })];
     const catalog = { KSampler: { input: { required: { file: spec } } } };
@@ -104,5 +104,20 @@ test('legacy choice enrichment does not map or copy past its 500-value cap', () 
     assert.equal(enriched.choices.length, 500);
     assert.equal(enriched.choices.at(-1), '499');
     assert.deepEqual(seen, Array.from({ length: 500 }, (_, i) => i));
+  }
+  for (const count of [2048, 2049]) {
+    const { options, seen } = makeOptions(true, count);
+    const parameters = [parameter('model', { inputName: 'file' })];
+    const spec = ['COMFY_DYNAMICCOMBO_V3', { options }];
+    const catalog = { KSampler: { input: { required: { file: spec } } } };
+    const [enriched] = enrichWorkflowParamsLive(parameters, catalog);
+    if (count === 2048) {
+      assert.equal(enriched.choices.length, 500);
+      // A duplicate can be anywhere in the bounded schema, even after index 499.
+      assert.deepEqual(seen, Array.from({ length: count }, (_, i) => i));
+    } else {
+      assert.equal(enriched.choices, undefined);
+      assert.deepEqual(seen, []);
+    }
   }
 });

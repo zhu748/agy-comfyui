@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import locks from "proper-lockfile";
-import { atomicWriteJson } from "../config/paths.js";
+import { atomicWriteFile } from "../config/paths.js";
 import { logger } from "../shared/logger.js";
 import type { JobManager, SubmitJobOptions } from "./job-manager.js";
 import type { ComfyJob } from "../shared/types.js";
@@ -34,6 +34,10 @@ type BatchProjection = Omit<Batch, "entries"> & {
   })[];
 };
 const MAX_BATCH_BYTES = 8 * 1024 * 1024;
+// Allow every entry's claim timestamp, flags and even a fully escaped,
+// 420-code-unit diagnostic to be added without making its file unreadable.
+const MAX_ENTRIES = 8;
+const BATCH_MUTATION_HEADROOM = MAX_ENTRIES * (420 * 6 + 128);
 const MAX_CACHED_BATCH_PROJECTIONS = 4096;
 const MAX_CACHED_BATCH_PROJECTION_BYTES = 16 * 1024 * 1024;
 const MAX_ONE_PROJECTION_BYTES = 16 * 1024;
@@ -176,7 +180,7 @@ export class ManagedBatches extends EventEmitter {
           typeof batch.title !== "string" || typeof batch.endpoint !== "string" ||
           typeof batch.createdAt !== "string" || typeof batch.paused !== "boolean" ||
           typeof batch.canceled !== "boolean" || !Array.isArray(batch.entries) ||
-          batch.entries.length < 1 || batch.entries.length > 8 ||
+          batch.entries.length < 1 || batch.entries.length > MAX_ENTRIES ||
           batch.entries.some(e => !e || typeof e.jobId !== "string" ||
             !jobIdPattern.test(e.jobId) || !e.plan || e.plan.reservedJobId !== e.jobId ||
             e.plan.studioScope !== batch.scope || e.plan.endpoint !== batch.endpoint) ||
@@ -323,13 +327,24 @@ export class ManagedBatches extends EventEmitter {
     return batch;
   }
 
+  private writeBatch(file: string, batch: Batch, admission?: { beforeCommit?: () => void }) {
+    // Check the exact bytes we publish; the generic pretty JSON writer can
+    // expand indented/staged graphs past the bounded reader's limit.
+    const content = JSON.stringify(batch);
+    const limit = MAX_BATCH_BYTES - (admission ? BATCH_MUTATION_HEADROOM : 0);
+    if (Buffer.byteLength(content) > limit)
+      throw Error("批次计划过大，无法在 8 MiB 内安全保存。");
+    admission?.beforeCommit?.();
+    atomicWriteFile(file, content);
+  }
+
   async create(info: {
     id: string; scope: string; title: string; endpoint: string; paused?: boolean; plans: StoredPlan[];
     /** Synchronous caller fence for creating a new batch only; never stored or applied to a replay. */
     beforeCommit?: () => void;
   }) {
     this.start();
-    if (!info.plans.length || info.plans.length > 8 ||
+    if (!info.plans.length || info.plans.length > MAX_ENTRIES ||
         info.plans.some(plan => !plan.reservedJobId || !jobIdPattern.test(plan.reservedJobId) ||
           plan.studioScope !== info.scope || plan.endpoint !== info.endpoint) ||
         new Set(info.plans.map(plan => plan.reservedJobId)).size !== info.plans.length) {
@@ -347,9 +362,7 @@ export class ManagedBatches extends EventEmitter {
         id: info.id, scope: info.scope, title: info.title, endpoint: info.endpoint, createdAt: new Date().toISOString(),
         paused: !!info.paused, canceled: false, entries: info.plans.map(plan => ({ jobId: plan.reservedJobId!, plan })),
       };
-      if (Buffer.byteLength(JSON.stringify(batch), "utf8") > 8 * 1024 * 1024) throw Error("批次计划超过 8 MiB。");
-      info.beforeCommit?.();
-      atomicWriteJson(file, batch);
+      this.writeBatch(file, batch, info);
       this.emit("changed");
       this.wake();
       return this.view(batch);
@@ -362,7 +375,7 @@ export class ManagedBatches extends EventEmitter {
     try {
       const batch = this.get(scope, id);
       if (mutate(batch)) {
-        atomicWriteJson(file, batch);
+        this.writeBatch(file, batch);
         this.emit("changed");
       }
       return batch;

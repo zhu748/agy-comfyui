@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { unzipSync } from "fflate";
+import { releasePathRegistry } from "../../scripts/windows/release-paths.mjs";
 import locks from "proper-lockfile";
 import { BUNDLE_TRANSACTION_DIR, recoverBundleSwap, swapBundleEntries } from "./bundle-update.js";
 import { BUNDLE_CHECKSUMS, stageBundleChecksums } from "./bundle-checksums.js";
@@ -348,7 +349,10 @@ function runGit(pluginRoot: string, args: string[], timeoutMs = 25000): string {
 }
 
 export function detectInstallInfo(pluginRootInput?: string, dataDir?: string): LocalInstallInfo {
-  const pluginRoot = resolvePluginRoot(pluginRootInput);
+  return inspectPluginRoot(resolvePluginRoot(pluginRootInput), dataDir);
+}
+
+function inspectPluginRoot(pluginRoot: string, dataDir?: string): LocalInstallInfo {
   let currentVersion = VERSION;
   try {
     const meta = JSON.parse(fs.readFileSync(path.join(pluginRoot, "plugin.json"), "utf8")) as {
@@ -523,7 +527,10 @@ export async function checkPluginUpdate(options: {
   manifestUrl?: string;
   commitUrl?: string;
 } = {}): Promise<UpdateCheckResult> {
-  const info = detectInstallInfo(options.pluginRoot, options.dataDir);
+  return checkUpdateForInstall(options, detectInstallInfo(options.pluginRoot, options.dataDir));
+}
+
+async function checkUpdateForInstall(options: UpdateOptions, info: LocalInstallInfo): Promise<UpdateCheckResult> {
   const { branch, manifestUrl, customManifest, commitUrl } = resolveUpdateEndpoints(options);
 
   let remoteCommitSha: string | undefined;
@@ -640,55 +647,40 @@ export async function checkPluginUpdate(options: {
   };
 }
 
-function sanitizeZipRelativePath(rawEntry: string): string | null {
-  if (!rawEntry || rawEntry.includes("\0") || rawEntry.includes("\\")) return null;
-  const clean = rawEntry.replace(/^\/+/, "");
-  if (!clean || clean.endsWith("/")) return null;
-  const parts = clean.split("/");
-  if (parts.some((seg) => !seg || seg === "." || seg === ".." || seg.includes(":"))) return null;
-  return clean;
-}
-
-function extractArchiveToStage(zipBuf: Buffer, stageDir: string): string {
-  let expanded = 0, entries = 0;
+function extractArchiveToStage(zipBuf: Buffer, stageDir: string): void {
+  let expanded = 0, entries = 0, regularFiles = 0;
   const names = new Set<string>();
+  const register = releasePathRegistry();
   const unpacked = unzipSync(new Uint8Array(zipBuf), { filter: entry => {
-    // Validate the central directory before allowing allocation/inflation.
-    const file = entry.name.endsWith("/") ? entry.name.slice(0,-1) : entry.name;
-    if (file.startsWith("/") || !sanitizeZipRelativePath(file) || names.has(file))
-      throw Error("更新压缩包包含无效或重复的路径，未安装。");
-    names.add(file);
+    const directory = entry.name.endsWith("/");
+    const name = directory ? entry.name.slice(0, -1) : entry.name;
     expanded += entry.originalSize;
-    if (++entries > 10000 || entry.originalSize > 48*1024*1024 || expanded > 192*1024*1024)
+    if (++entries > 10000 || entry.originalSize > 48 * 1024 * 1024 || expanded > 192 * 1024 * 1024)
       throw Error("更新包的解压大小或条目数超过上限，未安装。");
-    return !entry.name.endsWith("/");
-  }});
-  const keys = Object.keys(unpacked)
-    .map((k) => sanitizeZipRelativePath(k))
-    .filter((k): k is string => Boolean(k));
-  if (!keys.length) throw new Error("下载的 main 分支压缩包为空。");
+    if (names.has(name)) throw Error("更新压缩包包含重复的路径，未安装。");
+    register(name, directory ? "directory" : "file");
+    names.add(name);
+    if (!directory) regularFiles++;
+    return !directory;
+  } });
+  const keys = Object.keys(unpacked);
+  if (keys.length !== regularFiles) throw Error("更新压缩包未能完整解码，未安装。");
+  if (!keys.length) throw Error("下载的分支压缩包为空。");
 
-  const firstSegments = new Set(keys.map((k) => k.split("/")[0]));
-  const stripRoot =
-    firstSegments.size === 1 &&
-    keys.every((k) => k.includes("/")) &&
-    keys.some((k) => k === `${[...firstSegments][0]}/plugin.json`);
-  const prefix = stripRoot ? `${[...firstSegments][0]}/` : "";
+  const first = keys[0].split("/")[0];
+  const prefix = keys.every(k => k.startsWith(first + "/")) &&
+    Object.hasOwn(unpacked, first + "/plugin.json") ? first + "/" : "";
 
-  for (const [rawName, data] of Object.entries(unpacked)) {
-    const clean = sanitizeZipRelativePath(rawName);
-    if (!clean) continue;
-    const rel = stripRoot ? clean.slice(prefix.length) : clean;
-    if (!rel || rel === ".git" || rel.startsWith(".git/")) continue;
+  for (const [name, data] of Object.entries(unpacked)) {
+    const rel = name.slice(prefix.length);
+    // Do not bring repository metadata into any staged installation.
+    if (rel.split("/")[0].toLowerCase() === ".git") continue;
     const dest = path.resolve(stageDir, rel);
-    const base = path.resolve(stageDir);
-    if (dest !== base && !dest.startsWith(base + path.sep)) {
-      throw new Error(`发现越界压缩条目: ${rawName}`);
-    }
+    if (!isWithinDir(stageDir, dest) || dest === path.resolve(stageDir))
+      throw Error("发现越界压缩条目: " + JSON.stringify(name));
     fs.mkdirSync(path.dirname(dest), { recursive: true });
-    fs.writeFileSync(dest, data);
+    fs.writeFileSync(dest, data, { flag: "wx" });
   }
-  return stageDir;
 }
 
 function validateExtractedPluginDir(dir: string): string {
@@ -797,12 +789,20 @@ export async function applyPluginUpdate(options: UpdateOptions = {}): Promise<Up
     // This precedes version detection: a crash may have replaced plugin.json but
     // not the runtime, so "up to date" would otherwise leave a mixed install.
     recoverBundleSwap(root, managedEntries);
-    return await applyCheckedUpdate(options);
+    const manifest = JSON.parse(fs.readFileSync(path.join(root, "plugin.json"), "utf8"));
+    if (manifest?.name !== UPDATE_REPO_NAME || typeof manifest.version !== "string" || !parseSemver(manifest.version))
+      throw Error("当前安装的 plugin.json 不可核验，未更新。");
+    return await applyCheckedUpdate(options, root);
   } finally { await release(); }
 }
-async function applyCheckedUpdate(options: UpdateOptions): Promise<UpdateApplyResult> {
-  const check = await checkPluginUpdate(options);
-  const info = detectInstallInfo(check.pluginRoot, options.dataDir);
+async function applyCheckedUpdate(options: UpdateOptions, root: string): Promise<UpdateApplyResult> {
+  const before = inspectPluginRoot(root, options.dataDir);
+  const check = await checkUpdateForInstall(options, before);
+  const info = inspectPluginRoot(root, options.dataDir);
+  if (info.currentVersion !== before.currentVersion || info.installMode !== before.installMode ||
+      info.localCommitSha !== before.localCommitSha || info.localBranch !== before.localBranch ||
+      info.dirty !== before.dirty || info.receiptSidecar !== before.receiptSidecar)
+    throw Error("检测后本地安装已变化，未更新。请重新检查。");
   const { archiveUrl } = resolveUpdateEndpoints(options);
   const branch = check.branch;
   if (options.expectedCommitSha !== undefined &&

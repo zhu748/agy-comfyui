@@ -368,8 +368,11 @@ export class ComfyWsMonitor extends EventEmitter {
         response.destroy();
         return;
       }
+      const mime = response.headers["content-type"]?.split(";")[0]?.trim().toLowerCase();
+      const spaWithoutUpgrade = rejectedStatus === 200 &&
+        (mime === "text/html" || mime === "application/xhtml+xml");
       if (!this.apiWs && !new URL(this.httpUrl).pathname.endsWith("/api") &&
-          (rejectedStatus === 404 || rejectedStatus === 405)) {
+          (rejectedStatus === 404 || rejectedStatus === 405 || spaWithoutUpgrade)) {
         // Some reverse proxies expose only the official /api/* aliases.
         // Never follow redirects or retry authorization failures at another route.
         this.apiWs = true;

@@ -1,3 +1,33 @@
+# 第二十轮：分区覆盖与真实上传回读
+
+基线 `fbb44d55d934558ac1c04ce6fffd05bc873b5c72` 有 312 个 Git 项，其中 `src/` 95 项（含说明）、`scripts/` 16、`tests/` 143、`dist/` 7。按入口分给五组独立复核；下表列哪些是源码追踪、哪些实际执行，不把同一用例重复计数。
+
+| 实际覆盖 | 路径、证据和边界 |
+| --- | --- |
+| 工具合同、权限、路由 | `src/mcp/` 服务器/注册、目录/票据/分页、编辑/任务/媒体读回、应用桥；`src/merged/` 归属/目录/策略/留存/幂等提交/事件和投影。真实 stdio 按公开工具表检验目录改序、修改、切机、跨检索、超大显示名；设备不符的公开上传未写入，旧范围不能无声丢掉选择锁。另查相同文件名、错任务历史、缺证、错误本地身份、设备缺席但已有合法归档等。见 `tests/round20-mcp-*`。 |
+| 图、条件、模型、目录、媒体输入 | `src/workflows/{analyze,conditioning,connection-view,convert,edge-draft,graph,input-schema,node-dependencies,outputs,parameter-page,params,reference-name,seed,skillpack,transfer}`、`src/scoped/library/`、`src/comfyui/discovery`，五份示例、Skill/参考说明。验证根图/子图来源反向线、已省略/明确为空、歧义动态键及页游标；坏图经实际 MCP 导入/执行拒绝。设备实测内置音视频分支和目录公示；不能从目录推断自定义 Python、GPU 或所有编辑器控件可运行。见 `tests/round20-workflow-*`。 |
+| 设备、任务、存储、后台与兼容运行时 | `src/comfyui/{client,ws-monitor,queue-readback,system-stats}`、`src/{jobs,shared,store,sidecar}`、`src/scoped/{engine,service}` 的 broker、gate、operator、watcher、传输、持久化与通知。临时真实 HTTP/WS 与磁盘验证最终预留冲突只有一个 POST、接管重复行无登记、超限批次拒绝及可读批次可继续改状态、WS SPA 回退不跨认证/重定向。对照既有退出/重连、队列/历史端点、流式媒体与文本、原会话通知授权的回归。未向现实中的任何会话投递。见 `tests/round20-native-*`。 |
+| Studio、内联卡、Hooks | `src/ui/` 编辑/模板版本、候选/队列、作业/批次、文本/媒体、RPC、语言/布局，`src/hooks/main`、`src/scoped/{contracts,hook}`、`hooks.json`。Chromium 实际操作反复选择/切机、迟到上传与灯箱、附图、Desktop 推送重新确认及路径重新授权；编译 stdio 拒绝错误设备。旧版交互夹具改为返回可解码 PNG/实际设备，让测试仍走正常授权分支。另查 hook 匹配/票据、隔离/通知与 Sidecar 门槛；模拟宿主不是 AGY Desktop。见 `tests/round20-studio-*`。 |
+| 安装、发布与项目辅助面 | `src/config/` 和 `src/scoped/configure`、根 PowerShell/CMD、`scripts/{build,test,package*,validate-plugin,verify/*,windows/*}`、CI、清单/依赖锁、许可/notice、设置与宿主文档。覆盖跨平台父目录歧义、校验清单冲突、更新检查期间本地实际目录/身份变化，保护原安装。隔离的官方 CLI 对含/不含 Sidecar 的受管安装与清理、工具和两个界面资源的发现另有回归。Linux 静态检查/夹具不替代 PowerShell 5.1/原生 Windows 文件系统。见 `tests/round20-install-*`。 |
+
+**实机与发行入口**：
+
+- 在私有目录启动 [官方 ComfyUI 0.48.0 固定源码](https://github.com/Comfy-Org/ComfyUI/tree/96489a738aa2b10cf8505d63348543d5d9e0595a)，CPU、无第三方节点。设备发布 1,119 个类，其中 15 个在 audio 分类；前两页类名与直接读取的 `/api/object_info` 按项相等，换分类沿用回执被拒。27 个模型分类与设备相等。用实际 Studio 推送工具尝试错误设备时没有产生文件；改回核实过的设备及模板版本，直接读回 ComfyUI userdata，保存 JSON 与原图相同且没有排队。公开上传对不同端点先拒，设备上无该文件；不同内容 PNG 用相同名字正确上传两次且原文件字节都保留。使用服务器返回的**第二个新名字**运行内置 LoadImage → SaveImage，精确历史对应原 job，13×7 全部 91 个 RGB 像素正确；停设备后再次从插件归档逐字节核对输出。
+- SDK 另跑选定的 PNG/FLAC、未选输出排除和幂等重读、可复核色卡及 H.264 三帧短片（64×48 / 6 fps；2,123 字节分 5 片），不把已提交、文件扩展名或归档存在当成像素/音视频验证。以上是**真实设备、SDK 调用**，不算 AGY 驱动。
+- 宿主：官方 AGY CLI 1.5.28 从候选 ZIP 在全新 profile 中受管安装；插件清单已启用并列出 comfyui MCP。真实 CPU 后端监听期间，将该已安装插件的验收请求交给 `agy --print`：返回需要认证、0 回合，设备历史 0 → 0；20 秒外层限时退出。没有已登录的 AGY 工具记录，也没有 Windows 客户端可用。随后单独将 SDK 指向同一安装目录，跑完上列设备项并用管理器正常卸载。最终联合验收**未通过验收门槛（登录阻塞），不是设备生成失败**。
+- 全量：Linux Node 24.22.3、Chromium 158、官方 CLI 1.5.28 和真实节点声明；先按常规配置完整运行 629 项：620 通过、0 失败、9 条件跳过。随后从仓库 Git 对象导出[已记录的上游 0.1.0 提交](https://github.com/zhu748/agy-comfyui/tree/95fe7f6e06693feae1b05b93b20c2e186902a4a0)，补跑此前跳过的无收据安装：官方 CLI 装入原包的发行运行文件，当前管理器拒绝覆盖/卸载，外部设置、用户文件及原插件字节保持不变。该项直接执行管理器，未执行 PowerShell。带此真实上游夹具再整套运行：**629 项，621 通过、0 失败、8 条件跳过**。类型检查、构建、两份 ZIP 逐项散列、共同运行文件字节相等及各自独立解包的 MCP/UI 握手均通过。尚缺对应的独立旧版发行 ZIP 和旧 Broker；没有以同名的上游 Git 版本充当它们。
+
+复验命令（端口应对应自行启动的隔离设备）：
+
+```sh
+AGY_TEST_UPSTREAM_DIR=/path/to/export-of-95fe7f6 AGY_TEST_CLI=/path/to/agy AGY_CLI=/path/to/agy AGY_REQUIRE_CLI=1 AGY_CHROMIUM=/path/to/chromium AGY_ROUND18_REAL_URL=http://127.0.0.1:PORT npm run verify
+AGY_BUNDLE_DIR=/path/to/installed/plugin node tests/real/selected-outputs.mjs /path/to/ComfyUI /path/to/ComfyUI/.venv/bin/python
+```
+
+真正的联合验收仍须在本人[已登录的 AGY 原对话](../host/WINDOWS.md)运行安装包的 `host-proof prepare` 请求，再以 `check` 对照同一回合的工具记录与同一 nonce/jobId/promptId 的设备成功色卡。不要发送凭据或无关任务历史。
+
+---
+
 # 第十九轮：全仓覆盖与真实视频回读
 
 基线 `5b664ca021f6c8cec521bbd7c19032a49b0232d0`：Git 共 305 项（93 个 `src/` 项含库说明、16 个 `scripts/` 文件、138 个测试／夹具项、7 个预构建文件）。按实际用户入口分为下列六组，区分静态复核、回环协议夹具和真实运行，表中专项数量不累加。没有把联网或通过某个测试当作逐行覆盖。

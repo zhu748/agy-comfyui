@@ -5946,6 +5946,8 @@ function persistBatchTerminal(dataDir, job) {
 var DispatchWithdrawn = class extends Error {
 };
 var MAX_BATCH_BYTES = 8 * 1024 * 1024;
+var MAX_ENTRIES = 8;
+var BATCH_MUTATION_HEADROOM = MAX_ENTRIES * (420 * 6 + 128);
 var MAX_CACHED_BATCH_PROJECTIONS = 4096;
 var MAX_CACHED_BATCH_PROJECTION_BYTES = 16 * 1024 * 1024;
 var MAX_ONE_PROJECTION_BYTES = 16 * 1024;
@@ -6069,7 +6071,7 @@ var ManagedBatches = class extends EventEmitter {
       const stat = fs4.lstatSync(file2);
       if (!stat.isFile() || stat.size > MAX_BATCH_BYTES) throw Error("\u6279\u6B21\u8BA1\u5212\u4E0D\u53EF\u8BFB\u53D6\u3002");
       const batch = JSON.parse(fs4.readFileSync(file2, "utf8"));
-      if (!batch || batch.id !== id || typeof batch.scope !== "string" || typeof batch.title !== "string" || typeof batch.endpoint !== "string" || typeof batch.createdAt !== "string" || typeof batch.paused !== "boolean" || typeof batch.canceled !== "boolean" || !Array.isArray(batch.entries) || batch.entries.length < 1 || batch.entries.length > 8 || batch.entries.some((e) => !e || typeof e.jobId !== "string" || !managedJobIdPattern.test(e.jobId) || !e.plan || e.plan.reservedJobId !== e.jobId || e.plan.studioScope !== batch.scope || e.plan.endpoint !== batch.endpoint) || new Set(batch.entries.map((e) => e.jobId)).size !== batch.entries.length)
+      if (!batch || batch.id !== id || typeof batch.scope !== "string" || typeof batch.title !== "string" || typeof batch.endpoint !== "string" || typeof batch.createdAt !== "string" || typeof batch.paused !== "boolean" || typeof batch.canceled !== "boolean" || !Array.isArray(batch.entries) || batch.entries.length < 1 || batch.entries.length > MAX_ENTRIES || batch.entries.some((e) => !e || typeof e.jobId !== "string" || !managedJobIdPattern.test(e.jobId) || !e.plan || e.plan.reservedJobId !== e.jobId || e.plan.studioScope !== batch.scope || e.plan.endpoint !== batch.endpoint) || new Set(batch.entries.map((e) => e.jobId)).size !== batch.entries.length)
         throw Error("\u6279\u6B21\u8BA1\u5212\u4E0D\u5B8C\u6574\u3002");
       return batch;
     } catch (error) {
@@ -6211,9 +6213,17 @@ var ManagedBatches = class extends EventEmitter {
     if (!batch || batch.scope !== scope) throw Error("\u5F53\u524D Studio \u4E2D\u627E\u4E0D\u5230\u8BE5\u6279\u6B21\u3002");
     return batch;
   }
+  writeBatch(file2, batch, admission) {
+    const content = JSON.stringify(batch);
+    const limit = MAX_BATCH_BYTES - (admission ? BATCH_MUTATION_HEADROOM : 0);
+    if (Buffer.byteLength(content) > limit)
+      throw Error("\u6279\u6B21\u8BA1\u5212\u8FC7\u5927\uFF0C\u65E0\u6CD5\u5728 8 MiB \u5185\u5B89\u5168\u4FDD\u5B58\u3002");
+    admission?.beforeCommit?.();
+    atomicWriteFile(file2, content);
+  }
   async create(info) {
     this.start();
-    if (!info.plans.length || info.plans.length > 8 || info.plans.some((plan) => !plan.reservedJobId || !managedJobIdPattern.test(plan.reservedJobId) || plan.studioScope !== info.scope || plan.endpoint !== info.endpoint) || new Set(info.plans.map((plan) => plan.reservedJobId)).size !== info.plans.length) {
+    if (!info.plans.length || info.plans.length > MAX_ENTRIES || info.plans.some((plan) => !plan.reservedJobId || !managedJobIdPattern.test(plan.reservedJobId) || plan.studioScope !== info.scope || plan.endpoint !== info.endpoint) || new Set(info.plans.map((plan) => plan.reservedJobId)).size !== info.plans.length) {
       throw Error("\u6279\u6B21\u8BA1\u5212\u4E0D\u5B8C\u6574\u3002");
     }
     const file2 = this.file(info.id);
@@ -6234,9 +6244,7 @@ var ManagedBatches = class extends EventEmitter {
         canceled: false,
         entries: info.plans.map((plan) => ({ jobId: plan.reservedJobId, plan }))
       };
-      if (Buffer.byteLength(JSON.stringify(batch), "utf8") > 8 * 1024 * 1024) throw Error("\u6279\u6B21\u8BA1\u5212\u8D85\u8FC7 8 MiB\u3002");
-      info.beforeCommit?.();
-      atomicWriteJson(file2, batch);
+      this.writeBatch(file2, batch, info);
       this.emit("changed");
       this.wake();
       return this.view(batch);
@@ -6250,7 +6258,7 @@ var ManagedBatches = class extends EventEmitter {
     try {
       const batch = this.get(scope, id);
       if (mutate(batch)) {
-        atomicWriteJson(file2, batch);
+        this.writeBatch(file2, batch);
         this.emit("changed");
       }
       return batch;
@@ -7885,6 +7893,12 @@ function dynamicComboOptions(spec) {
   const options = own(spec[1], "options");
   if (Array.isArray(options) && options.length <= MAX_BRANCHES) return options;
 }
+function branchInputs(branch) {
+  const inputs = own(branch, "inputs");
+  if (inputs === void 0) return {};
+  if (inputs !== null && typeof inputs === "object" && !Array.isArray(inputs))
+    return inputs;
+}
 function selectedDynamicComboInputs(spec, value) {
   if (typeof value !== "string") return;
   const options = dynamicComboOptions(spec);
@@ -7896,10 +7910,7 @@ function selectedDynamicComboInputs(spec, value) {
     branch = option;
   }
   if (branch === void 0) return;
-  const inputs = own(branch, "inputs");
-  if (inputs === void 0) return {};
-  if (inputs !== null && typeof inputs === "object" && !Array.isArray(inputs))
-    return inputs;
+  return branchInputs(branch);
 }
 
 // src/scoped/library/graph.ts
@@ -9781,7 +9792,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
         beforeDispatch: () => {
           signal?.throwIfAborted();
           opts.beforeDispatch?.();
-          this.store.saveJob(job);
+          this.store.reserveNewJob(job);
           dispatched = true;
           this.emit("job_updated", job);
         },
@@ -9997,9 +10008,12 @@ var JobManager = class _JobManager extends EventEmitter2 {
       return latest2;
     }
     const queue = await readOnSelection(() => this.client.getQueue());
-    const running = queue.queue_running?.find((row2) => row2[1] === promptId);
+    const runningMatches = queue.queue_running.filter((row2) => row2[1] === promptId);
     const pending = pendingInExecutionOrder(queue);
     const rank = pending.findIndex((row2) => row2[1] === promptId);
+    if (runningMatches.length + pending.filter((row2) => row2[1] === promptId).length > 1)
+      throw Error("\u5F53\u524D\u8BBE\u5907\u8FD4\u56DE\u4E86\u91CD\u590D\u7684 prompt_id\uFF0C\u65E0\u6CD5\u552F\u4E00\u5173\u8054\u4EFB\u52A1\u3002");
+    const running = runningMatches[0];
     const response = running || rank >= 0 ? void 0 : await readOnSelection(() => this.client.getHistory(promptId));
     const history = response && Object.hasOwn(response, promptId) ? response[promptId] : void 0;
     if (!running && rank < 0 && !history) throw Error("\u5728\u5F53\u524D\u8BBE\u5907\u961F\u5217\u548C\u5386\u53F2\u4E2D\u627E\u4E0D\u5230\u6B64 prompt_id\u3002");
@@ -14694,7 +14708,9 @@ var ComfyWsMonitor = class extends EventEmitter5 {
         response.destroy();
         return;
       }
-      if (!this.apiWs && !new URL(this.httpUrl).pathname.endsWith("/api") && (rejectedStatus === 404 || rejectedStatus === 405)) {
+      const mime = response.headers["content-type"]?.split(";")[0]?.trim().toLowerCase();
+      const spaWithoutUpgrade = rejectedStatus === 200 && (mime === "text/html" || mime === "application/xhtml+xml");
+      if (!this.apiWs && !new URL(this.httpUrl).pathname.endsWith("/api") && (rejectedStatus === 404 || rejectedStatus === 405 || spaWithoutUpgrade)) {
         this.apiWs = true;
         this.openSocket();
       } else {
@@ -15514,6 +15530,17 @@ var PluginStore = class {
       this.state.jobs[job.id] = { ...job, revision: 1 };
       this.save();
       return this.state.jobs[job.id];
+    });
+  }
+  /** Admission is insert-only. A peer may have committed the same reservation
+   * while this submission was awaiting the catalog, socket or route probe. */
+  reserveNewJob(job) {
+    this.change(() => {
+      if (Object.hasOwn(this.state.jobs, job.id))
+        throw Error("Reserved submission already exists. Refusing to issue another prompt.");
+      this.state.jobs[job.id] = { ...job, revision: 1 };
+      this.save();
+      job.revision = 1;
     });
   }
   saveJob(job, observed) {

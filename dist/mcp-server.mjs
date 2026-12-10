@@ -13205,6 +13205,8 @@ function persistBatchTerminal(dataDir, job2) {
 var DispatchWithdrawn = class extends Error {
 };
 var MAX_BATCH_BYTES = 8 * 1024 * 1024;
+var MAX_ENTRIES = 8;
+var BATCH_MUTATION_HEADROOM = MAX_ENTRIES * (420 * 6 + 128);
 var MAX_CACHED_BATCH_PROJECTIONS = 4096;
 var MAX_CACHED_BATCH_PROJECTION_BYTES = 16 * 1024 * 1024;
 var MAX_ONE_PROJECTION_BYTES = 16 * 1024;
@@ -13328,7 +13330,7 @@ var ManagedBatches = class extends EventEmitter {
       const stat2 = fs4.lstatSync(file3);
       if (!stat2.isFile() || stat2.size > MAX_BATCH_BYTES) throw Error("\u6279\u6B21\u8BA1\u5212\u4E0D\u53EF\u8BFB\u53D6\u3002");
       const batch = JSON.parse(fs4.readFileSync(file3, "utf8"));
-      if (!batch || batch.id !== id2 || typeof batch.scope !== "string" || typeof batch.title !== "string" || typeof batch.endpoint !== "string" || typeof batch.createdAt !== "string" || typeof batch.paused !== "boolean" || typeof batch.canceled !== "boolean" || !Array.isArray(batch.entries) || batch.entries.length < 1 || batch.entries.length > 8 || batch.entries.some((e) => !e || typeof e.jobId !== "string" || !managedJobIdPattern.test(e.jobId) || !e.plan || e.plan.reservedJobId !== e.jobId || e.plan.studioScope !== batch.scope || e.plan.endpoint !== batch.endpoint) || new Set(batch.entries.map((e) => e.jobId)).size !== batch.entries.length)
+      if (!batch || batch.id !== id2 || typeof batch.scope !== "string" || typeof batch.title !== "string" || typeof batch.endpoint !== "string" || typeof batch.createdAt !== "string" || typeof batch.paused !== "boolean" || typeof batch.canceled !== "boolean" || !Array.isArray(batch.entries) || batch.entries.length < 1 || batch.entries.length > MAX_ENTRIES || batch.entries.some((e) => !e || typeof e.jobId !== "string" || !managedJobIdPattern.test(e.jobId) || !e.plan || e.plan.reservedJobId !== e.jobId || e.plan.studioScope !== batch.scope || e.plan.endpoint !== batch.endpoint) || new Set(batch.entries.map((e) => e.jobId)).size !== batch.entries.length)
         throw Error("\u6279\u6B21\u8BA1\u5212\u4E0D\u5B8C\u6574\u3002");
       return batch;
     } catch (error62) {
@@ -13470,9 +13472,17 @@ var ManagedBatches = class extends EventEmitter {
     if (!batch || batch.scope !== scope) throw Error("\u5F53\u524D Studio \u4E2D\u627E\u4E0D\u5230\u8BE5\u6279\u6B21\u3002");
     return batch;
   }
+  writeBatch(file3, batch, admission) {
+    const content = JSON.stringify(batch);
+    const limit = MAX_BATCH_BYTES - (admission ? BATCH_MUTATION_HEADROOM : 0);
+    if (Buffer.byteLength(content) > limit)
+      throw Error("\u6279\u6B21\u8BA1\u5212\u8FC7\u5927\uFF0C\u65E0\u6CD5\u5728 8 MiB \u5185\u5B89\u5168\u4FDD\u5B58\u3002");
+    admission?.beforeCommit?.();
+    atomicWriteFile(file3, content);
+  }
   async create(info) {
     this.start();
-    if (!info.plans.length || info.plans.length > 8 || info.plans.some((plan) => !plan.reservedJobId || !managedJobIdPattern.test(plan.reservedJobId) || plan.studioScope !== info.scope || plan.endpoint !== info.endpoint) || new Set(info.plans.map((plan) => plan.reservedJobId)).size !== info.plans.length) {
+    if (!info.plans.length || info.plans.length > MAX_ENTRIES || info.plans.some((plan) => !plan.reservedJobId || !managedJobIdPattern.test(plan.reservedJobId) || plan.studioScope !== info.scope || plan.endpoint !== info.endpoint) || new Set(info.plans.map((plan) => plan.reservedJobId)).size !== info.plans.length) {
       throw Error("\u6279\u6B21\u8BA1\u5212\u4E0D\u5B8C\u6574\u3002");
     }
     const file3 = this.file(info.id);
@@ -13493,9 +13503,7 @@ var ManagedBatches = class extends EventEmitter {
         canceled: false,
         entries: info.plans.map((plan) => ({ jobId: plan.reservedJobId, plan }))
       };
-      if (Buffer.byteLength(JSON.stringify(batch), "utf8") > 8 * 1024 * 1024) throw Error("\u6279\u6B21\u8BA1\u5212\u8D85\u8FC7 8 MiB\u3002");
-      info.beforeCommit?.();
-      atomicWriteJson(file3, batch);
+      this.writeBatch(file3, batch, info);
       this.emit("changed");
       this.wake();
       return this.view(batch);
@@ -13509,7 +13517,7 @@ var ManagedBatches = class extends EventEmitter {
     try {
       const batch = this.get(scope, id2);
       if (mutate(batch)) {
-        atomicWriteJson(file3, batch);
+        this.writeBatch(file3, batch);
         this.emit("changed");
       }
       return batch;
@@ -44783,7 +44791,9 @@ var ComfyWsMonitor = class extends EventEmitter2 {
         response.destroy();
         return;
       }
-      if (!this.apiWs && !new URL(this.httpUrl).pathname.endsWith("/api") && (rejectedStatus === 404 || rejectedStatus === 405)) {
+      const mime = response.headers["content-type"]?.split(";")[0]?.trim().toLowerCase();
+      const spaWithoutUpgrade = rejectedStatus === 200 && (mime === "text/html" || mime === "application/xhtml+xml");
+      if (!this.apiWs && !new URL(this.httpUrl).pathname.endsWith("/api") && (rejectedStatus === 404 || rejectedStatus === 405 || spaWithoutUpgrade)) {
         this.apiWs = true;
         this.openSocket();
       } else {
@@ -45269,28 +45279,57 @@ function socketTypesMatch(a, b) {
   const accepted = new Set(String(b).split(",").map((t) => t.trim()));
   return String(a).split(",").some((t) => accepted.has(t.trim()));
 }
+function canvasLinkId(value) {
+  if (typeof value !== "number" && !(typeof value === "string" && /^\d+$/.test(value)))
+    return;
+  const id2 = Number(value);
+  if (Number.isSafeInteger(id2) && id2 >= 0) return id2;
+}
 function canvasLinkForInput(node2, slot, linkMap) {
   const linkId = node2.inputs?.[slot]?.link;
   if (linkId == null) return;
-  const link2 = linkMap.get(Number(linkId));
+  const exactId = canvasLinkId(linkId);
+  const link2 = exactId === void 0 ? void 0 : linkMap.get(exactId);
   if (!link2) throw Error(`Canvas link ${linkId} is missing or invalid. Export Workflow (API) from ComfyUI to resolve the graph.`);
   if (link2.targetNodeId !== String(node2.id) || link2.targetSlot !== slot)
     throw Error(`Canvas link ${linkId} does not target node ${node2.id} input slot ${slot}. Correct the connections in ComfyUI or export Workflow (API).`);
   return link2;
 }
 function checkCanvasLinks(nodes, links, inSubgraph) {
+  const sourcePointers = /* @__PURE__ */ new Map();
+  const repair = "Correct the connections in ComfyUI or export Workflow (API).";
   for (const node2 of nodes.values()) {
     for (let slot = 0; slot < (node2.inputs?.length ?? 0); slot++)
       canvasLinkForInput(node2, slot, links);
+    if (!Array.isArray(node2.outputs)) continue;
+    for (const [slot, output2] of node2.outputs.entries()) {
+      if (!output2 || !Object.hasOwn(output2, "links")) continue;
+      const raw = output2.links;
+      if (raw !== null && !Array.isArray(raw))
+        throw Error(`Invalid canvas output link list on node ${node2.id} slot ${slot}. ${repair}`);
+      const ids = /* @__PURE__ */ new Set();
+      for (const pointer of raw ?? []) {
+        const exactId = canvasLinkId(pointer);
+        const link2 = exactId === void 0 ? void 0 : links.get(exactId);
+        if (!link2 || link2.originNodeId !== String(node2.id) || link2.originSlot !== slot || ids.has(link2.id))
+          throw Error(`Canvas output link on node ${node2.id} slot ${slot} does not identify a unique matching origin. ${repair}`);
+        ids.add(link2.id);
+      }
+      const pointers = sourcePointers.get(node2) ?? /* @__PURE__ */ new Map();
+      pointers.set(slot, ids);
+      sourcePointers.set(node2, pointers);
+    }
   }
   const subgraphOutputSlots = /* @__PURE__ */ new Set();
-  const repair = "Correct the connections in ComfyUI or export Workflow (API).";
   for (const link2 of links.values()) {
     const source = nodes.get(link2.originNodeId);
     if (!source && !(inSubgraph && link2.originNodeId === "-10"))
       throw Error(`Canvas link ${link2.id} refers to missing node ${link2.originNodeId}. ${repair}`);
     if (Array.isArray(source?.outputs) && !source.outputs[link2.originSlot])
       throw Error(`Canvas link ${link2.id} refers to missing output slot ${link2.originSlot} on node ${link2.originNodeId}. ${repair}`);
+    const pointers = source && sourcePointers.get(source)?.get(link2.originSlot);
+    if (pointers && !pointers.has(link2.id))
+      throw Error(`Canvas link ${link2.id} is absent from node ${link2.originNodeId} output slot ${link2.originSlot}. ${repair}`);
     const target = nodes.get(link2.targetNodeId);
     if (!target) {
       if (!(inSubgraph && link2.targetNodeId === "-20"))
@@ -45474,6 +45513,24 @@ function dynamicComboOptions(spec) {
   const options2 = own2(spec[1], "options");
   if (Array.isArray(options2) && options2.length <= MAX_BRANCHES) return options2;
 }
+function branchInputs(branch) {
+  const inputs = own2(branch, "inputs");
+  if (inputs === void 0) return {};
+  if (inputs !== null && typeof inputs === "object" && !Array.isArray(inputs))
+    return inputs;
+}
+function dynamicComboChoiceSlots(spec) {
+  const options2 = dynamicComboOptions(spec);
+  if (!options2) return;
+  const counts = /* @__PURE__ */ new Map();
+  const rows = options2.map((option) => {
+    const key2 = own2(option, "key");
+    if (typeof key2 !== "string") return;
+    counts.set(key2, (counts.get(key2) ?? 0) + 1);
+    return { key: key2, option };
+  });
+  return rows.map((row) => row && counts.get(row.key) === 1 && branchInputs(row.option) ? row.key : void 0);
+}
 function selectedDynamicComboInputs(spec, value) {
   if (typeof value !== "string") return;
   const options2 = dynamicComboOptions(spec);
@@ -45485,10 +45542,7 @@ function selectedDynamicComboInputs(spec, value) {
     branch = option;
   }
   if (branch === void 0) return;
-  const inputs = own2(branch, "inputs");
-  if (inputs === void 0) return {};
-  if (inputs !== null && typeof inputs === "object" && !Array.isArray(inputs))
-    return inputs;
+  return branchInputs(branch);
 }
 function resolveWorkflowInputSpec(definition, inputName, readInput) {
   let schema = own2(definition, "input");
@@ -47302,7 +47356,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
         beforeDispatch: () => {
           signal?.throwIfAborted();
           opts.beforeDispatch?.();
-          this.store.saveJob(job2);
+          this.store.reserveNewJob(job2);
           dispatched = true;
           this.emit("job_updated", job2);
         },
@@ -47518,9 +47572,12 @@ var JobManager = class _JobManager extends EventEmitter3 {
       return latest2;
     }
     const queue = await readOnSelection(() => this.client.getQueue());
-    const running = queue.queue_running?.find((row2) => row2[1] === promptId);
+    const runningMatches = queue.queue_running.filter((row2) => row2[1] === promptId);
     const pending = pendingInExecutionOrder(queue);
     const rank = pending.findIndex((row2) => row2[1] === promptId);
+    if (runningMatches.length + pending.filter((row2) => row2[1] === promptId).length > 1)
+      throw Error("\u5F53\u524D\u8BBE\u5907\u8FD4\u56DE\u4E86\u91CD\u590D\u7684 prompt_id\uFF0C\u65E0\u6CD5\u552F\u4E00\u5173\u8054\u4EFB\u52A1\u3002");
+    const running = runningMatches[0];
     const response = running || rank >= 0 ? void 0 : await readOnSelection(() => this.client.getHistory(promptId));
     const history = response && Object.hasOwn(response, promptId) ? response[promptId] : void 0;
     if (!running && rank < 0 && !history) throw Error("\u5728\u5F53\u524D\u8BBE\u5907\u961F\u5217\u548C\u5386\u53F2\u4E2D\u627E\u4E0D\u5230\u6B64 prompt_id\u3002");
@@ -48858,6 +48915,17 @@ var PluginStore = class {
       this.state.jobs[job2.id] = { ...job2, revision: 1 };
       this.save();
       return this.state.jobs[job2.id];
+    });
+  }
+  /** Admission is insert-only. A peer may have committed the same reservation
+   * while this submission was awaiting the catalog, socket or route probe. */
+  reserveNewJob(job2) {
+    this.change(() => {
+      if (Object.hasOwn(this.state.jobs, job2.id))
+        throw Error("Reserved submission already exists. Refusing to issue another prompt.");
+      this.state.jobs[job2.id] = { ...job2, revision: 1 };
+      this.save();
+      job2.revision = 1;
     });
   }
   saveJob(job2, observed) {
@@ -54697,9 +54765,9 @@ function rawOutput(store, j, id2) {
     throw Error("\u5F52\u6863\u8DEF\u5F84\u5DF2\u79FB\u52A8\u6216\u4E0D\u5C5E\u4E8E\u6B64\u4EFB\u52A1\u3002");
   return { o, candidate };
 }
-function range(total, opts) {
+function range(total, opts, maximum = MAX_CHUNK) {
   const offset = opts.offset ?? 0, limit = opts.limit ?? MAX_CHUNK;
-  if (!Number.isSafeInteger(offset) || offset < 0 || offset >= total || !Number.isInteger(limit) || limit < 1 || limit > MAX_CHUNK)
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset >= total || !Number.isInteger(limit) || limit < 1 || limit > maximum)
     throw Error("\u65E0\u6548\u5A92\u4F53\u5206\u7247\u8303\u56F4\u3002");
   const end = Math.min(total, offset + limit);
   return { offset, end, nextOffset: end < total ? end : void 0 };
@@ -54725,9 +54793,9 @@ async function readArchive(store, j, id2, opts) {
       throw Error("\u5F52\u6863\u5A92\u4F53\u7248\u672C\u5DF2\u53D8\u5316\uFF1B\u8BF7\u4ECE\u9996\u5757\u91CD\u65B0\u8BFB\u53D6\u3002");
     const total = Number(st.size);
     if (!Number.isSafeInteger(total)) throw Error("\u65E0\u6548\u5F52\u6863\u5A92\u4F53\u5927\u5C0F\u3002");
-    const { offset, end, nextOffset } = range(total, opts);
+    const { offset, end, nextOffset } = range(total, opts, opts.inlineLimit);
     if (opts.requireWholeFile && (offset !== 0 || nextOffset !== void 0))
-      throw Error("\u5B8C\u6574\u5A92\u4F53\u8D85\u8FC7\u5185\u8054\u5927\u5C0F\u4E0A\u9650\u3002");
+      throw new ComfyResponseTooLargeError(opts.limit ?? MAX_CHUNK, total);
     const b = Buffer.alloc(end - offset);
     for (let pos = 0; pos < b.length; ) {
       const r = await handle.read(b, pos, b.length - pos, offset + pos);
@@ -54782,6 +54850,10 @@ async function getNativeMedia(store, jobId, scope, opts) {
   }
   return withVerifiedNativeDeviceOutput(store, j, o, opts, (client, signal) => client.viewOutputRange(o, opts.offset, opts.limit, { mediaRevision: opts.mediaRevision, signal }));
 }
+async function readNativeArchiveInlineMedia(store, job2, outputId, limit, signal) {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 700 * 1024) throw Error("\u65E0\u6548\u7684\u5DE5\u4F5C\u5BA4\u5185\u8054\u5A92\u4F53\u8BFB\u53D6\u5927\u5C0F\u3002");
+  return readArchive(store, job2, outputId, { limit, signal, inlineLimit: limit, requireWholeFile: true });
+}
 async function readNativeDeviceInlineMedia(store, job2, outputId, device, maxBytes, signal) {
   const output2 = visible(store, job2).find((o) => o.id === outputId);
   if (!output2) throw Error("\u672A\u627E\u5230\u5C5E\u4E8E\u6B64\u4EFB\u52A1\u7684\u672C\u673A\u8BBE\u5907\u8F93\u51FA\u3002");
@@ -54800,7 +54872,7 @@ async function withVerifiedNativeDeviceOutput(store, j, o, opts, read2) {
     return store.getSettings().comfyUrl;
   };
   const selected2 = currentUrl();
-  if (!j.comfyUrl || o.type !== "output" || assertAllowedComfyUrl(j.comfyUrl, false) !== assertAllowedComfyUrl(selected2, false))
+  if (!j.comfyUrl || j.comfyEndpointInferred || o.type !== "output" || assertAllowedComfyUrl(j.comfyUrl, false) !== assertAllowedComfyUrl(selected2, false))
     throw Error("\u8BF7\u5148\u8FDE\u63A5\u751F\u6210\u6B64\u5A92\u4F53\u7684\u539F\u672C\u673A\u8BBE\u5907\u3002");
   const signals = [opts.signal, opts.device?.getEndpointSignal()].filter((signal2) => !!signal2);
   const signal = signals.length ? AbortSignal.any(signals) : void 0;
@@ -54833,9 +54905,7 @@ async function nativeOutputPath(store, jobId, scope, opts) {
       if (e.code !== "ENOENT") throw e;
     }
   }
-  if (!j.comfyUrl || assertAllowedComfyUrl(j.comfyUrl, false) !== assertAllowedComfyUrl(opts.device?.getBaseUrl() ?? store.getSettings().comfyUrl, false))
-    throw Error("\u8BF7\u5148\u8FDE\u63A5\u751F\u6210\u6B64\u8F93\u51FA\u7684\u539F\u672C\u673A\u8BBE\u5907\u3002");
-  return { path: deviceOutputFile(store, o) };
+  return withVerifiedNativeDeviceOutput(store, j, o, opts, async () => ({ path: deviceOutputFile(store, o) }));
 }
 function forgetNativeAsset(store, jobId, scope, opts) {
   if (opts.confirm !== true) throw Error("\u9700\u8981\u7528\u6237\u660E\u786E\u786E\u8BA4\u624D\u80FD\u79FB\u9664\u8D44\u4EA7\u7D22\u5F15\u3002");
@@ -54961,7 +55031,7 @@ async function readNativeCompletion(store, receipt, includeImage = false) {
 }
 
 // src/mcp/tools.ts
-import { createHmac as createHmac7, randomBytes as randomBytes10, randomUUID as randomUUID12 } from "node:crypto";
+import { createHmac as createHmac8, randomBytes as randomBytes10, randomUUID as randomUUID12 } from "node:crypto";
 
 // src/workflows/outputs.ts
 function listOutputNodes(prompt, catalog) {
@@ -55376,11 +55446,76 @@ async function readLocalNodeCandidates(endpoint, missing, signal) {
   }
 }
 
-// src/mcp/model-catalog-page.ts
+// src/mcp/live-node-catalog.ts
 import { createHmac as createHmac5 } from "node:crypto";
+var maxClassUnits = 256;
+var pageBudget = 60 * 1024;
+var maxRowBytes = 2048;
+var isCatalogClass = (value) => value.length > 0 && value.length <= maxClassUnits && value !== "." && value !== ".." && !/[\u0000-\u001f\u007f]/u.test(value);
+var nodeCatalogChanged = (choices = false) => ({
+  code: choices ? "NODE_CHOICES_CHANGED" : "NODE_CATALOG_CHANGED",
+  error: "The node catalog, filter, or selected ComfyUI changed. Drop the prior page and start at offset 0 on the intended device."
+});
+var asText = (value) => typeof value === "string" ? value : "";
+function liveNodeCatalog(catalog, query, scope) {
+  const { offset, limit, expectedRevision } = query;
+  const search = query.search?.toLowerCase() ?? "";
+  const category = query.category?.toLowerCase() ?? "";
+  const fingerprint2 = createHmac5("sha256", scope.key).update(JSON.stringify([
+    "agy-node-catalog-v1",
+    scope.endpoint,
+    scope.epoch,
+    search,
+    category
+  ]));
+  const classes = Object.keys(catalog).sort();
+  const nodes = [];
+  let matched = 0, next = offset, omittedCount = 0, bytes = 0, pageEnded = false;
+  for (const classType of classes) {
+    const def = catalog[classType];
+    const displayName = asText(def?.display_name), nodeCategory = asText(def?.category);
+    if (category && !nodeCategory.toLowerCase().startsWith(category)) continue;
+    if (search && !classType.toLowerCase().includes(search) && !displayName.toLowerCase().includes(search) && !nodeCategory.toLowerCase().includes(search)) continue;
+    const row = { classType, displayName: displayName || void 0, category: nodeCategory || void 0, outputNode: def?.output_node === true };
+    const encoded = JSON.stringify(row);
+    fingerprint2.update("\n").update(encoded);
+    const index = matched++;
+    if (index < offset || index >= offset + limit || pageEnded) continue;
+    const cost = Buffer.byteLength(encoded, "utf8") + 40;
+    if (!isCatalogClass(classType) || cost > maxRowBytes) {
+      omittedCount++;
+      next = index + 1;
+      continue;
+    }
+    if (bytes + cost > pageBudget) {
+      pageEnded = true;
+      continue;
+    }
+    bytes += cost;
+    nodes.push(row);
+    next = index + 1;
+  }
+  const revision = fingerprint2.digest("hex");
+  if (expectedRevision !== void 0 && expectedRevision !== revision) return nodeCatalogChanged();
+  return {
+    source: "live-comfyui",
+    comfyUrl: scope.endpoint,
+    revision,
+    totalInstalled: classes.length,
+    matched,
+    total: matched,
+    nodes,
+    offset,
+    ...next < matched ? { nextOffset: next } : {},
+    ...omittedCount ? { omittedCount } : {}
+  };
+}
+
+// src/mcp/model-catalog-page.ts
+import { createHmac as createHmac6 } from "node:crypto";
 var modelCatalogRevision = /^[a-f0-9]{64}$/;
 var nameBudget = 4096;
-var pageBudget = 60 * 1024;
+var pageBudget2 = 60 * 1024;
 var modelCatalogChanged = () => ({
   code: "MODEL_CATALOG_CHANGED",
   error: "The model list, category, filter, or selected ComfyUI changed. Drop the prior page and start at offset 0 on the intended device."
@@ -55389,7 +55524,7 @@ function modelCatalogPage(list, query, scope) {
   const { type, offset, limit, expectedRevision } = query;
   const search = query.search?.toLowerCase() ?? "";
   const hits = list.filter((name) => !search || name.toLowerCase().includes(search)).sort();
-  const fingerprint2 = createHmac5("sha256", scope.key).update(JSON.stringify([
+  const fingerprint2 = createHmac6("sha256", scope.key).update(JSON.stringify([
     "agy-model-catalog-v1",
     scope.endpoint,
     scope.epoch,
@@ -55407,7 +55542,7 @@ function modelCatalogPage(list, query, scope) {
       omittedCount++;
       continue;
     }
-    if (bytes + cost > pageBudget) break;
+    if (bytes + cost > pageBudget2) break;
     bytes += cost;
     names.push(name);
   }
@@ -55424,7 +55559,7 @@ function modelCatalogPage(list, query, scope) {
 }
 
 // src/mcp/node-choice-page.ts
-import { createHmac as createHmac6 } from "node:crypto";
+import { createHmac as createHmac7 } from "node:crypto";
 var dict = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 var own4 = (v, k) => dict(v) && Object.hasOwn(v, k) ? v[k] : void 0;
 var dynamic = "COMFY_DYNAMICCOMBO_V3";
@@ -55460,7 +55595,7 @@ function nodeChoicePage(def, query, scope) {
   if (!all) return query.expectedRevision ? stale() : { code: "CHOICE_LIST_UNAVAILABLE", error: "No declared choice list at that exact path on this device." };
   const isDynamic = Array.isArray(spec) && spec[0] === dynamic;
   const search = query.search?.toLowerCase();
-  const fingerprint2 = scope && createHmac6("sha256", scope.key).update(JSON.stringify([
+  const fingerprint2 = scope && createHmac7("sha256", scope.key).update(JSON.stringify([
     "node-choice-page/v1",
     scope.endpoint,
     scope.epoch,
@@ -56715,15 +56850,8 @@ function resolveChoicesFromObjectInfoSpec(spec) {
   if (typeStr === "COMBO" && opts && typeof opts === "object" && Array.isArray(opts.options)) {
     return opts.options.slice(0, 500).map((v) => String(v));
   }
-  if (typeStr === "COMFY_DYNAMICCOMBO_V3" && opts && typeof opts === "object" && Array.isArray(opts.options)) {
-    const choices = [];
-    for (const option of opts.options) {
-      if (typeof option?.key !== "string") continue;
-      choices.push(option.key);
-      if (choices.length === 500) break;
-    }
-    return choices;
-  }
+  if (typeStr === DYNAMIC_COMBO_V3)
+    return dynamicComboChoiceSlots(spec)?.filter((value) => value !== void 0).slice(0, 500);
   return void 0;
 }
 function enrichWorkflowParamsLive(params, objectInfo, apiPrompt) {
@@ -57578,8 +57706,12 @@ function parameterChoices(param, input2, catalog) {
     if (!Array.isArray(spec)) return { source: "live" };
     const [type, metadata] = spec;
     if (Array.isArray(type)) return { source: "live", values: type };
-    const options2 = type === "COMBO" || type === "COMFY_DYNAMICCOMBO_V3" ? ownValue(metadata, "options") : void 0;
-    return Array.isArray(options2) ? { source: "live", values: options2, dynamicKeys: type === "COMFY_DYNAMICCOMBO_V3" } : { source: "live" };
+    if (type === DYNAMIC_COMBO_V3) {
+      const values = dynamicComboChoiceSlots(spec);
+      return values ? { source: "live", values } : { source: "unavailable" };
+    }
+    const options2 = type === "COMBO" ? ownValue(metadata, "options") : void 0;
+    return Array.isArray(options2) ? { source: "live", values: options2 } : { source: "live" };
   }
   if (dynamicPath) return { source: "unavailable" };
   return Array.isArray(param?.choices) ? { source: "saved", values: param.choices } : { source: catalog ? "unavailable" : void 0 };
@@ -57642,8 +57774,7 @@ function projectParameterPage(params, options2, catalog, apiPrompt, maxRows, dec
         if (row.choiceCount) row.choiceValuesOmitted = "prompt";
       } else if (options2.includeChoices) {
         const window = choices.values.slice(choiceOffset, choiceOffset + choiceLimit);
-        const literals = choices.dynamicKeys ? window.map((option) => ownValue(option, "key")) : window;
-        const available = literals.filter((value) => boundedLiteral(value, choiceBytes, true));
+        const available = window.filter((value) => boundedLiteral(value, choiceBytes, true));
         const end2 = choiceOffset + window.length;
         row.choicePage = {
           offset: choiceOffset,
@@ -57724,8 +57855,7 @@ function workflowEditorChoices(params, key2, options2 = {}, catalog, apiPrompt) 
   if (param.kind === "positive_prompt" || param.kind === "negative_prompt")
     return { key: key2, total, offset, limit, items: [], omittedCount: 0, source, ...total ? { choiceValuesOmitted: "prompt" } : {} };
   const window = choices.values?.slice(offset, offset + limit) ?? [];
-  const literals = choices.dynamicKeys ? window.map((option) => ownValue(option, "key")) : window;
-  const items = literals.filter((value) => boundedLiteral(value, WORKFLOW_PARAMETER_PAGE_LIMITS.choiceBytes, true));
+  const items = window.filter((value) => boundedLiteral(value, WORKFLOW_PARAMETER_PAGE_LIMITS.choiceBytes, true));
   const end = offset + window.length;
   return { key: key2, total, offset, limit, items, omittedCount: window.length - items.length, source, ...end < total ? { nextOffset: end } : {} };
 }
@@ -58157,6 +58287,34 @@ import fs23 from "node:fs";
 import os4 from "node:os";
 import path25 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
+
+// scripts/windows/release-paths.mjs
+var deviceName = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])$/i;
+function assertReleasePath(name) {
+  if (typeof name !== "string" || Buffer.byteLength(name) > 2048)
+    throw Error("Non-portable release path: invalid name length");
+  const parts = name.split("/");
+  if (parts.length > 64 || parts.some((part) => !part || Buffer.byteLength(part) > 255 || part === "." || part === ".." || /[<>:"\\|?*\u0000-\u001f\u007f]/u.test(part) || /[ .]$/.test(part) || deviceName.test(part.split(".", 1)[0].trimEnd())))
+    throw Error("Non-portable release path: " + JSON.stringify(name));
+}
+function releasePathRegistry() {
+  const seen = /* @__PURE__ */ new Map();
+  return (name, kind = "file") => {
+    assertReleasePath(name);
+    const parts = name.split("/");
+    for (let i = 1; i <= parts.length; i++) {
+      const spelling = parts.slice(0, i).join("/");
+      const key2 = spelling.normalize("NFC").toUpperCase();
+      const entryKind = i === parts.length ? kind : "directory";
+      const prior = seen.get(key2);
+      if (prior && (prior.spelling !== spelling || prior.kind !== entryKind))
+        throw Error("Conflicting release paths: " + JSON.stringify(prior.spelling) + " and " + JSON.stringify(name));
+      if (!prior) seen.set(key2, { spelling, kind: entryKind });
+    }
+  };
+}
+
+// src/config/updater.ts
 var import_proper_lockfile9 = __toESM(require_proper_lockfile(), 1);
 
 // src/config/bundle-update.ts
@@ -58254,17 +58412,24 @@ function stageBundleChecksums(root, stage, swap) {
   const invalid = "\u5F53\u524D\u5B89\u88C5\u5305\u7684 SHA256SUMS.txt \u65E0\u6CD5\u6838\u9A8C\uFF0C\u672A\u66F4\u65B0\u3002\u8BF7\u4ECE\u5B8C\u6574\u53D1\u884C\u5305\u91CD\u65B0\u89E3\u538B\u3002";
   if (!previous.isFile() || previous.size > maxManifestBytes) throw Error(invalid);
   const baseline = /* @__PURE__ */ new Map();
+  const baselinePaths = releasePathRegistry();
+  baselinePaths(BUNDLE_CHECKSUMS);
   for (const line2 of fs21.readFileSync(current, "utf8").split(/\r?\n/)) {
     if (!line2) continue;
     const row = /^([a-f0-9]{64})  (.+)$/.exec(line2);
-    if (!row || !portableRelative(row[2]) || row[2] === BUNDLE_CHECKSUMS || baseline.has(row[2])) throw Error(invalid);
+    if (!row || row[2].toUpperCase() === BUNDLE_CHECKSUMS || baseline.has(row[2])) throw Error(invalid);
+    try {
+      baselinePaths(row[2]);
+    } catch {
+      throw Error(invalid);
+    }
     baseline.set(row[2], row[1]);
   }
   if (!baseline.has("plugin.json")) throw Error(invalid);
   const selected2 = new Set(swap.filter((rel) => fileStat(path23.join(stage, rel))));
   for (const name of baseline.keys()) if (selected2.has(name.split("/")[0])) baseline.delete(name);
   const visit2 = (rel) => {
-    if (!portableRelative(rel)) throw Error("\u66F4\u65B0\u5305\u5305\u542B\u65E0\u6548\u7684\u6821\u9A8C\u8DEF\u5F84\uFF0C\u672A\u66F4\u65B0\u3002");
+    assertReleasePath(rel);
     const full = path23.join(stage, rel), st = fs21.lstatSync(full);
     if (st.isDirectory()) {
       for (const leaf of fs21.readdirSync(full)) visit2(rel + "/" + leaf);
@@ -58275,13 +58440,13 @@ function stageBundleChecksums(root, stage, swap) {
     }
   };
   for (const rel of selected2) visit2(rel);
+  const nextPaths = releasePathRegistry();
+  nextPaths(BUNDLE_CHECKSUMS);
+  for (const rel of baseline.keys()) nextPaths(rel);
   const sums = [...baseline.keys()].sort().map((rel) => `${baseline.get(rel)}  ${rel}`).join("\n") + "\n";
   if (Buffer.byteLength(sums) > maxManifestBytes) throw Error("\u66F4\u65B0\u5305\u7684\u6587\u4EF6\u6821\u9A8C\u6E05\u5355\u8FC7\u5927\uFF0C\u672A\u66F4\u65B0\u3002");
   atomicWriteFile(path23.join(stage, BUNDLE_CHECKSUMS), sums);
   return true;
-}
-function portableRelative(name) {
-  return !/[\u0000-\u001f\\:]/.test(name) && !name.split("/").some((part) => !part || part === "." || part === "..");
 }
 
 // src/config/managed-backup.ts
@@ -58579,7 +58744,9 @@ function runGit(pluginRoot, args, timeoutMs = 25e3) {
   }).trim();
 }
 function detectInstallInfo(pluginRootInput, dataDir) {
-  const pluginRoot = resolvePluginRoot(pluginRootInput);
+  return inspectPluginRoot(resolvePluginRoot(pluginRootInput), dataDir);
+}
+function inspectPluginRoot(pluginRoot, dataDir) {
   let currentVersion = VERSION;
   try {
     const meta3 = JSON.parse(fs23.readFileSync(path25.join(pluginRoot, "plugin.json"), "utf8"));
@@ -58728,7 +58895,9 @@ function buildManualCommands(info, branch, commit) {
   ];
 }
 async function checkPluginUpdate(options2 = {}) {
-  const info = detectInstallInfo(options2.pluginRoot, options2.dataDir);
+  return checkUpdateForInstall(options2, detectInstallInfo(options2.pluginRoot, options2.dataDir));
+}
+async function checkUpdateForInstall(options2, info) {
   const { branch, manifestUrl, customManifest, commitUrl } = resolveUpdateEndpoints(options2);
   let remoteCommitSha;
   let remoteCommitMessage;
@@ -58837,46 +59006,36 @@ async function checkPluginUpdate(options2 = {}) {
     manualCommands: buildManualCommands(info, branch, remoteCommitSha)
   };
 }
-function sanitizeZipRelativePath(rawEntry) {
-  if (!rawEntry || rawEntry.includes("\0") || rawEntry.includes("\\")) return null;
-  const clean = rawEntry.replace(/^\/+/, "");
-  if (!clean || clean.endsWith("/")) return null;
-  const parts = clean.split("/");
-  if (parts.some((seg) => !seg || seg === "." || seg === ".." || seg.includes(":"))) return null;
-  return clean;
-}
 function extractArchiveToStage(zipBuf, stageDir) {
-  let expanded = 0, entries = 0;
+  let expanded = 0, entries = 0, regularFiles = 0;
   const names = /* @__PURE__ */ new Set();
+  const register = releasePathRegistry();
   const unpacked = unzipSync(new Uint8Array(zipBuf), { filter: (entry) => {
-    const file3 = entry.name.endsWith("/") ? entry.name.slice(0, -1) : entry.name;
-    if (file3.startsWith("/") || !sanitizeZipRelativePath(file3) || names.has(file3))
-      throw Error("\u66F4\u65B0\u538B\u7F29\u5305\u5305\u542B\u65E0\u6548\u6216\u91CD\u590D\u7684\u8DEF\u5F84\uFF0C\u672A\u5B89\u88C5\u3002");
-    names.add(file3);
+    const directory = entry.name.endsWith("/");
+    const name = directory ? entry.name.slice(0, -1) : entry.name;
     expanded += entry.originalSize;
     if (++entries > 1e4 || entry.originalSize > 48 * 1024 * 1024 || expanded > 192 * 1024 * 1024)
       throw Error("\u66F4\u65B0\u5305\u7684\u89E3\u538B\u5927\u5C0F\u6216\u6761\u76EE\u6570\u8D85\u8FC7\u4E0A\u9650\uFF0C\u672A\u5B89\u88C5\u3002");
-    return !entry.name.endsWith("/");
+    if (names.has(name)) throw Error("\u66F4\u65B0\u538B\u7F29\u5305\u5305\u542B\u91CD\u590D\u7684\u8DEF\u5F84\uFF0C\u672A\u5B89\u88C5\u3002");
+    register(name, directory ? "directory" : "file");
+    names.add(name);
+    if (!directory) regularFiles++;
+    return !directory;
   } });
-  const keys = Object.keys(unpacked).map((k) => sanitizeZipRelativePath(k)).filter((k) => Boolean(k));
-  if (!keys.length) throw new Error("\u4E0B\u8F7D\u7684 main \u5206\u652F\u538B\u7F29\u5305\u4E3A\u7A7A\u3002");
-  const firstSegments = new Set(keys.map((k) => k.split("/")[0]));
-  const stripRoot = firstSegments.size === 1 && keys.every((k) => k.includes("/")) && keys.some((k) => k === `${[...firstSegments][0]}/plugin.json`);
-  const prefix = stripRoot ? `${[...firstSegments][0]}/` : "";
-  for (const [rawName, data] of Object.entries(unpacked)) {
-    const clean = sanitizeZipRelativePath(rawName);
-    if (!clean) continue;
-    const rel = stripRoot ? clean.slice(prefix.length) : clean;
-    if (!rel || rel === ".git" || rel.startsWith(".git/")) continue;
+  const keys = Object.keys(unpacked);
+  if (keys.length !== regularFiles) throw Error("\u66F4\u65B0\u538B\u7F29\u5305\u672A\u80FD\u5B8C\u6574\u89E3\u7801\uFF0C\u672A\u5B89\u88C5\u3002");
+  if (!keys.length) throw Error("\u4E0B\u8F7D\u7684\u5206\u652F\u538B\u7F29\u5305\u4E3A\u7A7A\u3002");
+  const first = keys[0].split("/")[0];
+  const prefix = keys.every((k) => k.startsWith(first + "/")) && Object.hasOwn(unpacked, first + "/plugin.json") ? first + "/" : "";
+  for (const [name, data] of Object.entries(unpacked)) {
+    const rel = name.slice(prefix.length);
+    if (rel.split("/")[0].toLowerCase() === ".git") continue;
     const dest = path25.resolve(stageDir, rel);
-    const base = path25.resolve(stageDir);
-    if (dest !== base && !dest.startsWith(base + path25.sep)) {
-      throw new Error(`\u53D1\u73B0\u8D8A\u754C\u538B\u7F29\u6761\u76EE: ${rawName}`);
-    }
+    if (!isWithinDir(stageDir, dest) || dest === path25.resolve(stageDir))
+      throw Error("\u53D1\u73B0\u8D8A\u754C\u538B\u7F29\u6761\u76EE: " + JSON.stringify(name));
     fs23.mkdirSync(path25.dirname(dest), { recursive: true });
-    fs23.writeFileSync(dest, data);
+    fs23.writeFileSync(dest, data, { flag: "wx" });
   }
-  return stageDir;
 }
 function validateExtractedPluginDir(dir) {
   for (const rel of REQUIRED_RUNTIME_FILES) {
@@ -58965,14 +59124,20 @@ async function applyPluginUpdate(options2 = {}) {
   });
   try {
     recoverBundleSwap(root, managedEntries);
-    return await applyCheckedUpdate(options2);
+    const manifest = JSON.parse(fs23.readFileSync(path25.join(root, "plugin.json"), "utf8"));
+    if (manifest?.name !== UPDATE_REPO_NAME || typeof manifest.version !== "string" || !parseSemver(manifest.version))
+      throw Error("\u5F53\u524D\u5B89\u88C5\u7684 plugin.json \u4E0D\u53EF\u6838\u9A8C\uFF0C\u672A\u66F4\u65B0\u3002");
+    return await applyCheckedUpdate(options2, root);
   } finally {
     await release();
   }
 }
-async function applyCheckedUpdate(options2) {
-  const check2 = await checkPluginUpdate(options2);
-  const info = detectInstallInfo(check2.pluginRoot, options2.dataDir);
+async function applyCheckedUpdate(options2, root) {
+  const before = inspectPluginRoot(root, options2.dataDir);
+  const check2 = await checkUpdateForInstall(options2, before);
+  const info = inspectPluginRoot(root, options2.dataDir);
+  if (info.currentVersion !== before.currentVersion || info.installMode !== before.installMode || info.localCommitSha !== before.localCommitSha || info.localBranch !== before.localBranch || info.dirty !== before.dirty || info.receiptSidecar !== before.receiptSidecar)
+    throw Error("\u68C0\u6D4B\u540E\u672C\u5730\u5B89\u88C5\u5DF2\u53D8\u5316\uFF0C\u672A\u66F4\u65B0\u3002\u8BF7\u91CD\u65B0\u68C0\u67E5\u3002");
   const { archiveUrl } = resolveUpdateEndpoints(options2);
   const branch = check2.branch;
   if (options2.expectedCommitSha !== void 0 && (!COMMIT_ID.test(options2.expectedCommitSha) || options2.expectedCommitSha.toLowerCase() !== check2.remoteCommitSha))
@@ -59889,6 +60054,20 @@ function registerComfyTools(server, ctx) {
   const checkCurrent = (serial) => {
     if (serial !== epoch.value) throw Error("\u8FDE\u63A5\u9009\u62E9\u5DF2\u88AB\u8F83\u65B0\u7684\u64CD\u4F5C\u53D6\u4EE3\uFF1B\u672A\u6539\u52A8\u7AEF\u70B9\u3002");
   };
+  const pinUploadDevice = (expected) => {
+    const endpoint = ctx.client.getBaseUrl(), selection = ctx.client.getEndpointSignal(), serial = epoch.value;
+    const mismatch = endpointMismatch(expected, endpoint);
+    if (mismatch) return mismatch;
+    return {
+      endpoint,
+      signal: (request) => AbortSignal.any([request, selection]),
+      check: (request) => {
+        request.throwIfAborted();
+        if (selection.aborted || endpoint !== ctx.client.getBaseUrl() || serial !== epoch.value)
+          throw Error("\u4E0A\u4F20\u6D3E\u53D1\u524D\u8FDE\u63A5\u5DF2\u5207\u6362\uFF1B\u672A\u53D1\u9001\u672C\u6B21\u4E0A\u4F20\u3002");
+      }
+    };
+  };
   async function syncUserDataWorkflows(signal) {
     const serial = epoch.value, selection = ctx.client.getEndpointSignal();
     const deviceChanged = () => selection.aborted || serial !== epoch.value;
@@ -59956,7 +60135,7 @@ function registerComfyTools(server, ctx) {
       signal.throwIfAborted();
       const wf = pinnedWorkflow(ctx.store, expected, workflowId, false, false);
       const identity2 = { ok: true, id: wf.id, updatedAt: wf.updatedAt };
-      const catalogueToken = (scope, evidence) => createHmac7("sha256", editorRevisionKey).update(JSON.stringify([wf.id, wf.updatedAt, scope, evidence])).digest("hex");
+      const catalogueToken = (scope, evidence) => createHmac8("sha256", editorRevisionKey).update(JSON.stringify([wf.id, wf.updatedAt, scope, evidence])).digest("hex");
       if (view.kind === "parameters") {
         const parameterPage = workflowEditorParameterPage(wf.params, { ...view, kind: view.parameterKind }, void 0, wf.apiPrompt);
         const loadArea = wf.loadArea.slice(0, 32).flatMap(({ slotId, mediaType, label, nodeId, nodeType, inputName }) => [slotId, nodeId, nodeType, inputName].every((s) => typeof s === "string" && s.length <= 160 && s.length > 0) ? [{ slotId, mediaType, label: String(label ?? "").slice(0, 100), nodeId, nodeType, inputName }] : []);
@@ -60026,7 +60205,7 @@ function registerComfyTools(server, ctx) {
       issues: [...inspected.issues.map((i) => i.code === "MISSING_MODEL" ? { ...i, severity: "error" } : i), ...policy.errors.map((message) => ({ severity: "error", code: "LOCAL_POLICY", message })), ...policy.warnings.map((message) => ({ severity: "warning", code: "LOCAL_POLICY", message }))]
     };
   };
-  const revisionScopeForConnections = (id2, updatedAt, serial, endpoint, wantCatalog) => createHmac7("sha256", editorRevisionKey).update(JSON.stringify(["workflow-connections", id2, updatedAt, serial, endpoint, wantCatalog])).digest("hex");
+  const revisionScopeForConnections = (id2, updatedAt, serial, endpoint, wantCatalog) => createHmac8("sha256", editorRevisionKey).update(JSON.stringify(["workflow-connections", id2, updatedAt, serial, endpoint, wantCatalog])).digest("hex");
   async function durableEdgeDraft(proposedGraph, catalog, endpoint, id2, name) {
     let draft;
     try {
@@ -60662,11 +60841,13 @@ function registerComfyTools(server, ctx) {
     "comfyui_list_nodes",
     {
       title: "Search Installed ComfyUI Nodes",
-      description: "Search installed ComfyUI node types and custom nodes with bounded results. Use nextOffset to continue; nodeType returns one bounded schema. Use choicePage with nodeType to search/page an input\u2019s exact enum or dynamic branch keys. For later choice pages, reuse the returned revision as expectedRevision to avoid mixing catalogs.",
+      description: "Search installed ComfyUI node types and custom nodes with bounded results. Use nextOffset and the returned revision as expectedRevision to continue on the same device and filters; nodeType returns one bounded schema. Use choicePage with nodeType to search/page an input\u2019s exact enum or dynamic branch keys. For later choice pages, reuse the returned revision as expectedRevision to avoid mixing catalogs.",
       inputSchema: external_exports.strictObject({
-        search: external_exports.string().optional().describe("Substring match against node type, display name, or category"),
-        category: external_exports.string().optional().describe("Exact or prefix category filter"),
-        nodeType: external_exports.string().optional().describe("Fetch a bounded schema or choice page for this exact node class"),
+        search: external_exports.string().max(512).optional().describe("Substring match against node type, display name, or category"),
+        category: external_exports.string().max(512).optional().describe("Exact or prefix category filter"),
+        nodeType: external_exports.string().max(256).refine(isCatalogClass).optional().describe("Fetch a bounded schema or choice page for this exact node class"),
+        expectedComfyUrl: expectedComfyUrlSchema,
+        expectedRevision: external_exports.string().regex(/^[a-f0-9]{64}$/).optional().describe("Reuse the full-catalog revision when paging with the same filters. For choice pages use choicePage.expectedRevision."),
         choicePage: external_exports.strictObject({
           path: external_exports.array(external_exports.string().min(1).max(256)).min(1).max(17).describe('Exact input name, then alternating selected dynamic branch key and child input, e.g. ["format","mp4","codec"]. Dots in names are literal.'),
           search: external_exports.string().max(256).optional(),
@@ -60679,19 +60860,26 @@ function registerComfyTools(server, ctx) {
         limit: external_exports.number().int().min(1).max(150).optional().default(40)
       })
     },
-    async ({ search, category, nodeType, maxChoices, choicePage, offset, limit }, extra) => {
+    async ({ search, category, nodeType, maxChoices, choicePage, offset, limit, expectedRevision, expectedComfyUrl }, extra) => {
       if (choicePage && !nodeType) return jsonTextResult({ code: "NODE_TYPE_REQUIRED", error: "choicePage needs an exact nodeType." }, [], true);
+      if (expectedRevision !== void 0 && nodeType)
+        return jsonTextResult({ code: "NODE_CATALOG_OPTION_CONFLICT", error: "The full-catalog revision can only continue a node listing. Use expectedComfyUrl for an exact schema, or choicePage.expectedRevision for a choice page." }, [], true);
       const serial = epoch.value, endpoint = ctx.client.getBaseUrl(), selection = ctx.client.getEndpointSignal();
-      const checkCatalogEndpoint = () => {
-        if (selection.aborted || endpoint !== ctx.client.getBaseUrl() || serial !== epoch.value)
-          throw Error("\u8BFB\u53D6\u8282\u70B9\u671F\u95F4\u8FDE\u63A5\u5DF2\u5207\u6362\uFF1B\u8BF7\u91CD\u8BD5\u67E5\u770B\u5F53\u524D\u8BBE\u5907\u7684\u8282\u70B9\u3002");
-      };
+      const mismatch = endpointMismatch(expectedComfyUrl, endpoint);
+      if (mismatch) return jsonTextResult(mismatch, [], true);
+      const changed = () => selection.aborted || endpoint !== ctx.client.getBaseUrl() || serial !== epoch.value;
+      const signal = AbortSignal.any([selection, extra.signal]);
+      let info;
+      try {
+        info = await ctx.client.getObjectInfo(nodeType, signal);
+      } catch (error62) {
+        extra.signal.throwIfAborted();
+        if (changed()) return jsonTextResult(nodeCatalogChanged(!!choicePage), [], true);
+        throw error62;
+      }
+      extra.signal.throwIfAborted();
+      if (changed()) return jsonTextResult(nodeCatalogChanged(!!choicePage), [], true);
       if (nodeType) {
-        const info = await ctx.client.getObjectInfo(nodeType, extra.signal);
-        checkCatalogEndpoint();
-        if (!info || typeof info !== "object" || Array.isArray(info)) {
-          return jsonTextResult({ code: "CATALOG_UNAVAILABLE", error: "ComfyUI did not return a node catalog." }, [], true);
-        }
         if (!Object.hasOwn(info, nodeType)) return jsonTextResult({
           code: choicePage?.expectedRevision ? "NODE_CHOICES_CHANGED" : "NODE_NOT_FOUND",
           nodeType,
@@ -60699,44 +60887,15 @@ function registerComfyTools(server, ctx) {
         }, [], true);
         const rawDef = info[nodeType];
         if (choicePage) {
-          const page2 = nodeChoicePage(rawDef, choicePage, { key: editorRevisionKey, endpoint, epoch: serial, nodeType });
-          return jsonTextResult({ ...page2, nodeType, comfyUrl: endpoint }, [], !!page2.code);
+          const page3 = nodeChoicePage(rawDef, choicePage, { key: editorRevisionKey, endpoint, epoch: serial, nodeType });
+          return jsonTextResult({ ...page3, nodeType, comfyUrl: endpoint }, [], !!page3.code);
         }
         const result3 = projectNodeSchema(rawDef, maxChoices ?? 50);
         if (result3.code) return jsonTextResult({ code: result3.code, error: result3.error, nodeType }, [], true);
         return jsonTextResult({ [nodeType]: result3.schema, ...result3.metadata });
       }
-      const all = await ctx.client.getObjectInfo(void 0, extra.signal);
-      checkCatalogEndpoint();
-      if (!all || typeof all !== "object" || Array.isArray(all)) {
-        return jsonTextResult({ code: "CATALOG_UNAVAILABLE", error: "ComfyUI did not return a node catalog." }, [], true);
-      }
-      const q = search?.toLowerCase();
-      const cat = category?.toLowerCase();
-      const matches = [];
-      for (const [cls, def] of Object.entries(all)) {
-        const disp = String(def?.display_name || "");
-        const nodeCat = String(def?.category || "");
-        if (cat && !nodeCat.toLowerCase().startsWith(cat)) continue;
-        if (q && !cls.toLowerCase().includes(q) && !disp.toLowerCase().includes(q) && !nodeCat.toLowerCase().includes(q)) {
-          continue;
-        }
-        matches.push({
-          classType: cls,
-          displayName: disp || void 0,
-          category: nodeCat || void 0,
-          outputNode: Boolean(def?.output_node)
-        });
-      }
-      const nodes = matches.slice(offset, offset + limit);
-      return jsonTextResult({
-        totalInstalled: Object.keys(all).length,
-        matched: matches.length,
-        nodes,
-        offset,
-        total: matches.length,
-        ...offset + nodes.length < matches.length ? { nextOffset: offset + nodes.length } : {}
-      });
+      const page2 = liveNodeCatalog(info, { search, category, offset, limit, expectedRevision }, { key: editorRevisionKey, endpoint, epoch: serial });
+      return jsonTextResult(page2, [], "code" in page2);
     }
   );
   server.registerTool(
@@ -62010,16 +62169,19 @@ function registerComfyTools(server, ctx) {
     "comfyui_upload_media",
     {
       title: "Upload Media to ComfyUI Input",
-      description: "Upload a local image, video, or audio file from an authorized workspace or plugin directory into ComfyUI input/ without overwriting existing files unless overwrite=true.",
+      description: "Upload a local image, video, or audio file from an authorized workspace or plugin directory into ComfyUI input/ without overwriting existing files unless overwrite=true. Pass expectedComfyUrl from connect or the execution plan to refuse a changed device.",
       inputSchema: external_exports.strictObject({
         filePath: external_exports.string().optional(),
         base64: external_exports.string().optional(),
         filename: external_exports.string().optional(),
         subfolder: external_exports.string().optional(),
-        overwrite: external_exports.boolean().optional().default(false)
+        overwrite: external_exports.boolean().optional().default(false),
+        expectedComfyUrl: expectedComfyUrlSchema
       })
     },
-    async ({ filePath, base64: base643, filename, subfolder, overwrite }, extra) => {
+    async ({ filePath, base64: base643, filename, subfolder, overwrite, expectedComfyUrl }, extra) => {
+      const route = pinUploadDevice(expectedComfyUrl);
+      if ("error" in route) return jsonTextResult(route, [], true);
       let buffer;
       let targetName;
       if (filePath !== void 0 && base643 !== void 0) throw Error("Provide exactly one of filePath or base64.");
@@ -62040,15 +62202,16 @@ function registerComfyTools(server, ctx) {
           true
         );
       }
-      extra.signal.throwIfAborted();
+      route.check(extra.signal);
       const uploaded = await ctx.client.uploadMedia(buffer, targetName, {
         studioScope: callScope()?.contextId,
         subfolder,
         type: "input",
         overwrite,
-        signal: extra.signal
+        signal: route.signal(extra.signal),
+        beforeDispatch: () => route.check(extra.signal)
       });
-      return jsonTextResult({ uploaded });
+      return jsonTextResult({ uploaded, comfyUrl: route.endpoint });
     }
   );
   server.registerTool(
@@ -62312,47 +62475,42 @@ function registerComfyTools(server, ctx) {
       if (!media) {
         return jsonTextResult({ error: "Asset not found." }, [], true);
       }
-      let buffer;
-      let mimeType = media.mimeType || guessMimeType(media.filename);
-      if (media.localPath && fs24.existsSync(media.localPath)) {
-        const safePath = assertPathAuthorized(media.localPath, [ctx.store.paths.outputsDir]);
-        const stat2 = fs24.statSync(safePath);
-        if (stat2.size <= MAX_APP_MEDIA_BYTES) {
-          buffer = fs24.readFileSync(safePath);
-        } else {
-          return jsonTextResult({
-            tooLargeForInline: true,
-            sizeBytes: stat2.size,
-            localPath: media.localPath,
-            filename: media.filename,
-            mimeType
-          });
+      const owner2 = targetAsset ? ctx.store.getJob(targetAsset.jobId) : fallbackJob;
+      if (!owner2 || !visibleJob(owner2))
+        return jsonTextResult({ error: "\u672A\u627E\u5230\u6B64\u4EFB\u52A1\u7684\u672C\u5730\u5F52\u6863\u6216\u5DF2\u786E\u8BA4\u7684\u6240\u5C5E\u8BBE\u5907\uFF1B\u672A\u8BFB\u53D6\u540C\u540D\u8D44\u4EA7\u3002" }, [], true);
+      const mimeType = media.mimeType || guessMimeType(media.filename);
+      try {
+        if (media.localPath) {
+          try {
+            const local2 = await readNativeArchiveInlineMedia(ctx.store, owner2, media.id, MAX_APP_MEDIA_BYTES, extra.signal);
+            return jsonTextResult({
+              filename: local2.filename,
+              mimeType: local2.mime,
+              sizeBytes: local2.total,
+              localPath: media.localPath,
+              dataUrl: `data:${local2.mime};base64,${local2.data}`
+            });
+          } catch (error62) {
+            if (error62.code !== "ENOENT") throw error62;
+          }
         }
-      } else {
-        const owner2 = targetAsset ? ctx.store.getJob(targetAsset.jobId) : fallbackJob;
-        if (!owner2 || !visibleJob(owner2))
-          return jsonTextResult({ error: "\u672A\u627E\u5230\u6B64\u4EFB\u52A1\u7684\u672C\u5730\u5F52\u6863\u6216\u5DF2\u786E\u8BA4\u7684\u6240\u5C5E\u8BBE\u5907\uFF1B\u672A\u8BFB\u53D6\u540C\u540D\u8D44\u4EA7\u3002" }, [], true);
-        try {
-          const viewed = await readNativeDeviceInlineMedia(ctx.store, owner2, media.id, ctx.client, MAX_APP_MEDIA_BYTES, extra.signal);
-          mimeType = viewed.mimeType || mimeType;
-          buffer = viewed.buffer;
-        } catch (error62) {
-          if (!(error62 instanceof ComfyResponseTooLargeError)) throw error62;
-          return jsonTextResult({
-            tooLargeForInline: true,
-            ...error62.sizeBytes === void 0 ? {} : { sizeBytes: error62.sizeBytes },
-            filename: media.filename,
-            mimeType
-          });
-        }
+        const viewed = await readNativeDeviceInlineMedia(ctx.store, owner2, media.id, ctx.client, MAX_APP_MEDIA_BYTES, extra.signal);
+        const mime = viewed.mimeType || mimeType;
+        return jsonTextResult({
+          filename: media.filename,
+          mimeType: mime,
+          sizeBytes: viewed.buffer.length,
+          dataUrl: `data:${mime};base64,${viewed.buffer.toString("base64")}`
+        });
+      } catch (error62) {
+        if (!(error62 instanceof ComfyResponseTooLargeError)) throw error62;
+        return jsonTextResult({
+          tooLargeForInline: true,
+          ...error62.sizeBytes === void 0 ? {} : { sizeBytes: error62.sizeBytes },
+          filename: media.filename,
+          mimeType
+        });
       }
-      return jsonTextResult({
-        filename: media.filename,
-        mimeType,
-        sizeBytes: buffer.length,
-        localPath: media.localPath,
-        dataUrl: `data:${mimeType};base64,${buffer.toString("base64")}`
-      });
     }
   );
   registerAppTool(
@@ -62422,7 +62580,8 @@ function registerComfyTools(server, ctx) {
         const asset = assetId ? ctx.store.getAsset(assetId) : void 0;
         const job2 = jobId ? ctx.store.getJob(jobId) : void 0;
         if (asset && job2 && (job2.studioScope || job2.conversationId)) {
-          const selected2 = await nativeOutputPath(ctx.store, job2.id, callScope() ?? {}, { outputId: asset.id, device: ctx.client });
+          const selected2 = await nativeOutputPath(ctx.store, job2.id, callScope() ?? {}, { outputId: asset.id, device: ctx.client, signal: extra.signal });
+          extra.signal.throwIfAborted();
           const dir = path26.dirname(selected2.path);
           await openLocalFolder(dir);
           return jsonTextResult({ ok: true, openedDir: dir });
@@ -62561,6 +62720,8 @@ function registerComfyTools(server, ctx) {
         });
       }
       if (args.action === "upload_media") {
+        const route = pinUploadDevice(args.expectedComfyUrl);
+        if ("error" in route) return jsonTextResult(route, [], true);
         if (!args.mediaBase64 || !args.filename) {
           return jsonTextResult({ error: "Missing mediaBase64 or filename" }, [], true);
         }
@@ -62568,14 +62729,16 @@ function registerComfyTools(server, ctx) {
         if (buf.length > 48 * 1024 * 1024) {
           return jsonTextResult({ error: "File too large for inline UI upload (max 48 MiB)." }, [], true);
         }
+        route.check(extra.signal);
         const uploaded = await ctx.client.uploadMedia(buf, path26.basename(args.filename), {
           studioScope: callScope()?.contextId,
           type: "input",
           overwrite: false,
-          signal: extra.signal
+          signal: route.signal(extra.signal),
+          beforeDispatch: () => route.check(extra.signal)
         });
         const comfyRef = uploaded.subfolder ? `${uploaded.subfolder}/${uploaded.name}` : uploaded.name;
-        return jsonTextResult({ ok: true, uploaded, comfyRef });
+        return jsonTextResult({ ok: true, uploaded, comfyRef, comfyUrl: route.endpoint });
       }
       if (args.action === "validate") {
         const validation = await validateNativeWorkflow({
@@ -63012,6 +63175,8 @@ function combinedRegistry(server, broker, ctx) {
       return text2({ code: "JOB_TEXT_READ_ONLY", error: "textView \u4EC5\u8BFB\u53D6\u5DF2\u4FDD\u5B58\u7684\u672C\u5730\u6587\u5B57\uFF1B\u4E0D\u80FD\u540C\u65F6\u8981\u6C42\u8054\u7F51\u6838\u5BF9\u3002" }, true);
     if (k === "get_media" && raw.mediaRevision !== void 0 && (explicit || legacyJob(raw.jobId)))
       return text2({ code: "MEDIA_REVISION_UNSUPPORTED", error: "\u65E7\u5DE5\u4F5C\u533A\u4E0D\u63D0\u4F9B\u5F52\u6863\u5A92\u4F53\u7248\u672C\u3002" }, true);
+    if (k === "upload_media" && explicit && raw.expectedComfyUrl !== void 0)
+      return text2({ code: "MEDIA_UPLOAD_PIN_UNSUPPORTED", submitted: false, error: "\u65E7\u5DE5\u4F5C\u533A\u4F7F\u7528\u72EC\u7ACB\u8BBE\u5907\u8BBE\u7F6E\uFF1B\u539F\u751F\u8BBE\u5907\u9501\u4E0D\u9002\u7528\u3002\u672A\u4E0A\u4F20\u3002" }, true);
     if (explicit && has(k)) {
       if (!KEY.test(raw.sessionKey || "")) throw Error("\u65E7\u5DE5\u4F5C\u533A\u5BC6\u94A5\u65E0\u6548\u3002");
       if (unsupportedLegacyRead()) return legacyReadError();
@@ -63196,7 +63361,7 @@ function combinedRegistry(server, broker, ctx) {
         }));
         if (k === "get_preview" && !targetPrivate) return text2(await getNativePreview(ctx.store, raw.jobId, owner2, raw));
         if (k === "output_path" && !targetPrivate) {
-          const p = await nativeOutputPath(ctx.store, raw.jobId, owner2, { outputId: raw.outputId, device: ctx.client });
+          const p = await nativeOutputPath(ctx.store, raw.jobId, owner2, { outputId: raw.outputId, device: ctx.client, signal: e.signal });
           if (raw.openDirectory) {
             e.signal.throwIfAborted();
             const dir = path27.dirname(p.path);

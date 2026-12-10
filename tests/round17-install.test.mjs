@@ -138,7 +138,8 @@ test("installer rejects bundle files traversed through a redirected parent", asy
     "dist/ui/studio.html", "dist/ui/inline-card.html", "dist/hook.mjs",
     "dist/scoped/configure.mjs", "dist/scoped/hook.mjs", "dist/sidecar.mjs",
     "sidecars/comfyui-watcher/sidecar.json", "skills/comfyui-studio/SKILL.md",
-    "Install.ps1", "Uninstall.ps1", "scripts/windows/manage.mjs", "scripts/windows/verify-runtime.mjs"];
+    "Install.ps1", "Uninstall.ps1", "scripts/windows/manage.mjs", "scripts/windows/verify-runtime.mjs",
+    "scripts/windows/release-paths.mjs"];
   for (const file of files) await put(release, file, await fs.readFile(path.join(repo, file)));
   await put(detached, "host/WINDOWS.md", "redirected text");
   try {

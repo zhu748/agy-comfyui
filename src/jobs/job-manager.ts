@@ -1253,7 +1253,7 @@ export class JobManager extends EventEmitter {
           // send boundary and persist the job before execution events can arrive.
           signal?.throwIfAborted();
           opts.beforeDispatch?.();
-          this.store.saveJob(job);
+          this.store.reserveNewJob(job);
           dispatched = true;
           this.emit("job_updated", job);
         },
@@ -1512,9 +1512,12 @@ export class JobManager extends EventEmitter {
     }
 
     const queue = await readOnSelection(() => this.client.getQueue());
-    const running = queue.queue_running?.find(row => row[1] === promptId);
+    const runningMatches = queue.queue_running.filter(row => row[1] === promptId);
     const pending = pendingInExecutionOrder(queue);
     const rank = pending.findIndex(row => row[1] === promptId);
+    if (runningMatches.length + pending.filter(row => row[1] === promptId).length > 1)
+      throw Error("当前设备返回了重复的 prompt_id，无法唯一关联任务。");
+    const running = runningMatches[0];
     const response = running || rank >= 0 ? undefined : await readOnSelection(() => this.client.getHistory(promptId));
     const history = response && Object.hasOwn(response, promptId) ? response[promptId] : undefined;
     if (!running && rank < 0 && !history) throw Error("在当前设备队列和历史中找不到此 prompt_id。");

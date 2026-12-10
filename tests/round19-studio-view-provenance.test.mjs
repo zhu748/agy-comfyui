@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
+import { image } from './ui/media-fixtures.mjs';
 
 const root=process.env.AGY_TEST_PLUGIN_ROOT || process.env.AGY_BUNDLE_DIR || fileURLToPath(new URL('../',import.meta.url));
 let executable;
@@ -124,7 +125,7 @@ test('closing then reopening the same output cannot carry an earlier attachment 
   const {f,page,errors,calls}=await fixture(t,{handler:async(name,args)=>{
     if(name==='comfyui_ui_state')return reply(scene({assets:[asset('selected')]}));
     if(name==='comfyui_ui_job_media')return reply({});
-    if(name==='comfyui_get_media')return reply({total:1,offset:0,mime:'image/png',data:'AA=='});
+    if(name==='comfyui_get_media')return reply({total:Buffer.from(image,'base64').length,offset:0,mime:'image/png',data:image});
     assert.equal(name,'comfyui_create_receipt');assert.equal(args.jobId,'original-job');
     requested.resolve();await release.promise;
     return reply({receipt:'1'.repeat(48)});

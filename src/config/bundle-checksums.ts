@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { atomicWriteFile } from "./paths.js";
+import { assertReleasePath, releasePathRegistry } from "../../scripts/windows/release-paths.mjs";
 
 export const BUNDLE_CHECKSUMS = "SHA256SUMS.txt";
 const maxManifestBytes = 16 * 1024 * 1024;
@@ -17,10 +18,13 @@ export function stageBundleChecksums(root: string, stage: string, swap: readonly
   const invalid = "当前安装包的 SHA256SUMS.txt 无法核验，未更新。请从完整发行包重新解压。";
   if (!previous.isFile() || previous.size > maxManifestBytes) throw Error(invalid);
   const baseline = new Map<string, string>();
+  const baselinePaths = releasePathRegistry();
+  baselinePaths(BUNDLE_CHECKSUMS);
   for (const line of fs.readFileSync(current, "utf8").split(/\r?\n/)) {
     if (!line) continue;
     const row = /^([a-f0-9]{64})  (.+)$/.exec(line);
-    if (!row || !portableRelative(row[2]) || row[2] === BUNDLE_CHECKSUMS || baseline.has(row[2])) throw Error(invalid);
+    if (!row || row[2].toUpperCase() === BUNDLE_CHECKSUMS || baseline.has(row[2])) throw Error(invalid);
+    try { baselinePaths(row[2]); } catch { throw Error(invalid); }
     baseline.set(row[2], row[1]);
   }
   if (!baseline.has("plugin.json")) throw Error(invalid);
@@ -28,7 +32,7 @@ export function stageBundleChecksums(root: string, stage: string, swap: readonly
   const selected = new Set(swap.filter(rel => fileStat(path.join(stage, rel))));
   for (const name of baseline.keys()) if (selected.has(name.split("/")[0])) baseline.delete(name);
   const visit = (rel: string) => {
-    if (!portableRelative(rel)) throw Error("更新包包含无效的校验路径，未更新。");
+    assertReleasePath(rel);
     const full = path.join(stage, rel), st = fs.lstatSync(full);
     if (st.isDirectory()) {
       for (const leaf of fs.readdirSync(full)) visit(rel + "/" + leaf);
@@ -39,12 +43,11 @@ export function stageBundleChecksums(root: string, stage: string, swap: readonly
     }
   };
   for (const rel of selected) visit(rel);
+  const nextPaths = releasePathRegistry();
+  nextPaths(BUNDLE_CHECKSUMS);
+  for (const rel of baseline.keys()) nextPaths(rel);
   const sums = [...baseline.keys()].sort().map(rel => `${baseline.get(rel)}  ${rel}`).join("\n") + "\n";
   if (Buffer.byteLength(sums) > maxManifestBytes) throw Error("更新包的文件校验清单过大，未更新。");
   atomicWriteFile(path.join(stage, BUNDLE_CHECKSUMS), sums);
   return true;
-}
-
-function portableRelative(name: string): boolean {
-  return !/[\u0000-\u001f\\:]/.test(name) && !name.split("/").some(part => !part || part === "." || part === "..");
 }

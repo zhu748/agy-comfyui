@@ -159,6 +159,7 @@ const studioEndpoint = (snapshot?: StudioStatePayload | null) =>
   snapshot?.activeComfyUrl ?? snapshot?.settings?.comfyUrl;
 
 type TabKey = "queue" | "workflows" | "assets" | "settings";
+const MAX_CHAT_IMAGE = 650*1024;
 
 type PageTrail = { offset: number; previous: number[] };
 const firstPage: PageTrail = { offset: 0, previous: [] };
@@ -269,7 +270,9 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [advKey, setAdvKey] = useState("");
   const [advVal, setAdvVal] = useState("");
   const [wfConfirmDelete, setWfConfirmDelete] = useState<string | null>(null);
-  const [wfConfirmPush, setWfConfirmPush] = useState<string | null>(null);
+  const [wfConfirmPush, setWfConfirmPush] = useState<{
+    id:string; revision:string; endpoint:string; device:number; scope:number; navigation:number;
+  } | null>(null);
   const [externalId,setExternalId] = useState("");
   const [attachBusy,setAttachBusy]=useState(false),attachLock=useRef(false);
   const [externalCancel,setExternalCancel] = useState("");
@@ -840,11 +843,16 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const handleSendJobToAgent = async (job: Pick<ComfyJob,'id'|'outputs'>, forceNewThread = false, image=false, selectedOutput?:string) => {
     if (!appRef.current) return;
     if(!/^[a-zA-Z0-9._:-]{1,128}$/.test(job.id))return;
+    // Approval in the lightbox is for the bytes that were shown, not a
+    // newly read file which might now contain different image content.
+    const selected = selectedOutput ? currentBlob.current : null;
+    if (selectedOutput && (!selected || selected.assetId!==selectedOutput ||
+      selected.blob.size>MAX_CHAT_IMAGE || !selected.blob.type.startsWith('image/'))) return;
     if(sending.current)return;sending.current=true;setAttachJob(null);
     const app=appRef.current;
     const scope=scopeEpoch.current, visit=lightboxVisit.current;
     const permitted=()=>appRef.current===app && scopeEpoch.current===scope &&
-      (!selectedOutput || lightboxIdentity.current===selectedOutput && lightboxVisit.current===visit);
+      (!selectedOutput || lightboxIdentity.current===selectedOutput && lightboxVisit.current===visit && currentBlob.current===selected);
     const useNew = forceNewThread || !supportsCurrentChatMessage;
     try {
       let text='ComfyUI 任务 '+job.id+' 已完成。请在原 Studio 中查看结果，不要重复生成。';
@@ -858,7 +866,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         if(useNew || !app.getHostCapabilities()?.message?.image)throw Error('当前对话不支持附图。');
         const out=job.outputs.find(o=>o.kind==='image' && (!selectedOutput || o.id===selectedOutput)) as (ComfyJob["outputs"][number]&{outputId?:string})|undefined;
         if(!out)throw Error('此任务没有可发送的图片。');
-        const blob=await readBlob(app,job.id,out.outputId||out.id,undefined,650*1024);
+        const blob=selected?.blob ?? await readBlob(app,job.id,out.outputId||out.id,undefined,MAX_CHAT_IMAGE);
         if(!blob.type.startsWith('image/'))throw Error('输出不是可附加图片。');
         const data=toBase64(new Uint8Array(await blob.arrayBuffer()));
         if(!permitted())return;
@@ -877,19 +885,27 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     }finally{sending.current=false;}
   };
 
-  const handleOpenFileInAntigravity = async (localPath?: string,assetId?: string) => {
-    if (!appRef.current || !localPath) return;
+  const handleOpenFileInAntigravity = async (jobId: string, outputId: string, selectedAssetId?: string) => {
+    const app=appRef.current, scope=scopeEpoch.current, navigation=visibleTab.current.revision;
+    const view=lightboxVisit.current;
+    const permitted=()=>appRef.current===app && scopeEpoch.current===scope && navigation===visibleTab.current.revision &&
+      (!selectedAssetId || lightboxIdentity.current===selectedAssetId && lightboxVisit.current===view);
+    if (!app || !permitted()) return;
     try {
-      await (appRef.current as any).request({
+      // The cached path is display metadata, not authorization to open it.
+      const {path}=await callServerJson<{path?:string}>(app,"comfyui_output_path",{jobId,outputId,openDirectory:false});
+      if(!permitted())return;
+      if(typeof path!=="string" || !/^(?:[A-Za-z]:[\\/]|\/|\\\\)/.test(path))
+        throw Error(lang==="en"?"No authorized output path was returned.":"服务未返回已授权的输出路径。");
+      await (app as any).request({
         method: "com.google.antigravity/toggle-aux-pane",
         params: {
           tabType: "fileView",
-          uri: toFileUri(localPath),
+          uri: toFileUri(path),
         },
       },z.object({}).passthrough());
-    } catch {
-      // Fallback: open containing folder natively
-      await runJobAction("open_dir",assetId?{assetId}:{});
+    } catch(error) {
+      if(permitted())setStatusBanner(error instanceof Error?error.message:String(error));
     }
   };
 
@@ -938,6 +954,10 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   };
 
   const mediaRead=useRef<AbortController|null>(null), currentBlob=useRef<{assetId:string;blob:Blob}|null>(null);
+  const [decodedPreview,setDecodedPreview]=useState<string|null>(null);
+  const mayAttachPreview=!!lightboxDataUrl && decodedPreview===lightboxDataUrl &&
+    currentBlob.current?.assetId===lightboxAsset?.id && !!currentBlob.current &&
+    currentBlob.current.blob.size<=MAX_CHAT_IMAGE && currentBlob.current.blob.type.startsWith("image/");
   useEffect(()=>()=>{if(lightboxDataUrl?.startsWith('blob:'))URL.revokeObjectURL(lightboxDataUrl);},[lightboxDataUrl]);
   const handleFileImport = async (e: Event) => {
     const input = e.target as HTMLInputElement;
@@ -998,13 +1018,17 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     const file = input.files?.[0];
     const app=appRef.current, workflowId=selectedWf?.id, scope=scopeEpoch.current;
     if (!file || !app || !workflowId) return;
+    const endpoint=selectedWf?.guarded ? undefined : studioEndpoint(telemetry.current);
+    const visit=deviceVisit.current;
     const op=uploadEpoch.current, token=Symbol();uploading.current.set(paramKey,token);
     const fresh=()=>appRef.current===app && scopeEpoch.current===scope && selectedWorkflowRef.current===workflowId && op===uploadEpoch.current && uploading.current.get(paramKey)===token;
     setUploadBlocks(prev=>({...prev,[paramKey]:'正在上传…'}));editEpoch.current++;
     try {
+      if (!selectedWf?.guarded && !endpoint) throw Error("未取得可核实的目标设备；未上传文件。");
       if(!file.size||file.size>24*1024*1024)throw Error("文件为空或超过 24 MiB。");
       const bytes = new Uint8Array(await file.arrayBuffer());
       if (!fresh()) return;
+      if (endpoint && visit!==deviceVisit.current) throw Error("已切换 ComfyUI 设备；未上传文件。请重新选择文件。");
       const res = await callServerJson<{ comfyRef: string }>(
         app,
         "comfyui_ui_workflow_action",
@@ -1012,10 +1036,12 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
           action: "upload_media",
           filename: file.name,
           workflowId,
+          ...(endpoint ? {expectedComfyUrl:endpoint} : {}),
           mediaBase64: toBase64(bytes),
         },
       );
       if(!fresh())return;
+      if (endpoint && visit!==deviceVisit.current) throw Error("上传期间已切换 ComfyUI 设备；未将上传结果填入当前工作流。");
       if(!res.comfyRef)throw Error("服务未返回有效的 ComfyUI 输入文件名。");
       setFieldValue(parameter,res.comfyRef);
       setUploadBlocks(prev=>{const n={...prev};delete n[paramKey];return n;});
@@ -1136,6 +1162,38 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   // same revision checked under the server's persistence lock.
   const displayedWorkflowRevision = (w: UiWorkflowSummary) => w.guarded ? undefined :
     pagedWorkflow ? pagedRevision : workflowRevision(legacyLarge ? w.detailUpdatedAt : w.updatedAt);
+
+  const currentPushTarget=()=>{
+    const w=selectedWf, endpoint=studioEndpoint(telemetry.current);
+    const revision=w && displayedWorkflowRevision(w);
+    return w && revision && endpoint && !staleTemplate && !detailsPending
+      ? {id:w.id,revision,endpoint,device:deviceVisit.current,scope:scopeEpoch.current,navigation:visibleTab.current.revision}
+      : null;
+  };
+  const pushTarget=currentPushTarget();
+  const currentPush = (target:NonNullable<typeof wfConfirmPush>)=>{
+    const w=telemetry.current?.workflows.find(item=>item.id===target.id);
+    return selectedWorkflowRef.current===target.id && w?.updatedAt===target.revision &&
+      scopeEpoch.current===target.scope && deviceVisit.current===target.device &&
+      studioEndpoint(telemetry.current)===target.endpoint && visibleTab.current.revision===target.navigation;
+  };
+  const applyDesktopPush=async ()=>{
+    const app=appRef.current,target=wfConfirmPush;
+    if(!app || !target)return;
+    setWfConfirmPush(null);
+    if(!currentPush(target))return;
+    try {
+      const r=await callServerJson<{ok?:boolean;savedPath?:string;comfyUrl?:string;workflowUpdatedAt?:string}>(app,"comfyui_ui_workflow_action",{
+        action:"save_comfy_userdata",workflowId:target.id,confirm:true,
+        expectedWorkflowUpdatedAt:target.revision,expectedComfyUrl:target.endpoint,
+      });
+      if(!currentPush(target))return;
+      if(r.ok!==true || r.comfyUrl!==target.endpoint || r.workflowUpdatedAt!==target.revision ||
+        typeof r.savedPath!=="string" || !r.savedPath)
+        throw Error(lang==="en"?"The save reply did not confirm a file. Check the original device before trying again.":"未核实保存结果，请先检查原设备再决定是否重试。");
+      setStatusBanner(lang==="en" ? `Saved to ComfyUI Desktop (${r.savedPath})` : `已保存到 ComfyUI Desktop (${r.savedPath})`);
+    } catch(e) { if(currentPush(target))setStatusBanner(String(e)); }
+  };
 
   const saveWorkflowDefaults = async () => {
     const app=appRef.current,w=selectedWf;
@@ -2239,7 +2297,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                         <button
                           class="btn sm"
                           onClick={() =>
-                            void handleOpenFileInAntigravity(job.outputs[0].localPath, job.outputs[0].id)
+                            void handleOpenFileInAntigravity(job.id, (job.outputs[0] as ComfyJob["outputs"][number]&{outputId?:string}).outputId ?? job.outputs[0].id)
                           }
                         >
                           {t(lang, "openInSidePane")}
@@ -2472,36 +2530,21 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                           {t(lang, "exportZip")}
                         </button>
                         {!selectedWf.guarded &&
-                          (wfConfirmPush === selectedWf.id ? (
+                          (wfConfirmPush && currentPush(wfConfirmPush) ? (
                             <span style={{ display: "inline-flex", gap: "4px" }}>
+                              <span class="muted endpoint-tag">{wfConfirmPush.endpoint}</span>
                               <button class="btn sm" onClick={() => setWfConfirmPush(null)}>
                                 {t(lang, "goBack")}
                               </button>
                               <button
                                 class="btn primary sm"
-                                onClick={() => {
-                                  const wid = selectedWf.id;
-                                  setWfConfirmPush(null);
-                                  void callServerJson<{ savedPath?: string }>(
-                                    appRef.current!,
-                                    "comfyui_ui_workflow_action",
-                                    {
-                                      action: "save_comfy_userdata",
-                                      workflowId: wid,
-                                      confirm: true,
-                                    },
-                                  )
-                                    .then((r) =>
-                                      setStatusBanner(`已保存到 ComfyUI Desktop (${r.savedPath})`),
-                                    )
-                                    .catch((e) => setStatusBanner(String(e)));
-                                }}
+                                onClick={()=>void applyDesktopPush()}
                               >
                                 {lang === "en" ? "Confirm Push" : "确认推送"}
                               </button>
                             </span>
                           ) : (
-                            <button class="btn sm" onClick={() => setWfConfirmPush(selectedWf.id)}>
+                            <button class="btn sm" disabled={!pushTarget} onClick={() => setWfConfirmPush(currentPushTarget())}>
                               <IconUpload size={12} />
                               {t(lang, "saveToDesktop")}
                             </button>
@@ -4034,7 +4077,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
 
             {lightboxAsset.kind === "image" && lightboxDataUrl && (
               <div class="lightbox-stage">
-                <img src={lightboxDataUrl} alt={lightboxAsset.filename} />
+                <img key={lightboxDataUrl} src={lightboxDataUrl} alt={lightboxAsset.filename}
+                  onLoad={()=>setDecodedPreview(lightboxDataUrl)} />
               </div>
             )}
             {lightboxAsset.kind === "video" && lightboxDataUrl && (
@@ -4153,6 +4197,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                     </button>
                     <button
                       class="btn primary sm"
+                      disabled={!mayAttachPreview}
                       onClick={() => {
                         setAssetAttach(false);
                         void handleSendJobToAgent(
@@ -4167,7 +4212,9 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                     </button>
                   </span>
                 ) : (
-                  <button class="btn sm" onClick={() => setAssetAttach(true)}>
+                  <button class="btn sm"
+                    disabled={!mayAttachPreview}
+                    onClick={() => setAssetAttach(true)}>
                     将所选图片附到当前对话…
                   </button>
                 ))}
@@ -4175,7 +4222,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                 <button
                   class="btn sm"
                   onClick={() =>
-                    void handleOpenFileInAntigravity(lightboxAsset.localPath, lightboxAsset.id)
+                    void handleOpenFileInAntigravity(lightboxAsset.jobId,
+                      (lightboxAsset as AssetRecord&{outputId?:string}).outputId ?? lightboxAsset.id,lightboxAsset.id)
                   }
                 >
                   {t(lang, "openInSidePane")}
