@@ -18,12 +18,16 @@ async function main() {
     );
     return;
   }
-  if (!argv.includes("--session") && argv.length === 1 && (argv[0] === "--check-update" || argv[0] === "--update")) {
+  if (argv[0] === "--check-update" || argv[0] === "--update") {
+    if (!(argv.length === 1 || (argv.length === 3 && argv[1] === "--branch" && argv[2]))) throw Error(usage);
     const dataDir = resolveDataDir();
+    const branch = argv[2];
     if (argv[0] === "--check-update") {
-      console.log(JSON.stringify(await checkPluginUpdate({ dataDir }), null, 2));
+      console.log(JSON.stringify(await checkPluginUpdate({ dataDir,branch }), null, 2));
     } else {
-      console.log(JSON.stringify(await applyPluginUpdate({ confirm: true, dataDir }), null, 2));
+      const result = await applyPluginUpdate({ confirm: true, dataDir,branch });
+      console.log(JSON.stringify(result, null, 2));
+      if (!result.ok) process.exitCode = 1;
     }
     return;
   }

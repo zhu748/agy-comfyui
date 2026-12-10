@@ -91,7 +91,9 @@ function projectBatch(batch: Batch): BatchProjection {
 export class ManagedBatches extends EventEmitter {
   private readonly folder: string;
   private watcher?: fs.FSWatcher;
+  private storeWatcher?: fs.FSWatcher;
   private timer?: NodeJS.Timeout;
+  private timerAt = 0;
   private running = false;
   private refreshRequested = false;
   private closed = false;
@@ -115,20 +117,33 @@ export class ManagedBatches extends EventEmitter {
       }
     });
     this.watcher.on("error", error => logger.warn("batches", String(error)));
+    // The MCP server and Sidecar can commit the terminal record independently.
+    // React to the store rename without waiting for the periodic safety scan.
+    try {
+      const storeName = path.basename(this.store.paths.storeFile);
+      this.storeWatcher = fs.watch(this.store.paths.dataDir, {persistent:false}, (_event,file) => {
+        if (!file || String(file) === storeName) this.kick(120);
+      });
+      this.storeWatcher.on("error", error => logger.warn("batches", String(error)));
+    } catch (error) { logger.warn("batches", String(error)); }
     this.ws.on("open", this.wake);
-    this.jobs.on("job_updated", this.wake);
+    this.jobs.on("job_updated", this.wakeOnTerminal);
     this.kick(0);
   }
 
   stop() {
     this.closed = true;
     this.watcher?.close();
+    this.storeWatcher?.close();
     clearTimeout(this.timer);
     this.ws.off("open", this.wake);
-    this.jobs.off("job_updated", this.wake);
+    this.jobs.off("job_updated", this.wakeOnTerminal);
   }
 
   private wake = () => this.kick(40);
+  private wakeOnTerminal = (job: ComfyJob) => {
+    if (isBatchJobTerminal(job.status)) this.wake();
+  };
 
   private kick(wait: number) {
     if (this.closed) return;
@@ -136,7 +151,10 @@ export class ManagedBatches extends EventEmitter {
       this.refreshRequested = true;
       return;
     }
+    const due = performance.now() + wait;
+    if (this.timer && this.timerAt <= due) return;
     clearTimeout(this.timer);
+    this.timerAt = due;
     this.timer = setTimeout(() => {
       this.timer = undefined;
       void this.advance().catch(error => logger.warn("batches", String(error)));
@@ -233,6 +251,11 @@ export class ManagedBatches extends EventEmitter {
     });
   }
 
+  private hasInFlight(batch: BatchIdentity & { entries: (EntryIdentity & Pick<Entry,"dispatchFailed">)[] }) {
+    return batch.entries.some(entry => entry.claimedAt && !entry.dispatchFailed &&
+      !isBatchJobTerminal(this.ownedJob(batch,entry)?.status ?? this.terminalEvidence(batch,entry)));
+  }
+
   private view(batch: Batch) {
     return this.viewProjection(projectBatch(batch));
   }
@@ -240,7 +263,8 @@ export class ManagedBatches extends EventEmitter {
   private viewProjection(batch: BatchProjection) {
     const entries = batch.entries.map((entry, index) => {
       const job = this.ownedJob(batch, entry);
-      const status = job?.status ?? this.terminalEvidence(batch, entry) ??
+      const recorded = job?.pendingPromptAck && !isBatchJobTerminal(job.status) ? "unresolved" : job?.status;
+      const status = recorded ?? this.terminalEvidence(batch, entry) ??
         (entry.skipped ? "skipped" : entry.dispatchFailed ? "failed" : entry.claimedAt ? "unconfirmed" : batch.canceled ? "skipped" : "staged");
       return {
         index,
@@ -371,6 +395,7 @@ export class ManagedBatches extends EventEmitter {
 
   async cancel(scope: string, id: string) {
     const batch = await this.change(scope, id, row => {
+      if (row.canceled) return false;
       row.canceled = true;
       return true;
     });
@@ -389,10 +414,16 @@ export class ManagedBatches extends EventEmitter {
         results.push({ jobId: j.id, status: "unconfirmed" });
         continue;
       }
-      try { results.push({ jobId: j.id, status: (await this.jobs.cancelJob(j.id)).status }); }
+      try {
+        const {job,receipt} = await this.jobs.cancelJobWithReceipt(j.id);
+        results.push({jobId:j.id,status:job.status,receipt});
+      }
       catch { results.push({ jobId: j.id, status: "unconfirmed" }); }
     }
-    return { batch: this.view(batch), results };
+    this.store.syncIfModifiedExternally();
+    const view = this.view(batch);
+    const unfinishedCount = view.entries.filter(entry => ["queued","running","unresolved","unconfirmed"].includes(entry.status)).length;
+    return { batch:view, results, unfinishedCount };
   }
 
   failedPlans(scope: string, id: string, jobId?: string) {
@@ -421,7 +452,7 @@ export class ManagedBatches extends EventEmitter {
               !snapshot.entries.some(entry => !entry.claimedAt && !entry.skipped))
             continue;
           active = true;
-          await this.dispatchOne(snapshot);
+          if (!this.hasInFlight(snapshot)) await this.dispatchOne(snapshot);
         } catch (error) {
           // A malformed, unreadable or locked batch cannot stall others.
           logger.warn("batches", `Could not advance ${id}: ${String(error).slice(0, 420)}`);
@@ -442,8 +473,7 @@ export class ManagedBatches extends EventEmitter {
       if (this.closed || batch.paused || batch.canceled || batch.endpoint !== this.client.getBaseUrl())
         return false;
       this.store.syncIfModifiedExternally();
-      if (batch.entries.some(entry => entry.claimedAt && !entry.dispatchFailed &&
-        !isBatchJobTerminal(this.ownedJob(batch, entry)?.status ?? this.terminalEvidence(batch, entry)))) return false;
+      if (this.hasInFlight(batch)) return false;
       const next = batch.entries.find(entry => !entry.claimedAt && !entry.skipped);
       if (!next) return false;
       next.claimedAt = Date.now();

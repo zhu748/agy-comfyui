@@ -4,10 +4,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { ComfyClient, ComfyResponseTooLargeError } from "../src/comfyui/client.ts";
 import { ComfyWsMonitor } from "../src/comfyui/ws-monitor.ts";
 import { JobManager } from "../src/jobs/job-manager.ts";
 import { PluginStore } from "../src/store/store.ts";
+import { createComfyMcpRuntime } from "../src/mcp/server.ts";
 import { mock } from "./scoped/engine/mock.mjs";
 
 const devUrl = "http://127.0.0.1:8188";
@@ -64,6 +67,151 @@ test("workflow listing and file reading enforce their byte budgets before buffer
   assert.equal(calls, 1);
   await assert.rejects(client.getUserDataFile("workflows/example.json"), ComfyResponseTooLargeError);
   assert.equal(calls, 2);
+});
+
+test("prompt send fence runs after route negotiation and prevents late admissions", async (t) => {
+  const device = await mock();
+  t.after(() => device.stop());
+  const client = new ComfyClient(device.base);
+  const stats = client.getSystemStats.bind(client);
+  let stillAdmitted = true;
+  client.getSystemStats = async (...args) => {
+    const result = await stats(...args);
+    stillAdmitted = false;
+    return result;
+  };
+  await assert.rejects(client.queuePrompt({}, {
+    clientId: "test",
+    beforeDispatch() {
+      if (!stillAdmitted) throw Error("Admission withdrawn");
+    },
+  }), /Admission withdrawn/);
+  assert.equal(device.wirePrompts.length, 0);
+});
+
+test("independent catalog reads reuse the newest submission evidence until the device selection changes", async (t) => {
+  const device = await mock();
+  t.after(() => device.stop());
+  const client = new ComfyClient(device.base);
+  const [first, second] = await Promise.all([client.getObjectInfo(), client.getObjectInfo()]);
+  assert.notStrictEqual(first, second);
+  assert.strictEqual(await client.catalogForSubmit(first), second);
+  client.setEndpoint(devUrl === device.base ? "http://127.0.0.1:8189" : devUrl);
+  client.setEndpoint(device.base);
+  assert.notStrictEqual(await client.catalogForSubmit(first), first);
+  assert.equal(device.requests.filter(route => route === "GET /object_info").length, 3);
+});
+
+const smoke = {
+  "1": {class_type: "EmptyImage", inputs: {width: 64, height: 64}},
+  "2": {class_type: "SaveImage", inputs: {images: ["1", 0], filename_prefix: "review"}},
+};
+
+async function toolFixture(t, options = {}) {
+  const objectInfo = {
+    EmptyImage: {input:{required:{width:["INT"],height:["INT"]}},output:["IMAGE"],python_module:"nodes"},
+    SaveImage: {input:{required:{images:["IMAGE"],filename_prefix:["STRING"]}},output:[],output_node:true,python_module:"nodes"},
+  };
+  const device = await mock({ objectInfo, ...options });
+  const runtime = createComfyMcpRuntime({ dataDir: tmpStore(t).paths.dataDir });
+  const client = new Client({ name: "native-controls-review", version: "1" });
+  const [local, server] = InMemoryTransport.createLinkedPair();
+  t.after(async () => { await client.close(); await runtime.shutdown(); await device.stop(); });
+  await runtime.server.connect(server);
+  await client.connect(local);
+  const raw = (name, args) => client.callTool({ name: `comfyui_${name}`, arguments: args });
+  const unpack = result => result.structuredContent ?? JSON.parse(result.content[0].text);
+  const call = async (name, args) => {
+    const result = await raw(name,args);
+    assert.ok(!result.isError, result.content[0]?.text);
+    return unpack(result);
+  };
+  await call("connect", { url: device.base, autoDetect: false });
+  return {call, raw, unpack, device, runtime};
+}
+
+test("API userdata export includes saved edits and guards revision and overwrite", async (t) => {
+  const userData = new Map();
+  const { call, raw, unpack } = await toolFixture(t, { userData });
+  const {workflow} = await call("import_workflow", {workflowJson:smoke,name:"Export test"});
+  const {workflow: updated} = await call("update_workflow", {workflowId:workflow.id,params:{"1.width":96}});
+  const options = {action:"save_userdata_workflow",workflowId:workflow.id,format:"api",confirm:true};
+  const stale = await raw("control", {...options,expectedWorkflowUpdatedAt:workflow.updatedAt});
+  assert.equal(unpack(stale).code,"WORKFLOW_REVISION_MISMATCH");
+  assert.equal(userData.size,0);
+  const exported = await call("control", {...options,expectedWorkflowUpdatedAt:updated.updatedAt});
+  assert.equal(exported.format,"api");
+  assert.equal(userData.get(exported.savedPath)[1].inputs.width,96);
+  const existing = await raw("control", options);
+  assert.equal(existing.isError,true);
+  assert.match(existing.content[0].text,/HTTP 409/);
+  const original = await call("control", {...options,format:"original"});
+  assert.equal(userData.get(original.savedPath)[1].inputs.width,64);
+});
+
+test("userdata sync reports skipped, invalid and imported files through the same Studio and MCP paths", async (t) => {
+  const userData = new Map([
+    ["workflows/folder/good.json", smoke],
+    ["workflows/bad.json", { wrong: true }],
+  ]);
+  const { call } = await toolFixture(t, { userData });
+  const first = await call("control", {action:"sync_userdata_workflows"});
+  assert.equal(first.ok,false);
+  assert.equal(first.found,2);
+  assert.equal(first.imported[0].file,"folder/good.json");
+  assert.deepEqual(first.failed,["bad.json"]);
+  const again = await call("ui_workflow_action", {action:"sync_all_comfy_userdata"});
+  assert.equal(again.importedCount,0);
+  assert.deepEqual(again.skipped,["folder/good.json"]);
+  assert.deepEqual(again.failed,["bad.json"]);
+});
+
+test("interrupted batch retains known jobs and cannot switch to a second device", async (t) => {
+  const { call, device, runtime } = await toolFixture(t);
+  const original = runtime.jobManager.submitWorkflow.bind(runtime.jobManager);
+  runtime.jobManager.submitWorkflow = async options => {
+    const result = await original(options);
+    runtime.client.setEndpoint("http://127.0.0.1:1");
+    return result;
+  };
+  const args = { workflowJson: smoke, batchCount: 3, mode: "async", idempotencyKey: "batch-changed-device" };
+  const result = await call("run_workflow",args);
+  assert.equal(result.code,"BATCH_DISPATCH_INTERRUPTED");
+  assert.equal(result.submitted,true);
+  assert.equal(result.failedBatchIndex,1);
+  assert.equal(result.remainingUnattempted,1);
+  assert.equal(result.jobs.length,1);
+  assert.equal(result.jobs[0].id,result.jobIds[0]);
+  const replay = await call("run_workflow",args);
+  assert.equal(replay.replayed,true);
+  assert.deepEqual(replay.jobIds,result.jobIds);
+  assert.equal(device.posts.length,1);
+});
+
+test("retry reuses its verified catalog, records lineage and retains its key if dispatch is interrupted", async (t) => {
+  const {call,raw,unpack,device,runtime} = await toolFixture(t,{
+    onSubmit(server,id) { server.finish(id,{outputs:{}}); },
+  });
+  const {job:source} = await call("run_workflow",{workflowJson:smoke,mode:"async"});
+  assert.equal((await call("wait_job",{jobId:source.id,timeoutSec:2})).job.status,"completed");
+  const before = device.requests.filter(route=>route==="GET /object_info").length;
+  const {job:retry} = await call("retry_job",{jobId:source.id,idempotencyKey:"successful-retry"});
+  assert.equal(device.requests.filter(route=>route==="GET /object_info").length,before+1);
+  assert.equal(retry.requeuedFromJobId,source.id);
+  const send = runtime.client.queuePrompt.bind(runtime.client);
+  runtime.client.queuePrompt = (...args) => {
+    runtime.client.setEndpoint("http://127.0.0.1:1");
+    runtime.client.setEndpoint(device.base);
+    return send(...args);
+  };
+  const args = {jobId:source.id,idempotencyKey:"interrupted-retry"};
+  const stopped = await raw("retry_job",args);
+  assert.equal(stopped.isError,true);
+  const result = unpack(stopped);
+  assert.equal(result.code,"RETRY_DISPATCH_INTERRUPTED");
+  assert.equal(result.reservationRetained,true);
+  assert.deepEqual((await call("retry_job",args)).jobIds,result.jobIds);
+  assert.equal(device.posts.length,2);
 });
 
 test("legacy ID job retains bounded WebSocket diagnostics received before HTTP acknowledgment", async (t) => {
@@ -213,4 +361,50 @@ test("exact unresolved recovery requested during an ordinary queue refresh is co
   assert.deepEqual(historyReads, ["prompt-needs-proof"]);
   assert.equal(store.getJob("needs-proof").status, "completed");
   assert.equal(store.getJob("active").status, "queued");
+});
+
+test("a reconnect on another device does not join the old device's recovery", {timeout:3000}, async (t) => {
+  const store = tmpStore(t);
+  const client = new ComfyClient(devUrl);
+  const other = "http://127.0.0.1:8189";
+  const jm = new JobManager(store, client, new EventEmitter());
+  for (const [id, comfyUrl] of [["old", devUrl], ["new", other]]) {
+    store.saveJob({id, comfyUrl, promptId:id, clientId:"client", status:"unresolved", mode:"async", outputs:[],
+      createdAt:new Date().toISOString(),workflowName:id,progress:{percent:null,isDeterminate:false,label:"unresolved"}});
+  }
+  let releaseOld;
+  const reads = [];
+  client.getHistory = async id => {
+    reads.push(id);
+    if (id === "old") return new Promise(resolve => {releaseOld = resolve;});
+    return {new:{status:{status_str:"success",completed:true},outputs:{}}};
+  };
+  client.queuePrompt = () => assert.fail("recovery cannot submit jobs");
+  const old = jm.reconcileActiveJobs({includeUnresolved:true});
+  try {
+    client.setEndpoint(other);
+    await jm.reconcileActiveJobs({includeUnresolved:true});
+    assert.equal(store.getJob("new").status,"completed");
+    assert.deepEqual(reads,["old","new"]);
+  } finally {releaseOld?.({old:{status:{status_str:"success",completed:true},outputs:{}}});}
+  await old;
+  assert.equal(store.getJob("old").status,"unresolved");
+});
+
+test("device byte ranges verify the strong media version across equal-length replacements", async () => {
+  const client = new ComfyClient(devUrl);
+  let etag = '"revision-one"';
+  const ref = {filename:"clip.webm",type:"output",subfolder:""};
+  client.requestRaw = async (_route,options) => {
+    const start = Number(/^bytes=(\d+)/.exec(options.headers.Range)[1]);
+    return new Response(Buffer.from("abc"), {status:206, headers:{
+      "content-range":`bytes ${start}-${start+2}/6`,etag,"content-type":"video/webm",
+    }});
+  };
+  const first = await client.viewOutputRange(ref,0,3);
+  assert.match(first.mediaRevision,/^[0-9a-f]{64}$/);
+  const second = await client.viewOutputRange(ref,3,3,{mediaRevision:first.mediaRevision});
+  assert.equal(second.mediaRevision,first.mediaRevision);
+  etag = '"revision-two"';
+  await assert.rejects(client.viewOutputRange(ref,3,3,{mediaRevision:first.mediaRevision}),/媒体版本已变化/);
 });

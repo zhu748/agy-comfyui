@@ -81,6 +81,19 @@ export async function mock(opts = {}) {
         for await (const c of req) chunks.push(c);
         bytes = Buffer.concat(chunks);
       }
+      if (opts.userData && route === '/api/v2/userdata') {
+        return send(res, [...opts.userData.keys()].map(path => ({type:'file', path})));
+      }
+      if (opts.userData && route.startsWith('/api/userdata/')) {
+        const file = decodeURIComponent(route.slice('/api/userdata/'.length));
+        if (req.method === 'POST') {
+          if (url.searchParams.get('overwrite') === 'false' && opts.userData.has(file))
+            return send(res, {error:'File already exists'}, 409);
+          opts.userData.set(file, JSON.parse(bytes));
+          return send(res, file);
+        }
+        return opts.userData.has(file) ? send(res, opts.userData.get(file)) : send(res, {}, 404);
+      }
       if (route === '/prompt' && req.method === 'POST') {
         state.wirePrompts.push(bytes.toString("utf8"));
         const d = JSON.parse(bytes);

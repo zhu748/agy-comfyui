@@ -241,14 +241,22 @@ describe("Batch 1 & Batch 2 Optimizations and Enhanced ComfyUI Controls", () => 
       const receiptsPath = path.join(tmp, "receipts.json");
       const client1 = new ComfyClient(mock.url);
       client1.setUploadReceiptsFile(receiptsPath);
+      const peer = new ComfyClient(mock.url);
+      peer.setUploadReceiptsFile(receiptsPath);
+      assert.deepEqual(peer.recentInputMedia("scope_a"), []);
       const uploaded = await client1.uploadMedia(TINY_PNG, "ref.png", { studioScope: "scope_a" });
       assert.equal(uploaded.name, "ref.png");
+      await Promise.all([
+        peer.uploadMedia(TINY_PNG, "peer.png", { studioScope: "scope_b" }),
+        client1.uploadMedia(TINY_PNG, "second.png", { studioScope: "scope_a" }),
+      ]);
+      assert.deepEqual(peer.recentInputMedia("scope_a").map(row => row.relativePath).sort(), ["ref.png", "second.png"]);
 
       const client2 = new ComfyClient(mock.url);
       client2.setUploadReceiptsFile(receiptsPath);
       const persisted = client2.recentInputMedia("scope_a");
-      assert.equal(persisted.length, 1);
-      assert.equal(persisted[0].relativePath, "ref.png");
+      assert.deepEqual(persisted.map(row => row.relativePath).sort(), ["ref.png", "second.png"]);
+      assert.deepEqual(client2.recentInputMedia("scope_b").map(row => row.relativePath), ["peer.png"]);
 
       const store = new PluginStore(path.join(tmp, "store"));
       const ws = new ComfyWsMonitor({ httpUrl: mock.url });

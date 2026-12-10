@@ -159,11 +159,13 @@ describe("GitHub main-branch update detection & self-updater", () => {
         /confirm: true/,
       );
 
-      state.failCommit = false;
       const savedVersion=state.remoteVersion;
       state.remoteVersion="0.2.3-beta.1";
       const versionOnly=await checkPluginUpdate({pluginRoot:pluginDir,dataDir,...mockSrv});
       assert.equal(versionOnly.updateReason,"version_match_only");assert.equal(versionOnly.updateAvailable,false);
+      state.failCommit = false;
+      const oldBundle=await checkPluginUpdate({pluginRoot:pluginDir,dataDir,...mockSrv});
+      assert.equal(oldBundle.updateReason,"commit_unknown");assert.equal(oldBundle.updateAvailable,true);
       state.remoteVersion=savedVersion;
       const checkedZip = state.zipBuffer;
       state.zipBuffer = makeArchiveZip("0.2.3-beta.3", "different-build");
@@ -282,9 +284,67 @@ describe("GitHub main-branch update detection & self-updater", () => {
       assert.equal(updated.newVersion, "0.2.3");
       assert.equal(updated.newSha, headSha);
       assert.match(fs.readFileSync(path.join(cloneRepo, "dist/mcp-server.mjs"), "utf8"), /updated-in-git-main/);
+
+      const branch="fix/experimental";
+      runGit(seedRepo,["switch","-c",branch]);
+      fs.writeFileSync(path.join(seedRepo,"dist/mcp-server.mjs"),"// experimental-same-version\n");
+      runGit(seedRepo,["add","."]);
+      runGit(seedRepo,["commit","-m","same version on another branch"]);
+      runGit(seedRepo,["push","origin",branch]);
+      remoteState.remoteSha=runGit(seedRepo,["rev-parse","HEAD"]);
+      const branchCheck=await checkPluginUpdate({pluginRoot:cloneRepo,dataDir,branch,...mockSrv});
+      assert.equal(branchCheck.updateReason,"branch_changed");
+      assert.equal(branchCheck.remoteBuildKind,"experimental");
+      const switched=await applyPluginUpdate({confirm:true,pluginRoot:cloneRepo,dataDir,branch,
+        expectedCommitSha:branchCheck.remoteCommitSha,...mockSrv});
+      assert.equal(switched.method,"git_branch_switch");
+      assert.equal(switched.previousVersion,switched.newVersion);
+      assert.equal(runGit(cloneRepo,["branch","--show-current"]),branch);
+      assert.equal(runGit(cloneRepo,["rev-parse","main"]),headSha);
+      assert.equal(runGit(cloneRepo,["rev-parse","HEAD"]),remoteState.remoteSha);
     } finally {
       await mockSrv?.close();
       fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("release commit classification and same-version update persist across restarts without shared state", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(),"agy-release-commit-"));
+    const pluginRoot = path.join(tmp,"plugin");
+    const formal = "5a106180bc01837a9f9139c141e322f59f196434";
+    const experimental = "b".repeat(40);
+    writeMinimalPluginDir(pluginRoot,"0.0.1");
+    const source = path.join(pluginRoot,"dist/build-origin.json");
+    fs.writeFileSync(source,JSON.stringify({version:"0.0.1",commit:formal,branch:"main",dirty:false}));
+    assert.equal(detectInstallInfo(pluginRoot).buildKind,"official");
+    const state = {remoteVersion:"0.0.1",remoteSha:experimental,zipBuffer:makeArchiveZip("0.0.1","experimental")};
+    const mockSrv = await startMockUpdateServer(state);
+    try {
+      const branch = "fix/experimental";
+      const options = {pluginRoot,branch,...mockSrv};
+      const check = await checkPluginUpdate(options);
+      assert.equal(check.localBuildKind,"official");
+      assert.equal(check.remoteBuildKind,"experimental");
+      assert.equal(check.remoteOfficialCommitSha,formal);
+      assert.equal(check.updateAvailable,true);
+      state.remoteSha = "c".repeat(40);
+      await assert.rejects(applyPluginUpdate({...options,confirm:true,expectedCommitSha:experimental}),/目标提交已变化/);
+      assert.equal(detectInstallInfo(pluginRoot).localCommitSha,formal);
+      state.remoteSha = experimental;
+      const result = await applyPluginUpdate({...options,confirm:true,expectedCommitSha:experimental});
+      assert.equal(result.newBuildKind,"experimental");
+      assert.equal(result.previousVersion,result.newVersion);
+      const reopened = detectInstallInfo(pluginRoot);
+      assert.equal(reopened.localCommitSha,experimental);
+      assert.equal(reopened.localBranch,branch);
+      assert.equal(reopened.buildKind,"experimental");
+      assert.equal((await checkPluginUpdate(options)).updateAvailable,false);
+      state.remoteSha = formal;
+      assert.equal((await checkPluginUpdate({...options,branch:"main"})).remoteBuildKind,"official");
+      await assert.rejects(checkPluginUpdate({...options,branch:"../outside"}),/分支名无效/);
+    } finally {
+      await mockSrv.close();
+      fs.rmSync(tmp,{recursive:true,force:true});
     }
   });
 
@@ -378,15 +438,16 @@ describe("GitHub main-branch update detection & self-updater", () => {
           await page.goto(`http://127.0.0.1:${uiSrv.address().port}/`);
           const f = page.frameLocator("iframe");
           await f.getByRole("button", { name: "设置", exact: true }).click();
+          await f.getByRole("textbox", {name:"更新分支"}).fill("fix/experimental");
           await f.getByRole("button", { name: "检测更新" }).click();
-          await f.getByText("发现可用更新", { exact: true }).waitFor();
           await f.getByText("feat: 0.9.0 on main").waitFor();
-          await f.getByRole("button", { name: "从 main 分支更新" }).click();
-          await f.getByRole("button", { name: "确认更新插件 (main)" }).click();
+          await f.getByRole("button", { name: "实验版本更新" }).click();
+          await f.getByRole("button", { name: "确认更新插件 · fix/experimental" }).click();
           await f.getByText(/更新已完成，请重载 Antigravity 插件/).waitFor();
           const updatedMeta = JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8"));
           assert.equal(updatedMeta.version, "0.9.0");
           assert.match(fs.readFileSync(path.join(pluginDir, "dist/mcp-server.mjs"), "utf8"), /mcp-e2e-updated/);
+          assert.equal(detectInstallInfo(pluginDir).localBranch,"fix/experimental");
         } finally {
           await browser.close();
           await new Promise((r) => uiSrv.close(r));

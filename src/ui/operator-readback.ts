@@ -57,9 +57,13 @@ export function controlReadback(
     ? text("核对时没有待移除的排队任务；未发送清空请求。","No pending targets were found during verification; no clear request was sent.",true)
     : text("回读确认本次选中的任务已不在待执行队列；之后新入队的任务不在此结论内。",
       "Readback confirmed that the targets of this action are no longer pending. This does not cover later queue submissions.",true);
-  if(action==="interrupt_current")return r.requestStatus==="not_needed"
-    ? text("核对时没有需要中断的原任务；未发送中断请求。","No original task needed interruption; no interrupt request was sent.",true)
-    : text("原任务已不在受检的活动队列；这不证明中断导致了终止。",
-      "The original job is no longer active in the queue checked; this does not prove the interrupt ended it.",true);
+  if(action==="interrupt_current"){
+    const status=(result as {targetStatus?:string}).targetStatus;
+    if(r.requestStatus==="not_needed")return text("核对时没有运行任务。","No job was running when checked.",true);
+    if(status==="canceled")return text("回读确认原任务已取消。","Readback confirmed the original job is canceled.",true);
+    if(status==="completed")return text("回读显示原任务已完成。","Readback shows the original job completed.",true);
+    if(status==="failed")return text("回读显示原任务已失败。","Readback shows the original job failed.",true);
+    return text("原任务已离开受检的活动队列。","The original job is no longer active in the queue checked.",true);
+  }
   return text("已核对本次历史操作的结果。","Readback confirmed the result of this history action.",true);
 }

@@ -223,6 +223,60 @@ test("a scoped rejection acknowledgment records that the runner is still present
   assert.equal(f.writes.length, 1);
 });
 
+for (const targeted of [true, false]) {
+  test(`pending cancellation that races execution uses only the per-ID route (${targeted ? "supported" : "legacy"})`, async t => {
+    let queue = queued;
+    let canceled = false;
+    const f = await receiptFixture(t, (req,res) => {
+      if (req.url === "/queue" && req.method === "GET") { json(res,queue); return true; }
+      if (req.url === "/queue" && req.method === "POST") { queue = running; res.writeHead(200).end(); return true; }
+      if (req.url.endsWith("/cancel")) {
+        if (targeted) { canceled = true; queue = empty; json(res,{cancelled:true}); }
+        else json(res,{},404);
+        return true;
+      }
+      if (req.url.startsWith("/history/")) {
+        json(res,canceled?{[promptId]:{status:{status_str:"error",messages:[["execution_interrupted",{}]]}}}:{});
+        return true;
+      }
+    });
+    const {job,receipt} = await f.manager.cancelJobWithReceipt(f.job.id);
+    assert.equal(receipt.requestStatus,"acknowledged");
+    assert.equal(receipt.verificationStatus,targeted?"confirmed":"still_active");
+    assert.equal(job.status,targeted?"canceled":"queued");
+    assert.deepEqual(f.writes,[{path:"/queue",body:{delete:[promptId]}},{path:`/api/jobs/${promptId}/cancel`,body:{}}]);
+  });
+}
+
+test("global interrupt readback distinguishes a completed original job from an observed interruption", async t => {
+  let wrote = false;
+  const f = await receiptFixture(t,(req,res) => {
+    if (req.url === "/queue") {
+      json(res,wrote?{queue_running:[[2,"next-prompt"]],queue_pending:[]}:running); return true;
+    }
+    if (req.url === "/interrupt") { wrote = true; res.writeHead(200).end(); return true; }
+    if (req.url.startsWith("/history/")) { json(res,{[promptId]:{status:{status_str:"success",completed:true},outputs:{}}}); return true; }
+  },{status:"running"});
+  const result = await f.manager.interruptActiveWithReceipt();
+  assert.equal(result.receipt.verificationStatus,"confirmed");
+  assert.equal(result.receipt.promptId,promptId);
+  assert.equal(result.targetStatus,"completed");
+  assert.equal(result.interruptedJobId,undefined);
+  assert.deepEqual(f.writes,[{path:"/interrupt",body:{prompt_id:promptId}}]);
+});
+
+test("global interrupt does not accept a proxy HTML page as a control acknowledgment", async t => {
+  const f = await receiptFixture(t,(req,res) => {
+    if (req.url === "/queue") { json(res,running); return true; }
+    if (req.url === "/interrupt") { res.writeHead(200,{"content-type":"text/html"}).end("<html>login</html>"); return true; }
+  },{status:"running"});
+  const result = await f.manager.interruptActiveWithReceipt();
+  assert.equal(result.receipt.requestStatus,"unconfirmed");
+  assert.equal(result.receipt.verificationStatus,"not_checked");
+  assert.equal(result.targetStatus,undefined);
+  assert.equal(f.writes.length,1);
+});
+
 test("a preallocated but unacknowledged prompt identity is not targeted for cancellation", async t => {
   const f = await receiptFixture(t, () => false, { pendingPromptAck: true, status: "unresolved" });
   const { receipt } = await f.manager.cancelJobWithReceipt(f.job.id);

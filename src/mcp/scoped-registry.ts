@@ -161,6 +161,8 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       return text({code:'WORKFLOW_OPTION_UNSUPPORTED',submitted:false,error:'本机节点线索只可和 validate 一起读取；未执行。'},true);
     if(k==='get_job' && raw.textView!==undefined && raw.reconcile===true)
       return text({code:'JOB_TEXT_READ_ONLY',error:'textView 仅读取已保存的本地文字；不能同时要求联网核对。'},true);
+    if(k==='get_media' && raw.mediaRevision!==undefined && (explicit || legacyJob(raw.jobId)))
+      return text({code:'MEDIA_REVISION_UNSUPPORTED',error:'旧工作区不提供归档媒体版本。'},true);
     if(explicit && has(k)){
       // Previous programmatic clients retain exact input/output semantics.
       if(!KEY.test(raw.sessionKey||''))throw Error('旧工作区密钥无效。');
@@ -288,7 +290,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
           (await broker.call('find_submission',{sessionKey:key,idempotencyKey:raw.idempotencyKey},e.signal)).found;
         if(foreign)throw Error('此幂等键在另一份已授权记录中已使用。请用 find_submission 查看原任务；未再提交。');
       }
-      if(targetPrivate && ((k==='validate_workflow'||k==='ui_workflow_action'&&raw.action==='validate') && (raw.batchCount??1)>1 || raw.outputNodes || raw.managedBatch || raw.startPaused || raw.seedStrategy || raw.seedKey || raw.front || raw.paramOverrides))throw Error('已恢复的旧流程请导入当前工作流库后再使用增强运行选项。');
+      if(targetPrivate && ((k==='validate_workflow'||k==='ui_workflow_action'&&raw.action==='validate') && (raw.batchCount??1)>1 || raw.loadArea!==undefined || raw.outputNodes || raw.managedBatch || raw.startPaused || raw.seedStrategy || raw.seedKey || raw.front || raw.paramOverrides))throw Error('已恢复的旧流程请导入当前工作流库后再使用增强运行选项。');
       if(targetPrivate && ['update_workflow','delete_workflow'].includes(k))throw Error('已恢复的旧流程为只读资料，请先导入当前工作流库后再修改或删除。');
       if(targetPrivate && appAction){
         const value=await guardedUiAction(k,raw,requiredKey(key),broker,e);
@@ -307,7 +309,10 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
         return withImage(r);
       }
       if(k==='create_receipt'&&!targetPrivate)return text(await native.issueNativeReceipt(ctx.store,raw.jobId,owner));
-      if(k==='get_media'&&!targetPrivate)return text(await native.getNativeMedia(ctx.store,raw.jobId,owner,raw as any));
+      if(k==='get_media'&&!targetPrivate)return text(await native.getNativeMedia(ctx.store,raw.jobId,owner,{
+        outputId:raw.outputId,offset:raw.offset,limit:raw.limit,mediaRevision:raw.mediaRevision,signal:e.signal,
+        deviceSignal:ctx.client.getEndpointSignal(),
+      }));
       if(k==='get_preview'&&!targetPrivate)return text(await native.getNativePreview(ctx.store,raw.jobId,owner,raw));
       if(k==='output_path'&&!targetPrivate){
         const p=await native.nativeOutputPath(ctx.store,raw.jobId,owner,raw as any);
@@ -352,26 +357,36 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
         if(key){const existing=await replaySubmission(root,scope.contextId,key,request,1);if(existing)return replay(existing.jobIds);}
         const source=visibleNativeJob(jobId);
         if(!['failed','completed','canceled'].includes(source.status)||!source.promptGraph)throw Error('此任务尚未确认终态或没有可重跑的图；不会重提。');
-        const endpoint=ctx.client.getBaseUrl(),serial=ctx.endpointEpoch?.value;
+        const endpoint=ctx.client.getBaseUrl(),serial=ctx.endpointEpoch?.value,selection=ctx.client.getEndpointSignal();
         if(source.comfyUrl&&source.comfyUrl!==endpoint)throw Error('请先返回原设备端点；未提交。');
-        const info=await ctx.client.getObjectInfo();
+        const info=await ctx.client.getObjectInfo(undefined,AbortSignal.any([selection,e.signal]));
         await assertNativeNodePolicy(source.promptGraph,info,endpoint,{mediaInputs:ctx.client.recentInputMedia(scope.contextId)});
         const check=()=>{
           e.signal.throwIfAborted();
-          if(ctx.client.getBaseUrl()!==endpoint||ctx.endpointEpoch?.value!==serial)throw Error('设备连接已切换；未提交。');
+          if(selection.aborted||ctx.client.getBaseUrl()!==endpoint||ctx.endpointEpoch?.value!==serial)throw Error('设备连接已切换；未提交。');
         };
         check();
         const reservation=key?await reserveSubmission(root,scope.contextId,key,request,1):undefined;
         if(reservation&&!reservation.fresh)return replay(reservation.jobIds);
-        check();
-        const job=await ctx.jobManager.retryJob(source.id,contexts.trustedConversationId(e),{studioScope:scope.contextId,reservedJobId:reservation?.jobIds[0],signal:e.signal});
-        return text({ok:job.submissionStatus!=='rejected',job:summarizeJobForModel(job),jobIds:[job.id],...submissionState([job])},job.submissionStatus==='rejected');
+        try {
+          check();
+          const job=await ctx.jobManager.retryJob(source.id,contexts.trustedConversationId(e),{
+            studioScope:scope.contextId,reservedJobId:reservation?.jobIds[0],signal:e.signal,
+            verifiedCatalog:info,beforeDispatch:check,
+          });
+          return text({ok:job.submissionStatus!=='rejected',job:summarizeJobForModel(job),jobIds:[job.id],...submissionState([job])},job.submissionStatus==='rejected');
+        } catch (error) {
+          if (!reservation || e.signal.aborted) throw error;
+          return text({ok:false,code:'RETRY_DISPATCH_INTERRUPTED',jobIds:reservation.jobIds,reservationRetained:true,pendingConfirmation:true,
+            error:String(error instanceof Error ? error.message : error).slice(0,420),
+            nextStep:'请用原幂等键查询重试记录。'},true);
+        }
       }
       if(k==='get_outputs'&&legacyJob(raw.jobId))await broker.call('get_outputs',{sessionKey:requiredKey(key),jobId:raw.jobId},e.signal);
       if(['list_jobs','list_workflows','get_outputs','ui_state','snapshot'].includes(k))
         return merged(k,raw,e,key,scope.contextId);
       if(k==='ui_workflow_action'&&raw.action==='run'){
-        const r=await callback('run_workflow',keep({workflowId:raw.workflowId,expectedWorkflowUpdatedAt:raw.expectedWorkflowUpdatedAt,params:raw.params,paramOverrides:raw.paramOverrides,batchCount:raw.batchCount,front:raw.front,outputNodes:raw.outputNodes,managedBatch:raw.managedBatch,startPaused:raw.startPaused,seedStrategy:raw.seedStrategy,seedKey:raw.seedKey,idempotencyKey:raw.idempotencyKey,mode:'async'}),e);
+        const r=await callback('run_workflow',keep({workflowId:raw.workflowId,expectedWorkflowUpdatedAt:raw.expectedWorkflowUpdatedAt,params:raw.params,loadArea:raw.loadArea,paramOverrides:raw.paramOverrides,batchCount:raw.batchCount,front:raw.front,outputNodes:raw.outputNodes,managedBatch:raw.managedBatch,startPaused:raw.startPaused,seedStrategy:raw.seedStrategy,seedKey:raw.seedKey,idempotencyKey:raw.idempotencyKey,mode:'async'}),e);
         const d=unpack(r);
         if(r.isError && d.job?.submissionStatus!=='rejected')return r;
         return text({...d,ok:!r.isError,jobs:d.jobs??(d.job?[d.job]:[])});
@@ -642,7 +657,8 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     for(const k of toolNames){
       if(handlers.has(k)||k==='studio'||k==='side_panel')continue;
       const [schema,description,readOnlyHint]=definitions[k];
-      const shape=schema as Shape;
+      const shape=k==='get_media'?(schema as Shape).extend({mediaRevision:z.string().regex(/^[0-9a-f]{64}$/).optional()
+        .describe('Native output only. Reuse the mediaRevision returned by the first chunk to pin subsequent reads.')}):schema as Shape;
       const snapshot=k==='snapshot'?handlers.get('ui_state')?.schema:undefined;
       const opt=snapshot?graft(snapshot,shape):shape.shape.sessionKey?shape.partial({sessionKey:true}):shape;
       const desc=k==='bind_chat'?'确认本机配置程序签发的票据；绑定工作由宿主 PostToolUse 处理。':k==='snapshot'?'读取当前 Studio 可见的统一队列、工作流和资产快照。':description;
@@ -650,6 +666,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       if(k==='update_settings')pub=z.strictObject({baseUrl:z.string().max(180).optional(),waitTimeoutMs:z.number().int().min(1000).max(110000).optional(),notificationMode:z.literal('off').optional()});
       const purpose = k==='update_settings'?'更新可修改的地址/等待时长，或关闭通知。目录和通知路由由本机操作人单独授权。':
         k==='find_submission'?'按当前 Studio 的原幂等键查找原始提交。原生多项提交按预留顺序返回逐项本地记录，不核对实时队列。找不到也不要自动重新生成。':
+        k==='get_media'?'按任务和输出 ID 读取小块媒体。原生输出返回 mediaRevision 时，后续片段应携带原值。':
         k==='debug_log'?'读取当前上下文最近的任务时间、状态和 ID；没有提示词、路径或其他上下文。':desc.replace(/本工作室/g,'当前上下文');
       publish(k,{description:purpose,inputSchema:opt,annotations:{readOnlyHint,openWorldHint:false}},(a,e)=>route(k,a,e),k==='open_session',pub);
     }

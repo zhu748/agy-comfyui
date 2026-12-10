@@ -138,19 +138,29 @@ export class ComfyWsMonitor extends EventEmitter {
     if (socket === this.ws && this.connected && revision === this.runningRevision)
       this.syncRunningIds(ids);
   }
-  async ready(timeoutMs = 5000): Promise<void> {
+  async ready(timeoutMs = 5000, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
     if (this.connected) return;
     await new Promise<void>((resolve, reject) => {
-      const done = () => {
+      const cleanup = () => {
         clearTimeout(t);
         this.off("open", done);
+        signal?.removeEventListener("abort", aborted);
+      };
+      const done = () => {
+        cleanup();
         resolve();
       };
+      const aborted = () => {
+        cleanup();
+        reject(signal?.reason);
+      };
       const t = setTimeout(() => {
-        this.off("open", done);
+        cleanup();
         reject(new Error("WebSocket not ready; no workflow was submitted."));
       }, timeoutMs);
       this.once("open", done);
+      signal?.addEventListener("abort", aborted, { once: true });
       this.start();
     });
   }

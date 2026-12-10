@@ -35,19 +35,19 @@ function batchFixture(t) {
   ws.getStatus = () => ({ connected: true });
   const batches = new ManagedBatches(store, jobs, { getBaseUrl: () => target }, ws);
   t.after(() => { batches.stop(); fs.rmSync(home, { recursive: true, force: true }); });
-  const save = plan => {
+  const save = (plan,status="completed") => {
     const j = {
       id: plan.reservedJobId, promptId: "completed-id", clientId: "local",
       comfyUrl: target, studioScope: plan.studioScope,
-      createdAt: new Date().toISOString(), status: "completed", mode: "async",
+      createdAt: new Date().toISOString(), status, mode: "async",
       workflowName: "managed", outputs: [], progress: { label: "done", percent: 100, isDeterminate: true },
     };
     store.saveJob(j);
     return j;
   };
-  const create = () => batches.create({
+  const create = (jobIds=[jobId]) => batches.create({
     id: batchId, scope: "batch-scope", title: "Audit", endpoint: target,
-    plans: [{ reservedJobId: jobId, studioScope: "batch-scope", endpoint: target }],
+    plans: jobIds.map(reservedJobId=>({reservedJobId,studioScope:"batch-scope",endpoint:target})),
   });
   return { store, jobs, create, save, batches, folder };
 }
@@ -60,6 +60,24 @@ test("a malformed persisted batch does not block a different queued batch", asyn
   await f.create();
   await until(() => f.store.getJob(jobId)?.status === "completed");
   assert.equal(f.batches.list("batch-scope").length, 1);
+});
+
+test("a terminal commit from a peer store wakes the next batch entry before the periodic scan", async t => {
+  const f = batchFixture(t);
+  const second = "job_" + "c".repeat(32);
+  const submitted = [];
+  f.jobs.submitWorkflow = async plan => {
+    plan.beforeDispatch();
+    submitted.push(plan.reservedJobId);
+    return f.save(plan,plan.reservedJobId===jobId?"running":"completed");
+  };
+  await f.create([jobId,second]);
+  await until(()=>f.store.getJob(jobId)?.status==="running");
+  assert.deepEqual(submitted,[jobId]);
+  const peer = new PluginStore(f.store.paths.dataDir);
+  peer.saveJob({...peer.getJob(jobId),status:"completed"});
+  await until(()=>f.store.getJob(second)?.status==="completed");
+  assert.deepEqual(submitted,[jobId,second]);
 });
 
 for (const action of ["pause", "cancel"]) {

@@ -1279,7 +1279,7 @@ var require_lockfile = __commonJS({
     var retry = require_retry2();
     var onExit = require_signal_exit();
     var mtimePrecision = require_mtime_precision();
-    var locks8 = {};
+    var locks9 = {};
     function getLockFile(file2, options) {
       return options.lockfilePath || `${file2}.lock`;
     }
@@ -1339,7 +1339,7 @@ var require_lockfile = __commonJS({
       });
     }
     function updateLock(file2, options) {
-      const lock2 = locks8[file2];
+      const lock2 = locks9[file2];
       if (lock2.updateTimeout) {
         return;
       }
@@ -1395,8 +1395,8 @@ var require_lockfile = __commonJS({
       if (lock2.updateTimeout) {
         clearTimeout(lock2.updateTimeout);
       }
-      if (locks8[file2] === lock2) {
-        delete locks8[file2];
+      if (locks9[file2] === lock2) {
+        delete locks9[file2];
       }
       lock2.options.onCompromised(err);
     }
@@ -1430,7 +1430,7 @@ var require_lockfile = __commonJS({
             if (err2) {
               return callback(operation.mainError());
             }
-            const lock2 = locks8[file3] = {
+            const lock2 = locks9[file3] = {
               lockfilePath: getLockFile(file3, options),
               mtime,
               mtimePrecision: mtimePrecision2,
@@ -1458,13 +1458,13 @@ var require_lockfile = __commonJS({
         if (err) {
           return callback(err);
         }
-        const lock2 = locks8[file3];
+        const lock2 = locks9[file3];
         if (!lock2) {
           return callback(Object.assign(new Error("Lock is not acquired/owned by you"), { code: "ENOTACQUIRED" }));
         }
         lock2.updateTimeout && clearTimeout(lock2.updateTimeout);
         lock2.released = true;
-        delete locks8[file3];
+        delete locks9[file3];
         removeLock(file3, options, callback);
       });
     }
@@ -1489,11 +1489,11 @@ var require_lockfile = __commonJS({
       });
     }
     function getLocks() {
-      return locks8;
+      return locks9;
     }
     onExit(() => {
-      for (const file2 in locks8) {
-        const options = locks8[file2].options;
+      for (const file2 in locks9) {
+        const options = locks9[file2].options;
         try {
           options.fs.rmdirSync(getLockFile(file2, options));
         } catch (e) {
@@ -3874,7 +3874,7 @@ var require_websocket = __commonJS({
     var net = __require("net");
     var querystring = __require("querystring");
     var tls = __require("tls");
-    var { randomBytes: randomBytes6, createHash: createHash9 } = __require("crypto");
+    var { randomBytes: randomBytes6, createHash: createHash10 } = __require("crypto");
     var { Duplex, Readable } = __require("stream");
     var { URL: URL2 } = __require("url");
     var PerMessageDeflate2 = require_permessage_deflate();
@@ -4571,7 +4571,7 @@ var require_websocket = __commonJS({
           abortHandshake(websocket, socket, "Invalid Upgrade header");
           return;
         }
-        const digest2 = createHash9("sha1").update(key + GUID).digest("base64");
+        const digest2 = createHash10("sha1").update(key + GUID).digest("base64");
         if (res.headers["sec-websocket-accept"] !== digest2) {
           abortHandshake(websocket, socket, "Invalid Sec-WebSocket-Accept header");
           return;
@@ -4956,7 +4956,7 @@ var require_websocket_server = __commonJS({
     var EventEmitter6 = __require("events");
     var http2 = __require("http");
     var { Duplex } = __require("stream");
-    var { createHash: createHash9 } = __require("crypto");
+    var { createHash: createHash10 } = __require("crypto");
     var extension2 = require_extension();
     var PerMessageDeflate2 = require_permessage_deflate();
     var subprotocol2 = require_subprotocol();
@@ -5266,7 +5266,7 @@ var require_websocket_server = __commonJS({
           );
         }
         if (this._state > RUNNING) return abortHandshake(socket, 503);
-        const digest2 = createHash9("sha1").update(key + GUID).digest("base64");
+        const digest2 = createHash10("sha1").update(key + GUID).digest("base64");
         const headers = [
           "HTTP/1.1 101 Switching Protocols",
           "Upgrade: websocket",
@@ -5981,7 +5981,9 @@ var ManagedBatches = class extends EventEmitter {
   }
   folder;
   watcher;
+  storeWatcher;
   timer;
+  timerAt = 0;
   running = false;
   refreshRequested = false;
   closed = false;
@@ -5999,25 +6001,41 @@ var ManagedBatches = class extends EventEmitter {
       }
     });
     this.watcher.on("error", (error) => logger.warn("batches", String(error)));
+    try {
+      const storeName = path4.basename(this.store.paths.storeFile);
+      this.storeWatcher = fs4.watch(this.store.paths.dataDir, { persistent: false }, (_event, file2) => {
+        if (!file2 || String(file2) === storeName) this.kick(120);
+      });
+      this.storeWatcher.on("error", (error) => logger.warn("batches", String(error)));
+    } catch (error) {
+      logger.warn("batches", String(error));
+    }
     this.ws.on("open", this.wake);
-    this.jobs.on("job_updated", this.wake);
+    this.jobs.on("job_updated", this.wakeOnTerminal);
     this.kick(0);
   }
   stop() {
     this.closed = true;
     this.watcher?.close();
+    this.storeWatcher?.close();
     clearTimeout(this.timer);
     this.ws.off("open", this.wake);
-    this.jobs.off("job_updated", this.wake);
+    this.jobs.off("job_updated", this.wakeOnTerminal);
   }
   wake = () => this.kick(40);
+  wakeOnTerminal = (job) => {
+    if (isBatchJobTerminal(job.status)) this.wake();
+  };
   kick(wait) {
     if (this.closed) return;
     if (this.running) {
       this.refreshRequested = true;
       return;
     }
+    const due = performance.now() + wait;
+    if (this.timer && this.timerAt <= due) return;
     clearTimeout(this.timer);
+    this.timerAt = due;
     this.timer = setTimeout(() => {
       this.timer = void 0;
       void this.advance().catch((error) => logger.warn("batches", String(error)));
@@ -6094,13 +6112,17 @@ var ManagedBatches = class extends EventEmitter {
       endpoint: batch.endpoint
     });
   }
+  hasInFlight(batch) {
+    return batch.entries.some((entry) => entry.claimedAt && !entry.dispatchFailed && !isBatchJobTerminal(this.ownedJob(batch, entry)?.status ?? this.terminalEvidence(batch, entry)));
+  }
   view(batch) {
     return this.viewProjection(projectBatch(batch));
   }
   viewProjection(batch) {
     const entries = batch.entries.map((entry, index) => {
       const job = this.ownedJob(batch, entry);
-      const status = job?.status ?? this.terminalEvidence(batch, entry) ?? (entry.skipped ? "skipped" : entry.dispatchFailed ? "failed" : entry.claimedAt ? "unconfirmed" : batch.canceled ? "skipped" : "staged");
+      const recorded = job?.pendingPromptAck && !isBatchJobTerminal(job.status) ? "unresolved" : job?.status;
+      const status = recorded ?? this.terminalEvidence(batch, entry) ?? (entry.skipped ? "skipped" : entry.dispatchFailed ? "failed" : entry.claimedAt ? "unconfirmed" : batch.canceled ? "skipped" : "staged");
       return {
         index,
         jobId: entry.jobId,
@@ -6242,6 +6264,7 @@ var ManagedBatches = class extends EventEmitter {
   }
   async cancel(scope, id) {
     const batch = await this.change(scope, id, (row) => {
+      if (row.canceled) return false;
       row.canceled = true;
       return true;
     });
@@ -6261,12 +6284,16 @@ var ManagedBatches = class extends EventEmitter {
         continue;
       }
       try {
-        results.push({ jobId: j.id, status: (await this.jobs.cancelJob(j.id)).status });
+        const { job, receipt } = await this.jobs.cancelJobWithReceipt(j.id);
+        results.push({ jobId: j.id, status: job.status, receipt });
       } catch {
         results.push({ jobId: j.id, status: "unconfirmed" });
       }
     }
-    return { batch: this.view(batch), results };
+    this.store.syncIfModifiedExternally();
+    const view = this.view(batch);
+    const unfinishedCount = view.entries.filter((entry) => ["queued", "running", "unresolved", "unconfirmed"].includes(entry.status)).length;
+    return { batch: view, results, unfinishedCount };
   }
   failedPlans(scope, id, jobId) {
     this.store.syncIfModifiedExternally();
@@ -6290,7 +6317,7 @@ var ManagedBatches = class extends EventEmitter {
           if (!snapshot || snapshot.paused || snapshot.canceled || snapshot.endpoint !== this.client.getBaseUrl() || !snapshot.entries.some((entry) => !entry.claimedAt && !entry.skipped))
             continue;
           active2 = true;
-          await this.dispatchOne(snapshot);
+          if (!this.hasInFlight(snapshot)) await this.dispatchOne(snapshot);
         } catch (error) {
           logger.warn("batches", `Could not advance ${id}: ${String(error).slice(0, 420)}`);
         }
@@ -6309,7 +6336,7 @@ var ManagedBatches = class extends EventEmitter {
       if (this.closed || batch.paused || batch.canceled || batch.endpoint !== this.client.getBaseUrl())
         return false;
       this.store.syncIfModifiedExternally();
-      if (batch.entries.some((entry) => entry.claimedAt && !entry.dispatchFailed && !isBatchJobTerminal(this.ownedJob(batch, entry)?.status ?? this.terminalEvidence(batch, entry)))) return false;
+      if (this.hasInFlight(batch)) return false;
       const next = batch.entries.find((entry) => !entry.claimedAt && !entry.skipped);
       if (!next) return false;
       next.claimedAt = Date.now();
@@ -6421,7 +6448,8 @@ function wirePromptSeeds(graph, catalog) {
 }
 
 // src/comfyui/client.ts
-import { randomUUID } from "node:crypto";
+var import_proper_lockfile2 = __toESM(require_proper_lockfile(), 1);
+import { createHash as createHash2, randomUUID } from "node:crypto";
 import fs6 from "node:fs";
 import path6 from "node:path";
 
@@ -6669,6 +6697,51 @@ async function selectBestComfyEndpoint(options = {}) {
   };
 }
 
+// src/comfyui/system-stats.ts
+var fields = {
+  systemText: [
+    "os",
+    "comfyui_version",
+    "python_version",
+    "pytorch_version",
+    "required_frontend_version",
+    "installed_templates_version",
+    "required_templates_version"
+  ],
+  systemNumbers: ["ram_total", "ram_free"],
+  deviceNumbers: ["index", "vram_total", "vram_free", "torch_vram_total", "torch_vram_free"]
+};
+function statsObject(value) {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+function selectFields(source, textKeys, numberKeys) {
+  const entries = [];
+  for (const key of textKeys) {
+    const value = source[key];
+    if (typeof value === "string") entries.push([key, value.slice(0, 300)]);
+  }
+  for (const key of numberKeys) {
+    const value = source[key];
+    if (typeof value === "number" && Number.isFinite(value)) entries.push([key, value]);
+  }
+  return Object.fromEntries(entries);
+}
+function projectComfySystemStats(raw) {
+  if (!statsObject(raw) || !statsObject(raw.system))
+    throw Error("Endpoint did not return ComfyUI system stats.");
+  return {
+    system: {
+      ...selectFields(raw.system, fields.systemText, fields.systemNumbers),
+      ...typeof raw.system.embedded_python === "boolean" ? { embedded_python: raw.system.embedded_python } : {}
+    },
+    devices: Array.isArray(raw.devices) ? raw.devices.slice(0, 32).filter(statsObject).map((device) => ({
+      ...selectFields(device, [], fields.deviceNumbers),
+      name: typeof device.name === "string" ? device.name.slice(0, 300) : "",
+      type: typeof device.type === "string" ? device.type.slice(0, 300) : ""
+    })) : []
+  };
+}
+
 // src/comfyui/client.ts
 var ComfyResponseTooLargeError = class extends Error {
   constructor(limit, sizeBytes) {
@@ -6726,6 +6799,8 @@ var ComfyQueueMutationError = class extends ComfyClientError {
   }
 };
 var UPLOAD_RECEIPT_TTL_MS = 24 * 60 * 60 * 1e3;
+var MAX_UPLOAD_RECEIPTS = 256;
+var MAX_UPLOAD_RECEIPT_FILE_BYTES = 2 * 1024 * 1024;
 var MAX_MEDIA_BYTES = 256 * 1024 * 1024;
 var MAX_USERDATA_LIST_BYTES = 8 * 1024 * 1024;
 var MAX_USERDATA_WORKFLOW_BYTES = 32 * 1024 * 1024;
@@ -6738,43 +6813,78 @@ var ComfyClient = class {
   endpointRevision = 0;
   endpointAbort = new AbortController();
   uploadReceiptsFile;
+  uploadReceiptStamp;
   deviceUploads = /* @__PURE__ */ new Map();
   setUploadReceiptsFile(filePath) {
     this.uploadReceiptsFile = filePath;
+    this.uploadReceiptStamp = void 0;
+    this.deviceUploads.clear();
+  }
+  readUploadReceipts(file2) {
+    const stat = fs6.lstatSync(file2, { throwIfNoEntry: false });
+    if (!stat) return [];
+    if (!stat.isFile() || stat.size > MAX_UPLOAD_RECEIPT_FILE_BYTES)
+      throw Error("Invalid upload receipt store.");
+    const raw = JSON.parse(fs6.readFileSync(file2, "utf8"));
+    if (!Array.isArray(raw)) throw Error("Invalid upload receipt store.");
+    return raw;
+  }
+  mergeUploadReceipts(receipts) {
+    const now = Date.now();
+    const verified = /* @__PURE__ */ new Map();
+    for (const item of receipts) {
+      if (!item || typeof item.endpoint !== "string" || item.endpoint.length > 2048 || typeof item.scope !== "string" || !item.scope || item.scope.length > 1024 || !item.relativePath || !safeSub(item.relativePath) || typeof item.mime !== "string" || !/^(image|video|audio)\//.test(item.mime) || guessMimeType(item.relativePath) !== item.mime || !Number.isFinite(item.at) || item.at < now - UPLOAD_RECEIPT_TTL_MS || item.at > now + 6e4) continue;
+      const key = JSON.stringify([item.endpoint, item.scope, item.relativePath]);
+      if ((verified.get(key)?.at ?? 0) <= item.at) verified.set(key, {
+        endpoint: item.endpoint,
+        scope: item.scope,
+        relativePath: item.relativePath,
+        mime: item.mime,
+        at: item.at
+      });
+    }
+    return new Map([...verified].sort((a, b) => b[1].at - a[1].at).slice(0, MAX_UPLOAD_RECEIPTS));
+  }
+  refreshUploadReceipts() {
+    const file2 = this.uploadReceiptsFile;
+    if (!file2) return;
     try {
-      if (!fs6.existsSync(filePath)) return;
-      const raw = JSON.parse(fs6.readFileSync(filePath, "utf8"));
-      if (!Array.isArray(raw)) return;
-      const cutoff = Date.now() - UPLOAD_RECEIPT_TTL_MS;
-      for (const item of raw) {
-        if (item && typeof item.endpoint === "string" && typeof item.scope === "string" && typeof item.relativePath === "string" && typeof item.mime === "string" && typeof item.at === "number" && item.at >= cutoff) {
-          this.deviceUploads.set(
-            JSON.stringify([item.endpoint, item.scope, item.relativePath]),
-            item
-          );
-        }
-      }
+      const stat = fs6.lstatSync(file2, { throwIfNoEntry: false, bigint: true });
+      if (!stat) return;
+      const stamp = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+      if (stamp === this.uploadReceiptStamp) return;
+      this.deviceUploads = this.mergeUploadReceipts([...this.deviceUploads.values(), ...this.readUploadReceipts(file2)]);
+      this.uploadReceiptStamp = stamp;
     } catch {
     }
   }
-  persistUploadReceipts() {
-    if (!this.uploadReceiptsFile) return;
+  async persistUploadReceipt(receipt) {
+    this.deviceUploads = this.mergeUploadReceipts([...this.deviceUploads.values(), receipt]);
+    const file2 = this.uploadReceiptsFile;
+    if (!file2) return;
     try {
-      const cutoff = Date.now() - UPLOAD_RECEIPT_TTL_MS;
-      const list = [...this.deviceUploads.values()].filter((r) => r.at >= cutoff);
-      atomicWriteJson(this.uploadReceiptsFile, list);
+      const release = await import_proper_lockfile2.default.lock(file2, { realpath: false, retries: { retries: 4, minTimeout: 20 } });
+      try {
+        const merged = this.mergeUploadReceipts([...this.readUploadReceipts(file2), receipt]);
+        atomicWriteJson(file2, [...merged.values()]);
+      } finally {
+        await release();
+      }
     } catch {
     }
   }
   /** Only actual input upload responses from this Comfy device+Studio count as receipts. */
   recentInputMedia(scope) {
     if (!scope) return [];
+    this.refreshUploadReceipts();
     const age = Date.now() - UPLOAD_RECEIPT_TTL_MS;
     return [...this.deviceUploads.values()].filter(
       (r) => r.scope === scope && r.endpoint === this.baseUrl && r.at >= age
     ).map(({ relativePath, mime }) => ({ relativePath, mime }));
   }
-  catalog;
+  catalogReads = /* @__PURE__ */ new WeakSet();
+  catalogRequest = 0;
+  latestCatalog;
   constructor(baseUrl = "http://127.0.0.1:8188", allowRemote = false) {
     this.allowRemote = allowRemote;
     this.baseUrl = assertAllowedComfyUrl(baseUrl, allowRemote);
@@ -6792,11 +6902,12 @@ var ComfyClient = class {
       this.endpointRevision++;
       const previousEndpoint = this.endpointAbort;
       this.endpointAbort = new AbortController();
-      previousEndpoint.abort(new Error("ComfyUI output endpoint changed."));
+      previousEndpoint.abort(new Error("ComfyUI endpoint changed."));
     }
     this.allowRemote = allowRemote;
     this.baseUrl = next;
-    this.catalog = void 0;
+    this.catalogReads = /* @__PURE__ */ new WeakSet();
+    this.latestCatalog = void 0;
     this.apiPrefix = "";
     this.routeKnown = false;
   }
@@ -6806,19 +6917,21 @@ var ComfyClient = class {
   }
   async requestRaw(route, init = {}, timeoutMs = 15e3, allowApiPrefixFallback = true, onDispatch) {
     const timeout = AbortSignal.timeout(timeoutMs);
-    const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
+    const endpointSignal = this.getEndpointSignal();
+    const signal = AbortSignal.any(init.signal ? [endpointSignal, timeout, init.signal] : [endpointSignal, timeout]);
     const selectedBase = this.baseUrl;
     const selectedRevision = this.endpointRevision;
     const isRead = ["GET", "HEAD"].includes(
       (init.method || "GET").toUpperCase()
     );
+    signal.throwIfAborted();
     if (!isRead && !this.routeKnown) {
       try {
-        await this.getSystemStats();
+        await this.getSystemStats(signal);
       } catch (error) {
-        if (this.endpointRevision !== selectedRevision) throw error;
+        signal.throwIfAborted();
         try {
-          await this.getQueue();
+          await this.getQueue(signal);
         } catch {
           throw error;
         }
@@ -6846,20 +6959,26 @@ var ComfyClient = class {
           signal,
           redirect: "error",
           credentials: "omit"
+        }).catch(async (error) => {
+          await res.body?.cancel().catch(() => {
+          });
+          throw error;
         });
         if (altRes.ok) {
-          await res.body?.cancel();
+          await res.body?.cancel().catch(() => {
+          });
           if (this.endpointRevision === selectedRevision) this.apiPrefix = "/api";
           return altRes;
         } else {
-          await altRes.body?.cancel();
+          await altRes.body?.cancel().catch(() => {
+          });
         }
       }
       return res;
     }
   }
-  async requestJson(route, init = {}, timeoutMs = 15e3, parse = JSON.parse) {
-    const res = await this.requestRaw(route, init, timeoutMs);
+  async requestJson(route, init = {}, timeoutMs = 15e3, parse = JSON.parse, onDispatch) {
+    const res = await this.requestRaw(route, init, timeoutMs, true, onDispatch);
     const text = (await readBounded(res, res.ok ? 32 * 1024 * 1024 : 128 * 1024)).toString("utf8");
     let parsed = text;
     try {
@@ -6875,61 +6994,69 @@ var ComfyClient = class {
     }
     return parsed;
   }
-  async getSystemStats() {
+  async getSystemStats(signal) {
     const revision = this.endpointRevision;
-    const stats = await this.requestJson("/system_stats");
+    const stats = await this.requestJson("/system_stats", { signal });
     if (!stats?.system || typeof stats.system !== "object" || !Array.isArray(stats.devices))
       throw new Error("Endpoint did not return ComfyUI system_stats");
+    const projected = projectComfySystemStats(stats);
     if (this.endpointRevision === revision) this.routeKnown = true;
-    return stats;
+    return projected;
   }
-  async getFeatures() {
+  async getFeatures(signal) {
     try {
       return await this.requestJson(
         "/features",
-        {},
+        { signal },
         5e3
       );
     } catch {
       return {};
     }
   }
-  async getObjectInfo(nodeType) {
-    if (nodeType) {
-      const route = `/object_info/${encodeURIComponent(nodeType)}`;
-      return this.requestJson(route, {}, 3e4, parseObjectInfoJson);
-    }
+  async getObjectInfo(nodeType, signal) {
+    const route = nodeType ? `/object_info/${encodeURIComponent(nodeType)}` : "/object_info";
     const revision = this.endpointRevision;
-    const info = await this.requestJson("/object_info", {}, 3e4, parseObjectInfoJson);
-    if (revision === this.endpointRevision) {
-      this.catalog = { endpoint: this.baseUrl, at: Date.now(), info };
+    const request = nodeType ? 0 : ++this.catalogRequest;
+    const info = await this.requestJson(route, { signal }, 3e4, parseObjectInfoJson);
+    if (!info || typeof info !== "object" || Array.isArray(info))
+      throw new ComfyClientError("Endpoint did not return a valid ComfyUI node catalog.");
+    if (!nodeType && revision === this.endpointRevision) {
+      this.catalogReads.add(info);
+      if (!this.latestCatalog || request > this.latestCatalog.request)
+        this.latestCatalog = { info, request, at: performance.now() };
     }
     return info;
   }
   /** Accept only this client's own fresh /object_info result (never caller-provided MCP metadata). */
-  async catalogForSubmit(candidate) {
-    if (candidate && this.catalog?.info === candidate && this.catalog.endpoint === this.baseUrl && Date.now() - this.catalog.at <= 3e3)
-      return candidate;
-    return this.getObjectInfo();
+  async catalogForSubmit(candidate, signal) {
+    signal?.throwIfAborted();
+    const current = this.latestCatalog;
+    if (candidate && this.catalogReads.has(candidate) && current && performance.now() - current.at <= 3e3)
+      return current.info;
+    return this.getObjectInfo(void 0, signal);
   }
-  async getModelTypes() {
-    return this.requestJson("/models");
+  async getModelTypes(signal) {
+    return this.requestJson("/models", { signal });
   }
-  async getModels(folder) {
-    return this.requestJson(`/models/${encodeURIComponent(folder)}`);
+  async getModels(folder, signal) {
+    const models = await this.requestJson(`/models/${encodeURIComponent(folder)}`, { signal });
+    if (!Array.isArray(models) || models.some((model) => typeof model !== "string"))
+      throw new ComfyClientError("Endpoint did not return a valid ComfyUI model list.");
+    return models;
   }
-  async getQueue() {
-    const queue = await this.requestJson("/queue");
+  async getQueue(signal) {
+    const queue = await this.requestJson("/queue", { signal });
     const usable = (rows) => Array.isArray(rows) && rows.every((row) => Array.isArray(row) && typeof row[1] === "string" && !!row[1]);
     if (!usable(queue?.queue_running) || !usable(queue?.queue_pending))
       throw new ComfyClientError("Endpoint did not return a valid ComfyUI queue.");
     return queue;
   }
-  async getHistory(promptId, maxItems) {
+  async getHistory(promptId, maxItems, signal) {
     if (maxItems !== void 0 && (!Number.isSafeInteger(maxItems) || maxItems < 1))
       throw new Error("Invalid ComfyUI history limit.");
     const route = promptId ? `/history/${encodeURIComponent(promptId)}` : maxItems === void 0 ? "/history" : `/history?max_items=${maxItems}`;
-    const history = await this.requestJson(route);
+    const history = await this.requestJson(route, { signal });
     if (!history || typeof history !== "object" || Array.isArray(history))
       throw new ComfyClientError("Endpoint did not return a valid ComfyUI history.");
     return history;
@@ -6965,7 +7092,7 @@ var ComfyClient = class {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload)
-    });
+    }, 15e3, JSON.parse, options.beforeDispatch);
     if (!res || typeof res.prompt_id !== "string" || !res.prompt_id.trim()) {
       throw new ComfyClientError(
         "ComfyUI did not acknowledge the prompt id; check job history before retrying."
@@ -7002,10 +7129,14 @@ var ComfyClient = class {
       (item) => item?.[1] === promptId
     );
     if (runningMatch) {
-      const canceled = await this.queueMutation("/api/jobs/" + encodeURIComponent(promptId) + "/cancel", {}, true);
+      const canceled = await this.cancelRunningPrompt(promptId);
       return { action: canceled ? "interrupted_running" : "not_found", requestStatus: "acknowledged" };
     }
     return { action: "not_found", requestStatus: "not_needed" };
+  }
+  /** The device checks the prompt ID at dispatch, even if it just finished. */
+  async cancelRunningPrompt(promptId) {
+    return this.queueMutation("/api/jobs/" + encodeURIComponent(promptId) + "/cancel", {}, true);
   }
   async clearPendingQueue() {
     await this.queueMutation("/queue", { clear: true });
@@ -7059,11 +7190,7 @@ var ComfyClient = class {
     }
   }
   async interruptActive(promptId) {
-    await this.requestJson("/interrupt", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(promptId ? { prompt_id: promptId } : {})
-    });
+    await this.queueMutation("/interrupt", promptId ? { prompt_id: promptId } : {});
   }
   async freeMemory(unloadModels = true, freeMemory = true) {
     await this.requestJson("/free", {
@@ -7077,6 +7204,7 @@ var ComfyClient = class {
   }
   async uploadMedia(buffer, filename, options = {}) {
     const endpoint = this.baseUrl;
+    const selection = this.getEndpointSignal();
     const cleanName = path6.basename(filename);
     if (/^agy-comfyui(?:[/\\]|$)/i.test(options.subfolder ?? ""))
       throw Error("\u8BE5\u8F93\u5165\u76EE\u5F55\u7531\u65E7\u7248\u9694\u79BB\u5DE5\u4F5C\u5BA4\u7BA1\u7406\u3002");
@@ -7093,8 +7221,9 @@ var ComfyClient = class {
     }
     const res = await this.requestRaw("/upload/image", {
       method: "POST",
-      body: form
-    });
+      body: form,
+      signal: options.signal
+    }, 15e3, true, options.beforeDispatch);
     const text = (await readBounded(res, res.ok ? 32 * 1024 * 1024 : 128 * 1024)).toString("utf8");
     if (!res.ok) {
       throw new ComfyClientError(
@@ -7107,22 +7236,17 @@ var ComfyClient = class {
     const sub = result.subfolder ?? "";
     if (!safePart(result.name) || !safeSub(sub) || sub !== (options.subfolder ?? "") || result.type !== (options.type ?? "input"))
       throw Error("Invalid or unexpected ComfyUI upload receipt.");
-    if (endpoint !== this.baseUrl)
-      throw Error(
-        "ComfyUI endpoint changed; upload receipt was not used for generation."
-      );
+    selection.throwIfAborted();
     if (result.type === "input" && options.studioScope && guessMimeType(result.name) === mime) {
       const relativePath = sub ? sub + "/" + result.name : result.name, scope = options.studioScope;
-      this.deviceUploads.set(JSON.stringify([endpoint, scope, relativePath]), {
+      await this.persistUploadReceipt({
         endpoint,
         scope,
         relativePath,
         mime,
         at: Date.now()
       });
-      while (this.deviceUploads.size > 256)
-        this.deviceUploads.delete(this.deviceUploads.keys().next().value);
-      this.persistUploadReceipts();
+      selection.throwIfAborted();
     }
     return {
       name: result.name,
@@ -7131,7 +7255,7 @@ var ComfyClient = class {
     };
   }
   /** Retrieve a bounded range from the original Comfy output, never buffer an oversized video. */
-  async viewOutputRange(ref, offset = 0, limit = 384 * 1024) {
+  async viewOutputRange(ref, offset = 0, limit = 384 * 1024, options = {}) {
     if (!safePart(ref.filename) || !safeSub(ref.subfolder || "") || ref.type !== "output" || !Number.isSafeInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit < 1 || limit > 384 * 1024 || !Number.isSafeInteger(offset + limit))
       throw Error("\u65E0\u6548\u7684\u672C\u673A\u8F93\u51FA\u6216\u5206\u7247\u3002");
     const p = new URLSearchParams({
@@ -7141,9 +7265,22 @@ var ComfyClient = class {
     });
     const res = await this.requestRaw(
       "/view?" + p.toString(),
-      { headers: { Range: `bytes=${offset}-${offset + limit - 1}` } },
+      { headers: { Range: `bytes=${offset}-${offset + limit - 1}` }, signal: options.signal },
       15e3
     );
+    const revision = (proof) => createHash2("sha256").update(JSON.stringify(["device-output", this.baseUrl, ref.subfolder || "", ref.filename])).update(proof).digest("hex");
+    const verifyRevision = async (current) => {
+      if (options.mediaRevision !== void 0 && current !== options.mediaRevision) {
+        await res.body?.cancel().catch(() => {
+        });
+        throw Error("\u5A92\u4F53\u7248\u672C\u5DF2\u53D8\u5316\u6216\u65E0\u6CD5\u6838\u5B9E\uFF1B\u8BF7\u4ECE\u9996\u5757\u91CD\u65B0\u8BFB\u53D6\u3002");
+      }
+    };
+    if (res.headers.get("content-type")?.toLowerCase().includes("text/html")) {
+      await res.body?.cancel().catch(() => {
+      });
+      throw Error("\u8BBE\u5907\u8FD4\u56DE\u4E86\u9875\u9762\uFF0C\u65E0\u6CD5\u8BFB\u53D6\u5A92\u4F53\u5206\u7247\u3002");
+    }
     if (res.status === 206) {
       const m = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(
         res.headers.get("content-range") || ""
@@ -7153,6 +7290,9 @@ var ComfyClient = class {
         await res.body?.cancel();
         throw Error("\u8BBE\u5907\u6CA1\u6709\u8FD4\u56DE\u6240\u8BF7\u6C42\u7684\u5A92\u4F53\u5206\u7247\u3002");
       }
+      const etag = res.headers.get("etag");
+      const mediaRevision = etag && /^"[^"\r\n]+"$/.test(etag) ? revision(JSON.stringify([etag, total])) : void 0;
+      await verifyRevision(mediaRevision);
       const b = await readBounded(res, end - start + 1);
       if (b.length !== end - start + 1)
         throw Error("\u8BBE\u5907\u8FD4\u56DE\u7684\u5A92\u4F53\u5206\u7247\u4E0D\u5B8C\u6574\u3002");
@@ -7162,11 +7302,14 @@ var ComfyClient = class {
         filename: ref.filename,
         total,
         offset,
+        ...mediaRevision ? { mediaRevision } : {},
         nextOffset: end + 1 < total ? end + 1 : void 0
       };
     }
     if (res.status === 200) {
       const b = await readBounded(res, 4 * 1024 * 1024);
+      const mediaRevision = revision(b);
+      await verifyRevision(mediaRevision);
       if (offset >= b.length) throw Error("\u5A92\u4F53\u5206\u7247\u8303\u56F4\u5DF2\u7ECF\u53D8\u5316\u3002");
       const end = Math.min(b.length, offset + limit);
       return {
@@ -7175,6 +7318,7 @@ var ComfyClient = class {
         filename: ref.filename,
         total: b.length,
         offset,
+        mediaRevision,
         nextOffset: end < b.length ? end : void 0
       };
     }
@@ -7277,11 +7421,15 @@ var ComfyClient = class {
       body: JSON.stringify(promptId ? { delete: [promptId] } : { clear: true })
     });
   }
-  async getLogs() {
+  async getLogs(signal) {
     for (const route of ["/internal/logs/raw", "/logs"]) {
       try {
-        const res = await this.requestRaw(route, { method: "GET" }, 8e3, true);
-        if (!res.ok) continue;
+        const res = await this.requestRaw(route, { signal }, 8e3);
+        if (!res.ok) {
+          await res.body?.cancel().catch(() => {
+          });
+          continue;
+        }
         const body = (await readBounded(res, 2 * 1024 * 1024)).toString("utf8");
         try {
           const parsed = JSON.parse(body);
@@ -7295,28 +7443,30 @@ var ComfyClient = class {
           return { raw: body };
         }
       } catch {
+        signal?.throwIfAborted();
       }
     }
     return {};
   }
-  async getEmbeddings() {
+  async getEmbeddings(signal) {
     try {
-      const data = await this.requestJson("/embeddings", {}, 8e3);
+      const data = await this.requestJson("/embeddings", { signal }, 8e3);
       return Array.isArray(data) ? data.map(String) : [];
     } catch {
       return [];
     }
   }
-  async getExtensions() {
+  async getExtensions(signal) {
     try {
-      const data = await this.requestJson("/extensions", {}, 8e3);
+      const data = await this.requestJson("/extensions", { signal }, 8e3);
       return Array.isArray(data) ? data.map(String) : [];
     } catch {
       return [];
     }
   }
-  async listUserDataWorkflows() {
-    const signal = this.getEndpointSignal();
+  async listUserDataWorkflows(requestSignal) {
+    const selection = this.getEndpointSignal();
+    const signal = requestSignal ? AbortSignal.any([requestSignal, selection]) : selection;
     const readListing = async (route, allowLegacyFallback = false) => {
       const res = await this.requestRaw(route, { signal }, 8e3, false);
       if (!res.ok) {
@@ -7360,8 +7510,11 @@ var ComfyClient = class {
     const v1 = await readListing("/api/userdata?dir=workflows&recurse=true");
     return v1 ? files(v1) : [];
   }
-  async getUserDataFile(relPath) {
-    const signal = this.getEndpointSignal();
+  async getUserDataFile(relPath, requestSignal) {
+    if (!relPath.startsWith("workflows/") || !/\.json$/i.test(relPath) || !safeSub(relPath))
+      throw Error("Invalid ComfyUI userdata workflow path.");
+    const selection = this.getEndpointSignal();
+    const signal = requestSignal ? AbortSignal.any([requestSignal, selection]) : selection;
     const encoded = encodeURIComponent(relPath);
     const res = await this.requestRaw(
       `/api/userdata/${encoded}`,
@@ -7381,7 +7534,7 @@ var ComfyClient = class {
     signal.throwIfAborted();
     return content.toString("utf8");
   }
-  async saveUserDataFile(relPath, content) {
+  async saveUserDataFile(relPath, content, options = {}) {
     const cleanSub = relPath.replace(/\\/g, "/").replace(/^\/+/, "").replace(/^workflows\//i, "");
     if (!cleanSub || cleanSub.includes("..") || !safeSub(path6.posix.dirname(cleanSub) === "." ? "" : path6.posix.dirname(cleanSub))) {
       throw new Error("Invalid userdata workflow filename.");
@@ -7394,21 +7547,27 @@ var ComfyClient = class {
     const dir = path6.posix.dirname(cleanSub);
     const normalizedRel = dir === "." ? `workflows/${finalBase}` : `workflows/${dir}/${finalBase}`;
     const res = await this.requestRaw(
-      `/api/userdata/${encodeURIComponent(normalizedRel)}`,
+      `/api/userdata/${encodeURIComponent(normalizedRel)}${options.overwrite === false ? "?overwrite=false" : ""}`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: content
+        body: content,
+        signal: options.signal
       },
       1e4,
-      false
+      false,
+      options.beforeDispatch
     );
+    await res.body?.cancel().catch(() => {
+    });
     if (!res.ok) {
       throw new ComfyClientError(
         `Failed to save userdata ${normalizedRel}: HTTP ${res.status}`,
         res.status
       );
     }
+    if (res.headers.get("content-type")?.toLowerCase().includes("text/html"))
+      throw Error("ComfyUI \u672A\u8FD4\u56DE\u53EF\u8BC6\u522B\u7684\u5DE5\u4F5C\u6D41\u4FDD\u5B58\u56DE\u6267\u3002\u8BF7\u5148\u5728\u539F\u8BBE\u5907\u6838\u5BF9\u6587\u4EF6\u3002");
     return normalizedRel;
   }
 };
@@ -7417,14 +7576,14 @@ var ComfyClient = class {
 import { promises as fs8 } from "node:fs";
 import { homedir as homedir2 } from "node:os";
 import path8 from "node:path";
-var import_proper_lockfile3 = __toESM(require_proper_lockfile(), 1);
+var import_proper_lockfile4 = __toESM(require_proper_lockfile(), 1);
 
 // src/scoped/service/operator.ts
-var import_proper_lockfile2 = __toESM(require_proper_lockfile(), 1);
+var import_proper_lockfile3 = __toESM(require_proper_lockfile(), 1);
 import { promises as fs7 } from "node:fs";
-import { randomBytes as randomBytes2, createHash as createHash2 } from "node:crypto";
+import { randomBytes as randomBytes2, createHash as createHash3 } from "node:crypto";
 import path7 from "node:path";
-var digest = (v) => createHash2("sha256").update(v).digest("hex");
+var digest = (v) => createHash3("sha256").update(v).digest("hex");
 var validHostId = (s) => typeof s === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,179}$/.test(s);
 async function readOperator(dir) {
   const file2 = path7.join(dir, "operator.json");
@@ -7492,7 +7651,7 @@ async function captureNativeNoticePlan(mode, epoch, conversation, createdAt, sco
 }
 
 // src/merged/node-policy.ts
-var import_proper_lockfile4 = __toESM(require_proper_lockfile(), 1);
+var import_proper_lockfile5 = __toESM(require_proper_lockfile(), 1);
 import { promises as fs9 } from "node:fs";
 import path9 from "node:path";
 
@@ -7764,7 +7923,7 @@ function nodeSchema(info, cls) {
   return record(x) ? x : void 0;
 }
 function schemaInputs(def, inputs) {
-  const fields = /* @__PURE__ */ Object.create(null), required = /* @__PURE__ */ new Set(), selectors = /* @__PURE__ */ new Set();
+  const fields2 = /* @__PURE__ */ Object.create(null), required = /* @__PURE__ */ new Set(), selectors = /* @__PURE__ */ new Set();
   let count = 0;
   const walk = (i, prefix, depth) => {
     if (!record(i) || depth > 6 || count > 2048)
@@ -7779,14 +7938,14 @@ function schemaInputs(def, inputs) {
         if (!name || danger.has(name) || name.length > 160)
           continue;
         const k = prefix ? prefix + "." + name : name;
-        fields[k] = spec;
+        fields2[k] = spec;
         if (kind === "required")
           required.add(k);
         if (!Array.isArray(spec) || spec[0] !== "COMFY_DYNAMICCOMBO_V3")
           continue;
         selectors.add(k);
         const choices = record(spec[1]) && Array.isArray(spec[1].options) ? spec[1].options.slice(0, 2048).filter((x) => record(x) && typeof x.key === "string") : [];
-        fields[k] = ["COMBO", { options: choices.map((x) => x.key) }];
+        fields2[k] = ["COMBO", { options: choices.map((x) => x.key) }];
         const chosen = choices.find((x) => x.key === inputs[k]);
         if (chosen)
           walk(chosen.inputs, k, depth + 1);
@@ -7794,7 +7953,7 @@ function schemaInputs(def, inputs) {
     }
   };
   walk(def?.input, "", 0);
-  return { fields, required, selectors };
+  return { fields: fields2, required, selectors };
 }
 function getSpec(spec) {
   if (!Array.isArray(spec))
@@ -7874,14 +8033,14 @@ function classify(cls, k, val, role) {
 function normalizedParameters(g, info) {
   const roles = promptRoles(g), res = [];
   for (const [id, n] of Object.entries(g)) {
-    const { fields } = schemaInputs(nodeSchema(info, n.class_type), n.inputs);
+    const { fields: fields2 } = schemaInputs(nodeSchema(info, n.class_type), n.inputs);
     for (const [k, v] of Object.entries(n.inputs)) {
       if (typeof v !== "number" && typeof v !== "string" && typeof v !== "boolean")
         continue;
       const kind = classify(n.class_type, k, v, roles.get(id));
       if (!kind)
         continue;
-      const sp = getSpec(fields[k]);
+      const sp = getSpec(fields2[k]);
       const p = { key: id + "." + k, nodeId: id, input: k, label: labels[kind] + " \xB7 " + (n._meta?.title || n.class_type) + " #" + id + " / " + k, kind, type: typeof v, value: v };
       const bound = k.split(".").at(-1);
       if (kind !== "seed" && typeof v === "number" && own(specs, bound)) {
@@ -7954,10 +8113,10 @@ function alignInstalledModelOptions(graph, info) {
   for (const [id, n] of Object.entries(graph)) {
     const known = own(pathClasses, n.class_type) ? pathClasses[n.class_type] : void 0;
     if (!known) continue;
-    const { fields } = schemaInputs(nodeSchema(info, n.class_type), n.inputs);
+    const { fields: fields2 } = schemaInputs(nodeSchema(info, n.class_type), n.inputs);
     let inputs;
     for (const [k, kind] of Object.entries(known)) {
-      const v = n.inputs[k], choices = getSpec(fields[k]).options;
+      const v = n.inputs[k], choices = getSpec(fields2[k]).options;
       if (kind !== "model" || typeof v !== "string" || !choices) continue;
       const picked = matchInstalledModel(v, choices);
       if (picked !== void 0 && picked !== v) {
@@ -8001,15 +8160,15 @@ function applyOverrides(raw, overrides = {}, info, options = {}) {
   g = alignInstalledModelOptions(g, info);
   const finalByKey = new Map(normalizedParameters(g, info).map((p) => [p.key, p]));
   for (const k of Object.keys(overrides)) {
-    const p = finalByKey.get(k) ?? byKey.get(k), n = g[p.nodeId], v = n.inputs[p.input], def = nodeSchema(info, n.class_type), { fields } = schemaInputs(def, n.inputs), receipt = managedMedia(n.class_type, p.input, v, options);
+    const p = finalByKey.get(k) ?? byKey.get(k), n = g[p.nodeId], v = n.inputs[p.input], def = nodeSchema(info, n.class_type), { fields: fields2 } = schemaInputs(def, n.inputs), receipt = managedMedia(n.class_type, p.input, v, options);
     const err = checkParam(p, v);
     if (err)
       throw Error(p.key + "\uFF1A" + err);
     if (receipt === false)
       throw Error(p.key + "\uFF1A\u5F53\u524D\u5DE5\u4F5C\u5BA4\u6CA1\u6709\u8BE5\u5A92\u4F53\u7684\u6709\u6548\u4E0A\u4F20\u56DE\u6267\u3002");
-    if (def && !own(fields, p.input))
+    if (def && !own(fields2, p.input))
       throw Error(p.key + "\uFF1A\u5F53\u524D\u672C\u673A\u8282\u70B9\u6216\u6240\u9009\u5206\u652F\u672A\u58F0\u660E\u6B64\u8F93\u5165\u3002");
-    const choices = getSpec(fields[p.input]).options;
+    const choices = getSpec(fields2[p.input]).options;
     if (!receipt && choices && !choices.includes(v))
       throw Error(p.key + "\uFF1A\u5F53\u524D ComfyUI \u6CA1\u6709\u8BE5\u9009\u9879\u6216\u6A21\u578B\u3002");
   }
@@ -8057,7 +8216,7 @@ function validateWorkflow(raw, info, options = {}) {
       if (def.output_node)
         outputSeen = true;
     }
-    const { fields, required, selectors } = schemaInputs(def, n.inputs);
+    const { fields: fields2, required, selectors } = schemaInputs(def, n.inputs);
     const i = def?.input;
     for (const k of required)
       if (!own(n.inputs, k))
@@ -8066,8 +8225,8 @@ function validateWorkflow(raw, info, options = {}) {
     hasEdges.set(id, edges);
     for (const [k, v] of Object.entries(n.inputs)) {
       const loc = prefix + "." + k;
-      const { type, options: choice, meta } = getSpec(fields[k]);
-      if (def && !own(fields, k) && record(i))
+      const { type, options: choice, meta } = getSpec(fields2[k]);
+      if (def && !own(fields2, k) && record(i))
         add(loc + "\uFF1A\u5F53\u524D\u672C\u673A\u8282\u70B9\u672A\u58F0\u660E\u6B64\u8F93\u5165\u3002");
       else if (def && typeof type !== "string" && !Array.isArray(type))
         add(loc + "\uFF1A\u5F53\u524D\u672C\u673A\u6CA1\u6709\u53EF\u8BC6\u522B\u7684\u8F93\u5165\u7C7B\u578B\u58F0\u660E\u3002");
@@ -8253,14 +8412,14 @@ async function assertNativeNodePolicy(graph, objectInfo, endpoint, options = {})
 }
 
 // src/jobs/job-manager.ts
-var import_proper_lockfile5 = __toESM(require_proper_lockfile(), 1);
+var import_proper_lockfile6 = __toESM(require_proper_lockfile(), 1);
 import { randomUUID as randomUUID2 } from "node:crypto";
 import { EventEmitter as EventEmitter2 } from "node:events";
 import fs10 from "node:fs";
 import path10 from "node:path";
 
 // src/shared/text-output.ts
-import { createHash as createHash3 } from "node:crypto";
+import { createHash as createHash4 } from "node:crypto";
 var TEXT_OUTPUT_LIMITS = Object.freeze({ maxUnits: 8192, maxNodes: 20, chunkUnits: 2048 });
 var isHigh = (unit) => unit >= 55296 && unit <= 56319;
 var isLow = (unit) => unit >= 56320 && unit <= 57343;
@@ -8318,7 +8477,7 @@ function boundedRecord(jobId, entry) {
   const sourceUnits = typeof suppliedUnits === "number" && Number.isSafeInteger(suppliedUnits) && suppliedUnits >= retained.length ? suppliedUnits : void 0;
   const conflictingSnapshot = entry.conflictingSnapshot === true;
   const completeness = entry.completeness === "truncated" || retained.length > TEXT_OUTPUT_LIMITS.maxUnits || sourceUnits !== void 0 && sourceUnits > retained.length ? "truncated" : entry.completeness === "complete" ? "complete" : "unknown_legacy";
-  const revision = createHash3("sha256").update(JSON.stringify(["agy-text-node/v1", jobId, entry.nodeId, text, retained.length, completeness, sourceUnits ?? null, conflictingSnapshot])).digest("hex");
+  const revision = createHash4("sha256").update(JSON.stringify(["agy-text-node/v1", jobId, entry.nodeId, text, retained.length, completeness, sourceUnits ?? null, conflictingSnapshot])).digest("hex");
   const node = {
     nodeId: entry.nodeId,
     storedUnits: text.length,
@@ -8342,7 +8501,7 @@ function listTextOutputNodes(jobId, entries) {
   return nodes;
 }
 function textOutputCatalogRevision(jobId, nodes, nodeLossEvidence) {
-  return createHash3("sha256").update(JSON.stringify([
+  return createHash4("sha256").update(JSON.stringify([
     "agy-text-catalog/v1",
     jobId,
     nodes.slice(0, TEXT_OUTPUT_LIMITS.maxNodes).map((node) => node.revision),
@@ -8613,6 +8772,10 @@ function verificationFailure(target, requestStatus, error, reason = "verificatio
 function queueIds(rows) {
   return rows.flatMap((row) => typeof row?.[1] === "string" && row[1] ? [row[1]] : []);
 }
+function interruptedInHistory(entry) {
+  const messages = entry?.status?.messages;
+  return Array.isArray(messages) && messages.some((item) => Array.isArray(item) && item[0] === "execution_interrupted");
+}
 var JobManager = class _JobManager extends EventEmitter2 {
   constructor(store, client, ws, archiveLimits = {}) {
     super();
@@ -8633,9 +8796,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
   }
   waiters = /* @__PURE__ */ new Map();
   waitChecks = /* @__PURE__ */ new Map();
-  activeReconcilePromise = null;
-  activeReconcileIncludesUnresolved = false;
-  queuedUnresolvedReconcile = null;
+  activeReconcile;
   boundHandlers = false;
   completing = /* @__PURE__ */ new Map();
   archiving = /* @__PURE__ */ new Map();
@@ -8785,17 +8946,21 @@ var JobManager = class _JobManager extends EventEmitter2 {
       return Promise.resolve();
     const old = this.matching.get(j.id);
     if (old) return old;
-    const task = this.matchAck(j).finally(() => this.matching.delete(j.id));
+    const task = this.matchAck(j).finally(() => {
+      if (this.matching.get(j.id) === task) this.matching.delete(j.id);
+    });
     this.matching.set(j.id, task);
     return task;
   }
   async matchAck(j) {
     const matches = (row, pid) => Array.isArray(row) && row[1] === pid && typeof pid === "string" && row[3]?.agy_job_id === j.id && row[3]?.client_id === j.clientId;
     const epoch = this.identityEpoch;
+    const selection = this.client.getEndpointSignal?.();
+    const sameTarget = () => !selection?.aborted && epoch === this.identityEpoch && this.current(j);
     const candidates = /* @__PURE__ */ new Set();
     try {
       const q = await this.client.getQueue();
-      if (!this.current(j)) return;
+      if (!sameTarget()) return;
       for (const row of [
         ...q.queue_running || [],
         ...q.queue_pending || []
@@ -8803,7 +8968,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
         if (matches(row, row?.[1])) candidates.add(row[1]);
     } catch {
     }
-    if (!this.current(j)) return;
+    if (!sameTarget()) return;
     if (!candidates.size) {
       const ids = [...this.early].filter(
         ([, s]) => s.endpoint === j.comfyUrl && Date.now() - s.at < 125e3
@@ -8818,7 +8983,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
         })
       );
     }
-    if (candidates.size !== 1 || !this.current(j) || epoch !== this.identityEpoch)
+    if (candidates.size !== 1 || !sameTarget())
       return;
     const live = this.store.acknowledgePrompt(j, [...candidates][0]);
     if (!live) return;
@@ -8991,21 +9156,69 @@ var JobManager = class _JobManager extends EventEmitter2 {
     }
   }
   async interruptActive() {
+    const { receipt: _receipt, error, ...result } = await this.interruptActiveResult();
+    if (error) throw error;
+    return result;
+  }
+  async interruptActiveWithReceipt() {
+    const { error: _error, ...result } = await this.interruptActiveResult();
+    return result;
+  }
+  async interruptActiveResult() {
     const endpoint = this.client.getBaseUrl();
     const connection = this.client.getEndpointSignal?.();
     const epoch = this.identityEpoch;
-    const queue = await this.client.getQueue();
-    if (connection?.aborted || endpoint !== this.client.getBaseUrl() || epoch !== this.identityEpoch)
-      throw Error("ComfyUI endpoint changed before interrupt; no interrupt request was sent.");
-    const id = queue.queue_running?.[0]?.[1];
-    if (!id) return {};
-    const job = this.find(id);
-    await this.client.interruptActive(id);
-    if (job) {
-      await this.reconcileSingleJob(job.id);
-      return { interruptedJobId: job.id };
+    const sameTarget = () => !connection?.aborted && endpoint === this.client.getBaseUrl() && epoch === this.identityEpoch;
+    let promptId;
+    try {
+      const queue = await this.client.getQueue();
+      if (!sameTarget()) throw Error("ComfyUI endpoint changed before interrupt; no interrupt request was sent.");
+      promptId = queue.queue_running?.[0]?.[1];
+    } catch (error) {
+      return { error, receipt: {
+        endpoint,
+        requestStatus: "not_sent",
+        verificationStatus: "not_checked",
+        reason: sameTarget() ? "preflight_failed" : "endpoint_changed",
+        diagnostic: mutationDiagnostic("preflight", error)
+      } };
     }
-    return { interruptedExternalPromptId: id };
+    if (!promptId) return { receipt: { endpoint, requestStatus: "not_needed", verificationStatus: "confirmed", reason: "no_running_target" } };
+    const job = this.find(promptId);
+    const target = { endpoint, promptId };
+    try {
+      await this.client.interruptActive(promptId);
+    } catch (error) {
+      const receipt = mutationWriteFailure(target, error);
+      if (receipt.requestStatus === "not_sent" && !sameTarget()) receipt.reason = "endpoint_changed";
+      return { error, receipt };
+    }
+    try {
+      if (!sameTarget()) throw Error("ComfyUI endpoint changed before interrupt readback.");
+      const [queue, history] = await Promise.all([this.client.getQueue(), this.client.getHistory(promptId)]);
+      if (!sameTarget()) throw Error("ComfyUI endpoint changed during interrupt readback.");
+      const entry = history[promptId];
+      if (job && entry) await this.reconcileHistoryEntry(job, entry);
+      if (!sameTarget()) throw Error("ComfyUI endpoint changed during interrupt readback.");
+      this.store.syncIfModifiedExternally();
+      const observed = job ? this.store.getJob(job.id) : void 0;
+      const exact = entry && (!Array.isArray(entry.prompt) || entry.prompt[1] === promptId) ? entry : void 0;
+      const status = observed?.promptId === promptId && isTerminal(observed.status) ? observed.status : !job && interruptedInHistory(exact) ? "canceled" : !job && exact?.status?.status_str === "error" ? "failed" : !job && (exact?.status?.completed || exact?.status?.status_str === "success") ? "completed" : void 0;
+      if (status) return {
+        targetStatus: status,
+        ...status === "canceled" ? job ? { interruptedJobId: job.id } : { interruptedExternalPromptId: promptId } : {},
+        receipt: { ...target, requestStatus: "acknowledged", verificationStatus: "confirmed", reason: "target_terminal" }
+      };
+      const active2 = queue.queue_running.some((row) => row[1] === promptId) || queue.queue_pending.some((row) => row[1] === promptId);
+      return { receipt: {
+        ...target,
+        requestStatus: "acknowledged",
+        verificationStatus: active2 ? "still_active" : "inconclusive",
+        reason: active2 ? "target_still_active" : "target_not_verified"
+      } };
+    } catch (error) {
+      return { receipt: verificationFailure(target, "acknowledged", error, sameTarget() ? "verification_failed" : "endpoint_changed") };
+    }
   }
   bindWsEvents() {
     if (this.boundHandlers) return;
@@ -9027,6 +9240,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       for (const id of this.recoveries.keys()) this.clearRecovery(id);
       for (const t of this.ackTimers.values()) clearTimeout(t);
       this.ackTimers.clear();
+      this.matching.clear();
       this.early.clear();
       this.externalExecution = null;
       this.identityEpoch++;
@@ -9034,10 +9248,11 @@ var JobManager = class _JobManager extends EventEmitter2 {
     this.ws.on("stopped", stopRecoveries);
     this.ws.on("endpoint_changing", stopRecoveries);
     this.ws.on("initial_open", () => {
-      const beforeOpen = this.activeReconcilePromise;
       const epoch = this.identityEpoch;
       const url = this.client.getBaseUrl();
       const endpoint = this.client.getEndpointSignal?.();
+      const active2 = this.activeReconcile;
+      const beforeOpen = active2?.endpoint === url && active2.selection === endpoint && active2.epoch === epoch ? active2.task : void 0;
       void (async () => {
         await beforeOpen?.catch(() => {
         });
@@ -9303,11 +9518,12 @@ var JobManager = class _JobManager extends EventEmitter2 {
     opts.signal?.throwIfAborted();
     const comfyUrl = this.client.getBaseUrl();
     const endpoint = this.client.getEndpointSignal?.();
+    const signal = opts.signal && endpoint ? AbortSignal.any([opts.signal, endpoint]) : opts.signal ?? endpoint;
     if (opts.endpoint && comfyUrl !== opts.endpoint) throw Error("\u8BF7\u5148\u8FDE\u63A5\u539F\u4EFB\u52A1\u6240\u7528\u7684 ComfyUI \u7AEF\u70B9\u3002");
-    const catalog = await this.client.catalogForSubmit(opts.verifiedCatalog);
-    opts.signal?.throwIfAborted();
-    await this.ws.ready();
-    opts.signal?.throwIfAborted();
+    const catalog = await this.client.catalogForSubmit(opts.verifiedCatalog, signal);
+    signal?.throwIfAborted();
+    await this.ws.ready(5e3, signal);
+    signal?.throwIfAborted();
     await assertNativeNodePolicy(opts.prompt, catalog, comfyUrl, {
       mediaInputs: this.client.recentInputMedia(opts.studioScope)
     });
@@ -9365,10 +9581,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       createdAt: submittedAt,
       requeuedFromJobId: opts.requeuedFromJobId
     };
-    opts.signal?.throwIfAborted();
-    opts.beforeDispatch?.();
-    this.store.saveJob(job);
-    this.emit("job_updated", job);
+    let dispatched = false;
     try {
       const res = await this.client.queuePrompt(opts.prompt, {
         clientId,
@@ -9376,6 +9589,13 @@ var JobManager = class _JobManager extends EventEmitter2 {
         outputNodes: opts.outputNodes,
         front: opts.front,
         catalog,
+        beforeDispatch: () => {
+          signal?.throwIfAborted();
+          opts.beforeDispatch?.();
+          this.store.saveJob(job);
+          dispatched = true;
+          this.emit("job_updated", job);
+        },
         extraData: {
           agy_job_id: jobId,
           ...opts.conversationId ? { agy_conversation_id: opts.conversationId } : {}
@@ -9388,6 +9608,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       if (res.prompt_id !== promptId) await this.reconcileSingleJob(job.id);
       return this.store.getJob(job.id) || latest;
     } catch (err) {
+      if (!dispatched) throw err;
       const live = this.store.getJob(job.id) || job;
       if (isTerminal(live.status) || !live.pendingPromptAck) return live;
       if ([400, 401, 403, 404, 405, 413, 415, 422].includes(err?.status)) {
@@ -9710,7 +9931,8 @@ var JobManager = class _JobManager extends EventEmitter2 {
     const verifyQueue = async () => {
       const q = await this.client.getQueue();
       assertSame();
-      return [...queueIds(q.queue_running), ...queueIds(q.queue_pending)].includes(job.promptId);
+      if (q.queue_running.some((row) => row[1] === job.promptId)) return "running";
+      if (q.queue_pending.some((row) => row[1] === job.promptId)) return "pending";
     };
     try {
       assertSame();
@@ -9719,12 +9941,25 @@ var JobManager = class _JobManager extends EventEmitter2 {
         const active2 = await verifyQueue();
         const hasHistory = await verifyHistory();
         if (isTerminal(readLive().status)) return observe("confirmed", "target_terminal");
-        if (active2) return observe("still_active", "target_still_active");
         const live = readLive();
-        if (hasHistory || live.status === "running" || !matchesObservation(live, before))
-          return observe("inconclusive", "target_not_verified");
-        const committed = this.finalizeCanceled({ ...live }, "Canceled (deleted_pending)", before);
-        return committed ? observe("confirmed", "pending_removal_observed") : isTerminal(readLive().status) ? observe("confirmed", "target_terminal") : observe("inconclusive", "target_not_verified");
+        if (active2 === "running" && !hasHistory) {
+          try {
+            const canceled = await this.client.cancelRunningPrompt(job.promptId);
+            result = { action: canceled ? "interrupted_running" : "not_found", requestStatus: "acknowledged" };
+          } catch (error) {
+            const receipt = mutationWriteFailure(target, error);
+            if (receipt.requestStatus === "rejected" && [404, 405, 501].includes(receipt.diagnostic?.httpStatus ?? 0))
+              return observe("still_active", "target_still_active");
+            if (receipt.requestStatus === "not_sent" && !sameEndpoint()) receipt.reason = "endpoint_changed";
+            return { job: readLive(), error, receipt };
+          }
+        } else {
+          if (active2) return observe("still_active", "target_still_active");
+          if (hasHistory || live.status === "running" || !matchesObservation(live, before))
+            return observe("inconclusive", "target_not_verified");
+          const committed = this.finalizeCanceled({ ...live }, "Canceled (deleted_pending)", before);
+          return committed ? observe("confirmed", "pending_removal_observed") : isTerminal(readLive().status) ? observe("confirmed", "target_terminal") : observe("inconclusive", "target_not_verified");
+        }
       }
       const delays = result.action === "interrupted_running" ? [0, 30, 100, 250] : [0];
       for (const delay2 of delays) {
@@ -9777,28 +10012,30 @@ var JobManager = class _JobManager extends EventEmitter2 {
       requeuedFromJobId: prev.id,
       outputNodes: prev.outputNodes,
       endpoint: prev.comfyUrl,
-      signal: options.signal
+      signal: options.signal,
+      verifiedCatalog: options.verifiedCatalog,
+      beforeDispatch: options.beforeDispatch
     });
   }
   async reconcileActiveJobs(options = {}) {
-    if (this.activeReconcilePromise) {
-      if (!options.includeUnresolved || this.activeReconcileIncludesUnresolved)
-        return this.activeReconcilePromise;
-      if (!this.queuedUnresolvedReconcile) {
-        const followUp = () => {
-          this.queuedUnresolvedReconcile = null;
-          return this.reconcileActiveJobs({ includeUnresolved: true });
+    const endpoint = this.client.getBaseUrl();
+    const selection = this.client.getEndpointSignal?.();
+    const epoch = this.identityEpoch;
+    const sameTarget = () => !selection?.aborted && epoch === this.identityEpoch && this.client.getBaseUrl() === endpoint;
+    const previous = this.activeReconcile;
+    if (previous?.endpoint === endpoint && previous.selection === selection && previous.epoch === epoch) {
+      if (!options.includeUnresolved || previous.includesUnresolved)
+        return previous.task;
+      if (!previous.followUp) {
+        const followUp = async () => {
+          if (sameTarget()) await this.reconcileActiveJobs({ includeUnresolved: true });
         };
-        this.queuedUnresolvedReconcile = this.activeReconcilePromise.then(followUp, followUp);
+        previous.followUp = previous.task.then(followUp, followUp);
       }
-      return this.queuedUnresolvedReconcile;
+      return previous.followUp;
     }
-    this.activeReconcileIncludesUnresolved = options.includeUnresolved === true;
-    this.activeReconcilePromise = (async () => {
+    const task = (async () => {
       this.store.syncIfModifiedExternally();
-      const endpoint = this.client.getBaseUrl();
-      const connection = this.client.getEndpointSignal?.();
-      const sameTarget = () => !connection?.aborted && this.client.getBaseUrl() === endpoint;
       const jobs = this.store.listJobs().filter((j) => this.current(j));
       for (const job of jobs) {
         if (!sameTarget()) return;
@@ -9867,19 +10104,20 @@ var JobManager = class _JobManager extends EventEmitter2 {
         }
         await this.reconcileSingleJob(job.id);
       }
-    })();
-    try {
-      await this.activeReconcilePromise;
-    } finally {
-      this.activeReconcilePromise = null;
-      this.activeReconcileIncludesUnresolved = false;
-    }
+    })().finally(() => {
+      if (this.activeReconcile?.task === task) this.activeReconcile = void 0;
+    });
+    this.activeReconcile = { endpoint, selection, epoch, task, includesUnresolved: options.includeUnresolved === true };
+    return task;
   }
   async reconcileSingleJob(jobId, ackAlreadyChecked = false, updateExternalQueue = true) {
     this.store.syncIfModifiedExternally();
     const before = this.store.getJob(jobId);
+    const epoch = this.identityEpoch;
+    const endpoint = this.client.getEndpointSignal?.();
     if (!ackAlreadyChecked && before?.pendingPromptAck && !isTerminal(before.status))
       await this.verifyAck(before);
+    if (endpoint?.aborted || epoch !== this.identityEpoch) return;
     const job = this.store.getJob(jobId);
     if (!job) return;
     if (isTerminal(job.status)) {
@@ -9887,8 +10125,6 @@ var JobManager = class _JobManager extends EventEmitter2 {
       return;
     }
     if (!this.current(job)) return;
-    const epoch = this.identityEpoch;
-    const endpoint = this.client.getEndpointSignal?.();
     try {
       const history = await this.client.getHistory(job.promptId);
       if (endpoint?.aborted || epoch !== this.identityEpoch || !this.current(job)) return;
@@ -9929,9 +10165,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       return;
     const statusStr = String(entry?.status?.status_str || "");
     const messages = Array.isArray(entry?.status?.messages) ? entry.status.messages : [];
-    if (messages.some(
-      (m) => Array.isArray(m) && m[0] === "execution_interrupted"
-    )) {
+    if (interruptedInHistory(entry)) {
       this.finalizeCanceled(job, "ComfyUI execution interrupted (history)", void 0, entry.outputs);
       return;
     }
@@ -10002,7 +10236,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       if (refs.length && safePart(job.id)) {
         try {
           checkedArchiveDir(root, root);
-          unlock = await import_proper_lockfile5.default.lock(jobOutputDir, {
+          unlock = await import_proper_lockfile6.default.lock(jobOutputDir, {
             realpath: false,
             retries: { retries: 4, minTimeout: 25, maxTimeout: 200 },
             onCompromised: (error) => abort.abort(error)
@@ -10313,13 +10547,13 @@ function inferModelSummary(promptGraph) {
 }
 
 // src/merged/receipts.ts
-import { createHash as createHash4, randomBytes as randomBytes3 } from "node:crypto";
+import { createHash as createHash5, randomBytes as randomBytes3 } from "node:crypto";
 import { constants, promises as fs11 } from "node:fs";
 import path11 from "node:path";
 var MAX_CHUNK = 384 * 1024;
 var INLINE = 320 * 1024;
 var LIFETIME = 48 * 3600 * 1e3;
-var hex = (v) => createHash4("sha256").update(v).digest("hex");
+var hex = (v) => createHash5("sha256").update(v).digest("hex");
 var idOK = (id) => typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(id);
 var terminal2 = (j) => ["completed", "failed", "canceled"].includes(j.status);
 var denied = () => {
@@ -10400,7 +10634,7 @@ async function issueNativeReceipt(store, jobId, scope) {
 import { spawn as spawn2 } from "node:child_process";
 
 // src/scoped/service/broker.ts
-var import_proper_lockfile6 = __toESM(require_proper_lockfile(), 1);
+var import_proper_lockfile7 = __toESM(require_proper_lockfile(), 1);
 import http from "node:http";
 import { timingSafeEqual, randomBytes as randomBytes5 } from "node:crypto";
 import { promises as fs13 } from "node:fs";
@@ -10641,12 +10875,12 @@ var EndpointGate = class {
 // src/scoped/service/runtime.ts
 import { EventEmitter as EventEmitter4 } from "node:events";
 import { spawn } from "node:child_process";
-import { createHash as createHash8, randomBytes as randomBytes4, createHmac } from "node:crypto";
+import { createHash as createHash9, randomBytes as randomBytes4, createHmac } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
 // src/scoped/engine/index.ts
 import { EventEmitter as EventEmitter3 } from "node:events";
-import { createHash as createHash6, randomUUID as randomUUID4 } from "node:crypto";
+import { createHash as createHash7, randomUUID as randomUUID4 } from "node:crypto";
 
 // node_modules/ws/wrapper.mjs
 var import_stream = __toESM(require_stream(), 1);
@@ -10662,7 +10896,7 @@ var wrapper_default = import_websocket.default;
 // src/scoped/engine/store.ts
 import { mkdir, readFile, readdir, rename, open, unlink, lstat } from "node:fs/promises";
 import { resolve, join } from "node:path";
-import { randomUUID as randomUUID3, createHash as createHash5 } from "node:crypto";
+import { randomUUID as randomUUID3, createHash as createHash6 } from "node:crypto";
 
 // src/scoped/engine/types.ts
 var validNotificationTag = (v) => typeof v === "string" && /^[A-Za-z0-9_.:-]{1,145}$/.test(v);
@@ -10772,7 +11006,7 @@ var Store = class _Store {
   static async open(root, projectId) {
     const dir = join(
       resolve(root),
-      "engine-" + createHash5("sha256").update(projectId).digest("hex").slice(0, 24)
+      "engine-" + createHash6("sha256").update(projectId).digest("hex").slice(0, 24)
     );
     await mkdir(dir, { recursive: true, mode: 448 });
     if (!(await lstat(dir)).isDirectory()) throw Error("Invalid engine data directory.");
@@ -10929,7 +11163,7 @@ function fingerprint(s) {
       );
     return v;
   };
-  return createHash6("sha256").update(JSON.stringify(sorted(s))).digest("hex");
+  return createHash7("sha256").update(JSON.stringify(sorted(s))).digest("hex");
 }
 function checkGraph(graph) {
   if (!isObj(graph) || Array.isArray(graph.nodes) || !Object.keys(graph).length || Object.keys(graph).length > 2500)
@@ -11345,33 +11579,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
   }
   async systemInfo() {
     const x = await json(this.base, "/system_stats", {}, this.httpMs, 1024 * 1024);
-    if (!isObj(x) || !isObj(x.system)) throw Error("Endpoint did not return ComfyUI system stats.");
-    const pick = (src, keys) => Object.fromEntries(
-      keys.filter((k) => ["string", "number", "boolean"].includes(typeof src[k])).map((k) => [k, typeof src[k] === "string" ? String(src[k]).slice(0, 300) : src[k]])
-    );
-    return {
-      system: pick(x.system, [
-        "os",
-        "comfyui_version",
-        "python_version",
-        "pytorch_version",
-        "ram_total",
-        "ram_free",
-        "embedded_python",
-        "required_frontend_version"
-      ]),
-      devices: Array.isArray(x.devices) ? x.devices.slice(0, 32).filter(isObj).map(
-        (d) => pick(d, [
-          "name",
-          "type",
-          "index",
-          "vram_total",
-          "vram_free",
-          "torch_vram_total",
-          "torch_vram_free"
-        ])
-      ) : []
-    };
+    return projectComfySystemStats(x);
   }
   async listNodes(className, signal) {
     this.enforceOpen();
@@ -12305,7 +12513,7 @@ function validReferenceName(name) {
 }
 
 // src/scoped/library/index.ts
-import { createHash as createHash7, randomUUID as randomUUID5 } from "node:crypto";
+import { createHash as createHash8, randomUUID as randomUUID5 } from "node:crypto";
 import { constants as constants2, closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync, readdirSync } from "node:fs";
 import { mkdir as mkdir2, readdir as readdir2, writeFile, lstat as lstat2, realpath } from "node:fs/promises";
 import { isAbsolute, join as join2, relative, sep } from "node:path";
@@ -12491,7 +12699,7 @@ var WorkflowLibrary = class _WorkflowLibrary {
       }
       const graph = normalizeWorkflow(input.graph), ps = normalizedParameters(graph);
       const serialized = JSON.stringify(graph);
-      const s = { id: "wf_" + randomUUID5(), name, category, tags, createdAt: Date.now(), description, format: "api", nodeCount: Object.keys(graph).length, sha256: createHash7("sha256").update(serialized).digest("hex") };
+      const s = { id: "wf_" + randomUUID5(), name, category, tags, createdAt: Date.now(), description, format: "api", nodeCount: Object.keys(graph).length, sha256: createHash8("sha256").update(serialized).digest("hex") };
       const dir = join2(this.root, s.id);
       if (realpathSync(this.root) !== this.root)
         throw Error("\u5DE5\u4F5C\u6D41\u5E93\u8DEF\u5F84\u5DF2\u66F4\u6539\u3002");
@@ -12515,7 +12723,7 @@ var WorkflowLibrary = class _WorkflowLibrary {
   }
   source(id) {
     const s = this.meta(id), bytes = readText(this.root, [id, "workflow.json"], MAX_GRAPH_BYTES * 5);
-    if (createHash7("sha256").update(bytes).digest("hex") !== s.sha256)
+    if (createHash8("sha256").update(bytes).digest("hex") !== s.sha256)
       throw Error("\u5DE5\u4F5C\u6D41\u6587\u4EF6\u4E0E\u5BFC\u5165\u5FEB\u7167\u4E0D\u4E00\u81F4\uFF1B\u8BF7\u4ECE\u6E90\u7801\u91CD\u65B0\u5BFC\u5165\u65B0\u526F\u672C\u3002");
     return { summary: s, graph: normalizeWorkflow(JSON.parse(bytes)) };
   }
@@ -12595,7 +12803,7 @@ function uriSafeRelative(sub, name) {
   return path12.join(sub, name);
 }
 var policyFor = readOperator;
-var h = (s) => createHash8("sha256").update(s).digest("hex");
+var h = (s) => createHash9("sha256").update(s).digest("hex");
 var Runtime = class {
   constructor(base) {
     this.base = base;
@@ -13397,7 +13605,7 @@ var Runtime = class {
             media = stored;
           } else {
             media = await s.engine.readPreview(s.key, a.jobId);
-            frameId = createHash8("sha256").update(media.bytes).digest("hex");
+            frameId = createHash9("sha256").update(media.bytes).digest("hex");
             if (media.bytes.length > limit) {
               const k = ck + ":" + frameId;
               this.frames.delete(k);
@@ -13644,7 +13852,7 @@ var Broker = class {
       }
       let unlock;
       try {
-        unlock = await import_proper_lockfile6.default.lock(this.base, {
+        unlock = await import_proper_lockfile7.default.lock(this.base, {
           stale: 1e4,
           update: 3e3,
           lockfilePath: path13.join(this.base, "writer.lock"),
@@ -13974,19 +14182,29 @@ var ComfyWsMonitor = class extends EventEmitter5 {
     if (socket === this.ws && this.connected && revision === this.runningRevision)
       this.syncRunningIds(ids);
   }
-  async ready(timeoutMs = 5e3) {
+  async ready(timeoutMs = 5e3, signal) {
+    signal?.throwIfAborted();
     if (this.connected) return;
     await new Promise((resolve2, reject) => {
-      const done2 = () => {
+      const cleanup = () => {
         clearTimeout(t);
         this.off("open", done2);
+        signal?.removeEventListener("abort", aborted);
+      };
+      const done2 = () => {
+        cleanup();
         resolve2();
       };
+      const aborted = () => {
+        cleanup();
+        reject(signal?.reason);
+      };
       const t = setTimeout(() => {
-        this.off("open", done2);
+        cleanup();
         reject(new Error("WebSocket not ready; no workflow was submitted."));
       }, timeoutMs);
       this.once("open", done2);
+      signal?.addEventListener("abort", aborted, { once: true });
       this.start();
     });
   }
@@ -14463,7 +14681,7 @@ var ComfyWsMonitor = class extends EventEmitter5 {
 };
 
 // src/store/store.ts
-var import_proper_lockfile7 = __toESM(require_proper_lockfile(), 1);
+var import_proper_lockfile8 = __toESM(require_proper_lockfile(), 1);
 import fs14 from "node:fs";
 import { randomUUID as randomUUID8 } from "node:crypto";
 import { performance as performance2 } from "node:perf_hooks";
@@ -14478,6 +14696,13 @@ var WorkflowVariantStoreError = class extends Error {
     super(message, options);
     this.code = code;
     this.name = "WorkflowVariantStoreError";
+  }
+};
+var WorkflowRevisionConflictError = class extends Error {
+  constructor(currentUpdatedAt) {
+    super("\u5DE5\u4F5C\u6D41\u5DF2\u88AB\u66F4\u65B0\u6216\u5220\u9664\uFF0C\u8BF7\u91CD\u65B0\u8BFB\u53D6\u540E\u518D\u7F16\u8F91\u3002");
+    this.currentUpdatedAt = currentUpdatedAt;
+    this.name = "WorkflowRevisionConflictError";
   }
 };
 var variantId = (id) => /^[\p{L}\p{N}_-]{1,64}$/u.test(id) && !/^(?:__proto__|constructor|prototype|con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])$/i.test(id);
@@ -14510,7 +14735,7 @@ var PluginStore = class {
     let release;
     for (; ; ) {
       try {
-        release = import_proper_lockfile7.default.lockSync(this.paths.storeFile, {
+        release = import_proper_lockfile8.default.lockSync(this.paths.storeFile, {
           realpath: false,
           stale: 1e4
         });
@@ -14707,7 +14932,7 @@ var PluginStore = class {
         throw new Error("Invalid workflow identifier");
       const existing = Object.hasOwn(this.state.workflows, record2.id);
       if (options.expectedUpdatedAt !== void 0 && (!existing || this.state.workflows[record2.id].updatedAt !== options.expectedUpdatedAt))
-        throw Error("\u5DE5\u4F5C\u6D41\u5DF2\u88AB\u66F4\u65B0\u6216\u5220\u9664\uFF0C\u8BF7\u91CD\u65B0\u8BFB\u53D6\u540E\u518D\u7F16\u8F91\u3002");
+        throw new WorkflowRevisionConflictError(this.state.workflows[record2.id]?.updatedAt);
       const id = existing && !options.overwrite ? this.resolveUniqueWorkflowId(record2.id) : record2.id;
       const prior = this.state.workflows[id];
       const last = Math.max(this.workflowUpdatedAtFloor(), workflowTime(prior?.updatedAt));
@@ -15241,6 +15466,7 @@ var ComfySidecarDaemon = class {
     this.store = new PluginStore(options.dataDir);
     const settings = this.store.getSettings();
     this.client = new ComfyClient(settings.comfyUrl, settings.allowRemote);
+    this.client.setUploadReceiptsFile(path15.join(this.store.paths.dataDir, "upload-receipts.json"));
     this.appliedEndpoint = JSON.stringify([settings.comfyUrl, settings.allowRemote]);
     this.ws = new ComfyWsMonitor({
       httpUrl: settings.comfyUrl,

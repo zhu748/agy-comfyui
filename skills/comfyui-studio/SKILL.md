@@ -19,14 +19,15 @@ description: 使用 agy-comfyui 插件操作本地 Windows ComfyUI Desktop 生�
 
 1. **检查连接、硬件状态与本地资源**
    - 首次调用时运行 `comfyui_connect`（自动识别 Windows `%APPDATA%\Comfy Desktop\port-locks` 动态端口或 `8188`）并启动持久 `ws` WebSocket 心跳监听。
-   - 需检测插件更新或升级到 GitHub `main` 分支最新版时，调用 `comfyui_check_update`；确认更新后调用 `comfyui_update_plugin({ confirm: true })`（或在 Studio 设置页「版本与更新」点击检测与更新）。
+   - 检测更新用 `comfyui_check_update`，可传 `branch` 选择官方仓库分支，默认 `main`。查看 `remoteBuildKind` 和 `remoteCommitSha`。目标是实验版时向用户说明「实验版本更新」，即使版本号相同也要按提交核对。用户确认后，将原 `branch` 和 `remoteCommitSha`（作为 `expectedCommitSha`）传给 `comfyui_update_plugin`，并设 `confirm:true`。
    - 若显存紧张、队列阻塞或需要双向同步工作流，调用 `comfyui_get_queue` 检查正在运行/排队任务，或调用 `comfyui_control`（支持 `free_memory_only` / `free_vram` / `unload_models` / `clear_pending_queue` / `clear_history` / `interrupt_current` / `reconnect_ws` / `sync_userdata_workflows` / `save_userdata_workflow`；破坏性操作须传 `confirm: true`）。
    - 按需使用 `comfyui_list_models(type, search)`、`comfyui_list_nodes(search)` 与 `comfyui_system_info({ includeLogs, includeEmbeddings, includeExtensions, includeQueueDetails })` 定向查询，不要一次性把全部 `/object_info` 塞入上下文。
 
 2. **选择、导入、修改与验证工作流**
    - 先调用 `comfyui_list_workflows` 查找已注册工作流（含同步自 ComfyUI `userdata` 子目录的图）；支持 `comfyui_import_workflow`（含 `definitions.subgraphs` 展开）、`comfyui_update_workflow`、`comfyui_delete_workflow({ workflowId, confirm: true })` 与 `save_userdata_workflow` 推回 ComfyUI。
    - 选定工作流后，调用 `comfyui_get_workflow({ workflowId, liveChoices: true, includeTopology: true })` 查看基础参数、`nodeId.inputName` 节点直覆路径与拓扑。原生工作流的 `liveCatalogAvailable: false` 表示只拿到已保存的参数，不能据此断言模型已安装；先恢复 HTTP 连接，再做实时校验。节点搜索返回 `nextOffset` 时，把它作为下一次 `comfyui_list_nodes` 的 `offset`，无需读取整个节点目录。
-   - 读取专属技能经验请调用 `comfyui_workflow_skill(action="read", workflowId=...)`；验证节点、模型及 `CLIPVision` 槽位请调用 `comfyui_validate_workflow`。若返回 `untrustedNodes`，不得在 MCP 侧自授权限，应指引用户使用本机 CLI `node dist/scoped/configure.mjs --list-device-nodes` / `--trust-device-node ...` 核准。
+   - 读取专属技能经验请调用 `comfyui_workflow_skill(action="read", workflowId=...)`；验证节点、模型及 `CLIPVision` 槽位请调用 `comfyui_validate_workflow`，并传入实际运行会用到的 `loadArea`。该工具只检查授权文件及计划中的输入槽位，实际运行才上传。若返回 `untrustedNodes`，应由用户使用本机 CLI `node dist/scoped/configure.mjs --list-device-nodes` / `--trust-device-node ...` 核准。
+   - 导出当前执行图及保存后的参数时，使用 `comfyui_control({action:"save_userdata_workflow", workflowId, expectedWorkflowUpdatedAt, format:"api", confirm:true})`。保留原始画布时，使用 `format:"original"`。
 
 3. **选择运行模式（同步 vs 异步 vs 批量/插队/扫参）**
    - **快速单张图片**：调用 `comfyui_run_workflow({ workflowId, params, idempotencyKey, mode: "sync" })`。收到任务终态后读取输出；如果工具先超时，按同一任务 ID 核对，不另发生成。紧急任务可设 `front: true` 排入队列前端。
@@ -67,6 +68,8 @@ description: 使用 agy-comfyui 插件操作本地 Windows ComfyUI Desktop 生�
 - 已恢复旧档的 `step/maxSteps` 是当前节点的本地进度，不是整图百分比。达到 `maxSteps` 后仍可能保存失败，必须按任务终态报告结果。
 
 批量运行前，应把真实的 `batchCount` / `paramOverrides`、Seed 策略与输出选择原样送入 `comfyui_validate_workflow(includePlan:true)`。检查每个条目的 `valid`、`liveValidated`；静态预演不证明节点在当前设备可运行，也不锁定 Seed。对清等待队列或取消某项的回答，应分别读 `receipt.requestStatus` 和 `verificationStatus`。已确认写入但未核实结果时不要重新调用控制指令，请回读原设备/任务；没有证据时不要称「已取消」。
+
+收到 `BATCH_DISPATCH_INTERRUPTED` 时，按返回的 `jobs` 和原 `idempotencyKey` 核对已记录任务，结合 `failedBatchIndex` 和 `remainingUnattempted` 判断剩余范围。预留 `jobIds` 也包含未发出的条目，先查看 `comfyui_find_submission` 的逐项状态，再决定是否发起新的提交。
 
 看大型保存模板时优先用 `get_workflow` 的 `parameterView`（支持按 `kind`、`exactKeys`、`search` 过滤，并返回安全的 `min`/`max`/`step` 与 `loadAreaSlot`）查准确键、标识和少量下拉选择，而不是先索取完整图和默认提示词。查询单节点定义用 `comfyui_list_nodes({nodeType,maxChoices})`（默认将大列表截断为 50 项）；查看超过 200 节点的大图拓扑时配合 `topologyOffset`、`topologyLimit`、`topologyClassFilter` 分页查看 `topologyTotal` / `topologyNextOffset`。修改已保存模板默认参数时也可传 `expectedWorkflowUpdatedAt` 给 `comfyui_update_workflow`（变更参数后会同步更新 `loadArea`、刷新 `references/parameters.json` 并将 `verified` 重置为 `false`）。对需保证「按刚看过的版本执行」的操作，用该原生记录的精确 ID 和原样 `updatedAt` 作为 `expectedWorkflowUpdatedAt` 传给验证和实际运行。收到 `WORKFLOW_REVISION_MISMATCH` 时重读、比较、再请用户决定；已有该意图的预留或上传时不要重发。对不支持该能力的旧工作室，不得假装已锁定，可提示导入原生库。若 `comfyui_run_workflow` 在预检阶段被拒绝，先看返回的 `code`、`missingNodes`、`missingModels`、`untrustedNodes` 与 `nextStep`；若运行期失败，查看 `job.error.traceback` 与 `job.failureHint` 再决定参数调整或清理显存。
 

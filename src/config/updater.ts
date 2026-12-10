@@ -9,6 +9,7 @@ import { BUNDLE_TRANSACTION_DIR, recoverBundleSwap, swapBundleEntries } from "./
 import { snapshotManagedInstall, managedHandoff } from "./managed-backup.js";
 import { atomicWriteJson, isWithinDir } from "./paths.js";
 import { VERSION } from "../scoped/service/common.js";
+import releaseCommits from "../../release-commits.json" with { type: "json" };
 
 export const UPDATE_REPO_OWNER = "zhu748";
 export const UPDATE_REPO_NAME = "agy-comfyui";
@@ -22,6 +23,11 @@ const MAX_JSON_BYTES = 1024 * 1024;
 const MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;
 const FETCH_TIMEOUT_MS = 12000;
 const ARCHIVE_TIMEOUT_MS = 45000;
+const RELEASE_COMMITS_URL = `${DEFAULT_MANIFEST_URL.substring(0, DEFAULT_MANIFEST_URL.lastIndexOf("/"))}/release-commits.json`;
+const BUILD_ORIGIN = "dist/build-origin.json";
+export const COMMIT_ID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
+export const UPDATE_BRANCH_NAME = /^(?!-)(?!.*(?:\.\.|\/\.|\.lock(?:\/|$)))[a-zA-Z0-9][a-zA-Z0-9._-]*(?:\/[a-zA-Z0-9][a-zA-Z0-9._-]*)*$/;
+export type BuildKind = "official" | "experimental" | "unknown";
 
 const REQUIRED_RUNTIME_FILES = [
   "plugin.json",
@@ -38,6 +44,7 @@ const REQUIRED_RUNTIME_FILES = [
 
 const MANAGED_SYNC_ENTRIES = [
   "plugin.json",
+  "release-commits.json",
   ".antigravity-plugin",
   "mcp_config.json",
   "hooks.json",
@@ -66,13 +73,15 @@ const MANAGED_SYNC_ENTRIES = [
 ];
 
 export type InstallMode = "git" | "managed" | "bundle";
-export type UpdateReason = "version_newer" | "commit_ahead" | "up_to_date" | "version_match_only" | "local_ahead";
+export type UpdateReason = "version_newer" | "commit_ahead" | "commit_unknown" | "branch_changed" | "up_to_date" | "version_match_only" | "local_ahead";
 
 export interface LocalInstallInfo {
   pluginRoot: string;
   installMode: InstallMode;
   currentVersion: string;
   isTestBuild: boolean;
+  buildKind: BuildKind;
+  officialCommitSha?: string;
   localCommitSha?: string;
   localBranch?: string;
   dirty?: boolean;
@@ -94,6 +103,10 @@ export interface UpdateCheckResult {
   dirty?: boolean;
   remoteVersion: string;
   remoteIsTestBuild: boolean;
+  localBuildKind: BuildKind;
+  remoteBuildKind: BuildKind;
+  officialCommitSha?: string;
+  remoteOfficialCommitSha?: string;
   remoteCommitSha?: string;
   remoteCommitMessage?: string;
   remoteCommitDate?: string;
@@ -113,6 +126,7 @@ export interface UpdateApplyResult {
   stagedDir?: string;
   method:
     | "git_fast_forward"
+    | "git_branch_switch"
     | "github_main_archive"
     | "agy_managed_reinstall"
     | "staged_manual"
@@ -126,6 +140,7 @@ export interface UpdateApplyResult {
   newVersion: string;
   previousSha?: string;
   newSha?: string;
+  newBuildKind?: BuildKind;
   message: string;
   manualCommands?: string[];
 }
@@ -136,6 +151,34 @@ interface StoredUpdateState {
   installedCommitSha?: string;
   lastCheckedAt?: string;
   lastUpdatedAt?: string;
+}
+
+function officialCommit(version: string, catalog: unknown = releaseCommits): string | undefined {
+  const key = version.replace(/^v/, "");
+  if (!catalog || typeof catalog !== "object" || !Object.hasOwn(catalog,key)) return;
+  const entry = (catalog as Record<string, unknown>)[key];
+  if (typeof entry === "string" && COMMIT_ID.test(entry)) return entry.toLowerCase();
+}
+
+function buildKind(commit: string | undefined, official: string | undefined, dirty?: boolean): BuildKind {
+  if (dirty) return "experimental";
+  if (!commit) return "unknown";
+  return commit.toLowerCase() === official ? "official" : "experimental";
+}
+
+function readBuildOrigin(root: string, version: string): {commit?:string; branch?:string; dirty?:boolean} {
+  try {
+    const file = path.join(root,BUILD_ORIGIN);
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.size > 4096) return {};
+    const row = JSON.parse(fs.readFileSync(file,"utf8"));
+    if (row?.version !== version) return {};
+    return {
+      ...(typeof row.commit === "string" && COMMIT_ID.test(row.commit) ? {commit:row.commit.toLowerCase()} : {}),
+      ...(typeof row.branch === "string" && row.branch.length <= 120 && UPDATE_BRANCH_NAME.test(row.branch) ? {branch:row.branch} : {}),
+      ...(typeof row.dirty === "boolean" ? {dirty:row.dirty} : {}),
+    };
+  } catch { return {}; }
 }
 
 export interface ParsedSemver {
@@ -244,23 +287,29 @@ function assertTrustedUrl(rawUrl: string, allowLoopbackOverride: boolean): void 
 }
 
 function resolveUpdateEndpoints(overrides?: {
+  branch?: string;
   manifestUrl?: string;
   commitUrl?: string;
   archiveUrl?: string;
 }) {
+  const branch = overrides?.branch ?? UPDATE_BRANCH;
+  if (branch.length > 120 || branch === "HEAD" || branch.endsWith(".") || !UPDATE_BRANCH_NAME.test(branch))
+    throw Error("更新分支名无效，请填写官方仓库的分支名。");
   const envManifest = process.env.AGY_COMFYUI_UPDATE_MANIFEST_URL?.trim();
   const envCommit = process.env.AGY_COMFYUI_UPDATE_COMMIT_URL?.trim();
   const envArchive = process.env.AGY_COMFYUI_UPDATE_ARCHIVE_URL?.trim();
 
-  const manifestUrl = overrides?.manifestUrl || envManifest || DEFAULT_MANIFEST_URL;
-  const commitUrl = overrides?.commitUrl || envCommit || DEFAULT_COMMIT_URL;
-  const archiveUrl = overrides?.archiveUrl || envArchive || DEFAULT_ARCHIVE_URL;
+  const customManifest = overrides?.manifestUrl || envManifest;
+  const ref = `refs/heads/${branch}`;
+  const manifestUrl = customManifest || DEFAULT_MANIFEST_URL.replace(`/${UPDATE_BRANCH}/plugin.json`,`/${ref}/plugin.json`);
+  const commitUrl = overrides?.commitUrl || envCommit || DEFAULT_COMMIT_URL.replace(/main$/,encodeURIComponent(ref));
+  const archiveUrl = overrides?.archiveUrl || envArchive;
 
   assertTrustedUrl(manifestUrl, Boolean(overrides?.manifestUrl || envManifest));
   assertTrustedUrl(commitUrl, Boolean(overrides?.commitUrl || envCommit));
-  assertTrustedUrl(archiveUrl, Boolean(overrides?.archiveUrl || envArchive));
+  if (archiveUrl) assertTrustedUrl(archiveUrl, true);
 
-  return { manifestUrl, commitUrl, archiveUrl };
+  return { branch, manifestUrl, customManifest, commitUrl, archiveUrl };
 }
 
 function readUpdateState(dataDir: string | undefined, pluginRoot: string): StoredUpdateState | null {
@@ -314,6 +363,7 @@ export function detectInstallInfo(pluginRootInput?: string, dataDir?: string): L
   const stored = readUpdateState(dataDir, pluginRoot);
   const receiptFile = path.join(pluginRoot, "agy-comfyui.install-receipt.json");
   const gitDir = path.join(pluginRoot, ".git");
+  const formal = officialCommit(currentVersion);
 
   if (fs.existsSync(gitDir)) {
     let localCommitSha: string | undefined;
@@ -331,13 +381,19 @@ export function detectInstallInfo(pluginRootInput?: string, dataDir?: string): L
       installMode: "git",
       currentVersion,
       isTestBuild: isTestVersion(currentVersion),
-      localCommitSha: localCommitSha || (stored?.installedVersion === currentVersion ? stored.installedCommitSha : undefined),
+      buildKind: buildKind(localCommitSha,formal,dirty),
+      officialCommitSha: formal,
+      localCommitSha,
       localBranch,
       dirty,
       lastCheckedAt: stored?.lastCheckedAt,
       lastUpdatedAt: stored?.lastUpdatedAt,
     };
   }
+
+  const origin = readBuildOrigin(pluginRoot,currentVersion);
+  const bundleIdentity = { localCommitSha:origin.commit, localBranch:origin.branch, dirty:origin.dirty,
+    buildKind:buildKind(origin.commit,formal,origin.dirty), officialCommitSha:formal };
 
   if (fs.existsSync(receiptFile)) {
     let receiptSidecar = false;
@@ -357,7 +413,7 @@ export function detectInstallInfo(pluginRootInput?: string, dataDir?: string): L
       installMode: "managed",
       currentVersion,
       isTestBuild: isTestVersion(currentVersion),
-      localCommitSha: stored?.installedVersion === currentVersion ? stored.installedCommitSha : undefined,
+      ...bundleIdentity,
       receiptSidecar,
       lastCheckedAt: stored?.lastCheckedAt,
       lastUpdatedAt: stored?.lastUpdatedAt,
@@ -369,7 +425,7 @@ export function detectInstallInfo(pluginRootInput?: string, dataDir?: string): L
     installMode: "bundle",
     currentVersion,
     isTestBuild: isTestVersion(currentVersion),
-    localCommitSha: stored?.installedVersion === currentVersion ? stored.installedCommitSha : undefined,
+    ...bundleIdentity,
     lastCheckedAt: stored?.lastCheckedAt,
     lastUpdatedAt: stored?.lastUpdatedAt,
   };
@@ -432,12 +488,12 @@ async function fetchBoundedBuffer(url: string, maxBytes: number, timeoutMs: numb
   return Buffer.concat(chunks, total);
 }
 
-function buildManualCommands(info: LocalInstallInfo): string[] {
+function buildManualCommands(info: LocalInstallInfo, branch: string, commit?: string): string[] {
   if (info.installMode === "git") {
-    return [`git -C "${info.pluginRoot}" fetch origin main && git -C "${info.pluginRoot}" merge --ff-only origin/main`];
+    return [`node "${path.join(info.pluginRoot,"dist","scoped","configure.mjs")}" --update --branch "${branch}"`];
   }
   return [
-    `下载并解压 ${UPDATE_REPO_URL}/archive/refs/heads/${UPDATE_BRANCH}.zip`,
+    `下载并解压 ${UPDATE_REPO_URL}/archive/${commit ?? `refs/heads/${encodeURIComponent(branch)}`}.zip`,
     info.installMode === "managed"
       ? `先退出 Antigravity 并从其他目录执行 node "${path.join(info.pluginRoot, "scripts", "windows", "manage.mjs")}" uninstall，再在新解压目录运行 .\\Install.ps1${info.receiptSidecar ? " -WithSidecar" : ""}，随后重载 Antigravity`
       : `将新版本目录覆盖插件目录后重载 Antigravity`,
@@ -445,27 +501,14 @@ function buildManualCommands(info: LocalInstallInfo): string[] {
 }
 
 export async function checkPluginUpdate(options: {
+  branch?: string;
   pluginRoot?: string;
   dataDir?: string;
   manifestUrl?: string;
   commitUrl?: string;
 } = {}): Promise<UpdateCheckResult> {
   const info = detectInstallInfo(options.pluginRoot, options.dataDir);
-  const { manifestUrl, commitUrl } = resolveUpdateEndpoints(options);
-
-  const manifestBuf = await fetchBoundedBuffer(manifestUrl, MAX_JSON_BYTES, FETCH_TIMEOUT_MS, {
-    Accept: "application/json",
-  });
-  let remoteMeta: { name?: string; version?: string };
-  try {
-    remoteMeta = JSON.parse(manifestBuf.toString("utf8"));
-  } catch {
-    throw new Error("远程 main 分支 plugin.json 解析失败。");
-  }
-  if (remoteMeta?.name !== UPDATE_REPO_NAME || typeof remoteMeta?.version !== "string" || !parseSemver(remoteMeta.version)) {
-    throw new Error("远程 main 分支 plugin.json 缺少有效的插件名称或 SemVer 版本号。");
-  }
-  const remoteVersion = remoteMeta.version.trim();
+  const { branch, manifestUrl, customManifest, commitUrl } = resolveUpdateEndpoints(options);
 
   let remoteCommitSha: string | undefined;
   let remoteCommitMessage: string | undefined;
@@ -482,8 +525,8 @@ export async function checkPluginUpdate(options: {
       html_url?: string;
       commit?: { message?: string; committer?: { date?: string }; author?: { date?: string } };
     };
-    if (typeof commitJson?.sha === "string" && /^[a-f0-9]{7,64}$/i.test(commitJson.sha)) {
-      remoteCommitSha = commitJson.sha;
+    if (typeof commitJson?.sha === "string" && COMMIT_ID.test(commitJson.sha)) {
+      remoteCommitSha = commitJson.sha.toLowerCase();
     }
     if (typeof commitJson?.commit?.message === "string") {
       remoteCommitMessage = commitJson.commit.message.split(/\r?\n/)[0].slice(0, 200);
@@ -491,7 +534,26 @@ export async function checkPluginUpdate(options: {
     remoteCommitDate = commitJson?.commit?.committer?.date || commitJson?.commit?.author?.date;
     remoteCommitUrl = typeof commitJson?.html_url === "string" ? commitJson.html_url : undefined;
   } catch (err) {
-    commitCheckNote = `未能获取 main 最新 commit 详情 (${err instanceof Error ? err.message : String(err)})，已按 plugin.json 版本号对比。`;
+    commitCheckNote = `未能获取 ${branch} 分支的提交详情 (${err instanceof Error ? err.message : String(err)})，已按 plugin.json 版本号对比。`;
+  }
+
+  const pinnedManifest = !customManifest && remoteCommitSha
+    ? DEFAULT_MANIFEST_URL.replace(`/${UPDATE_BRANCH}/plugin.json`,`/${remoteCommitSha}/plugin.json`) : manifestUrl;
+  const manifestBuf = await fetchBoundedBuffer(pinnedManifest,MAX_JSON_BYTES,FETCH_TIMEOUT_MS,{Accept:"application/json"});
+  let remoteMeta: { name?: string; version?: string };
+  try { remoteMeta = JSON.parse(manifestBuf.toString("utf8")); }
+  catch { throw new Error(`远程 ${branch} 分支 plugin.json 解析失败。`); }
+  if (remoteMeta?.name !== UPDATE_REPO_NAME || typeof remoteMeta?.version !== "string" || !parseSemver(remoteMeta.version))
+    throw new Error(`远程 ${branch} 分支 plugin.json 缺少有效的插件名称或 SemVer 版本号。`);
+  const remoteVersion = remoteMeta.version.trim();
+  let localFormal = info.officialCommitSha;
+  let remoteFormal = officialCommit(remoteVersion);
+  if (!customManifest && (!localFormal || !remoteFormal)) {
+    try {
+      const catalog:unknown = JSON.parse((await fetchBoundedBuffer(RELEASE_COMMITS_URL,MAX_JSON_BYTES,FETCH_TIMEOUT_MS)).toString("utf8"));
+      localFormal ??= officialCommit(info.currentVersion,catalog);
+      remoteFormal ??= officialCommit(remoteVersion,catalog);
+    } catch { /* The bundled official mappings remain available offline. */ }
   }
 
   const verCmp = compareSemver(remoteVersion, info.currentVersion);
@@ -504,24 +566,30 @@ export async function checkPluginUpdate(options: {
   } else if (verCmp < 0) {
     updateAvailable = false;
     updateReason = "local_ahead";
-  } else if (
-    info.localCommitSha &&
-    remoteCommitSha &&
-    !remoteCommitSha.toLowerCase().startsWith(info.localCommitSha.toLowerCase()) &&
-    !info.localCommitSha.toLowerCase().startsWith(remoteCommitSha.toLowerCase())
-  ) {
+  } else if (remoteCommitSha && !info.localCommitSha && info.installMode !== "git") {
+    updateAvailable = true;
+    updateReason = "commit_unknown";
+    commitCheckNote ??= "当前安装包未记录来源提交。确认更新可安装并记录本次核对的提交。";
+  } else if (remoteCommitSha && options.branch !== undefined && info.localBranch && info.localBranch !== branch) {
+    updateAvailable = true;
+    updateReason = "branch_changed";
+  } else if (info.localCommitSha && remoteCommitSha && remoteCommitSha !== info.localCommitSha.toLowerCase()) {
     updateAvailable = true;
     updateReason = "commit_ahead";
-    if(info.installMode === "git"){
+    if(info.installMode === "git" && info.localBranch === branch){
       try {
         // Check locally known ancestry without fetching or modifying the checkout.
         runGit(info.pluginRoot,["merge-base","--is-ancestor",remoteCommitSha,info.localCommitSha],5000);
         updateReason="local_ahead"; updateAvailable=false;
       } catch { /* Remote may not be fetched or branches may have diverged; apply checks exact SHA. */ }
     }
+  } else if (info.dirty && remoteCommitSha && info.installMode !== "git") {
+    updateAvailable = true;
+    updateReason = "commit_ahead";
+    commitCheckNote ??= "当前安装包由含本地修改的源码构建。确认更新可安装已核对的分支内容。";
   } else if(!info.localCommitSha || !remoteCommitSha) {
     updateReason = "version_match_only";
-    commitCheckNote ??= "清单版本一致，但没有足够的提交信息，无法确认安装内容与 main 完全相同。";
+    commitCheckNote ??= `清单版本一致，但提交无法核实。请重新检查 ${branch} 分支。`;
   }
 
   const checkedAt = new Date().toISOString();
@@ -530,7 +598,7 @@ export async function checkPluginUpdate(options: {
   return {
     ok: true,
     repository: UPDATE_REPO_URL,
-    branch: UPDATE_BRANCH,
+    branch,
     pluginRoot: info.pluginRoot,
     installMode: info.installMode,
     currentVersion: info.currentVersion,
@@ -540,6 +608,10 @@ export async function checkPluginUpdate(options: {
     dirty: info.dirty,
     remoteVersion,
     remoteIsTestBuild: isTestVersion(remoteVersion),
+    localBuildKind: buildKind(info.localCommitSha,localFormal,info.dirty),
+    remoteBuildKind: buildKind(remoteCommitSha,remoteFormal),
+    officialCommitSha:localFormal,
+    remoteOfficialCommitSha:remoteFormal,
     remoteCommitSha,
     remoteCommitMessage,
     remoteCommitDate,
@@ -548,7 +620,7 @@ export async function checkPluginUpdate(options: {
     updateReason,
     checkedAt,
     ...(commitCheckNote ? { commitCheckNote } : {}),
-    manualCommands: buildManualCommands(info),
+    manualCommands: buildManualCommands(info,branch,remoteCommitSha),
   };
 }
 
@@ -677,6 +749,8 @@ export function findOfficialAgyCli(explicitPath?: string): string | null {
 
 type UpdateOptions = {
   confirm?: boolean;
+  branch?: string;
+  expectedCommitSha?: string;
   pluginRoot?: string;
   dataDir?: string;
   manifestUrl?: string;
@@ -710,6 +784,11 @@ async function applyCheckedUpdate(options: UpdateOptions): Promise<UpdateApplyRe
   const check = await checkPluginUpdate(options);
   const info = detectInstallInfo(check.pluginRoot, options.dataDir);
   const { archiveUrl } = resolveUpdateEndpoints(options);
+  const branch = check.branch;
+  if (options.expectedCommitSha !== undefined &&
+      (!COMMIT_ID.test(options.expectedCommitSha) || options.expectedCommitSha.toLowerCase() !== check.remoteCommitSha))
+    throw Error(`检测后 ${branch} 的目标提交已变化或无法确认，请重新检测后再更新。`);
+  const updateLabel = check.remoteBuildKind === "experimental" ? "实验版本更新" : "插件更新";
 
   if (check.updateReason === "local_ahead") {
     return {
@@ -726,7 +805,7 @@ async function applyCheckedUpdate(options: UpdateOptions): Promise<UpdateApplyRe
       newVersion: check.remoteVersion,
       previousSha: info.localCommitSha,
       newSha: check.remoteCommitSha,
-      message: `本地版本或提交领先于 main (${info.currentVersion})，已拒绝降级覆盖。`,
+      message: `本地版本或所选分支提交领先于 ${branch} (${info.currentVersion})，已拒绝降级覆盖。`,
     };
   }
 
@@ -745,31 +824,34 @@ async function applyCheckedUpdate(options: UpdateOptions): Promise<UpdateApplyRe
       newVersion: check.remoteVersion,
       previousSha: info.localCommitSha,
       newSha: check.remoteCommitSha,
-      message: check.updateReason==="version_match_only" ? `清单版本相同 (${info.currentVersion})；未确认提交相同，未更新。` : `当前已是 GitHub main 分支最新版本 (${info.currentVersion})。`,
+      newBuildKind: check.remoteBuildKind,
+      message: check.updateReason==="version_match_only" ? `清单版本相同 (${info.currentVersion})，提交未核实。` : `当前已是 GitHub ${branch} 分支最新版本 (${info.currentVersion})。`,
     };
   }
+
+  if (!check.remoteCommitSha)
+    throw Error(`无法确认官方 ${branch} 分支的完整提交 ID，请稍后重新检查。`);
+  const remoteCommitSha = check.remoteCommitSha;
 
   if (info.installMode === "git") {
     if (info.dirty !== false) {
       throw new Error("当前 Git 工作区存在未提交的本地修改，已中止更新；请先提交更改或妥善保存后恢复干净的工作区。");
     }
-    if (info.localBranch !== UPDATE_BRANCH) {
-      throw new Error(`当前位于分支 "${info.localBranch}" 而非 "${UPDATE_BRANCH}"，已中止自动更新以避免覆盖分支历史。`);
+    const switching = info.localBranch !== branch;
+    if (switching && options.branch === undefined) {
+      throw new Error(`当前位于分支 "${info.localBranch}"，请明确选择要更新的分支。`);
     }
     // origin may be a fork and main can move between the API check and git fetch.
     // Validate the exact fetched commit *before* it can replace this checkout.
-    if (!check.remoteCommitSha || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(check.remoteCommitSha)) {
-      throw new Error("无法确认官方 main 完整提交 ID，未自动更新。请稍后重新检查。");
-    }
-    runGit(info.pluginRoot, ["fetch", "origin", UPDATE_BRANCH], 30000);
+    runGit(info.pluginRoot, ["fetch", "--no-tags", "origin", `refs/heads/${branch}`], 30000);
     const fetched = runGit(info.pluginRoot, ["rev-parse", "FETCH_HEAD^{commit}"], 5000);
-    if (fetched.toLowerCase() !== check.remoteCommitSha.toLowerCase()) {
-      throw new Error("获取的 origin/main 与本次检查的官方提交不一致，未合并。请核对远端后重新检查。");
+    if (fetched.toLowerCase() !== remoteCommitSha) {
+      throw new Error(`获取的 origin/${branch} 与本次检查的官方提交不一致，请重新检查。`);
     }
     const remoteJson = runGit(info.pluginRoot, ["show", `${fetched}:plugin.json`], 10000);
     const parsedRemote = JSON.parse(remoteJson) as { name?: string; version?: string };
     if (parsedRemote?.name !== UPDATE_REPO_NAME || !parsedRemote?.version || !parseSemver(parsedRemote.version)) {
-      throw new Error("origin/main 的 plugin.json 校验失败，未合并。");
+      throw new Error(`origin/${branch} 的 plugin.json 校验失败。`);
     }
     if (parsedRemote.version !== check.remoteVersion) {
       throw new Error("获取的插件清单版本与本次检查不一致，未合并。请重新检查。");
@@ -777,15 +859,27 @@ async function applyCheckedUpdate(options: UpdateOptions): Promise<UpdateApplyRe
     // A broken release must not move HEAD and then fail validation.
     for (const rel of REQUIRED_RUNTIME_FILES) {
       if (runGit(info.pluginRoot, ["cat-file", "-t", `${fetched}:${rel}`], 5000) !== "blob") {
-        throw new Error(`origin/main 缺少运行文件 ${rel}，未合并。`);
+        throw new Error(`origin/${branch} 缺少运行文件 ${rel}。`);
       }
     }
     // A maintainer's local main may contain additional commits; 'merge --ff-only'
     // would print Already up to date and we would misreport a successful update.
-    if (runGit(info.pluginRoot, ["merge-base", "HEAD", fetched], 5000) !== info.localCommitSha) {
-      throw new Error("本地 main 领先或与官方提交分叉，无法快进，未合并。");
+    let branchHead = info.localCommitSha;
+    if (switching) {
+      try { branchHead = runGit(info.pluginRoot,["rev-parse","--verify",`refs/heads/${branch}`],5000); }
+      catch { branchHead = undefined; }
     }
-    runGit(info.pluginRoot, ["merge", "--ff-only", fetched], 25000);
+    if (branchHead && runGit(info.pluginRoot, ["merge-base", branchHead, fetched],5000) !== branchHead)
+      throw Error(`本地 ${branch} 领先或与官方提交分叉，无法快进。`);
+    if (runGit(info.pluginRoot,["status","--porcelain"],5000) ||
+        runGit(info.pluginRoot,["rev-parse","HEAD"],5000) !== info.localCommitSha ||
+        runGit(info.pluginRoot,["rev-parse","--abbrev-ref","HEAD"],5000) !== info.localBranch)
+      throw Error("检测后本地工作区已变化，请重新检查。");
+    if (switching) {
+      if (branchHead) runGit(info.pluginRoot,["switch","--no-guess","--no-overwrite-ignore","--",branch],25000);
+      else runGit(info.pluginRoot,["switch","--no-overwrite-ignore","--create",branch,fetched],25000);
+    }
+    if (branchHead && branchHead !== fetched) runGit(info.pluginRoot, ["merge", "--ff-only", fetched], 25000);
     const newVersion = validateExtractedPluginDir(info.pluginRoot);
     const newSha = runGit(info.pluginRoot, ["rev-parse", "HEAD"], 5000);
     const now = new Date().toISOString();
@@ -799,7 +893,7 @@ async function applyCheckedUpdate(options: UpdateOptions): Promise<UpdateApplyRe
     return {
       ok: true,
       updated: true,
-      method: "git_fast_forward",
+      method: switching ? "git_branch_switch" : "git_fast_forward",
       requiresReload: true,
       repository: check.repository,
       branch: check.branch,
@@ -809,7 +903,8 @@ async function applyCheckedUpdate(options: UpdateOptions): Promise<UpdateApplyRe
       newVersion,
       previousSha: info.localCommitSha,
       newSha,
-      message: `已从 origin/main 更新到 ${newVersion} (${newSha.slice(0, 7)})，请重载 Antigravity 插件或重启 MCP 服务使新版生效。`,
+      newBuildKind: check.remoteBuildKind,
+      message: `${updateLabel}已完成，origin/${branch} · ${newVersion} (${newSha.slice(0,7)})。重载 Antigravity 插件或重启 MCP 服务后生效。`,
     };
   }
 
@@ -818,9 +913,11 @@ async function applyCheckedUpdate(options: UpdateOptions): Promise<UpdateApplyRe
   try {
     // A branch archive can advance independently of the version/commit displayed to
     // the user. For production downloads select GitHub's immutable commit archive.
-    const downloadUrl = archiveUrl === DEFAULT_ARCHIVE_URL && check.remoteCommitSha
-      ? `${UPDATE_REPO_URL}/archive/${check.remoteCommitSha}.zip`
-      : archiveUrl;
+    const pinnedUrl = `${UPDATE_REPO_URL}/archive/${remoteCommitSha}.zip`;
+    if (archiveUrl && archiveUrl !== DEFAULT_ARCHIVE_URL && archiveUrl !== pinnedUrl &&
+        !["127.0.0.1","localhost","[::1]"].includes(new URL(archiveUrl).hostname))
+      throw Error("更新包地址必须指向已核对的提交。");
+    const downloadUrl = archiveUrl && archiveUrl !== DEFAULT_ARCHIVE_URL ? archiveUrl : pinnedUrl;
     const zipBuf = await fetchBoundedBuffer(downloadUrl, MAX_ARCHIVE_BYTES, ARCHIVE_TIMEOUT_MS);
     extractArchiveToStage(zipBuf, stageDir);
     const stagedVersion = validateExtractedPluginDir(stageDir);
@@ -831,6 +928,7 @@ async function applyCheckedUpdate(options: UpdateOptions): Promise<UpdateApplyRe
     if (compareSemver(stagedVersion, info.currentVersion) < 0) {
       throw new Error(`远程包版本 (${stagedVersion}) 低于当前版本 (${info.currentVersion})，已中止。`);
     }
+    atomicWriteJson(path.join(stageDir,BUILD_ORIGIN),{version:stagedVersion,commit:remoteCommitSha,branch,dirty:false});
 
     if (info.installMode === "managed") {
       const agyCli = findOfficialAgyCli(options.agyBin);
@@ -842,7 +940,7 @@ async function applyCheckedUpdate(options: UpdateOptions): Promise<UpdateApplyRe
           ? path.join(options.dataDir, "updates")
           : path.join(os.tmpdir(), "agy-comfyui-updates");
         fs.mkdirSync(updatesRoot, { recursive: true });
-        const stagedPersistent = fs.mkdtempSync(path.join(updatesRoot, `main-${stagedVersion}-`));
+        const stagedPersistent = fs.mkdtempSync(path.join(updatesRoot, `update-${stagedVersion}-`));
         fs.cpSync(stageDir, stagedPersistent, { recursive: true });
         keepStage = false;
         return {
@@ -860,6 +958,7 @@ async function applyCheckedUpdate(options: UpdateOptions): Promise<UpdateApplyRe
           newVersion: stagedVersion,
           previousSha: info.localCommitSha,
           newSha: check.remoteCommitSha,
+          newBuildKind:check.remoteBuildKind,
           message,
           manualCommands: [
             `node "${path.join(info.pluginRoot, "scripts", "windows", "manage.mjs")}" uninstall`,
@@ -934,7 +1033,8 @@ async function applyCheckedUpdate(options: UpdateOptions): Promise<UpdateApplyRe
           newVersion: stagedVersion,
           previousSha: info.localCommitSha,
           newSha: check.remoteCommitSha,
-          message: `已通过 agy 受管流程从 main 分支升级到 ${stagedVersion}，请重载 Antigravity。`,
+          newBuildKind:check.remoteBuildKind,
+          message: `已通过 agy 完成${updateLabel}，${branch} · ${stagedVersion}。重载 Antigravity 后生效。`,
         };
       }
 
@@ -973,7 +1073,8 @@ async function applyCheckedUpdate(options: UpdateOptions): Promise<UpdateApplyRe
       newVersion: stagedVersion,
       previousSha: info.localCommitSha,
       newSha: check.remoteCommitSha,
-      message: `已从 GitHub main 分支下载并更新到 ${stagedVersion}${check.remoteCommitSha ? ` (${check.remoteCommitSha.slice(0, 7)})` : ""}，请重载 Antigravity 插件使新版生效。`,
+      newBuildKind:check.remoteBuildKind,
+      message: `${updateLabel}已完成，${branch} · ${stagedVersion} (${remoteCommitSha.slice(0,7)})。重载 Antigravity 插件后生效。`,
     };
   } finally {
     if (!keepStage) {

@@ -22,7 +22,7 @@
 - **按节点读生成文字**：对 OCR、字幕或描述节点，先用 `comfyui_get_job({jobId,textView:{kind:"catalog"}})` 查已留存节点，再按版本分片读取。不会因此重跑，且会区分留存完整、截断和旧记录未知。
 - **大型模板按需编辑**：Studio 先显示一页参数；需要时再查看某个键的当前值、实时选项或输出分支，不因打开模板就发送生成请求。
 - **按审核版本运行**：原生模板可用 `get_workflow.parameterView` 分页找参数和候选值；运行时回传模板的 `expectedWorkflowUpdatedAt`，模板已改就先重新审核，不会静默改用新图。
-- **整批只读预演**：把实际的 `paramOverrides`、`batchCount`、Seed 策略和 `outputNodes` 与 `includePlan:true` 一起传给 `comfyui_validate_workflow`，可逐项核对而不占 GPU。预演不锁定种子、模型或设备状态。
+- **整批只读预演**：把实际的 `params`、`loadArea`、`paramOverrides`、`batchCount`、Seed 策略和 `outputNodes` 与 `includePlan:true` 一起传给 `comfyui_validate_workflow`。计划显示媒体覆盖数和需要上传的文件数。文件上传和 GPU 执行都发生在实际运行时。
 - **托管批次与扫参**：单次或批量运行支持固定、递增、随机 Seed 与多组参数覆盖（`paramOverrides`）；支持优先插队（`front: true`）、接管 ComfyUI 外部已有任务（`comfyui_attach_job`）、暂停待提交队列、跳过单条待执行项、恢复运行与单独/整批重跑失败项。
 - **显存与队列管理**：提供设备级显存释放（`free_memory_only` / `free_vram` / `unload_models`）、历史清理、队列清空、中断当前任务与重连 WebSocket（破坏性操作需 `confirm: true`）。
 
@@ -31,8 +31,10 @@
 - **流式归档与离线读取**：媒体结果按流式写入独占临时文件并校验字节（单文件上限 256 MiB，单作业归档上限 768 MiB），断线或重启后端后仍可按任务/资产 ID 分块读取已归档输出。
 - **回环访问与局部权限隔离**：默认仅允许连接 `127.0.0.1` / `localhost` 本机 ComfyUI（自动发现桌面版 `port-locks` 端口或 `8188`）；本机模型/工作流/输出目录与自定义节点均需操作人在本机 CLI 显式授权，默认不开启常驻后台 Sidecar。
 
-### 5. `main` 分支检测更新与一键更新
-- 支持在 **Studio 设置 → 版本与更新 (main 分支)**、Antigravity 工具（`comfyui_check_update` / `comfyui_update_plugin`）或本机 CLI（`node dist/scoped/configure.mjs --check-update` / `--update`）直接对比 GitHub `main` 分支检测更新，并按安装模式安全执行 `git` 快进、原子目录替换或受管备份重装。
+### 5. 正式版与实验版本更新
+- 在 **Studio 设置 → 版本与更新** 选择官方仓库分支，默认 `main`。`release-commits.json` 记录版本号对应的正式提交。来源提交与记录一致的干净构建显示「正式版」，其他已知提交显示「实验版」。新版 ZIP 和更新后的安装会保存来源提交，旧包缺少来源时显示「来源未记录」。
+- 版本号相同也可更新到另一提交。目标属于实验版时，Studio 显示「实验版本更新」。确认时会核对检测到的完整提交，分支在确认期间移动时需重新检测。
+- AGY 可用 `comfyui_check_update({branch:"main"})` 检测，再将返回的 `remoteCommitSha` 和分支传给 `comfyui_update_plugin({branch:"main",expectedCommitSha,confirm:true})`。干净的 Git 检出可以切换到明确选择的分支。受管安装使用备份重装，普通解包安装使用目录事务替换。
 
 ---
 
@@ -103,16 +105,15 @@
 
 更多 Windows 路径说明、多开/目录权限与排障细节见 [Windows 安装与本机验收指南](docs/host/WINDOWS.md)。
 
-#### B. macOS / Linux / Git 克隆直接安装（Antigravity CLI）
+#### B. macOS / Linux 安装（Antigravity CLI）
 
 ```bash
-git clone https://github.com/zhu748/agy-comfyui.git
-cd agy-comfyui
-
-# 官方严格校验 + 安装
+# 从解压后的安装包目录执行
 agy plugin validate --strict .
 agy plugin install .
 ```
+
+从开发检出安装时，可以先用 `npm run package` 生成安装包。官方 CLI 安装目录时会复制目录内的文件，因此应将解压后的安装包目录作为安装目标，避免把 `.git`、测试产物和开发依赖带入插件目录。
 
 #### C. 通用 MCP 客户端接入（stdio）
 
@@ -157,9 +158,9 @@ agy plugin install .
 在插件目录终端运行，可按需配置受限的本机权限或检查更新（无需重启代码构建）：
 
 ```bash
-# 1. 检测与更新插件到 GitHub main 最新版本
+# 1. 检测和更新所选分支，省略 --branch 时使用 main
 node dist/scoped/configure.mjs --check-update
-node dist/scoped/configure.mjs --update
+node dist/scoped/configure.mjs --update --branch main
 
 # 2. 查看并显式信任本机自定义节点（避免未知自定义节点被拦截）
 node dist/scoped/configure.mjs --list-device-nodes --device-url http://127.0.0.1:8188
@@ -189,6 +190,22 @@ node dist/scoped/configure.mjs --disable-notifications
 | 运行与任务管理 | `comfyui_run_workflow`、`comfyui_wait_job`、`comfyui_watch_job`、`comfyui_batch_control`、`comfyui_attach_job`、`comfyui_cancel_job`、`comfyui_retry_job`、`comfyui_get_job`、`comfyui_list_jobs`、`comfyui_find_submission` |
 | 媒体与面板 | `comfyui_upload_media`、`comfyui_get_outputs`、`comfyui_get_media`、`comfyui_get_preview`、`comfyui_output_path`、`comfyui_open_panel` |
 | 设置与更新 | `comfyui_get_settings`、`comfyui_update_settings`、`comfyui_check_update`、`comfyui_update_plugin`、`comfyui_bind_chat` |
+
+### 恢复中途中断的批次
+
+`BATCH_DISPATCH_INTERRUPTED` 会返回已记录的 `jobs`、中断位置 `failedBatchIndex`（从 0 开始）和其后未尝试的条数 `remainingUnattempted`。带幂等键的运行还会返回全部预留 `jobIds`，其中可能有尚未发出的条目。用原键调用 `comfyui_find_submission` 核对，再单独决定是否运行剩余项。
+
+重试成功创建的任务可用 `requeuedFromJobId` 追溯原任务。收到 `RETRY_DISPATCH_INTERRUPTED` 时，保留原幂等键和返回的任务 ID，先用 `comfyui_find_submission` 查证。
+
+批次取消会停止提交剩余条目。对已经提交的条目，`results` 会附上可取得的单任务取消回执，`unfinishedCount` 表示仍待核对的原任务数。若待执行任务在取消期间已开始运行，插件会按同一个任务 ID 请求取消。`interrupt_current` 也会返回请求和回读状态，查到终态时以 `targetStatus` 为准。
+
+如果失败项重跑返回 `BATCH_RETRY_INTERRUPTED`，使用原幂等键查找预留批次和任务 ID。查询时以实际批次记录及逐项状态为准。
+
+使用 `comfyui_get_media` 分片读取时，如果首块返回 `mediaRevision`，将它与 `nextOffset` 一起用于后续读取。归档文件被替换或设备输出版本变化时，重新从首块读取。没有提供强版本标记的旧设备仍支持原有分片协议。
+
+### 把保存后的参数同步到 ComfyUI
+
+调用 `comfyui_control` 的 `save_userdata_workflow`，传入 `workflowId`、`expectedWorkflowUpdatedAt`、`format:"api"` 和 `confirm:true`，可将含当前默认参数的执行图保存为 `*-api.json`。覆盖同名 API 文件需传 `overwrite:true`。默认的 `format:"original"` 导出导入时的原始 JSON，保留画布布局与原始参数。`sync_userdata_workflows` 在回执中列出已导入文件、因同名跳过的文件、失败文件和设备是否在同步期间切换。
 
 ---
 

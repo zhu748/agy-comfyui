@@ -45,6 +45,13 @@ export class WorkflowVariantStoreError extends Error {
   }
 }
 
+export class WorkflowRevisionConflictError extends Error {
+  constructor(readonly currentUpdatedAt?: string) {
+    super("工作流已被更新或删除，请重新读取后再编辑。");
+    this.name = "WorkflowRevisionConflictError";
+  }
+}
+
 const variantId = (id: string) => /^[\p{L}\p{N}_-]{1,64}$/u.test(id) &&
   !/^(?:__proto__|constructor|prototype|con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])$/i.test(id);
 const variantIdKey = (id: string) => id.normalize("NFC").toLowerCase();
@@ -335,7 +342,7 @@ export class PluginStore {
       const existing = Object.hasOwn(this.state.workflows, record.id);
       if (options.expectedUpdatedAt !== undefined &&
           (!existing || this.state.workflows[record.id].updatedAt !== options.expectedUpdatedAt))
-        throw Error("工作流已被更新或删除，请重新读取后再编辑。");
+        throw new WorkflowRevisionConflictError(this.state.workflows[record.id]?.updatedAt);
       const id =
         existing && !options.overwrite
           ? this.resolveUniqueWorkflowId(record.id)

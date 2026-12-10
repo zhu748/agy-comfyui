@@ -125,33 +125,38 @@ export function neededModelFoldersForGraph(
 export async function gatherAnalyzeContextForWorkflow(
   client?: ComfyClient,
   rawWorkflow?: Record<string, any>,
+  signal?: AbortSignal,
 ): Promise<AnalyzeContext> {
   if (!client) return {};
-  if (!rawWorkflow) return gatherAnalyzeContext(client);
-  let objectInfo: Record<string, any> | undefined;
+  const target = client.getEndpointSignal();
+  const readSignal = signal ? AbortSignal.any([target, signal]) : target;
+  if (!rawWorkflow) return gatherAnalyzeContext(client, undefined, undefined, readSignal);
+  let objectInfo: Record<string, any>;
   try {
-    objectInfo = await client.getObjectInfo();
+    objectInfo = await client.getObjectInfo(undefined, readSignal);
   } catch {
-    return gatherAnalyzeContext(client);
+    readSignal.throwIfAborted();
+    return {};
   }
-  let neededFolders: string[] | undefined;
+  let neededFolders: string[];
   try {
     const converted = convertWorkflowToApi(rawWorkflow, objectInfo);
     neededFolders = neededModelFoldersForGraph(converted.apiPrompt, objectInfo);
   } catch {
-    // Fall back to full folder scan if graph cannot even be converted offline/pre-validation
-    neededFolders = undefined;
+    // A conversion error cannot be fixed by fetching unrelated model lists.
+    return { objectInfo };
   }
   if (neededFolders && neededFolders.length === 0) {
     return { objectInfo, modelsByFolder: {} };
   }
-  return gatherAnalyzeContext(client, neededFolders, objectInfo);
+  return gatherAnalyzeContext(client, neededFolders, objectInfo, readSignal);
 }
 
 export async function gatherAnalyzeContext(
   client?: ComfyClient,
   neededFolders?: string[],
   preloadedObjectInfo?: Record<string, any>,
+  signal?: AbortSignal,
 ): Promise<AnalyzeContext> {
   if (!client) return {};
   const ctx: AnalyzeContext = {};
@@ -159,8 +164,9 @@ export async function gatherAnalyzeContext(
     ctx.objectInfo = preloadedObjectInfo;
   } else {
     try {
-      ctx.objectInfo = await client.getObjectInfo();
+      ctx.objectInfo = await client.getObjectInfo(undefined, signal);
     } catch {
+      signal?.throwIfAborted();
       // offline or endpoint unavailable
     }
   }
@@ -168,8 +174,9 @@ export async function gatherAnalyzeContext(
   if (!targetFolders) {
     let availableTypes: string[] = [];
     try {
-      availableTypes = await client.getModelTypes();
+      availableTypes = await client.getModelTypes(signal);
     } catch {
+      signal?.throwIfAborted();
       // fallback to default folders when /models is unavailable
     }
     if (availableTypes.length > 0) {
@@ -184,8 +191,9 @@ export async function gatherAnalyzeContext(
     await Promise.all(
       targetFolders.map(async (folder) => {
         try {
-          modelsByFolder[folder] = await client.getModels(folder);
+          modelsByFolder[folder] = await client.getModels(folder, signal);
         } catch {
+          signal?.throwIfAborted();
           // ignore missing folders
         }
       }),

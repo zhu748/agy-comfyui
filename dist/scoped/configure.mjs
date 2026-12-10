@@ -1342,6 +1342,12 @@ var MAX_WORKFLOW_TIME = Date.parse("9999-12-31T23:59:59.999Z"), workflowTime = (
     this.code = code;
     this.name = "WorkflowVariantStoreError";
   }
+}, WorkflowRevisionConflictError = class extends Error {
+  constructor(currentUpdatedAt) {
+    super("\u5DE5\u4F5C\u6D41\u5DF2\u88AB\u66F4\u65B0\u6216\u5220\u9664\uFF0C\u8BF7\u91CD\u65B0\u8BFB\u53D6\u540E\u518D\u7F16\u8F91\u3002");
+    this.currentUpdatedAt = currentUpdatedAt;
+    this.name = "WorkflowRevisionConflictError";
+  }
 }, variantId = (id) => /^[\p{L}\p{N}_-]{1,64}$/u.test(id) && !/^(?:__proto__|constructor|prototype|con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])$/i.test(id), variantIdKey = (id) => id.normalize("NFC").toLowerCase();
 function createDefaultSettings(paths) {
   return {
@@ -1533,7 +1539,7 @@ var PluginStore = class {
         throw new Error("Invalid workflow identifier");
       let existing = Object.hasOwn(this.state.workflows, record2.id);
       if (options.expectedUpdatedAt !== void 0 && (!existing || this.state.workflows[record2.id].updatedAt !== options.expectedUpdatedAt))
-        throw Error("\u5DE5\u4F5C\u6D41\u5DF2\u88AB\u66F4\u65B0\u6216\u5220\u9664\uFF0C\u8BF7\u91CD\u65B0\u8BFB\u53D6\u540E\u518D\u7F16\u8F91\u3002");
+        throw new WorkflowRevisionConflictError(this.state.workflows[record2.id]?.updatedAt);
       let id = existing && !options.overwrite ? this.resolveUniqueWorkflowId(record2.id) : record2.id, prior = this.state.workflows[id], last = Math.max(this.workflowUpdatedAtFloor(), workflowTime(prior?.updatedAt)), writeTime = Math.max(Date.now(), workflowTime(record2.updatedAt), last + 1);
       if (writeTime > MAX_WORKFLOW_TIME)
         throw Error("Cannot assign a newer workflow version; check the shared store's workflow timestamps.");
@@ -2605,8 +2611,13 @@ function managedHandoff(backup, change, targetFree, restore) {
   fs10.rmSync(backup, { recursive: !0, force: !0 });
 }
 
+// release-commits.json
+var release_commits_default = {
+  "0.0.1": "5a106180bc01837a9f9139c141e322f59f196434"
+};
+
 // src/config/updater.ts
-var UPDATE_REPO_OWNER = "zhu748", UPDATE_REPO_NAME = "agy-comfyui", UPDATE_BRANCH = "main", UPDATE_REPO_URL = `https://github.com/${UPDATE_REPO_OWNER}/${UPDATE_REPO_NAME}`, DEFAULT_MANIFEST_URL = `https://raw.githubusercontent.com/${UPDATE_REPO_OWNER}/${UPDATE_REPO_NAME}/${UPDATE_BRANCH}/plugin.json`, DEFAULT_COMMIT_URL = `https://api.github.com/repos/${UPDATE_REPO_OWNER}/${UPDATE_REPO_NAME}/commits/${UPDATE_BRANCH}`, DEFAULT_ARCHIVE_URL = `https://github.com/${UPDATE_REPO_OWNER}/${UPDATE_REPO_NAME}/archive/refs/heads/${UPDATE_BRANCH}.zip`, MAX_JSON_BYTES = 1024 * 1024, MAX_ARCHIVE_BYTES = 64 * 1024 * 1024, FETCH_TIMEOUT_MS = 12e3, ARCHIVE_TIMEOUT_MS = 45e3, REQUIRED_RUNTIME_FILES = [
+var UPDATE_REPO_OWNER = "zhu748", UPDATE_REPO_NAME = "agy-comfyui", UPDATE_BRANCH = "main", UPDATE_REPO_URL = `https://github.com/${UPDATE_REPO_OWNER}/${UPDATE_REPO_NAME}`, DEFAULT_MANIFEST_URL = `https://raw.githubusercontent.com/${UPDATE_REPO_OWNER}/${UPDATE_REPO_NAME}/${UPDATE_BRANCH}/plugin.json`, DEFAULT_COMMIT_URL = `https://api.github.com/repos/${UPDATE_REPO_OWNER}/${UPDATE_REPO_NAME}/commits/${UPDATE_BRANCH}`, DEFAULT_ARCHIVE_URL = `https://github.com/${UPDATE_REPO_OWNER}/${UPDATE_REPO_NAME}/archive/refs/heads/${UPDATE_BRANCH}.zip`, MAX_JSON_BYTES = 1024 * 1024, MAX_ARCHIVE_BYTES = 64 * 1024 * 1024, FETCH_TIMEOUT_MS = 12e3, ARCHIVE_TIMEOUT_MS = 45e3, RELEASE_COMMITS_URL = `${DEFAULT_MANIFEST_URL.substring(0, DEFAULT_MANIFEST_URL.lastIndexOf("/"))}/release-commits.json`, BUILD_ORIGIN = "dist/build-origin.json", COMMIT_ID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i, UPDATE_BRANCH_NAME = /^(?!-)(?!.*(?:\.\.|\/\.|\.lock(?:\/|$)))[a-zA-Z0-9][a-zA-Z0-9._-]*(?:\/[a-zA-Z0-9][a-zA-Z0-9._-]*)*$/, REQUIRED_RUNTIME_FILES = [
   "plugin.json",
   "mcp_config.json",
   "dist/mcp-server.mjs",
@@ -2619,6 +2630,7 @@ var UPDATE_REPO_OWNER = "zhu748", UPDATE_REPO_NAME = "agy-comfyui", UPDATE_BRANC
   "skills/comfyui-studio/SKILL.md"
 ], MANAGED_SYNC_ENTRIES = [
   "plugin.json",
+  "release-commits.json",
   ".antigravity-plugin",
   "mcp_config.json",
   "hooks.json",
@@ -2645,6 +2657,29 @@ var UPDATE_REPO_OWNER = "zhu748", UPDATE_REPO_NAME = "agy-comfyui", UPDATE_BRANC
   "RESEARCH.md",
   "TEST_REPORT.md"
 ];
+function officialCommit(version, catalog = release_commits_default) {
+  let key = version.replace(/^v/, "");
+  if (!catalog || typeof catalog != "object" || !Object.hasOwn(catalog, key)) return;
+  let entry = catalog[key];
+  if (typeof entry == "string" && COMMIT_ID.test(entry)) return entry.toLowerCase();
+}
+function buildKind(commit, official, dirty) {
+  return dirty ? "experimental" : commit ? commit.toLowerCase() === official ? "official" : "experimental" : "unknown";
+}
+function readBuildOrigin(root, version) {
+  try {
+    let file2 = path11.join(root, BUILD_ORIGIN), stat2 = fs11.lstatSync(file2);
+    if (!stat2.isFile() || stat2.size > 4096) return {};
+    let row = JSON.parse(fs11.readFileSync(file2, "utf8"));
+    return row?.version !== version ? {} : {
+      ...typeof row.commit == "string" && COMMIT_ID.test(row.commit) ? { commit: row.commit.toLowerCase() } : {},
+      ...typeof row.branch == "string" && row.branch.length <= 120 && UPDATE_BRANCH_NAME.test(row.branch) ? { branch: row.branch } : {},
+      ...typeof row.dirty == "boolean" ? { dirty: row.dirty } : {}
+    };
+  } catch {
+    return {};
+  }
+}
 function isTestVersion(version) {
   return (version.split("+")[0] || "").includes("-");
 }
@@ -2714,8 +2749,11 @@ function assertTrustedUrl(rawUrl, allowLoopbackOverride) {
     throw new Error(`\u62D2\u7EDD\u8BBF\u95EE\u975E\u5B98\u65B9\u4E3B\u5206\u652F\u66F4\u65B0\u6E90: ${u.origin}`);
 }
 function resolveUpdateEndpoints(overrides) {
-  let envManifest = process.env.AGY_COMFYUI_UPDATE_MANIFEST_URL?.trim(), envCommit = process.env.AGY_COMFYUI_UPDATE_COMMIT_URL?.trim(), envArchive = process.env.AGY_COMFYUI_UPDATE_ARCHIVE_URL?.trim(), manifestUrl = overrides?.manifestUrl || envManifest || DEFAULT_MANIFEST_URL, commitUrl = overrides?.commitUrl || envCommit || DEFAULT_COMMIT_URL, archiveUrl = overrides?.archiveUrl || envArchive || DEFAULT_ARCHIVE_URL;
-  return assertTrustedUrl(manifestUrl, !!(overrides?.manifestUrl || envManifest)), assertTrustedUrl(commitUrl, !!(overrides?.commitUrl || envCommit)), assertTrustedUrl(archiveUrl, !!(overrides?.archiveUrl || envArchive)), { manifestUrl, commitUrl, archiveUrl };
+  let branch = overrides?.branch ?? UPDATE_BRANCH;
+  if (branch.length > 120 || branch === "HEAD" || branch.endsWith(".") || !UPDATE_BRANCH_NAME.test(branch))
+    throw Error("\u66F4\u65B0\u5206\u652F\u540D\u65E0\u6548\uFF0C\u8BF7\u586B\u5199\u5B98\u65B9\u4ED3\u5E93\u7684\u5206\u652F\u540D\u3002");
+  let envManifest = process.env.AGY_COMFYUI_UPDATE_MANIFEST_URL?.trim(), envCommit = process.env.AGY_COMFYUI_UPDATE_COMMIT_URL?.trim(), envArchive = process.env.AGY_COMFYUI_UPDATE_ARCHIVE_URL?.trim(), customManifest = overrides?.manifestUrl || envManifest, ref = `refs/heads/${branch}`, manifestUrl = customManifest || DEFAULT_MANIFEST_URL.replace(`/${UPDATE_BRANCH}/plugin.json`, `/${ref}/plugin.json`), commitUrl = overrides?.commitUrl || envCommit || DEFAULT_COMMIT_URL.replace(/main$/, encodeURIComponent(ref)), archiveUrl = overrides?.archiveUrl || envArchive;
+  return assertTrustedUrl(manifestUrl, !!(overrides?.manifestUrl || envManifest)), assertTrustedUrl(commitUrl, !!(overrides?.commitUrl || envCommit)), archiveUrl && assertTrustedUrl(archiveUrl, !0), { branch, manifestUrl, customManifest, commitUrl, archiveUrl };
 }
 function readUpdateState(dataDir, pluginRoot) {
   if (!dataDir) return null;
@@ -2751,7 +2789,7 @@ function detectInstallInfo(pluginRootInput, dataDir) {
     typeof meta?.version == "string" && meta.version.trim() && (currentVersion = meta.version.trim());
   } catch {
   }
-  let stored = readUpdateState(dataDir, pluginRoot), receiptFile = path11.join(pluginRoot, "agy-comfyui.install-receipt.json"), gitDir = path11.join(pluginRoot, ".git");
+  let stored = readUpdateState(dataDir, pluginRoot), receiptFile = path11.join(pluginRoot, "agy-comfyui.install-receipt.json"), gitDir = path11.join(pluginRoot, ".git"), formal = officialCommit(currentVersion);
   if (fs11.existsSync(gitDir)) {
     let localCommitSha, localBranch, dirty;
     try {
@@ -2763,13 +2801,22 @@ function detectInstallInfo(pluginRootInput, dataDir) {
       installMode: "git",
       currentVersion,
       isTestBuild: isTestVersion(currentVersion),
-      localCommitSha: localCommitSha || (stored?.installedVersion === currentVersion ? stored.installedCommitSha : void 0),
+      buildKind: buildKind(localCommitSha, formal, dirty),
+      officialCommitSha: formal,
+      localCommitSha,
       localBranch,
       dirty,
       lastCheckedAt: stored?.lastCheckedAt,
       lastUpdatedAt: stored?.lastUpdatedAt
     };
   }
+  let origin = readBuildOrigin(pluginRoot, currentVersion), bundleIdentity = {
+    localCommitSha: origin.commit,
+    localBranch: origin.branch,
+    dirty: origin.dirty,
+    buildKind: buildKind(origin.commit, formal, origin.dirty),
+    officialCommitSha: formal
+  };
   if (fs11.existsSync(receiptFile)) {
     let receiptSidecar = !1;
     try {
@@ -2782,7 +2829,7 @@ function detectInstallInfo(pluginRootInput, dataDir) {
       installMode: "managed",
       currentVersion,
       isTestBuild: isTestVersion(currentVersion),
-      localCommitSha: stored?.installedVersion === currentVersion ? stored.installedCommitSha : void 0,
+      ...bundleIdentity,
       receiptSidecar,
       lastCheckedAt: stored?.lastCheckedAt,
       lastUpdatedAt: stored?.lastUpdatedAt
@@ -2793,7 +2840,7 @@ function detectInstallInfo(pluginRootInput, dataDir) {
     installMode: "bundle",
     currentVersion,
     isTestBuild: isTestVersion(currentVersion),
-    localCommitSha: stored?.installedVersion === currentVersion ? stored.installedCommitSha : void 0,
+    ...bundleIdentity,
     lastCheckedAt: stored?.lastCheckedAt,
     lastUpdatedAt: stored?.lastUpdatedAt
   };
@@ -2836,49 +2883,58 @@ async function fetchBoundedBuffer(url, maxBytes, timeoutMs, headers = {}) {
   }
   return Buffer.concat(chunks, total);
 }
-function buildManualCommands(info) {
-  return info.installMode === "git" ? [`git -C "${info.pluginRoot}" fetch origin main && git -C "${info.pluginRoot}" merge --ff-only origin/main`] : [
-    `\u4E0B\u8F7D\u5E76\u89E3\u538B ${UPDATE_REPO_URL}/archive/refs/heads/${UPDATE_BRANCH}.zip`,
+function buildManualCommands(info, branch, commit) {
+  return info.installMode === "git" ? [`node "${path11.join(info.pluginRoot, "dist", "scoped", "configure.mjs")}" --update --branch "${branch}"`] : [
+    `\u4E0B\u8F7D\u5E76\u89E3\u538B ${UPDATE_REPO_URL}/archive/${commit ?? `refs/heads/${encodeURIComponent(branch)}`}.zip`,
     info.installMode === "managed" ? `\u5148\u9000\u51FA Antigravity \u5E76\u4ECE\u5176\u4ED6\u76EE\u5F55\u6267\u884C node "${path11.join(info.pluginRoot, "scripts", "windows", "manage.mjs")}" uninstall\uFF0C\u518D\u5728\u65B0\u89E3\u538B\u76EE\u5F55\u8FD0\u884C .\\Install.ps1${info.receiptSidecar ? " -WithSidecar" : ""}\uFF0C\u968F\u540E\u91CD\u8F7D Antigravity` : "\u5C06\u65B0\u7248\u672C\u76EE\u5F55\u8986\u76D6\u63D2\u4EF6\u76EE\u5F55\u540E\u91CD\u8F7D Antigravity"
   ];
 }
 async function checkPluginUpdate(options = {}) {
-  let info = detectInstallInfo(options.pluginRoot, options.dataDir), { manifestUrl, commitUrl } = resolveUpdateEndpoints(options), manifestBuf = await fetchBoundedBuffer(manifestUrl, MAX_JSON_BYTES, FETCH_TIMEOUT_MS, {
-    Accept: "application/json"
-  }), remoteMeta;
-  try {
-    remoteMeta = JSON.parse(manifestBuf.toString("utf8"));
-  } catch {
-    throw new Error("\u8FDC\u7A0B main \u5206\u652F plugin.json \u89E3\u6790\u5931\u8D25\u3002");
-  }
-  if (remoteMeta?.name !== UPDATE_REPO_NAME || typeof remoteMeta?.version != "string" || !parseSemver(remoteMeta.version))
-    throw new Error("\u8FDC\u7A0B main \u5206\u652F plugin.json \u7F3A\u5C11\u6709\u6548\u7684\u63D2\u4EF6\u540D\u79F0\u6216 SemVer \u7248\u672C\u53F7\u3002");
-  let remoteVersion = remoteMeta.version.trim(), remoteCommitSha, remoteCommitMessage, remoteCommitDate, remoteCommitUrl, commitCheckNote;
+  let info = detectInstallInfo(options.pluginRoot, options.dataDir), { branch, manifestUrl, customManifest, commitUrl } = resolveUpdateEndpoints(options), remoteCommitSha, remoteCommitMessage, remoteCommitDate, remoteCommitUrl, commitCheckNote;
   try {
     let commitBuf = await fetchBoundedBuffer(commitUrl, MAX_JSON_BYTES, FETCH_TIMEOUT_MS, {
       Accept: "application/vnd.github+json"
     }), commitJson = JSON.parse(commitBuf.toString("utf8"));
-    typeof commitJson?.sha == "string" && /^[a-f0-9]{7,64}$/i.test(commitJson.sha) && (remoteCommitSha = commitJson.sha), typeof commitJson?.commit?.message == "string" && (remoteCommitMessage = commitJson.commit.message.split(/\r?\n/)[0].slice(0, 200)), remoteCommitDate = commitJson?.commit?.committer?.date || commitJson?.commit?.author?.date, remoteCommitUrl = typeof commitJson?.html_url == "string" ? commitJson.html_url : void 0;
+    typeof commitJson?.sha == "string" && COMMIT_ID.test(commitJson.sha) && (remoteCommitSha = commitJson.sha.toLowerCase()), typeof commitJson?.commit?.message == "string" && (remoteCommitMessage = commitJson.commit.message.split(/\r?\n/)[0].slice(0, 200)), remoteCommitDate = commitJson?.commit?.committer?.date || commitJson?.commit?.author?.date, remoteCommitUrl = typeof commitJson?.html_url == "string" ? commitJson.html_url : void 0;
   } catch (err2) {
-    commitCheckNote = `\u672A\u80FD\u83B7\u53D6 main \u6700\u65B0 commit \u8BE6\u60C5 (${err2 instanceof Error ? err2.message : String(err2)})\uFF0C\u5DF2\u6309 plugin.json \u7248\u672C\u53F7\u5BF9\u6BD4\u3002`;
+    commitCheckNote = `\u672A\u80FD\u83B7\u53D6 ${branch} \u5206\u652F\u7684\u63D0\u4EA4\u8BE6\u60C5 (${err2 instanceof Error ? err2.message : String(err2)})\uFF0C\u5DF2\u6309 plugin.json \u7248\u672C\u53F7\u5BF9\u6BD4\u3002`;
   }
+  let pinnedManifest = !customManifest && remoteCommitSha ? DEFAULT_MANIFEST_URL.replace(`/${UPDATE_BRANCH}/plugin.json`, `/${remoteCommitSha}/plugin.json`) : manifestUrl, manifestBuf = await fetchBoundedBuffer(pinnedManifest, MAX_JSON_BYTES, FETCH_TIMEOUT_MS, { Accept: "application/json" }), remoteMeta;
+  try {
+    remoteMeta = JSON.parse(manifestBuf.toString("utf8"));
+  } catch {
+    throw new Error(`\u8FDC\u7A0B ${branch} \u5206\u652F plugin.json \u89E3\u6790\u5931\u8D25\u3002`);
+  }
+  if (remoteMeta?.name !== UPDATE_REPO_NAME || typeof remoteMeta?.version != "string" || !parseSemver(remoteMeta.version))
+    throw new Error(`\u8FDC\u7A0B ${branch} \u5206\u652F plugin.json \u7F3A\u5C11\u6709\u6548\u7684\u63D2\u4EF6\u540D\u79F0\u6216 SemVer \u7248\u672C\u53F7\u3002`);
+  let remoteVersion = remoteMeta.version.trim(), localFormal = info.officialCommitSha, remoteFormal = officialCommit(remoteVersion);
+  if (!customManifest && (!localFormal || !remoteFormal))
+    try {
+      let catalog = JSON.parse((await fetchBoundedBuffer(RELEASE_COMMITS_URL, MAX_JSON_BYTES, FETCH_TIMEOUT_MS)).toString("utf8"));
+      localFormal ??= officialCommit(info.currentVersion, catalog), remoteFormal ??= officialCommit(remoteVersion, catalog);
+    } catch {
+    }
   let verCmp = compareSemver(remoteVersion, info.currentVersion), updateAvailable = !1, updateReason = "up_to_date";
   if (verCmp > 0)
     updateAvailable = !0, updateReason = "version_newer";
   else if (verCmp < 0)
     updateAvailable = !1, updateReason = "local_ahead";
-  else if (info.localCommitSha && remoteCommitSha && !remoteCommitSha.toLowerCase().startsWith(info.localCommitSha.toLowerCase()) && !info.localCommitSha.toLowerCase().startsWith(remoteCommitSha.toLowerCase())) {
-    if (updateAvailable = !0, updateReason = "commit_ahead", info.installMode === "git")
+  else if (remoteCommitSha && !info.localCommitSha && info.installMode !== "git")
+    updateAvailable = !0, updateReason = "commit_unknown", commitCheckNote ??= "\u5F53\u524D\u5B89\u88C5\u5305\u672A\u8BB0\u5F55\u6765\u6E90\u63D0\u4EA4\u3002\u786E\u8BA4\u66F4\u65B0\u53EF\u5B89\u88C5\u5E76\u8BB0\u5F55\u672C\u6B21\u6838\u5BF9\u7684\u63D0\u4EA4\u3002";
+  else if (remoteCommitSha && options.branch !== void 0 && info.localBranch && info.localBranch !== branch)
+    updateAvailable = !0, updateReason = "branch_changed";
+  else if (info.localCommitSha && remoteCommitSha && remoteCommitSha !== info.localCommitSha.toLowerCase()) {
+    if (updateAvailable = !0, updateReason = "commit_ahead", info.installMode === "git" && info.localBranch === branch)
       try {
         runGit(info.pluginRoot, ["merge-base", "--is-ancestor", remoteCommitSha, info.localCommitSha], 5e3), updateReason = "local_ahead", updateAvailable = !1;
       } catch {
       }
-  } else (!info.localCommitSha || !remoteCommitSha) && (updateReason = "version_match_only", commitCheckNote ??= "\u6E05\u5355\u7248\u672C\u4E00\u81F4\uFF0C\u4F46\u6CA1\u6709\u8DB3\u591F\u7684\u63D0\u4EA4\u4FE1\u606F\uFF0C\u65E0\u6CD5\u786E\u8BA4\u5B89\u88C5\u5185\u5BB9\u4E0E main \u5B8C\u5168\u76F8\u540C\u3002");
+  } else info.dirty && remoteCommitSha && info.installMode !== "git" ? (updateAvailable = !0, updateReason = "commit_ahead", commitCheckNote ??= "\u5F53\u524D\u5B89\u88C5\u5305\u7531\u542B\u672C\u5730\u4FEE\u6539\u7684\u6E90\u7801\u6784\u5EFA\u3002\u786E\u8BA4\u66F4\u65B0\u53EF\u5B89\u88C5\u5DF2\u6838\u5BF9\u7684\u5206\u652F\u5185\u5BB9\u3002") : (!info.localCommitSha || !remoteCommitSha) && (updateReason = "version_match_only", commitCheckNote ??= `\u6E05\u5355\u7248\u672C\u4E00\u81F4\uFF0C\u4F46\u63D0\u4EA4\u65E0\u6CD5\u6838\u5B9E\u3002\u8BF7\u91CD\u65B0\u68C0\u67E5 ${branch} \u5206\u652F\u3002`);
   let checkedAt = (/* @__PURE__ */ new Date()).toISOString();
   return writeUpdateState(options.dataDir, { pluginRoot: info.pluginRoot, lastCheckedAt: checkedAt }), {
     ok: !0,
     repository: UPDATE_REPO_URL,
-    branch: UPDATE_BRANCH,
+    branch,
     pluginRoot: info.pluginRoot,
     installMode: info.installMode,
     currentVersion: info.currentVersion,
@@ -2888,6 +2944,10 @@ async function checkPluginUpdate(options = {}) {
     dirty: info.dirty,
     remoteVersion,
     remoteIsTestBuild: isTestVersion(remoteVersion),
+    localBuildKind: buildKind(info.localCommitSha, localFormal, info.dirty),
+    remoteBuildKind: buildKind(remoteCommitSha, remoteFormal),
+    officialCommitSha: localFormal,
+    remoteOfficialCommitSha: remoteFormal,
     remoteCommitSha,
     remoteCommitMessage,
     remoteCommitDate,
@@ -2896,7 +2956,7 @@ async function checkPluginUpdate(options = {}) {
     updateReason,
     checkedAt,
     ...commitCheckNote ? { commitCheckNote } : {},
-    manualCommands: buildManualCommands(info)
+    manualCommands: buildManualCommands(info, branch, remoteCommitSha)
   };
 }
 function sanitizeZipRelativePath(rawEntry) {
@@ -3007,7 +3067,10 @@ async function applyPluginUpdate(options = {}) {
   }
 }
 async function applyCheckedUpdate(options) {
-  let check = await checkPluginUpdate(options), info = detectInstallInfo(check.pluginRoot, options.dataDir), { archiveUrl } = resolveUpdateEndpoints(options);
+  let check = await checkPluginUpdate(options), info = detectInstallInfo(check.pluginRoot, options.dataDir), { archiveUrl } = resolveUpdateEndpoints(options), branch = check.branch;
+  if (options.expectedCommitSha !== void 0 && (!COMMIT_ID.test(options.expectedCommitSha) || options.expectedCommitSha.toLowerCase() !== check.remoteCommitSha))
+    throw Error(`\u68C0\u6D4B\u540E ${branch} \u7684\u76EE\u6807\u63D0\u4EA4\u5DF2\u53D8\u5316\u6216\u65E0\u6CD5\u786E\u8BA4\uFF0C\u8BF7\u91CD\u65B0\u68C0\u6D4B\u540E\u518D\u66F4\u65B0\u3002`);
+  let updateLabel = check.remoteBuildKind === "experimental" ? "\u5B9E\u9A8C\u7248\u672C\u66F4\u65B0" : "\u63D2\u4EF6\u66F4\u65B0";
   if (check.updateReason === "local_ahead")
     return {
       ok: !1,
@@ -3023,7 +3086,7 @@ async function applyCheckedUpdate(options) {
       newVersion: check.remoteVersion,
       previousSha: info.localCommitSha,
       newSha: check.remoteCommitSha,
-      message: `\u672C\u5730\u7248\u672C\u6216\u63D0\u4EA4\u9886\u5148\u4E8E main (${info.currentVersion})\uFF0C\u5DF2\u62D2\u7EDD\u964D\u7EA7\u8986\u76D6\u3002`
+      message: `\u672C\u5730\u7248\u672C\u6216\u6240\u9009\u5206\u652F\u63D0\u4EA4\u9886\u5148\u4E8E ${branch} (${info.currentVersion})\uFF0C\u5DF2\u62D2\u7EDD\u964D\u7EA7\u8986\u76D6\u3002`
     };
   if (!check.updateAvailable && (check.updateReason === "up_to_date" || check.updateReason === "version_match_only"))
     return {
@@ -3040,30 +3103,42 @@ async function applyCheckedUpdate(options) {
       newVersion: check.remoteVersion,
       previousSha: info.localCommitSha,
       newSha: check.remoteCommitSha,
-      message: check.updateReason === "version_match_only" ? `\u6E05\u5355\u7248\u672C\u76F8\u540C (${info.currentVersion})\uFF1B\u672A\u786E\u8BA4\u63D0\u4EA4\u76F8\u540C\uFF0C\u672A\u66F4\u65B0\u3002` : `\u5F53\u524D\u5DF2\u662F GitHub main \u5206\u652F\u6700\u65B0\u7248\u672C (${info.currentVersion})\u3002`
+      newBuildKind: check.remoteBuildKind,
+      message: check.updateReason === "version_match_only" ? `\u6E05\u5355\u7248\u672C\u76F8\u540C (${info.currentVersion})\uFF0C\u63D0\u4EA4\u672A\u6838\u5B9E\u3002` : `\u5F53\u524D\u5DF2\u662F GitHub ${branch} \u5206\u652F\u6700\u65B0\u7248\u672C (${info.currentVersion})\u3002`
     };
+  if (!check.remoteCommitSha)
+    throw Error(`\u65E0\u6CD5\u786E\u8BA4\u5B98\u65B9 ${branch} \u5206\u652F\u7684\u5B8C\u6574\u63D0\u4EA4 ID\uFF0C\u8BF7\u7A0D\u540E\u91CD\u65B0\u68C0\u67E5\u3002`);
+  let remoteCommitSha = check.remoteCommitSha;
   if (info.installMode === "git") {
     if (info.dirty !== !1)
       throw new Error("\u5F53\u524D Git \u5DE5\u4F5C\u533A\u5B58\u5728\u672A\u63D0\u4EA4\u7684\u672C\u5730\u4FEE\u6539\uFF0C\u5DF2\u4E2D\u6B62\u66F4\u65B0\uFF1B\u8BF7\u5148\u63D0\u4EA4\u66F4\u6539\u6216\u59A5\u5584\u4FDD\u5B58\u540E\u6062\u590D\u5E72\u51C0\u7684\u5DE5\u4F5C\u533A\u3002");
-    if (info.localBranch !== UPDATE_BRANCH)
-      throw new Error(`\u5F53\u524D\u4F4D\u4E8E\u5206\u652F "${info.localBranch}" \u800C\u975E "${UPDATE_BRANCH}"\uFF0C\u5DF2\u4E2D\u6B62\u81EA\u52A8\u66F4\u65B0\u4EE5\u907F\u514D\u8986\u76D6\u5206\u652F\u5386\u53F2\u3002`);
-    if (!check.remoteCommitSha || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(check.remoteCommitSha))
-      throw new Error("\u65E0\u6CD5\u786E\u8BA4\u5B98\u65B9 main \u5B8C\u6574\u63D0\u4EA4 ID\uFF0C\u672A\u81EA\u52A8\u66F4\u65B0\u3002\u8BF7\u7A0D\u540E\u91CD\u65B0\u68C0\u67E5\u3002");
-    runGit(info.pluginRoot, ["fetch", "origin", UPDATE_BRANCH], 3e4);
+    let switching = info.localBranch !== branch;
+    if (switching && options.branch === void 0)
+      throw new Error(`\u5F53\u524D\u4F4D\u4E8E\u5206\u652F "${info.localBranch}"\uFF0C\u8BF7\u660E\u786E\u9009\u62E9\u8981\u66F4\u65B0\u7684\u5206\u652F\u3002`);
+    runGit(info.pluginRoot, ["fetch", "--no-tags", "origin", `refs/heads/${branch}`], 3e4);
     let fetched = runGit(info.pluginRoot, ["rev-parse", "FETCH_HEAD^{commit}"], 5e3);
-    if (fetched.toLowerCase() !== check.remoteCommitSha.toLowerCase())
-      throw new Error("\u83B7\u53D6\u7684 origin/main \u4E0E\u672C\u6B21\u68C0\u67E5\u7684\u5B98\u65B9\u63D0\u4EA4\u4E0D\u4E00\u81F4\uFF0C\u672A\u5408\u5E76\u3002\u8BF7\u6838\u5BF9\u8FDC\u7AEF\u540E\u91CD\u65B0\u68C0\u67E5\u3002");
+    if (fetched.toLowerCase() !== remoteCommitSha)
+      throw new Error(`\u83B7\u53D6\u7684 origin/${branch} \u4E0E\u672C\u6B21\u68C0\u67E5\u7684\u5B98\u65B9\u63D0\u4EA4\u4E0D\u4E00\u81F4\uFF0C\u8BF7\u91CD\u65B0\u68C0\u67E5\u3002`);
     let remoteJson = runGit(info.pluginRoot, ["show", `${fetched}:plugin.json`], 1e4), parsedRemote = JSON.parse(remoteJson);
     if (parsedRemote?.name !== UPDATE_REPO_NAME || !parsedRemote?.version || !parseSemver(parsedRemote.version))
-      throw new Error("origin/main \u7684 plugin.json \u6821\u9A8C\u5931\u8D25\uFF0C\u672A\u5408\u5E76\u3002");
+      throw new Error(`origin/${branch} \u7684 plugin.json \u6821\u9A8C\u5931\u8D25\u3002`);
     if (parsedRemote.version !== check.remoteVersion)
       throw new Error("\u83B7\u53D6\u7684\u63D2\u4EF6\u6E05\u5355\u7248\u672C\u4E0E\u672C\u6B21\u68C0\u67E5\u4E0D\u4E00\u81F4\uFF0C\u672A\u5408\u5E76\u3002\u8BF7\u91CD\u65B0\u68C0\u67E5\u3002");
     for (let rel of REQUIRED_RUNTIME_FILES)
       if (runGit(info.pluginRoot, ["cat-file", "-t", `${fetched}:${rel}`], 5e3) !== "blob")
-        throw new Error(`origin/main \u7F3A\u5C11\u8FD0\u884C\u6587\u4EF6 ${rel}\uFF0C\u672A\u5408\u5E76\u3002`);
-    if (runGit(info.pluginRoot, ["merge-base", "HEAD", fetched], 5e3) !== info.localCommitSha)
-      throw new Error("\u672C\u5730 main \u9886\u5148\u6216\u4E0E\u5B98\u65B9\u63D0\u4EA4\u5206\u53C9\uFF0C\u65E0\u6CD5\u5FEB\u8FDB\uFF0C\u672A\u5408\u5E76\u3002");
-    runGit(info.pluginRoot, ["merge", "--ff-only", fetched], 25e3);
+        throw new Error(`origin/${branch} \u7F3A\u5C11\u8FD0\u884C\u6587\u4EF6 ${rel}\u3002`);
+    let branchHead = info.localCommitSha;
+    if (switching)
+      try {
+        branchHead = runGit(info.pluginRoot, ["rev-parse", "--verify", `refs/heads/${branch}`], 5e3);
+      } catch {
+        branchHead = void 0;
+      }
+    if (branchHead && runGit(info.pluginRoot, ["merge-base", branchHead, fetched], 5e3) !== branchHead)
+      throw Error(`\u672C\u5730 ${branch} \u9886\u5148\u6216\u4E0E\u5B98\u65B9\u63D0\u4EA4\u5206\u53C9\uFF0C\u65E0\u6CD5\u5FEB\u8FDB\u3002`);
+    if (runGit(info.pluginRoot, ["status", "--porcelain"], 5e3) || runGit(info.pluginRoot, ["rev-parse", "HEAD"], 5e3) !== info.localCommitSha || runGit(info.pluginRoot, ["rev-parse", "--abbrev-ref", "HEAD"], 5e3) !== info.localBranch)
+      throw Error("\u68C0\u6D4B\u540E\u672C\u5730\u5DE5\u4F5C\u533A\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u68C0\u67E5\u3002");
+    switching && (branchHead ? runGit(info.pluginRoot, ["switch", "--no-guess", "--no-overwrite-ignore", "--", branch], 25e3) : runGit(info.pluginRoot, ["switch", "--no-overwrite-ignore", "--create", branch, fetched], 25e3)), branchHead && branchHead !== fetched && runGit(info.pluginRoot, ["merge", "--ff-only", fetched], 25e3);
     let newVersion = validateExtractedPluginDir(info.pluginRoot), newSha = runGit(info.pluginRoot, ["rev-parse", "HEAD"], 5e3), now = (/* @__PURE__ */ new Date()).toISOString();
     return writeUpdateState(options.dataDir, {
       pluginRoot: info.pluginRoot,
@@ -3074,7 +3149,7 @@ async function applyCheckedUpdate(options) {
     }), {
       ok: !0,
       updated: !0,
-      method: "git_fast_forward",
+      method: switching ? "git_branch_switch" : "git_fast_forward",
       requiresReload: !0,
       repository: check.repository,
       branch: check.branch,
@@ -3084,23 +3159,27 @@ async function applyCheckedUpdate(options) {
       newVersion,
       previousSha: info.localCommitSha,
       newSha,
-      message: `\u5DF2\u4ECE origin/main \u66F4\u65B0\u5230 ${newVersion} (${newSha.slice(0, 7)})\uFF0C\u8BF7\u91CD\u8F7D Antigravity \u63D2\u4EF6\u6216\u91CD\u542F MCP \u670D\u52A1\u4F7F\u65B0\u7248\u751F\u6548\u3002`
+      newBuildKind: check.remoteBuildKind,
+      message: `${updateLabel}\u5DF2\u5B8C\u6210\uFF0Corigin/${branch} \xB7 ${newVersion} (${newSha.slice(0, 7)})\u3002\u91CD\u8F7D Antigravity \u63D2\u4EF6\u6216\u91CD\u542F MCP \u670D\u52A1\u540E\u751F\u6548\u3002`
     };
   }
   let stageDir = fs11.mkdtempSync(path11.join(os3.tmpdir(), "agy-comfyui-update-")), keepStage = !1;
   try {
-    let downloadUrl = archiveUrl === DEFAULT_ARCHIVE_URL && check.remoteCommitSha ? `${UPDATE_REPO_URL}/archive/${check.remoteCommitSha}.zip` : archiveUrl, zipBuf = await fetchBoundedBuffer(downloadUrl, MAX_ARCHIVE_BYTES, ARCHIVE_TIMEOUT_MS);
+    let pinnedUrl = `${UPDATE_REPO_URL}/archive/${remoteCommitSha}.zip`;
+    if (archiveUrl && archiveUrl !== DEFAULT_ARCHIVE_URL && archiveUrl !== pinnedUrl && !["127.0.0.1", "localhost", "[::1]"].includes(new URL(archiveUrl).hostname))
+      throw Error("\u66F4\u65B0\u5305\u5730\u5740\u5FC5\u987B\u6307\u5411\u5DF2\u6838\u5BF9\u7684\u63D0\u4EA4\u3002");
+    let zipBuf = await fetchBoundedBuffer(archiveUrl && archiveUrl !== DEFAULT_ARCHIVE_URL ? archiveUrl : pinnedUrl, MAX_ARCHIVE_BYTES, ARCHIVE_TIMEOUT_MS);
     extractArchiveToStage(zipBuf, stageDir);
     let stagedVersion = validateExtractedPluginDir(stageDir);
     if (stagedVersion !== check.remoteVersion)
       throw new Error("\u4E0B\u8F7D\u5305\u7248\u672C\u4E0E\u672C\u6B21\u68C0\u67E5\u7684 plugin.json \u4E0D\u4E00\u81F4\uFF0C\u672A\u5B89\u88C5\u3002\u8BF7\u91CD\u65B0\u68C0\u67E5\u3002");
     if (compareSemver(stagedVersion, info.currentVersion) < 0)
       throw new Error(`\u8FDC\u7A0B\u5305\u7248\u672C (${stagedVersion}) \u4F4E\u4E8E\u5F53\u524D\u7248\u672C (${info.currentVersion})\uFF0C\u5DF2\u4E2D\u6B62\u3002`);
-    if (info.installMode === "managed") {
+    if (atomicWriteJson(path11.join(stageDir, BUILD_ORIGIN), { version: stagedVersion, commit: remoteCommitSha, branch, dirty: !1 }), info.installMode === "managed") {
       let agyCli = findOfficialAgyCli(options.agyBin), oldManage = path11.join(info.pluginRoot, "scripts", "windows", "manage.mjs"), newManage = path11.join(stageDir, "scripts", "windows", "manage.mjs"), sidecarFlag = info.receiptSidecar ? ["--with-sidecar"] : [], stageManualResult = (message) => {
         let updatesRoot = options.dataDir ? path11.join(options.dataDir, "updates") : path11.join(os3.tmpdir(), "agy-comfyui-updates");
         fs11.mkdirSync(updatesRoot, { recursive: !0 });
-        let stagedPersistent = fs11.mkdtempSync(path11.join(updatesRoot, `main-${stagedVersion}-`));
+        let stagedPersistent = fs11.mkdtempSync(path11.join(updatesRoot, `update-${stagedVersion}-`));
         return fs11.cpSync(stageDir, stagedPersistent, { recursive: !0 }), keepStage = !1, {
           ok: !0,
           updated: !1,
@@ -3116,6 +3195,7 @@ async function applyCheckedUpdate(options) {
           newVersion: stagedVersion,
           previousSha: info.localCommitSha,
           newSha: check.remoteCommitSha,
+          newBuildKind: check.remoteBuildKind,
           message,
           manualCommands: [
             `node "${path11.join(info.pluginRoot, "scripts", "windows", "manage.mjs")}" uninstall`,
@@ -3180,7 +3260,8 @@ async function applyCheckedUpdate(options) {
           newVersion: stagedVersion,
           previousSha: info.localCommitSha,
           newSha: check.remoteCommitSha,
-          message: `\u5DF2\u901A\u8FC7 agy \u53D7\u7BA1\u6D41\u7A0B\u4ECE main \u5206\u652F\u5347\u7EA7\u5230 ${stagedVersion}\uFF0C\u8BF7\u91CD\u8F7D Antigravity\u3002`
+          newBuildKind: check.remoteBuildKind,
+          message: `\u5DF2\u901A\u8FC7 agy \u5B8C\u6210${updateLabel}\uFF0C${branch} \xB7 ${stagedVersion}\u3002\u91CD\u8F7D Antigravity \u540E\u751F\u6548\u3002`
         };
       }
       return stageManualResult(
@@ -3209,7 +3290,8 @@ async function applyCheckedUpdate(options) {
       newVersion: stagedVersion,
       previousSha: info.localCommitSha,
       newSha: check.remoteCommitSha,
-      message: `\u5DF2\u4ECE GitHub main \u5206\u652F\u4E0B\u8F7D\u5E76\u66F4\u65B0\u5230 ${stagedVersion}${check.remoteCommitSha ? ` (${check.remoteCommitSha.slice(0, 7)})` : ""}\uFF0C\u8BF7\u91CD\u8F7D Antigravity \u63D2\u4EF6\u4F7F\u65B0\u7248\u751F\u6548\u3002`
+      newBuildKind: check.remoteBuildKind,
+      message: `${updateLabel}\u5DF2\u5B8C\u6210\uFF0C${branch} \xB7 ${stagedVersion} (${remoteCommitSha.slice(0, 7)})\u3002\u91CD\u8F7D Antigravity \u63D2\u4EF6\u540E\u751F\u6548\u3002`
     };
   } finally {
     keepStage || fs11.rmSync(stageDir, { recursive: !0, force: !0 });
@@ -3226,9 +3308,15 @@ async function main() {
     );
     return;
   }
-  if (!argv.includes("--session") && argv.length === 1 && (argv[0] === "--check-update" || argv[0] === "--update")) {
-    let dataDir = resolveDataDir();
-    argv[0] === "--check-update" ? console.log(JSON.stringify(await checkPluginUpdate({ dataDir }), null, 2)) : console.log(JSON.stringify(await applyPluginUpdate({ confirm: !0, dataDir }), null, 2));
+  if (argv[0] === "--check-update" || argv[0] === "--update") {
+    if (!(argv.length === 1 || argv.length === 3 && argv[1] === "--branch" && argv[2])) throw Error(usage);
+    let dataDir = resolveDataDir(), branch = argv[2];
+    if (argv[0] === "--check-update")
+      console.log(JSON.stringify(await checkPluginUpdate({ dataDir, branch }), null, 2));
+    else {
+      let result2 = await applyPluginUpdate({ confirm: !0, dataDir, branch });
+      console.log(JSON.stringify(result2, null, 2)), result2.ok || (process.exitCode = 1);
+    }
     return;
   }
   if (!argv.includes("--session") && argv[0] === "--list-device-nodes") {

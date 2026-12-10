@@ -73,6 +73,8 @@ test('Studio reports real batch blockers and only acts on an explicitly chosen o
     calls.push([name,args]);
     if(name==='comfyui_get_job' && ['active-target','unresolved-target'].includes(args.jobId))return ok({job:jobOf(args.jobId)});
     if(name==='comfyui_batch_control' && args.action==='resume' && args.batchId==='old-server')return ok({batch:batches.at(-1)});
+    if(name==='comfyui_batch_control' && args.action==='retry_failed' && args.batchId==='finished')
+      return ok({replayed:true,pendingConfirmation:true,batchId:'reserved-retry'});
     throw Error('Unexpected operation '+name);
   });
   await page.goto('http://127.0.0.1:'+server.address().port);
@@ -109,5 +111,18 @@ test('Studio reports real batch blockers and only acts on an explicitly chosen o
   ]);
   await card('old-server').getByRole('button',{name:'恢复提交'}).click();
   await t.waitFor(()=>assert.deepEqual(calls.at(-1),['comfyui_batch_control',{action:'resume',batchId:'old-server'}]));
+  const finished=card('finished');
+  await finished.getByRole('button',{name:'重跑失败项',exact:true}).click();
+  const confirm=finished.getByRole('button',{name:'确认重跑失败项',exact:true});
+  await confirm.click();
+  await f.getByText('重跑批次仍待核对，已保留原提交键。',{exact:true}).waitFor();
+  const prior=calls.at(-1)[1].idempotencyKey;
+  assert.ok(prior);
+  await confirm.click();
+  await t.waitFor(()=>{
+    const retries=calls.filter(([,request])=>request.action==='retry_failed');
+    assert.equal(retries.length,2);
+    assert.deepEqual(retries.map(([,request])=>request.idempotencyKey),[prior,prior]);
+  });
   assert.deepEqual(errors,[]);
 });

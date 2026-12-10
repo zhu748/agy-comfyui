@@ -3,20 +3,22 @@
 import { useEffect,useRef,useState } from 'preact/hooks';
 import { callServerJson, type createStudioApp } from './rpc.js';
 type App=ReturnType<typeof createStudioApp>;
-type Part={total:number;offset:number;nextOffset?:number;frameId?:string;mime:string;data:string};
+type Part={total:number;offset:number;nextOffset?:number;frameId?:string;mediaRevision?:string;mime:string;data:string};
 const MEDIA=/^(?:image\/(?:png|jpeg|webp|avif|gif)|video\/(?:mp4|webm|ogg|quicktime)|audio\/(?:mpeg|mp4|aac|wav|x-wav|ogg|flac|webm))$/;
 const STEP=192*1024;
 export async function readBlob(app:App,jobId:string,outputId?:string,signal?:AbortSignal,cap=outputId?32*1024*1024:2*1024*1024){
   const parts:Uint8Array<ArrayBuffer>[]=[];let pos=0,total=-1,mime='',frame='';
+  let mediaRevision:string|undefined;
   while(pos===0||pos<total){
     signal?.throwIfAborted();
     const limit=Math.min(STEP,cap);
     const x=await callServerJson<Part>(app,outputId?'comfyui_get_media':'comfyui_get_preview',
-      {jobId,offset:pos,limit,...(outputId?{outputId}:frame?{frameId:frame}:{})},signal);
+      {jobId,offset:pos,limit,...(outputId?{outputId,...(mediaRevision?{mediaRevision}:{})}:frame?{frameId:frame}:{})},signal);
     if(!Number.isSafeInteger(x.total)||x.total<1||x.total>cap)throw Error('媒体超过本面板预览上限（'+Math.round(cap/1048576)+' MiB），可从本地输出目录查看。');
     if(x.offset!==pos||typeof x.data!=='string'||x.data.length>4*Math.ceil(limit/3)+4)throw Error('媒体片段位置或大小无效。');
-    if(!pos){total=x.total;mime=x.mime?.toLowerCase();frame=typeof x.frameId==='string'?x.frameId:'';}
-    if(!MEDIA.test(mime)||(!outputId&&!mime.startsWith('image/'))||x.total!==total||x.mime?.toLowerCase()!==mime||(!outputId&&pos&&x.frameId!==frame))throw Error('媒体或预览帧已变化，请重试。');
+    if(!pos){total=x.total;mime=x.mime?.toLowerCase();frame=typeof x.frameId==='string'?x.frameId:'';mediaRevision=x.mediaRevision;}
+    if(!MEDIA.test(mime)||(!outputId&&!mime.startsWith('image/'))||x.total!==total||x.mime?.toLowerCase()!==mime||
+      (!outputId&&pos&&x.frameId!==frame)||(outputId&&pos&&x.mediaRevision!==mediaRevision))throw Error('媒体或预览帧已变化，请重试。');
     const bytes=Uint8Array.from(atob(x.data), c=>c.charCodeAt(0));
     if(!bytes.length||bytes.length>limit||bytes.length+pos>total)throw Error('媒体片段长度不一致。');
     parts.push(bytes);pos+=bytes.length;

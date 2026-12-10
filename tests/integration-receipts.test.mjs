@@ -154,12 +154,17 @@ test("ordinary native output/preview supports consistent bounded chunks; forget 
   assert.deepEqual(Buffer.from(outputs._image.data, "base64"), TINY_PNG);
   const id = outputs.outputs[0].id,
     chunks = [];
+  let mediaRevision;
   for (let offset = 0; offset !== undefined; ) {
     const a = await getNativeMedia(store, done.id, scoped, {
       outputId: id,
       offset,
       limit: 17,
+      mediaRevision,
     });
+    mediaRevision ??= a.mediaRevision;
+    assert.match(mediaRevision,/^[0-9a-f]{64}$/);
+    assert.equal(a.mediaRevision,mediaRevision);
     chunks.push(Buffer.from(a.data, "base64"));
     offset = a.nextOffset;
   }
@@ -210,4 +215,19 @@ test("ordinary native output/preview supports consistent bounded chunks; forget 
     (await readNativeCompletion(store, g.receipt, true))._image,
     undefined,
   );
+});
+
+test("archive continuation rejects a replacement of the same length", async t => {
+  const {store,done} = await sample(t);
+  const output = done.outputs[0];
+  const first = await getNativeMedia(store,done.id,scoped,{outputId:output.id,limit:17});
+  const replacement = output.localPath+'.replacement';
+  fs.writeFileSync(replacement,Buffer.alloc(first.total,7));
+  fs.renameSync(replacement,output.localPath);
+  await assert.rejects(getNativeMedia(store,done.id,scoped,{
+    outputId:output.id,offset:first.nextOffset,limit:17,mediaRevision:first.mediaRevision,
+  }),/归档媒体版本已变化/);
+  const reopened = await getNativeMedia(store,done.id,scoped,{outputId:output.id,limit:17});
+  assert.equal(reopened.total,first.total);
+  assert.notEqual(reopened.mediaRevision,first.mediaRevision);
 });

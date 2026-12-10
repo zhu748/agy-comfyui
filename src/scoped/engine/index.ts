@@ -5,6 +5,7 @@ import WebSocket, { type RawData } from 'ws';
 import { Store, type IndexedStoredJob } from './store.js';
 import { addScopedTextOutput, completeScopedTextOutputs } from './text-output.js';
 import { readPortLocks } from '../../comfyui/discovery.js';
+import { projectComfySystemStats } from '../../comfyui/system-stats.js';
 import {
   fetchBytes,
   json,
@@ -552,41 +553,7 @@ export class JobEngine extends EventEmitter {
   }
   async systemInfo() {
     const x = await json(this.base, '/system_stats', {}, this.httpMs, 1024 * 1024);
-    if (!isObj(x) || !isObj(x.system)) throw Error('Endpoint did not return ComfyUI system stats.');
-    const pick = (src: any, keys: string[]) =>
-      Object.fromEntries(
-        keys
-          .filter((k) => ['string', 'number', 'boolean'].includes(typeof src[k]))
-          .map((k) => [k, typeof src[k] === 'string' ? String(src[k]).slice(0, 300) : src[k]]),
-      );
-    return {
-      system: pick(x.system, [
-        'os',
-        'comfyui_version',
-        'python_version',
-        'pytorch_version',
-        'ram_total',
-        'ram_free',
-        'embedded_python',
-        'required_frontend_version',
-      ]),
-      devices: Array.isArray(x.devices)
-        ? x.devices
-            .slice(0, 32)
-            .filter(isObj)
-            .map((d) =>
-              pick(d, [
-                'name',
-                'type',
-                'index',
-                'vram_total',
-                'vram_free',
-                'torch_vram_total',
-                'torch_vram_free',
-              ]),
-            )
-        : [],
-    };
+    return projectComfySystemStats(x);
   }
   async listNodes(className?: string, signal?: AbortSignal): Promise<Record<string, any>> {
     this.enforceOpen();

@@ -1,11 +1,13 @@
 import { parseObjectInfoJson, wirePromptSeeds } from "../workflows/seed.js";
 import { safePart, safeSub } from "../scoped/engine/transport.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import locks from "proper-lockfile";
 import type { ComfyMediaRef, ComfySystemStats } from "../shared/types.js";
 import { atomicWriteJson, guessMimeType } from "../config/paths.js";
 import { assertAllowedComfyUrl } from "./discovery.js";
+import { projectComfySystemStats } from "./system-stats.js";
 
 export interface ComfyQueueResponse {
   queue_running: Array<[number, string, unknown, unknown?, unknown?]>;
@@ -90,6 +92,8 @@ interface StoredUploadReceipt {
 }
 
 const UPLOAD_RECEIPT_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_UPLOAD_RECEIPTS = 256;
+const MAX_UPLOAD_RECEIPT_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_MEDIA_BYTES = 256 * 1024 * 1024;
 const MAX_USERDATA_LIST_BYTES = 8 * 1024 * 1024;
 const MAX_USERDATA_WORKFLOW_BYTES = 32 * 1024 * 1024;
@@ -103,50 +107,74 @@ export class ComfyClient {
   private endpointRevision = 0;
   private endpointAbort = new AbortController();
   private uploadReceiptsFile?: string;
+  private uploadReceiptStamp?: string;
   private deviceUploads = new Map<string, StoredUploadReceipt>();
 
   setUploadReceiptsFile(filePath: string): void {
     this.uploadReceiptsFile = filePath;
-    try {
-      if (!fs.existsSync(filePath)) return;
-      const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
-      if (!Array.isArray(raw)) return;
-      const cutoff = Date.now() - UPLOAD_RECEIPT_TTL_MS;
-      for (const item of raw) {
-        if (
-          item &&
-          typeof item.endpoint === "string" &&
-          typeof item.scope === "string" &&
-          typeof item.relativePath === "string" &&
-          typeof item.mime === "string" &&
-          typeof item.at === "number" &&
-          item.at >= cutoff
-        ) {
-          this.deviceUploads.set(
-            JSON.stringify([item.endpoint, item.scope, item.relativePath]),
-            item,
-          );
-        }
-      }
-    } catch {
-      // ignore corrupted optional receipt cache
-    }
+    this.uploadReceiptStamp = undefined;
+    this.deviceUploads.clear();
   }
 
-  private persistUploadReceipts(): void {
-    if (!this.uploadReceiptsFile) return;
-    try {
-      const cutoff = Date.now() - UPLOAD_RECEIPT_TTL_MS;
-      const list = [...this.deviceUploads.values()].filter((r) => r.at >= cutoff);
-      atomicWriteJson(this.uploadReceiptsFile, list);
-    } catch {
-      // non-critical persistence
+  private readUploadReceipts(file: string): StoredUploadReceipt[] {
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!stat) return [];
+    if (!stat.isFile() || stat.size > MAX_UPLOAD_RECEIPT_FILE_BYTES)
+      throw Error("Invalid upload receipt store.");
+    const raw: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (!Array.isArray(raw)) throw Error("Invalid upload receipt store.");
+    return raw;
+  }
+
+  private mergeUploadReceipts(receipts: StoredUploadReceipt[]): Map<string, StoredUploadReceipt> {
+    const now = Date.now();
+    const verified = new Map<string, StoredUploadReceipt>();
+    for (const item of receipts) {
+      if (!item || typeof item.endpoint !== "string" || item.endpoint.length > 2048 ||
+          typeof item.scope !== "string" || !item.scope || item.scope.length > 1024 ||
+          !item.relativePath || !safeSub(item.relativePath) || typeof item.mime !== "string" ||
+          !/^(image|video|audio)\//.test(item.mime) || guessMimeType(item.relativePath) !== item.mime ||
+          !Number.isFinite(item.at) || item.at < now - UPLOAD_RECEIPT_TTL_MS || item.at > now + 60_000) continue;
+      const key = JSON.stringify([item.endpoint, item.scope, item.relativePath]);
+      if ((verified.get(key)?.at ?? 0) <= item.at) verified.set(key, {
+        endpoint: item.endpoint, scope: item.scope, relativePath: item.relativePath, mime: item.mime, at: item.at,
+      });
     }
+    return new Map([...verified].sort((a, b) => b[1].at - a[1].at).slice(0, MAX_UPLOAD_RECEIPTS));
+  }
+
+  private refreshUploadReceipts(): void {
+    const file = this.uploadReceiptsFile;
+    if (!file) return;
+    try {
+      const stat = fs.lstatSync(file, { throwIfNoEntry: false, bigint: true });
+      if (!stat) return;
+      const stamp = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+      if (stamp === this.uploadReceiptStamp) return;
+      this.deviceUploads = this.mergeUploadReceipts([...this.deviceUploads.values(), ...this.readUploadReceipts(file)]);
+      this.uploadReceiptStamp = stamp;
+    } catch { /* A damaged optional cache is not evidence of a successful upload. */ }
+  }
+
+  private async persistUploadReceipt(receipt: StoredUploadReceipt): Promise<void> {
+    this.deviceUploads = this.mergeUploadReceipts([...this.deviceUploads.values(), receipt]);
+    const file = this.uploadReceiptsFile;
+    if (!file) return;
+    try {
+      const release = await locks.lock(file, { realpath: false, retries: { retries: 4, minTimeout: 20 } });
+      try {
+        const merged = this.mergeUploadReceipts([...this.readUploadReceipts(file), receipt]);
+        atomicWriteJson(file, [...merged.values()]);
+      } finally {
+        await release();
+      }
+    } catch { /* A confirmed upload remains usable by this process. */ }
   }
 
   /** Only actual input upload responses from this Comfy device+Studio count as receipts. */
   recentInputMedia(scope?: string) {
     if (!scope) return [];
+    this.refreshUploadReceipts();
     const age = Date.now() - UPLOAD_RECEIPT_TTL_MS;
     return [...this.deviceUploads.values()]
       .filter(
@@ -154,7 +182,9 @@ export class ComfyClient {
       )
       .map(({ relativePath, mime }) => ({ relativePath, mime }));
   }
-  private catalog?: { endpoint: string; at: number; info: Record<string, any> };
+  private catalogReads = new WeakSet<Record<string, unknown>>();
+  private catalogRequest = 0;
+  private latestCatalog?: { info: Record<string, unknown>; request: number; at: number };
 
   constructor(baseUrl = "http://127.0.0.1:8188", allowRemote = false) {
     this.allowRemote = allowRemote;
@@ -176,11 +206,12 @@ export class ComfyClient {
       this.endpointRevision++;
       const previousEndpoint = this.endpointAbort;
       this.endpointAbort = new AbortController();
-      previousEndpoint.abort(new Error("ComfyUI output endpoint changed."));
+      previousEndpoint.abort(new Error("ComfyUI endpoint changed."));
     }
     this.allowRemote = allowRemote;
     this.baseUrl = next;
-    this.catalog = undefined;
+    this.catalogReads = new WeakSet();
+    this.latestCatalog = undefined;
     this.apiPrefix = "";
     this.routeKnown = false;
   }
@@ -198,23 +229,23 @@ export class ComfyClient {
     onDispatch?: () => void,
   ): Promise<Response> {
     const timeout = AbortSignal.timeout(timeoutMs);
-    const signal = init.signal
-      ? AbortSignal.any([init.signal, timeout])
-      : timeout;
+    const endpointSignal = this.getEndpointSignal();
+    const signal = AbortSignal.any(init.signal ? [endpointSignal, timeout, init.signal] : [endpointSignal, timeout]);
     const selectedBase = this.baseUrl;
     const selectedRevision = this.endpointRevision;
     const isRead = ["GET", "HEAD"].includes(
       (init.method || "GET").toUpperCase(),
     );
+    signal.throwIfAborted();
     if (!isRead && !this.routeKnown) {
       // Prefix negotiation is read-only: never re-POST a generation or an upload on 404.
       try {
-        await this.getSystemStats();
+        await this.getSystemStats(signal);
       } catch (error) {
-        if (this.endpointRevision !== selectedRevision) throw error;
+        signal.throwIfAborted();
         // Older proxies may only expose /queue. Verify its schema before any write.
         try {
-          await this.getQueue();
+          await this.getQueue(signal);
         } catch {
           throw error;
         }
@@ -248,13 +279,17 @@ export class ComfyClient {
           signal,
           redirect: "error",
           credentials: "omit",
+        }).catch(async error => {
+          await res.body?.cancel().catch(() => {});
+          throw error;
         });
         if (altRes.ok) {
-          await res.body?.cancel();
+          await res.body?.cancel().catch(() => {});
           if (this.endpointRevision === selectedRevision) this.apiPrefix = "/api";
           return altRes;
         } else {
-          await altRes.body?.cancel();
+          // Preserve the original HTTP status and diagnostic body on failure.
+          await altRes.body?.cancel().catch(() => {});
         }
       }
       return res;
@@ -266,8 +301,9 @@ export class ComfyClient {
     init: RequestInit = {},
     timeoutMs = 15000,
     parse: (text: string) => unknown = JSON.parse,
+    onDispatch?: () => void,
   ): Promise<T> {
-    const res = await this.requestRaw(route, init, timeoutMs);
+    const res = await this.requestRaw(route, init, timeoutMs, true, onDispatch);
     const text = (
       await readBounded(res, res.ok ? 32 * 1024 * 1024 : 128 * 1024)
     ).toString("utf8");
@@ -288,24 +324,25 @@ export class ComfyClient {
     return parsed as T;
   }
 
-  async getSystemStats(): Promise<ComfySystemStats> {
+  async getSystemStats(signal?: AbortSignal): Promise<ComfySystemStats> {
     const revision = this.endpointRevision;
-    const stats = await this.requestJson<ComfySystemStats>("/system_stats");
+    const stats = await this.requestJson<ComfySystemStats>("/system_stats", { signal });
     if (
       !stats?.system ||
       typeof stats.system !== "object" ||
       !Array.isArray(stats.devices)
     )
       throw new Error("Endpoint did not return ComfyUI system_stats");
+    const projected = projectComfySystemStats(stats);
     if (this.endpointRevision === revision) this.routeKnown = true;
-    return stats;
+    return projected;
   }
 
-  async getFeatures(): Promise<Record<string, unknown>> {
+  async getFeatures(signal?: AbortSignal): Promise<Record<string, unknown>> {
     try {
       return await this.requestJson<Record<string, unknown>>(
         "/features",
-        {},
+        { signal },
         5000,
       );
     } catch {
@@ -313,41 +350,45 @@ export class ComfyClient {
     }
   }
 
-  async getObjectInfo(nodeType?: string): Promise<Record<string, any>> {
-    if (nodeType) {
-      const route = `/object_info/${encodeURIComponent(nodeType)}`;
-      return this.requestJson<Record<string, any>>(route, {}, 30000, parseObjectInfoJson);
-    }
+  async getObjectInfo(nodeType?: string, signal?: AbortSignal): Promise<Record<string, any>> {
+    const route = nodeType ? `/object_info/${encodeURIComponent(nodeType)}` : "/object_info";
     const revision = this.endpointRevision;
-    const info = await this.requestJson<Record<string, any>>("/object_info", {}, 30000, parseObjectInfoJson);
-    if (revision === this.endpointRevision) {
-      this.catalog = { endpoint: this.baseUrl, at: Date.now(), info };
+    const request = nodeType ? 0 : ++this.catalogRequest;
+    const info = await this.requestJson<Record<string, any>>(route, { signal }, 30000, parseObjectInfoJson);
+    if (!info || typeof info !== "object" || Array.isArray(info))
+      throw new ComfyClientError("Endpoint did not return a valid ComfyUI node catalog.");
+    if (!nodeType && revision === this.endpointRevision) {
+      this.catalogReads.add(info);
+      if (!this.latestCatalog || request > this.latestCatalog.request)
+        this.latestCatalog = { info, request, at: performance.now() };
     }
     return info;
   }
 
   /** Accept only this client's own fresh /object_info result (never caller-provided MCP metadata). */
-  async catalogForSubmit(candidate?: Record<string, unknown>) {
-    if (
-      candidate &&
-      this.catalog?.info === candidate &&
-      this.catalog.endpoint === this.baseUrl &&
-      Date.now() - this.catalog.at <= 3000
-    )
-      return candidate;
-    return this.getObjectInfo();
+  async catalogForSubmit(candidate?: Record<string, unknown>, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    const current = this.latestCatalog;
+    // A concurrent fresh read may replace the preflight snapshot. Reuse the
+    // newest supported evidence and check the prepared graph against it.
+    if (candidate && this.catalogReads.has(candidate) && current && performance.now() - current.at <= 3000)
+      return current.info;
+    return this.getObjectInfo(undefined, signal);
   }
 
-  async getModelTypes(): Promise<string[]> {
-    return this.requestJson<string[]>("/models");
+  async getModelTypes(signal?: AbortSignal): Promise<string[]> {
+    return this.requestJson<string[]>("/models", { signal });
   }
 
-  async getModels(folder: string): Promise<string[]> {
-    return this.requestJson<string[]>(`/models/${encodeURIComponent(folder)}`);
+  async getModels(folder: string, signal?: AbortSignal): Promise<string[]> {
+    const models = await this.requestJson<string[]>(`/models/${encodeURIComponent(folder)}`, { signal });
+    if (!Array.isArray(models) || models.some(model => typeof model !== "string"))
+      throw new ComfyClientError("Endpoint did not return a valid ComfyUI model list.");
+    return models;
   }
 
-  async getQueue(): Promise<ComfyQueueResponse> {
-    const queue = await this.requestJson<ComfyQueueResponse>("/queue");
+  async getQueue(signal?: AbortSignal): Promise<ComfyQueueResponse> {
+    const queue = await this.requestJson<ComfyQueueResponse>("/queue", { signal });
     const usable = (rows: unknown) => Array.isArray(rows) &&
       rows.every(row => Array.isArray(row) && typeof row[1] === "string" && !!row[1]);
     if (!usable(queue?.queue_running) || !usable(queue?.queue_pending))
@@ -355,13 +396,13 @@ export class ComfyClient {
     return queue;
   }
 
-  async getHistory(promptId?: string, maxItems?: number): Promise<Record<string, any>> {
+  async getHistory(promptId?: string, maxItems?: number, signal?: AbortSignal): Promise<Record<string, any>> {
     if (maxItems !== undefined && (!Number.isSafeInteger(maxItems) || maxItems < 1))
       throw new Error("Invalid ComfyUI history limit.");
     const route = promptId
       ? `/history/${encodeURIComponent(promptId)}`
       : maxItems === undefined ? "/history" : `/history?max_items=${maxItems}`;
-    const history = await this.requestJson<Record<string, any>>(route);
+    const history = await this.requestJson<Record<string, any>>(route, {signal});
     if (!history || typeof history !== "object" || Array.isArray(history))
       throw new ComfyClientError("Endpoint did not return a valid ComfyUI history.");
     return history;
@@ -391,6 +432,7 @@ export class ComfyClient {
       outputNodes?: string[];
       catalog?: Record<string, unknown>;
       front?: boolean;
+      beforeDispatch?: () => void;
     },
   ): Promise<ComfyPromptResponse> {
     const promptId = options.promptId || randomUUID();
@@ -409,7 +451,7 @@ export class ComfyClient {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
-    });
+    }, 15000, JSON.parse, options.beforeDispatch);
 
     if (!res || typeof res.prompt_id !== "string" || !res.prompt_id.trim()) {
       throw new ComfyClientError(
@@ -452,13 +494,16 @@ export class ComfyClient {
       (item) => item?.[1] === promptId,
     );
     if (runningMatch) {
-      // Older /interrupt handlers may ignore the JSON PID and interrupt whichever
-      // job is running when they receive it. Never use that route for a scoped cancel.
-      const canceled = await this.queueMutation("/api/jobs/" + encodeURIComponent(promptId) + "/cancel", {}, true);
+      const canceled = await this.cancelRunningPrompt(promptId);
       return { action: canceled ? "interrupted_running" : "not_found", requestStatus: "acknowledged" };
     }
 
     return { action: "not_found", requestStatus: "not_needed" };
+  }
+
+  /** The device checks the prompt ID at dispatch, even if it just finished. */
+  async cancelRunningPrompt(promptId: string): Promise<boolean> {
+    return this.queueMutation("/api/jobs/" + encodeURIComponent(promptId) + "/cancel", {}, true);
   }
 
   async clearPendingQueue(): Promise<void> {
@@ -513,11 +558,7 @@ export class ComfyClient {
   }
 
   async interruptActive(promptId?: string): Promise<void> {
-    await this.requestJson("/interrupt", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(promptId ? { prompt_id: promptId } : {}),
-    });
+    await this.queueMutation("/interrupt", promptId ? { prompt_id: promptId } : {});
   }
 
   async freeMemory(unloadModels = true, freeMemory = true): Promise<void> {
@@ -539,9 +580,12 @@ export class ComfyClient {
       type?: "input" | "temp" | "output";
       overwrite?: boolean;
       studioScope?: string;
+      signal?: AbortSignal;
+      beforeDispatch?: () => void;
     } = {},
   ): Promise<{ name: string; subfolder: string; type: string }> {
     const endpoint = this.baseUrl;
+    const selection = this.getEndpointSignal();
     const cleanName = path.basename(filename);
     if (/^agy-comfyui(?:[/\\]|$)/i.test(options.subfolder ?? ""))
       throw Error("该输入目录由旧版隔离工作室管理。");
@@ -560,7 +604,8 @@ export class ComfyClient {
     const res = await this.requestRaw("/upload/image", {
       method: "POST",
       body: form,
-    });
+      signal: options.signal,
+    }, 15000, true, options.beforeDispatch);
     const text = (
       await readBounded(res, res.ok ? 32 * 1024 * 1024 : 128 * 1024)
     ).toString("utf8");
@@ -580,10 +625,7 @@ export class ComfyClient {
       result.type !== (options.type ?? "input")
     )
       throw Error("Invalid or unexpected ComfyUI upload receipt.");
-    if (endpoint !== this.baseUrl)
-      throw Error(
-        "ComfyUI endpoint changed; upload receipt was not used for generation.",
-      );
+    selection.throwIfAborted();
     if (
       result.type === "input" &&
       options.studioScope &&
@@ -591,16 +633,14 @@ export class ComfyClient {
     ) {
       const relativePath = sub ? sub + "/" + result.name : result.name,
         scope = options.studioScope;
-      this.deviceUploads.set(JSON.stringify([endpoint, scope, relativePath]), {
+      await this.persistUploadReceipt({
         endpoint,
         scope,
         relativePath,
         mime,
         at: Date.now(),
       });
-      while (this.deviceUploads.size > 256)
-        this.deviceUploads.delete(this.deviceUploads.keys().next().value!);
-      this.persistUploadReceipts();
+      selection.throwIfAborted();
     }
     return {
       name: result.name as string,
@@ -610,7 +650,8 @@ export class ComfyClient {
   }
 
   /** Retrieve a bounded range from the original Comfy output, never buffer an oversized video. */
-  async viewOutputRange(ref: ComfyMediaRef, offset = 0, limit = 384 * 1024) {
+  async viewOutputRange(ref: ComfyMediaRef, offset = 0, limit = 384 * 1024,
+    options: { mediaRevision?: string; signal?: AbortSignal } = {}) {
     if (
       !safePart(ref.filename) ||
       !safeSub(ref.subfolder || "") ||
@@ -630,9 +671,22 @@ export class ComfyClient {
     });
     const res = await this.requestRaw(
       "/view?" + p.toString(),
-      { headers: { Range: `bytes=${offset}-${offset + limit - 1}` } },
+      { headers: { Range: `bytes=${offset}-${offset + limit - 1}` }, signal: options.signal },
       15000,
     );
+    const revision = (proof: string | Buffer) => createHash("sha256")
+      .update(JSON.stringify(["device-output", this.baseUrl, ref.subfolder || "", ref.filename]))
+      .update(proof).digest("hex");
+    const verifyRevision = async (current?: string) => {
+      if (options.mediaRevision !== undefined && current !== options.mediaRevision) {
+        await res.body?.cancel().catch(() => {});
+        throw Error("媒体版本已变化或无法核实；请从首块重新读取。");
+      }
+    };
+    if (res.headers.get("content-type")?.toLowerCase().includes("text/html")) {
+      await res.body?.cancel().catch(() => {});
+      throw Error("设备返回了页面，无法读取媒体分片。");
+    }
     if (res.status === 206) {
       const m = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(
         res.headers.get("content-range") || "",
@@ -651,6 +705,9 @@ export class ComfyClient {
         await res.body?.cancel();
         throw Error("设备没有返回所请求的媒体分片。");
       }
+      const etag = res.headers.get("etag");
+      const mediaRevision = etag && /^"[^"\r\n]+"$/.test(etag) ? revision(JSON.stringify([etag,total])) : undefined;
+      await verifyRevision(mediaRevision);
       const b = await readBounded(res, end - start + 1);
       if (b.length !== end - start + 1)
         throw Error("设备返回的媒体分片不完整。");
@@ -660,12 +717,15 @@ export class ComfyClient {
         filename: ref.filename,
         total,
         offset,
+        ...(mediaRevision ? {mediaRevision} : {}),
         nextOffset: end + 1 < total ? end + 1 : undefined,
       };
     }
     if (res.status === 200) {
       // Older devices may ignore ranges. Permit a small complete response only.
       const b = await readBounded(res, 4 * 1024 * 1024);
+      const mediaRevision = revision(b);
+      await verifyRevision(mediaRevision);
       if (offset >= b.length) throw Error("媒体分片范围已经变化。");
       const end = Math.min(b.length, offset + limit);
       return {
@@ -674,6 +734,7 @@ export class ComfyClient {
         filename: ref.filename,
         total: b.length,
         offset,
+        mediaRevision,
         nextOffset: end < b.length ? end : undefined,
       };
     }
@@ -806,11 +867,14 @@ export class ComfyClient {
     });
   }
 
-  async getLogs(): Promise<{ entries?: Array<Record<string, unknown>>; raw?: string }> {
+  async getLogs(signal?: AbortSignal): Promise<{ entries?: Array<Record<string, unknown>>; raw?: string }> {
     for (const route of ["/internal/logs/raw", "/logs"]) {
       try {
-        const res = await this.requestRaw(route, { method: "GET" }, 8000, true);
-        if (!res.ok) continue;
+        const res = await this.requestRaw(route, { signal }, 8000);
+        if (!res.ok) {
+          await res.body?.cancel().catch(() => {});
+          continue;
+        }
         const body = (await readBounded(res, 2 * 1024 * 1024)).toString("utf8");
         try {
           const parsed = JSON.parse(body);
@@ -824,32 +888,34 @@ export class ComfyClient {
           return { raw: body };
         }
       } catch {
+        signal?.throwIfAborted();
         // try next endpoint
       }
     }
     return {};
   }
 
-  async getEmbeddings(): Promise<string[]> {
+  async getEmbeddings(signal?: AbortSignal): Promise<string[]> {
     try {
-      const data = await this.requestJson<unknown>("/embeddings", {}, 8000);
+      const data = await this.requestJson<unknown>("/embeddings", {signal}, 8000);
       return Array.isArray(data) ? data.map(String) : [];
     } catch {
       return [];
     }
   }
 
-  async getExtensions(): Promise<string[]> {
+  async getExtensions(signal?: AbortSignal): Promise<string[]> {
     try {
-      const data = await this.requestJson<unknown>("/extensions", {}, 8000);
+      const data = await this.requestJson<unknown>("/extensions", {signal}, 8000);
       return Array.isArray(data) ? data.map(String) : [];
     } catch {
       return [];
     }
   }
 
-  async listUserDataWorkflows(): Promise<string[]> {
-    const signal = this.getEndpointSignal();
+  async listUserDataWorkflows(requestSignal?: AbortSignal): Promise<string[]> {
+    const selection = this.getEndpointSignal();
+    const signal = requestSignal ? AbortSignal.any([requestSignal, selection]) : selection;
     const readListing = async (route: string, allowLegacyFallback = false) => {
       const res = await this.requestRaw(route, { signal }, 8000, false);
       if (!res.ok) {
@@ -896,8 +962,11 @@ export class ComfyClient {
     return v1 ? files(v1) : [];
   }
 
-  async getUserDataFile(relPath: string): Promise<string> {
-    const signal = this.getEndpointSignal();
+  async getUserDataFile(relPath: string, requestSignal?: AbortSignal): Promise<string> {
+    if (!relPath.startsWith("workflows/") || !/\.json$/i.test(relPath) || !safeSub(relPath))
+      throw Error("Invalid ComfyUI userdata workflow path.");
+    const selection = this.getEndpointSignal();
+    const signal = requestSignal ? AbortSignal.any([requestSignal, selection]) : selection;
     const encoded = encodeURIComponent(relPath);
     const res = await this.requestRaw(
       `/api/userdata/${encoded}`,
@@ -917,7 +986,11 @@ export class ComfyClient {
     return content.toString("utf8");
   }
 
-  async saveUserDataFile(relPath: string, content: string): Promise<string> {
+  async saveUserDataFile(relPath: string, content: string, options: {
+    overwrite?: boolean;
+    signal?: AbortSignal;
+    beforeDispatch?: () => void;
+  } = {}): Promise<string> {
     const cleanSub = relPath.replace(/\\/g, "/").replace(/^\/+/, "").replace(/^workflows\//i, "");
     if (!cleanSub || cleanSub.includes("..") || !safeSub(path.posix.dirname(cleanSub) === "." ? "" : path.posix.dirname(cleanSub))) {
       throw new Error("Invalid userdata workflow filename.");
@@ -930,21 +1003,26 @@ export class ComfyClient {
     const dir = path.posix.dirname(cleanSub);
     const normalizedRel = dir === "." ? `workflows/${finalBase}` : `workflows/${dir}/${finalBase}`;
     const res = await this.requestRaw(
-      `/api/userdata/${encodeURIComponent(normalizedRel)}`,
+      `/api/userdata/${encodeURIComponent(normalizedRel)}${options.overwrite === false ? "?overwrite=false" : ""}`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: content,
+        signal: options.signal,
       },
       10000,
       false,
+      options.beforeDispatch,
     );
+    await res.body?.cancel().catch(() => {});
     if (!res.ok) {
       throw new ComfyClientError(
         `Failed to save userdata ${normalizedRel}: HTTP ${res.status}`,
         res.status,
       );
     }
+    if (res.headers.get("content-type")?.toLowerCase().includes("text/html"))
+      throw Error("ComfyUI 未返回可识别的工作流保存回执。请先在原设备核对文件。");
     return normalizedRel;
   }
 }

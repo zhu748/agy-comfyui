@@ -49,6 +49,7 @@ export class ComfySidecarDaemon {
     this.store = new PluginStore(options.dataDir);
     const settings = this.store.getSettings();
     this.client = new ComfyClient(settings.comfyUrl, settings.allowRemote);
+    this.client.setUploadReceiptsFile(path.join(this.store.paths.dataDir, "upload-receipts.json"));
     this.appliedEndpoint=JSON.stringify([settings.comfyUrl,settings.allowRemote]);
     this.ws = new ComfyWsMonitor({
       httpUrl: settings.comfyUrl,

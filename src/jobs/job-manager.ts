@@ -192,7 +192,7 @@ export interface QueueMutationReceipt {
   reason: "preflight_failed" | "endpoint_changed" | "submission_unresolved" | "queue_already_empty" |
     "write_unconfirmed" | "write_rejected" | "verification_failed" | "original_prompts_still_present" |
     "queue_readback_confirmed" | "target_already_terminal" | "target_not_in_queue" | "target_declined" |
-    "target_terminal" | "target_still_active" | "target_not_verified" | "pending_removal_observed";
+    "target_terminal" | "target_still_active" | "target_not_verified" | "pending_removal_observed" | "no_running_target";
   endpoint: string;
   jobId?: string;
   promptId?: string;
@@ -200,6 +200,13 @@ export interface QueueMutationReceipt {
 }
 
 type MutationTarget = Pick<QueueMutationReceipt, "endpoint" | "jobId" | "promptId">;
+type InterruptResult = {
+  interruptedJobId?: string;
+  interruptedExternalPromptId?: string;
+  targetStatus?: "completed" | "failed" | "canceled";
+  receipt: QueueMutationReceipt;
+  error?: unknown;
+};
 type JobObservation = { revision: number; promptId: string; comfyUrl?: string };
 const observation = (job: ComfyJob): JobObservation => ({
   revision: job.revision ?? 0, promptId: job.promptId, comfyUrl: job.comfyUrl,
@@ -233,6 +240,11 @@ function queueIds(rows: ComfyQueueResponse["queue_pending"]) {
   return rows.flatMap(row => typeof row?.[1] === "string" && row[1] ? [row[1]] : []);
 }
 
+function interruptedInHistory(entry: any): boolean {
+  const messages = entry?.status?.messages;
+  return Array.isArray(messages) && messages.some(item => Array.isArray(item) && item[0] === "execution_interrupted");
+}
+
 interface JobWaiter {
   done: (job: ComfyJob) => void;
   progress?: (job: ComfyJob) => void;
@@ -247,9 +259,14 @@ interface JobWaitCheck {
 export class JobManager extends EventEmitter {
   private waiters = new Map<string, Set<JobWaiter>>();
   private waitChecks = new Map<string, JobWaitCheck>();
-  private activeReconcilePromise: Promise<void> | null = null;
-  private activeReconcileIncludesUnresolved = false;
-  private queuedUnresolvedReconcile: Promise<void> | null = null;
+  private activeReconcile?: {
+    endpoint: string;
+    selection?: AbortSignal;
+    epoch: number;
+    includesUnresolved: boolean;
+    task: Promise<void>;
+    followUp?: Promise<void>;
+  };
   private boundHandlers = false;
   private completing = new Map<string, Promise<void>>();
   private archiving = new Map<string, AbortController>();
@@ -446,7 +463,9 @@ export class JobManager extends EventEmitter {
       return Promise.resolve();
     const old = this.matching.get(j.id);
     if (old) return old;
-    const task = this.matchAck(j).finally(() => this.matching.delete(j.id));
+    const task = this.matchAck(j).finally(() => {
+      if (this.matching.get(j.id) === task) this.matching.delete(j.id);
+    });
     this.matching.set(j.id, task);
     return task;
   }
@@ -460,10 +479,12 @@ export class JobManager extends EventEmitter {
       row[3]?.agy_job_id === j.id &&
       row[3]?.client_id === j.clientId;
     const epoch = this.identityEpoch;
+    const selection = this.client.getEndpointSignal?.();
+    const sameTarget = () => !selection?.aborted && epoch === this.identityEpoch && this.current(j);
     const candidates = new Set<string>();
     try {
       const q = await this.client.getQueue();
-      if (!this.current(j)) return;
+      if (!sameTarget()) return;
       for (const row of [
         ...(q.queue_running || []),
         ...(q.queue_pending || []),
@@ -472,7 +493,7 @@ export class JobManager extends EventEmitter {
     } catch {
       /* queue can be empty/offline even though exact history was written */
     }
-    if (!this.current(j)) return;
+    if (!sameTarget()) return;
     if (!candidates.size) {
       const ids = [...this.early]
         .filter(
@@ -492,8 +513,7 @@ export class JobManager extends EventEmitter {
     }
     if (
       candidates.size !== 1 ||
-      !this.current(j) ||
-      epoch !== this.identityEpoch
+      !sameTarget()
     )
       return;
     const live = this.store.acknowledgePrompt(j, [...candidates][0]);
@@ -698,27 +718,65 @@ export class JobManager extends EventEmitter {
     }
   }
 
-  async interruptActive(): Promise<{
-    interruptedJobId?: string;
-    interruptedExternalPromptId?: string;
-  }> {
+  async interruptActive(): Promise<Omit<InterruptResult, "receipt" | "error">> {
+    const {receipt: _receipt, error, ...result} = await this.interruptActiveResult();
+    if (error) throw error;
+    return result;
+  }
+
+  async interruptActiveWithReceipt(): Promise<Omit<InterruptResult, "error">> {
+    const {error: _error, ...result} = await this.interruptActiveResult();
+    return result;
+  }
+
+  private async interruptActiveResult(): Promise<InterruptResult> {
     const endpoint = this.client.getBaseUrl();
     const connection = this.client.getEndpointSignal?.();
     const epoch = this.identityEpoch;
-    const queue = await this.client.getQueue();
-    if (connection?.aborted || endpoint !== this.client.getBaseUrl() || epoch !== this.identityEpoch)
-      throw Error("ComfyUI endpoint changed before interrupt; no interrupt request was sent.");
-    const id = queue.queue_running?.[0]?.[1];
-    if (!id) return {};
-    const job = this.find(id);
-    // This is the explicitly confirmed device-wide control. Individual job
-    // cancellation must use cancelPrompt's scoped route instead.
-    await this.client.interruptActive(id);
-    if (job) {
-      await this.reconcileSingleJob(job.id);
-      return { interruptedJobId: job.id };
+    const sameTarget = () => !connection?.aborted && endpoint === this.client.getBaseUrl() && epoch === this.identityEpoch;
+    let promptId: string | undefined;
+    try {
+      const queue = await this.client.getQueue();
+      if (!sameTarget()) throw Error("ComfyUI endpoint changed before interrupt; no interrupt request was sent.");
+      promptId = queue.queue_running?.[0]?.[1];
+    } catch (error) {
+      return {error, receipt:{endpoint,requestStatus:"not_sent",verificationStatus:"not_checked",
+        reason:sameTarget()?"preflight_failed":"endpoint_changed",diagnostic:mutationDiagnostic("preflight",error)}};
     }
-    return { interruptedExternalPromptId: id };
+    if (!promptId) return {receipt:{endpoint,requestStatus:"not_needed",verificationStatus:"confirmed",reason:"no_running_target"}};
+    const job = this.find(promptId);
+    const target = {endpoint,promptId};
+    try {
+      await this.client.interruptActive(promptId);
+    } catch (error) {
+      const receipt = mutationWriteFailure(target,error);
+      if (receipt.requestStatus === "not_sent" && !sameTarget()) receipt.reason = "endpoint_changed";
+      return {error,receipt};
+    }
+    try {
+      if (!sameTarget()) throw Error("ComfyUI endpoint changed before interrupt readback.");
+      const [queue, history] = await Promise.all([this.client.getQueue(),this.client.getHistory(promptId)]);
+      if (!sameTarget()) throw Error("ComfyUI endpoint changed during interrupt readback.");
+      const entry = history[promptId];
+      if (job && entry) await this.reconcileHistoryEntry(job,entry);
+      if (!sameTarget()) throw Error("ComfyUI endpoint changed during interrupt readback.");
+      this.store.syncIfModifiedExternally();
+      const observed = job ? this.store.getJob(job.id) : undefined;
+      const exact = entry && (!Array.isArray(entry.prompt) || entry.prompt[1] === promptId) ? entry : undefined;
+      const status = observed?.promptId === promptId && isTerminal(observed.status) ? observed.status
+        : !job && interruptedInHistory(exact) ? "canceled"
+        : !job && exact?.status?.status_str === "error" ? "failed"
+        : !job && (exact?.status?.completed || exact?.status?.status_str === "success") ? "completed" : undefined;
+      if (status) return {targetStatus:status,
+        ...(status === "canceled" ? job ? {interruptedJobId:job.id} : {interruptedExternalPromptId:promptId} : {}),
+        receipt:{...target,requestStatus:"acknowledged",verificationStatus:"confirmed",reason:"target_terminal"},
+      };
+      const active = queue.queue_running.some(row=>row[1]===promptId) || queue.queue_pending.some(row=>row[1]===promptId);
+      return {receipt:{...target,requestStatus:"acknowledged",verificationStatus:active?"still_active":"inconclusive",
+        reason:active?"target_still_active":"target_not_verified"}};
+    } catch (error) {
+      return {receipt:verificationFailure(target,"acknowledged",error,sameTarget()?"verification_failed":"endpoint_changed")};
+    }
   }
 
   private bindWsEvents(): void {
@@ -741,6 +799,7 @@ export class JobManager extends EventEmitter {
       for (const id of this.recoveries.keys()) this.clearRecovery(id);
       for (const t of this.ackTimers.values()) clearTimeout(t);
       this.ackTimers.clear();
+      this.matching.clear();
       this.early.clear();
       this.externalExecution = null;
       this.identityEpoch++;
@@ -749,10 +808,11 @@ export class JobManager extends EventEmitter {
     this.ws.on("endpoint_changing", stopRecoveries);
 
     this.ws.on("initial_open", () => {
-      const beforeOpen = this.activeReconcilePromise;
       const epoch = this.identityEpoch;
       const url = this.client.getBaseUrl();
       const endpoint = this.client.getEndpointSignal?.();
+      const active = this.activeReconcile;
+      const beforeOpen = active?.endpoint === url && active.selection === endpoint && active.epoch === epoch ? active.task : undefined;
       // The process startup scan can run before the device is ready. A later
       // first socket open is not a reconnect, so give persisted work a fresh
       // read-only pass rather than joining the still-failing pre-open one.
@@ -1079,11 +1139,12 @@ export class JobManager extends EventEmitter {
     opts.signal?.throwIfAborted();
     const comfyUrl = this.client.getBaseUrl();
     const endpoint = this.client.getEndpointSignal?.();
+    const signal = opts.signal && endpoint ? AbortSignal.any([opts.signal, endpoint]) : opts.signal ?? endpoint;
     if (opts.endpoint && comfyUrl !== opts.endpoint) throw Error("请先连接原任务所用的 ComfyUI 端点。");
-    const catalog = await this.client.catalogForSubmit(opts.verifiedCatalog);
-    opts.signal?.throwIfAborted();
-    await this.ws.ready();
-    opts.signal?.throwIfAborted();
+    const catalog = await this.client.catalogForSubmit(opts.verifiedCatalog, signal);
+    signal?.throwIfAborted();
+    await this.ws.ready(5000, signal);
+    signal?.throwIfAborted();
     await assertNativeNodePolicy(opts.prompt, catalog, comfyUrl, {
       mediaInputs: this.client.recentInputMedia(opts.studioScope),
     });
@@ -1149,12 +1210,7 @@ export class JobManager extends EventEmitter {
       requeuedFromJobId: opts.requeuedFromJobId,
     };
 
-    // Save job BEFORE POST /prompt so ultra-fast WS execution events always correlate cleanly!
-    opts.signal?.throwIfAborted();
-    opts.beforeDispatch?.();
-    this.store.saveJob(job);
-    this.emit("job_updated", job);
-
+    let dispatched = false;
     try {
       const res = await this.client.queuePrompt(opts.prompt, {
         clientId,
@@ -1162,6 +1218,15 @@ export class JobManager extends EventEmitter {
         outputNodes: opts.outputNodes,
         front: opts.front,
         catalog,
+        beforeDispatch: () => {
+          // Route negotiation can await HTTP. Recheck admission at the actual
+          // send boundary and persist the job before execution events can arrive.
+          signal?.throwIfAborted();
+          opts.beforeDispatch?.();
+          this.store.saveJob(job);
+          dispatched = true;
+          this.emit("job_updated", job);
+        },
         extraData: {
           agy_job_id: jobId,
           ...(opts.conversationId
@@ -1178,6 +1243,7 @@ export class JobManager extends EventEmitter {
       // ComfyUI's `number` is a monotonically assigned queue key, not the current position.
       return this.store.getJob(job.id) || latest;
     } catch (err: any) {
+      if (!dispatched) throw err;
       const live = this.store.getJob(job.id) || job;
       if (isTerminal(live.status) || !live.pendingPromptAck) return live;
       if ([400, 401, 403, 404, 405, 413, 415, 422].includes(err?.status)) {
@@ -1530,7 +1596,8 @@ export class JobManager extends EventEmitter {
     const verifyQueue = async () => {
       const q = await this.client.getQueue();
       assertSame();
-      return [...queueIds(q.queue_running), ...queueIds(q.queue_pending)].includes(job.promptId);
+      if (q.queue_running.some(row=>row[1]===job.promptId)) return "running";
+      if (q.queue_pending.some(row=>row[1]===job.promptId)) return "pending";
     };
 
     try {
@@ -1542,14 +1609,29 @@ export class JobManager extends EventEmitter {
         const active = await verifyQueue();
         const hasHistory = await verifyHistory();
         if (isTerminal(readLive().status)) return observe("confirmed", "target_terminal");
-        if (active) return observe("still_active", "target_still_active");
         const live = readLive();
-        if (hasHistory || live.status === "running" || !matchesObservation(live, before))
-          return observe("inconclusive", "target_not_verified");
-        const committed = this.finalizeCanceled({ ...live }, "Canceled (deleted_pending)", before);
-        return committed ? observe("confirmed", "pending_removal_observed")
-          : isTerminal(readLive().status) ? observe("confirmed", "target_terminal")
-          : observe("inconclusive", "target_not_verified");
+        if (active === "running" && !hasHistory) {
+          // The pending-only deletion raced the start. This is a separate
+          // state-checked request for the same prompt, on the per-ID endpoint.
+          try {
+            const canceled = await this.client.cancelRunningPrompt(job.promptId);
+            result = {action:canceled?"interrupted_running":"not_found",requestStatus:"acknowledged"};
+          } catch (error) {
+            const receipt = mutationWriteFailure(target,error);
+            if (receipt.requestStatus === "rejected" && [404,405,501].includes(receipt.diagnostic?.httpStatus ?? 0))
+              return observe("still_active", "target_still_active");
+            if (receipt.requestStatus === "not_sent" && !sameEndpoint()) receipt.reason = "endpoint_changed";
+            return {job:readLive(),error,receipt};
+          }
+        } else {
+          if (active) return observe("still_active", "target_still_active");
+          if (hasHistory || live.status === "running" || !matchesObservation(live, before))
+            return observe("inconclusive", "target_not_verified");
+          const committed = this.finalizeCanceled({ ...live }, "Canceled (deleted_pending)", before);
+          return committed ? observe("confirmed", "pending_removal_observed")
+            : isTerminal(readLive().status) ? observe("confirmed", "target_terminal")
+            : observe("inconclusive", "target_not_verified");
+        }
       }
 
       // The scoped interrupt acknowledges a request, not that the GPU stopped.
@@ -1574,7 +1656,7 @@ export class JobManager extends EventEmitter {
   async retryJob(
     jobId: string,
     overrideConversationId?: string,
-    options: { reservedJobId?: string; studioScope?: string; signal?: AbortSignal } = {},
+    options: Pick<SubmitJobOptions, "reservedJobId" | "studioScope" | "signal" | "verifiedCatalog" | "beforeDispatch"> = {},
   ): Promise<ComfyJob> {
     options.signal?.throwIfAborted();
     this.store.syncIfModifiedExternally();
@@ -1612,33 +1694,35 @@ export class JobManager extends EventEmitter {
       outputNodes: prev.outputNodes,
       endpoint: prev.comfyUrl,
       signal: options.signal,
+      verifiedCatalog: options.verifiedCatalog,
+      beforeDispatch: options.beforeDispatch,
     });
   }
 
   async reconcileActiveJobs(
     options: { includeUnresolved?: boolean } = {},
   ): Promise<void> {
-    if (this.activeReconcilePromise) {
-      if (!options.includeUnresolved || this.activeReconcileIncludesUnresolved)
-        return this.activeReconcilePromise;
-      if (!this.queuedUnresolvedReconcile) {
+    const endpoint = this.client.getBaseUrl();
+    const selection = this.client.getEndpointSignal?.();
+    const epoch = this.identityEpoch;
+    const sameTarget = () => !selection?.aborted && epoch === this.identityEpoch && this.client.getBaseUrl() === endpoint;
+    const previous = this.activeReconcile;
+    if (previous?.endpoint === endpoint && previous.selection === selection && previous.epoch === epoch) {
+      if (!options.includeUnresolved || previous.includesUnresolved)
+        return previous.task;
+      if (!previous.followUp) {
         // A routine queue refresh can be in flight when reconnect asks for
         // exact-history checks on unresolved jobs. Coalesce that stronger
         // request into one follow-up instead of silently dropping it.
-        const followUp = () => {
-          this.queuedUnresolvedReconcile = null;
-          return this.reconcileActiveJobs({ includeUnresolved: true });
+        const followUp = async () => {
+          if (sameTarget()) await this.reconcileActiveJobs({ includeUnresolved: true });
         };
-        this.queuedUnresolvedReconcile = this.activeReconcilePromise.then(followUp, followUp);
+        previous.followUp = previous.task.then(followUp, followUp);
       }
-      return this.queuedUnresolvedReconcile;
+      return previous.followUp;
     }
-    this.activeReconcileIncludesUnresolved = options.includeUnresolved === true;
-    this.activeReconcilePromise = (async () => {
+    const task = (async () => {
       this.store.syncIfModifiedExternally();
-      const endpoint = this.client.getBaseUrl();
-      const connection = this.client.getEndpointSignal?.();
-      const sameTarget = () => !connection?.aborted && this.client.getBaseUrl() === endpoint;
       // Resume per-job watchers after process restart. An already expired/unresolved
       // job receives at most one check on explicit recovery, never a new timer loop.
       const jobs = this.store.listJobs().filter((j) => this.current(j));
@@ -1727,14 +1811,11 @@ export class JobManager extends EventEmitter {
         }
         await this.reconcileSingleJob(job.id);
       }
-    })();
-
-    try {
-      await this.activeReconcilePromise;
-    } finally {
-      this.activeReconcilePromise = null;
-      this.activeReconcileIncludesUnresolved = false;
-    }
+    })().finally(() => {
+      if (this.activeReconcile?.task === task) this.activeReconcile = undefined;
+    });
+    this.activeReconcile = {endpoint, selection, epoch, task, includesUnresolved: options.includeUnresolved === true};
+    return task;
   }
 
   async reconcileSingleJob(
@@ -1744,12 +1825,15 @@ export class JobManager extends EventEmitter {
   ): Promise<void> {
     this.store.syncIfModifiedExternally();
     const before = this.store.getJob(jobId);
+    const epoch = this.identityEpoch;
+    const endpoint = this.client.getEndpointSignal?.();
     if (
       !ackAlreadyChecked &&
       before?.pendingPromptAck &&
       !isTerminal(before.status)
     )
       await this.verifyAck(before);
+    if (endpoint?.aborted || epoch !== this.identityEpoch) return;
     const job = this.store.getJob(jobId);
     if (!job) return;
     if (isTerminal(job.status)) {
@@ -1757,8 +1841,6 @@ export class JobManager extends EventEmitter {
       return;
     }
     if (!this.current(job)) return;
-    const epoch = this.identityEpoch;
-    const endpoint = this.client.getEndpointSignal?.();
 
     try {
       const history = await this.client.getHistory(job.promptId);
@@ -1805,11 +1887,7 @@ export class JobManager extends EventEmitter {
     const messages = Array.isArray(entry?.status?.messages)
       ? entry.status.messages
       : [];
-    if (
-      messages.some(
-        (m: any) => Array.isArray(m) && m[0] === "execution_interrupted",
-      )
-    ) {
+    if (interruptedInHistory(entry)) {
       this.finalizeCanceled(job, "ComfyUI execution interrupted (history)", undefined, entry.outputs);
       return;
     }
@@ -2180,7 +2258,7 @@ function promptIssues(value: unknown): ComfyJob["submissionIssues"] {
   return issues.length ? issues : undefined;
 }
 
-export function isTerminal(status: ComfyJob["status"]): boolean {
+export function isTerminal(status: ComfyJob["status"]): status is "completed" | "failed" | "canceled" {
   return status === "completed" || status === "failed" || status === "canceled";
 }
 

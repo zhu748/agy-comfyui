@@ -29,13 +29,13 @@ import { assertAllowedComfyUrl, selectBestComfyEndpoint } from "../comfyui/disco
 import type { ComfyWsMonitor } from "../comfyui/ws-monitor.js";
 import { assertPathAuthorized, guessMimeType } from "../config/paths.js";
 import type { JobManager } from "../jobs/job-manager.js";
-import { ExternalAttachSelectionError, isTerminal } from "../jobs/job-manager.js";
+import { ExternalAttachSelectionError, extractMediaRefsFromOutputMap, isTerminal } from "../jobs/job-manager.js";
 import { logger } from "../shared/logger.js";
 import { formatJobTextView } from "../shared/job-text-view.js";
 import { jobTextViewSchema } from "./job-text-schema.js";
 import type { ComfyJob, PluginSettings, WorkflowRecord } from "../shared/types.js";
-import { WorkflowVariantStoreError, type PluginStore } from "../store/store.js";
-import { alignInstalledModelOptions, gatherAnalyzeContext, gatherAnalyzeContextForWorkflow, validateWorkflow } from "../workflows/analyze.js";
+import { WorkflowRevisionConflictError, WorkflowVariantStoreError, type PluginStore } from "../store/store.js";
+import { alignInstalledModelOptions, gatherAnalyzeContext, gatherAnalyzeContextForWorkflow, validateWorkflow, type AnalyzeContext } from "../workflows/analyze.js";
 import { findApiConnectedComponents } from "../workflows/graph.js";
 import { buildWorkflowEdgeDraft, isWorkflowEdgeDraftId, isWorkflowEdgeDraftName } from "../workflows/edge-draft.js";
 import { isConnectionInputName, isConnectionNodeId, prepareWorkflowEdgeVariant, workflowConnectionView, WORKFLOW_CONNECTION_LIMITS } from "../workflows/connection-view.js";
@@ -67,6 +67,8 @@ import {
   checkPluginUpdate,
   detectInstallInfo,
   isTestVersion,
+  COMMIT_ID,
+  UPDATE_BRANCH_NAME,
   UPDATE_BRANCH,
 } from "../config/updater.js";
 import { VERSION } from "../scoped/service/common.js";
@@ -76,6 +78,8 @@ const seedFields = {
   seedStrategy: z.enum(["fixed", "increment", "random"]).optional(),
   seedKey: z.string().min(1).max(256).optional().describe("The saved workflow parameter key when several Seed inputs are editable (or '__ALL__' for all samplers)."),
 };
+const updateBranchSchema = z.string().max(120).regex(UPDATE_BRANCH_NAME).optional();
+const expectedUpdateCommitSchema = z.string().regex(COMMIT_ID).optional();
 const batchRunFields = {
   managedBatch: z.boolean().optional().describe("Stage locally and dispatch one item at a time."),
   startPaused: z.boolean().optional().describe("Create a managed batch without sending an item until resumed."),
@@ -372,6 +376,7 @@ export function summarizeJobForModel(job: ComfyJob, includePreview = false) {
         }
       : {}),
     origin: job.origin,
+    ...(job.requeuedFromJobId ? {requeuedFromJobId:job.requeuedFromJobId} : {}),
     submissionStatus: job.origin === "external" ? "attached" : job.submissionStatus ??
       (job.pendingPromptAck ? "unconfirmed" : "accepted"),
     submissionIssues: job.submissionIssues,
@@ -560,6 +565,22 @@ function effectiveVariant(row: PreparedVariant, catalog: Record<string, any> | u
   return {...row,effective};
 }
 
+function setWorkflowDefaults(workflow: WorkflowRecord, values: Record<string, unknown>) {
+  const previous = workflow.apiPrompt;
+  const { prompt } = configuredPrompt(previous, workflow.params, values);
+  workflow.apiPrompt = prompt;
+  workflow.params = workflow.params.map(param => {
+    const before = previous[param.nodeId]?.inputs?.[param.inputName];
+    const after = prompt[param.nodeId]?.inputs?.[param.inputName];
+    return Object.is(before, after) ? param : { ...param, currentValue: after };
+  });
+  workflow.loadArea = workflow.loadArea.map(slot => {
+    const value = prompt[slot.nodeId]?.inputs?.[slot.inputName];
+    return typeof value === "string" ? { ...slot, filename: value } : slot;
+  });
+  workflow.verified = false;
+}
+
 function extendVariant(row: PreparedVariant, specs: WorkflowRecord['params'], values: Record<string, unknown>): PreparedVariant {
   if (row.issue || !row.configured || !Object.keys(values).length) return row;
   // Apply only the next layer. In particular never run the user's original
@@ -659,7 +680,9 @@ function planLoadArea(ctx:ToolRuntimeContext,loadArea?:Record<string,string>):Lo
     return {slot,value:relativePath,file,stamp:mediaStamp(st),media:{relativePath,mime}};
   });
 }
-async function resolveLoadAreaMedia(ctx:ToolRuntimeContext,plan:LoadPlan[],check:()=>void,beforeUpload?:()=>void):Promise<Record<string,string>>{
+const loadAreaSchema = z.record(z.string(), z.string()).optional();
+
+async function resolveLoadAreaMedia(ctx:ToolRuntimeContext,plan:LoadPlan[],check:()=>void,beforeUpload:()=>void,signal:AbortSignal):Promise<Record<string,string>>{
   const mapped:Record<string,string>={};
   for(const p of plan){
     if(!p.file){mapped[p.slot]=p.value;continue;}
@@ -671,8 +694,7 @@ async function resolveLoadAreaMedia(ctx:ToolRuntimeContext,plan:LoadPlan[],check
       if(buf.length!==st.size||mediaStamp(fs.fstatSync(fd))!==p.stamp)throw Error('选定媒体在读取期间变更；未上传。');
     }finally{fs.closeSync(fd);}
     check();
-    beforeUpload?.();
-    const uploaded=await ctx.client.uploadMedia(buf,path.basename(file),{type:"input",overwrite:false,studioScope:callScope()?.contextId});
+    const uploaded=await ctx.client.uploadMedia(buf,path.basename(file),{type:"input",overwrite:false,studioScope:callScope()?.contextId,signal,beforeDispatch:beforeUpload});
     mapped[p.slot]=uploaded.subfolder ? uploaded.subfolder+'/'+uploaded.name : uploaded.name;
   }
   return mapped;
@@ -728,6 +750,8 @@ function registerAppTool<TInput extends z.ZodType>(
 }
 
 export function registerComfyTools(server: Pick<McpServer,"registerTool"|"registerResource">, ctx: ToolRuntimeContext): void {
+  let runningInstall: ReturnType<typeof detectInstallInfo> | undefined;
+  try { runningInstall = detectInstallInfo(undefined, ctx.store.paths.dataDir); } catch { /* Optional in test and development hosts. */ }
   const epoch = ctx.endpointEpoch ?? { value: 0 };
   const attachReceipts = queueAttachReceipts();
   const edgeReceipts=edgeSaveProofs();
@@ -737,6 +761,63 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
   const checkCurrent = (serial: number) => {
     if (serial !== epoch.value) throw Error('连接选择已被较新的操作取代；未改动端点。');
   };
+
+  async function syncUserDataWorkflows(signal: AbortSignal) {
+    const serial = epoch.value, selection = ctx.client.getEndpointSignal();
+    const deviceChanged = () => selection.aborted || serial !== epoch.value;
+    const readSignal = AbortSignal.any([signal, selection]);
+    const files = await ctx.client.listUserDataWorkflows(readSignal);
+    ctx.store.syncIfModifiedExternally();
+    const existing = new Set(ctx.store.listWorkflows().map(workflow => workflow.name.toLowerCase()));
+    const imported: Array<{ id: string; name: string; file: string }> = [];
+    const skipped: string[] = [], failed: string[] = [];
+    let info: AnalyzeContext | undefined;
+    for (const file of files) {
+      signal.throwIfAborted();
+      if (deviceChanged()) break;
+      const name = path.posix.basename(file, ".json");
+      if (existing.has(name.toLowerCase())) {
+        skipped.push(file);
+        continue;
+      }
+      try {
+        const raw = parseWorkflowJson(await ctx.client.getUserDataFile(`workflows/${file}`, readSignal));
+        if (deviceChanged()) break;
+        info ??= await gatherAnalyzeContext(ctx.client, [], undefined, readSignal);
+        signal.throwIfAborted();
+        if (deviceChanged()) break;
+        const workflow = importWorkflowJson(ctx.store, raw, { name, overwrite: false }, info);
+        existing.add(name.toLowerCase());
+        imported.push({ id: workflow.id, name: workflow.name, file });
+      } catch (error) {
+        signal.throwIfAborted();
+        if (deviceChanged()) break;
+        failed.push(file);
+        logger.warn("userdata", `Workflow sync failed: ${String(error).slice(0, 420)}`);
+      }
+    }
+    const interrupted = deviceChanged();
+    return { ok: !interrupted && !failed.length, found: files.length, imported, skipped, failed, interrupted };
+  }
+
+  async function saveUserDataWorkflow(workflowId: string, options: {
+    filename?: string; format?: "original" | "api"; overwrite?: boolean; expectedWorkflowUpdatedAt?: string;
+  }, signal: AbortSignal) {
+    const { filename, format = "original", overwrite, expectedWorkflowUpdatedAt } = options;
+    ctx.store.syncIfModifiedExternally();
+    const wf = expectedWorkflowUpdatedAt === undefined ? ctx.store.getWorkflow(workflowId)
+      : pinnedWorkflow(ctx.store, expectedWorkflowUpdatedAt, workflowId, false, false);
+    if (!wf) return { error: `Workflow "${workflowId}" not found.` };
+    const defaultName = wf.name.replace(/[^\w.\-\u4e00-\u9fa5]+/g, "_");
+    const target = filename || `${defaultName}${format === "api" ? "-api" : ""}.json`;
+    const content = JSON.stringify(format === "api" ? wf.apiPrompt : wf.rawWorkflow, null, 2);
+    const savedPath = await ctx.client.saveUserDataFile(target, content, {
+      signal, overwrite: overwrite ?? format === "original",
+      beforeDispatch: expectedWorkflowUpdatedAt === undefined ? undefined :
+        () => assertWorkflowRevision(ctx.store, expectedWorkflowUpdatedAt, wf.id),
+    });
+    return { ok: true, savedPath, format, workflowUpdatedAt: wf.updatedAt };
+  }
   async function readWorkflowEditor(workflowId:string|undefined,expected:string|undefined,view:EditorView|undefined,signal:AbortSignal) {
     const fail=(code:string,error:string)=>jsonTextResult({ok:false,code,error},[],true);
     if(!expected || !view)return fail('WORKFLOW_EDITOR_INVALID_REQUEST','读取编辑器必须明确选择视图，并提供列表中的精确工作流 ID 和版本。');
@@ -804,11 +885,11 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       throw error;
     }
   }
-  const verifiedGraph = async (graph:Record<string,any>, live:boolean, notice?:{info:Awaited<ReturnType<typeof gatherAnalyzeContext>>,url:string,serial:number,mediaInputs?:LocalMedia[]}) => {
-    const url=notice?.url??ctx.client.getBaseUrl(), serial=notice?.serial??epoch.value;
-    const info=notice?.info??(live?await gatherAnalyzeContext(ctx.client):{});
+  type LiveNote = { info: AnalyzeContext; url: string; serial: number; mediaInputs?: LocalMedia[] };
+  const verifiedGraph = async (graph:Record<string,any>, notice:LiveNote) => {
+    const {url, serial, info} = notice;
     const inspected=validateWorkflow(graph,info);
-    const policy=await checkNativeNodePolicy(inspected.apiPrompt,info.objectInfo,url,{mediaInputs:[...ctx.client.recentInputMedia(callScope()?.contextId),...(notice?.mediaInputs??[])]});
+    const policy=await checkNativeNodePolicy(inspected.apiPrompt,info.objectInfo,url,{mediaInputs:[...ctx.client.recentInputMedia(callScope()?.contextId),...(notice.mediaInputs??[])]});
     if (serial!==epoch.value || url!==ctx.client.getBaseUrl()) throw Error("核对工作流期间连接已切换；未提交。");
     return {
       ...inspected,
@@ -909,18 +990,18 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     }
   }
 
-  type LiveNote = NonNullable<Parameters<typeof verifiedGraph>[2]>;
   const catalogFrom=(info:LiveNote['info'])=> info.objectInfo && typeof info.objectInfo==='object' && !Array.isArray(info.objectInfo) && Object.keys(info.objectInfo).length ? info.objectInfo : undefined;
   async function checkVariants(rows: PreparedVariant[], note: LiveNote, live: boolean, signal?: AbortSignal) {
     const checked: Array<PreparedVariant & {validation?: Awaited<ReturnType<typeof verifiedGraph>>}> = [];
     for (const entry of rows) {
       signal?.throwIfAborted();
       checkCurrent(note.serial);
-      checked.push({...entry,...(live && entry.effective ? {validation:await verifiedGraph(entry.effective,true,note)} : {})});
+      checked.push({...entry,...(live && entry.effective ? {validation:await verifiedGraph(entry.effective,note)} : {})});
+      signal?.throwIfAborted();
     }
     return checked;
   }
-  async function validateNativeWorkflow(args: VariantInput & {workflowId?:string;workflowJson?:string|Record<string,unknown>;checkRemoteServer?:boolean;includePlan?:boolean;expectedWorkflowUpdatedAt?:string;includeNodeCandidates?:boolean}, signal:AbortSignal) {
+  async function validateNativeWorkflow(args: VariantInput & {workflowId?:string;workflowJson?:string|Record<string,unknown>;loadArea?:Record<string,string>;checkRemoteServer?:boolean;includePlan?:boolean;expectedWorkflowUpdatedAt?:string;includeNodeCandidates?:boolean}, signal:AbortSignal) {
     const {workflowId,workflowJson,outputNodes,checkRemoteServer=true,includePlan,expectedWorkflowUpdatedAt,includeNodeCandidates}=args;
     ctx.store.syncIfModifiedExternally();
     let saved:WorkflowRecord|undefined;
@@ -936,8 +1017,12 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     try { raw=saved?.apiPrompt??parseWorkflowInput(workflowJson!); }
     catch(error) { return{valid:false,staticValid:false,liveValidated:false,issues:[variantIssue('INVALID_WORKFLOW',error)]}; }
 
-    const note:LiveNote={url:ctx.client.getBaseUrl(),serial:epoch.value,info:{}};
-    if(checkRemoteServer)note.info=await gatherAnalyzeContextForWorkflow(ctx.client, raw);
+    let mediaPlan: LoadPlan[];
+    try { mediaPlan = planLoadArea(ctx,args.loadArea); }
+    catch(error) { return{valid:false,staticValid:false,liveValidated:false,issues:[variantIssue('INVALID_LOAD_AREA',error)]}; }
+    const mediaInputs=mediaPlan.flatMap(item=>item.media?[item.media]:[]);
+    const note:LiveNote={url:ctx.client.getBaseUrl(),serial:epoch.value,info:{},mediaInputs};
+    if(checkRemoteServer)note.info=await gatherAnalyzeContextForWorkflow(ctx.client, raw, signal);
     signal.throwIfAborted();
     if (note.serial !== epoch.value || note.url !== ctx.client.getBaseUrl())throw Error("核对工作流期间连接已切换；请重新校验当前设备。");
     const catalog=catalogFrom(note.info);
@@ -947,7 +1032,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       else {const inspected=validateWorkflow(raw,note.info);base=inspected.apiPrompt;format=inspected.format;}
     } catch(error) { return{valid:false,staticValid:false,liveValidated:false,issues:[variantIssue('INVALID_WORKFLOW',error)]}; }
     const specs=saved?.params??extractWorkflowParams(base).params;
-    const prepared=prepareWorkflowVariants(base,specs,args,catalog);
+    const prepared=prepareWorkflowVariants(base,specs,args,catalog,Object.fromEntries(mediaPlan.map(item=>[item.slot,item.value])));
     const rows=await checkVariants(prepared.rows,note,checkRemoteServer,signal);
     let nodeCandidates:unknown;
     if(includeNodeCandidates){
@@ -991,6 +1076,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     const revision=saved?.updatedAt;
     const plan=includePlan?{executionPlan:{
       validationOnly:true,revalidationRequired:true,
+      ...(args.loadArea!==undefined?{loadArea:{overrideCount:mediaPlan.length,uploadsRequired:mediaInputs.length}}:{}),
       ...(revision && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(revision)?{workflowUpdatedAt:revision}:{}),
       catalogState:catalog?'available':checkRemoteServer?'unavailable':'not_requested',
       outputSelection:{mode:outputNodes?'explicit':'all',status:first.issue?.code==='INVALID_OUTPUT'?'invalid':!firstEffective?'not_checked':outputs?'verified':'unverified',
@@ -1152,24 +1238,31 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         includeExtensions: z.boolean().optional().default(false),
       }),
     },
-    async ({ includeQueueDetails, includeLogs, includeEmbeddings, includeExtensions }) => {
+    async ({ includeQueueDetails, includeLogs, includeEmbeddings, includeExtensions }, extra) => {
       ctx.store.syncIfModifiedExternally();
       const serial=epoch.value,endpoint=ctx.client.getBaseUrl();
-      const stats = await ctx.client.getSystemStats();
-      checkCurrent(serial);
-      const features = await ctx.client.getFeatures();
-      checkCurrent(serial);
-      const queue = await ctx.client.getQueue();
+      const signal = AbortSignal.any([extra.signal,ctx.client.getEndpointSignal()]);
+      const [stats, features, queue, logs, embeddings, extensions] = await Promise.all([
+        ctx.client.getSystemStats(signal), ctx.client.getFeatures(signal), ctx.client.getQueue(signal),
+        includeLogs ? ctx.client.getLogs(signal).catch(() => undefined) : undefined,
+        includeEmbeddings ? ctx.client.getEmbeddings(signal).catch(() => []) : undefined,
+        includeExtensions ? ctx.client.getExtensions(signal).catch(() => []) : undefined,
+      ]);
+      signal.throwIfAborted();
       checkCurrent(serial);
       const jobs = ctx.store.listJobs().filter(j=>visibleJob(j)&&(!j.comfyUrl||j.comfyUrl===endpoint));
+      const jobsByPrompt = new Map(jobs.filter(job => job.comfyUrl === endpoint && !job.comfyEndpointInferred)
+        .map(job => [job.promptId, job]));
 
       const summarizeQueueItem = (row: unknown[]) => {
-        const num = Number(row?.[0] ?? 0);
-        const pid = String(row?.[1] ?? "");
+        const pid = String(row[1]);
         const promptObj = row?.[2] && typeof row[2] === "object" ? (row[2] as Record<string, any>) : {};
-        const owned = pid ? jobs.find((j) => j.promptId === pid) : undefined;
+        const candidate = jobsByPrompt.get(pid);
+        const meta = row[3] as { agy_job_id?: unknown; client_id?: unknown } | undefined;
+        const owned = candidate && (!meta?.agy_job_id || candidate.origin === "external" || meta.agy_job_id === candidate.id)
+          && (!meta?.client_id || !candidate.clientId || meta.client_id === candidate.clientId) ? candidate : undefined;
         return {
-          queueNumber: num,
+          queueNumber: projectedQueueNumber(row),
           promptId: pid,
           nodeCount: Object.keys(promptObj).length,
           ...(owned ? { knownJobId: owned.id, workflowName: owned.workflowName } : {}),
@@ -1178,26 +1271,22 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
 
       const extras: Record<string, unknown> = {};
       if (includeQueueDetails) {
+        const pending = leadingPendingQueue(queue.queue_pending);
         extras.queueDetails = {
-          running: (queue.queue_running || []).slice(0, 20).map(summarizeQueueItem),
-          pending: (queue.queue_pending || []).slice(0, 50).map(summarizeQueueItem),
+          running: queue.queue_running.slice(0, QUEUE_READBACK_LIMITS.running).map(summarizeQueueItem),
+          pending: pending.rows.slice(0, 50).map(summarizeQueueItem),
+          ...(pending.malformedPriorities ? {pendingOrderVerified:false} : {}),
         };
       }
       if (includeLogs) {
-        const logRes = await ctx.client.getLogs().catch(() => ({ entries: undefined, raw: undefined }));
-        extras.logs = logRes.entries
-          ? { entries: logRes.entries.slice(-120) }
-          : logRes.raw
-            ? { raw: logRes.raw.slice(-16384) }
+        extras.logs = logs?.entries
+          ? { entries: logs.entries.slice(-120) }
+          : logs?.raw
+            ? { raw: logs.raw.slice(-16384) }
             : {};
       }
-      if (includeEmbeddings) {
-        extras.embeddings = (await ctx.client.getEmbeddings().catch(() => [])).slice(0, 200);
-      }
-      if (includeExtensions) {
-        extras.extensions = (await ctx.client.getExtensions().catch(() => [])).slice(0, 200);
-      }
-      checkCurrent(serial);
+      if (embeddings) extras.embeddings = embeddings.slice(0, 200);
+      if (extensions) extras.extensions = extensions.slice(0, 200);
 
       return jsonTextResult({
         url: endpoint,
@@ -1223,14 +1312,14 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
   server.registerTool(
     "comfyui_check_update",
     {
-      title: "Check Plugin Update (GitHub main)",
+      title: "Check Official or Experimental Plugin Update",
       description:
-        "Check the upstream GitHub main branch (zhu748/agy-comfyui) for plugin updates. Compares the local version (including beta/test tag) and local commit against main without making modifications.",
-      inputSchema: z.strictObject({}),
+        "Check the selected branch of zhu748/agy-comfyui (default main). A commit matching the release map is official; other known commits are experimental. A changed commit can be updated with the same version number.",
+      inputSchema: z.strictObject({branch:updateBranchSchema}),
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
-    async () => {
-      const res = await checkPluginUpdate({ dataDir: ctx.store.paths.dataDir });
+    async ({branch}) => {
+      const res = await checkPluginUpdate({ dataDir: ctx.store.paths.dataDir, branch });
       return jsonTextResult(res);
     },
   );
@@ -1238,16 +1327,18 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
   server.registerTool(
     "comfyui_update_plugin",
     {
-      title: "Update Plugin from GitHub main",
+      title: "Apply Official or Experimental Plugin Update",
       description:
-        "Download, validate, and apply plugin update from GitHub main branch (zhu748/agy-comfyui) according to install mode (git, agy managed CLI, or unpacked bundle). Requires confirm:true.",
+        "Apply a confirmed official or experimental update from an upstream branch. Pass the branch and checked remoteCommitSha as expectedCommitSha to apply exactly the reviewed commit. Requires confirm:true.",
       inputSchema: z.strictObject({
         confirm: z.boolean().optional().describe("Must be true to apply update to local plugin files."),
+        branch: updateBranchSchema,
+        expectedCommitSha: expectedUpdateCommitSchema,
       }),
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     },
-    async ({ confirm }) => {
-      const res = await applyPluginUpdate({ confirm, dataDir: ctx.store.paths.dataDir });
+    async ({ confirm,branch,expectedCommitSha }) => {
+      const res = await applyPluginUpdate({ confirm,branch,expectedCommitSha,dataDir: ctx.store.paths.dataDir });
       return jsonTextResult(res, [], res.ok === false);
     },
   );
@@ -1272,17 +1363,17 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         checkCurrent(serial);
       };
       assertSnapshot();
-      const queue = await ctx.client.getQueue();
+      const signal = AbortSignal.any([extra.signal,connection]);
+      const [queue, hist] = await Promise.all([
+        ctx.client.getQueue(signal),
+        includeHistory ? ctx.client.getHistory(undefined,historyLimit,signal).catch(() => undefined) : undefined,
+      ]);
       assertSnapshot();
       let history: [string, any][] | undefined;
-      let historyUnavailable = false;
+      const historyUnavailable = !!includeHistory && hist === undefined;
       let historyTruncated = false;
       if (includeHistory) {
-        const hist = await ctx.client.getHistory(undefined,historyLimit).catch(() => {
-          historyUnavailable=true;return {};
-        });
-        assertSnapshot();
-        const entries=Object.entries(hist);
+        const entries=Object.entries(hist ?? {});
         historyTruncated=entries.length>historyLimit;
         history=entries.slice(-historyLimit).reverse();
       }
@@ -1326,11 +1417,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
 
       const recentHistory = history?.map(([pid, entry]) => {
           const owned = ownedFor(pid,entry?.prompt);
-          const outputsCount = entry?.outputs && typeof entry.outputs === "object"
-            ? Object.values<any>(entry.outputs).reduce((acc, o) =>
-                acc + (Array.isArray(o?.images) ? o.images.length : 0) + (Array.isArray(o?.gifs) ? o.gifs.length : 0) + (Array.isArray(o?.audio) ? o.audio.length : 0) + (Array.isArray(o?.videos) ? o.videos.length : 0),
-              0)
-            : 0;
+          const outputsCount = extractMediaRefsFromOutputMap(entry?.outputs).length;
           return {
             promptId: pid,
             statusStr: entry?.status?.status_str,
@@ -1838,18 +1925,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         return jsonTextResult({ error: `Workflow "${workflowId}" not found.` }, [], true);
       }
       const expectedUpdatedAt = wf.updatedAt;
-      if (params && Object.keys(params).length > 0) {
-        const { prompt, resolvedParams } = configuredPrompt(wf.apiPrompt, wf.params, params);
-        wf.apiPrompt = prompt;
-        wf.params = wf.params.map((p) =>
-          p.key in resolvedParams ? { ...p, currentValue: resolvedParams[p.key] } : p,
-        );
-        wf.loadArea = wf.loadArea.map((slot) => {
-          const liveVal = wf.apiPrompt[slot.nodeId]?.inputs?.[slot.inputName];
-          return typeof liveVal === "string" ? { ...slot, filename: liveVal } : slot;
-        });
-        wf.verified = false;
-      }
+      if (params && Object.keys(params).length > 0) setWorkflowDefaults(wf, params);
       if (name !== undefined) wf.name = name;
       if (category !== undefined) wf.category = category;
       if (tags !== undefined) wf.tags = tags;
@@ -1860,9 +1936,9 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       try {
         saved = ctx.store.upsertWorkflow(wf, { overwrite: true, expectedUpdatedAt });
       } catch (error) {
-        if (expectedWorkflowUpdatedAt !== undefined && error instanceof WorkflowVariantStoreError) {
+        if (error instanceof WorkflowRevisionConflictError) {
           try {
-            assertWorkflowRevision(ctx.store, expectedWorkflowUpdatedAt, wf.id);
+            failWorkflowRevision('WORKFLOW_REVISION_MISMATCH',expectedUpdatedAt,wf.id,error.currentUpdatedAt);
           } catch (revErr) {
             if (revErr instanceof WorkflowRevisionError) {
               return jsonTextResult(revErr.detail, [], true);
@@ -1912,16 +1988,17 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Validate ComfyUI Workflow",
       description:
-        "Validate one saved workflow or raw UI/API graph without submitting. Include batchCount, paramOverrides and seed strategy to check every batch entry. checkRemoteServer:false checks structure only. includePlan:true summarizes outputs and per-entry effects without echoing parameters or seeds. Running revalidates on the device.",
+        "Validate a saved workflow or raw UI/API graph. Pass the same params, loadArea, batchCount, paramOverrides, seed strategy and outputNodes you intend to run. Validation never uploads files or submits jobs. includePlan:true summarizes per-entry effects. Running revalidates on the device.",
       annotations: { readOnlyHint: true },
       inputSchema: z.strictObject({
         workflowId: z.string().optional(),
         workflowJson: z.union([z.string(), z.record(z.string(), z.any())]).optional(),
         expectedWorkflowUpdatedAt:workflowRevisionSchema,
-        checkRemoteServer: z.boolean().optional().default(true),
+        checkRemoteServer: z.boolean().optional().default(true).describe("Set false for a local structure check without contacting ComfyUI."),
         includePlan: z.boolean().optional().describe("Native workflows only. Return a bounded read-only execution summary without input values."),
         includeNodeCandidates:z.boolean().optional().describe("Opt-in candidate hints for exact missing node classes, from a locally provisioned Manager snapshot. Never install, fetch a database, or grant trust."),
         params:z.record(z.string(),z.union([z.string(),z.number(),z.boolean()])).optional(),
+        loadArea: loadAreaSchema.describe("Media overrides by Load Area slot ID. Authorized local files are checked without uploading."),
         outputNodes: outputNodesSchema,
         batchCount:variantCountSchema.describe("Requested run count (1–8); a provided paramOverrides array determines the count instead."),
         paramOverrides:variantOverridesSchema.describe("Per-entry scalar overrides. Later layers replace global parameters targeting the same input."),
@@ -1974,7 +2051,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
 
       if (fromComfyUserData) {
         const cleanFile = fromComfyUserData.replace(/^workflows\//i, "");
-        const text = await ctx.client.getUserDataFile(`workflows/${cleanFile}`);
+        const text = await ctx.client.getUserDataFile(`workflows/${cleanFile}`, extra.signal);
         raw = parseWorkflowJson(text);
         inferredName = inferredName || path.basename(cleanFile, ".json");
       } else if (filePath) {
@@ -1993,9 +2070,10 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
 
       checkCurrent(serial);
       const analyzeCtx = autoValidate
-        ? await gatherAnalyzeContextForWorkflow(ctx.client, raw)
-        : await gatherAnalyzeContext(ctx.client, []);
-      const validation = autoValidate ? await verifiedGraph(raw,true,{serial,url,info:analyzeCtx}) : undefined;
+        ? await gatherAnalyzeContextForWorkflow(ctx.client, raw, extra.signal)
+        : await gatherAnalyzeContext(ctx.client, [], undefined, extra.signal);
+      const validation = autoValidate ? await verifiedGraph(raw,{serial,url,info:analyzeCtx}) : undefined;
+      extra.signal.throwIfAborted();
       checkCurrent(serial);
       const saved = importWorkflowJson(
         ctx.store,
@@ -2037,7 +2115,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Control Local ComfyUI Engine & Queue",
       description:
-        "Direct hardware & queue control for local ComfyUI Desktop: free VRAM, free memory only, unload models, clear pending queue, clear history, interrupt active generation, reconnect WebSocket, or sync/save workflows with ComfyUI Desktop. Global clear/interrupt/history/save actions require confirm:true.",
+        "Control the local ComfyUI device and sync or save Desktop workflows. Global clear/interrupt/history/save actions require confirm:true. For save_userdata_workflow choose original (imported JSON) or api (current executable graph with saved edits).",
       inputSchema: z.strictObject({
         action: z.enum([
           "free_vram",
@@ -2054,9 +2132,12 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         promptId: z.string().optional().describe("Optional specific prompt_id when deleting one item via clear_history"),
         workflowId: z.string().optional().describe("Workflow ID or name for save_userdata_workflow"),
         filename: z.string().optional().describe("Target filename inside ComfyUI Desktop userdata/workflows/"),
+        format: z.enum(["original", "api"]).optional().describe("For save only. Original preserves the imported JSON. API includes saved edits."),
+        overwrite: z.boolean().optional().describe("For save only. Defaults to true for original and false for API exports."),
+        expectedWorkflowUpdatedAt: workflowRevisionSchema,
       }),
     },
-    async ({ action, confirm, promptId, workflowId, filename }) => {
+    async ({ action, confirm, promptId, workflowId, filename, format, overwrite, expectedWorkflowUpdatedAt }, extra) => {
       requireGlobalConfirmation(action, confirm);
       if (action === "free_vram") {
         await ctx.client.freeMemory(true, true);
@@ -2079,8 +2160,8 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         return jsonTextResult({ ok: true, action, ...(promptId ? { deletedPromptId: promptId } : { clearedAll: true }) });
       }
       if (action === "interrupt_current") {
-        const res = await ctx.jobManager.interruptActive();
-        return jsonTextResult({ ok: true, action, ...res });
+        const {receipt,...res} = await ctx.jobManager.interruptActiveWithReceipt();
+        return queueControlResult({action,...res},receipt);
       }
       if (action === "reconnect_ws") {
         ctx.ws.reconnectNow();
@@ -2090,35 +2171,16 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       if (action === "save_userdata_workflow") {
         if (confirm !== true) throw Error("保存工作流到 ComfyUI Desktop 需要明确确认 (confirm:true)。");
         if (!workflowId) throw Error("save_userdata_workflow 需要提供 workflowId。");
-        const wf = ctx.store.getWorkflow(workflowId);
-        if (!wf) return jsonTextResult({ error: `Workflow "${workflowId}" not found.` }, [], true);
-        const target = filename || `${wf.name.replace(/[^\w.\-\u4e00-\u9fa5]+/g, "_")}.json`;
-        const savedPath = await ctx.client.saveUserDataFile(target, JSON.stringify(wf.rawWorkflow, null, 2));
-        return jsonTextResult({ ok: true, action, savedPath });
+        try {
+          const result = await saveUserDataWorkflow(workflowId, {filename, format, overwrite, expectedWorkflowUpdatedAt}, extra.signal);
+          return jsonTextResult({ action, ...result }, [], 'error' in result);
+        } catch (error) {
+          if (error instanceof WorkflowRevisionError) return jsonTextResult(error.detail, [], true);
+          throw error;
+        }
       }
       if (action === "sync_userdata_workflows") {
-        const files = await ctx.client.listUserDataWorkflows();
-        const existingNames = new Set(ctx.store.listWorkflows().map((w) => w.name.toLowerCase()));
-        const analyzeCtx = await gatherAnalyzeContext(ctx.client, []).catch(() => ({}));
-        const imported: Array<{ id: string; name: string; file: string }> = [];
-        const skipped: string[] = [];
-        for (const file of files) {
-          const cleanName = path.basename(file, ".json");
-          if (existingNames.has(cleanName.toLowerCase())) {
-            skipped.push(file);
-            continue;
-          }
-          try {
-            const rel = file.startsWith("workflows/") ? file : `workflows/${file}`;
-            const raw = parseWorkflowJson(await ctx.client.getUserDataFile(rel));
-            const wf = importWorkflowJson(ctx.store, raw, { name: cleanName, overwrite: false }, analyzeCtx);
-            imported.push({ id: wf.id, name: wf.name, file });
-            existingNames.add(cleanName.toLowerCase());
-          } catch (err: any) {
-            logger.warn("comfyui_control", `Skipped userdata workflow ${file}: ${err?.message || err}`);
-          }
-        }
-        return jsonTextResult({ ok: true, action, found: files.length, imported, skipped });
+        return jsonTextResult({ action, ...await syncUserDataWorkflows(extra.signal) });
       }
       return jsonTextResult({ error: `Unsupported control action: ${action}` }, [], true);
     },
@@ -2144,9 +2206,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           .record(z.string(), z.unknown())
           .optional()
           .describe("Parameter overrides e.g. { positive_prompt, negative_prompt, seed: -1, steps, cfg, width, height } or '<nodeId>.<inputName>'"),
-        loadArea: z
-          .record(z.string(), z.string())
-          .optional()
+        loadArea: loadAreaSchema
           .describe("Media overrides mapped by slotId e.g. { image_1: '/path/to/photo.png' }"),
         batchCount: variantCountSchema.default(1)
           .describe("Submit 1..8 runs in queue (randomizes the primary seed per run unless explicitly overridden or a seedStrategy is provided)."),
@@ -2230,19 +2290,19 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         };
         const uploadPlan=planLoadArea(ctx,loadArea);
         const simulateLoad=Object.fromEntries(uploadPlan.map(p=>[p.slot,p.value]));
-        const info=await gatherAnalyzeContextForWorkflow(ctx.client, wf?.apiPrompt ?? raw);
+        const info=await gatherAnalyzeContextForWorkflow(ctx.client, wf?.apiPrompt ?? raw, extra.signal);
         checkBeforeFirstPrompt();
         // Convert raw UI graphs and validate the effective graph against one device
         // catalog, instead of downloading /object_info twice for an ad-hoc run.
         const basePrompt = wf?.apiPrompt ?? validateWorkflow(raw!, info).apiPrompt;
         const paramSpecs = wf?.params ?? extractWorkflowParams(basePrompt).params;
         const catalog=catalogFrom(info);
-        if (outputNodes && !catalog) {
+        if (!catalog) {
           throw new WorkflowPreflightError({
             submitted: false,
             code: "CATALOG_UNAVAILABLE",
-            error: "不能从当前设备获取节点目录，未核对指定输出；未提交。",
-            nextStep: "请确认 ComfyUI 已连接并可通过 /object_info 获取节点目录，或移除 outputNodes 后重验。",
+            error: "不能从当前设备获取节点目录；未提交。",
+            nextStep: "请确认 ComfyUI 已连接并可通过 /object_info 获取节点目录，然后重新校验。",
           });
         }
         const prepared=prepareWorkflowVariants(basePrompt,paramSpecs,input,catalog,simulateLoad);
@@ -2296,7 +2356,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         checkBeforeFirstPrompt();
         const resolvedLoadArea = await resolveLoadAreaMedia(ctx,uploadPlan,checkBeforeWrite,()=>{
           checkBeforeFirstPrompt();mediaUploadAttempted=true;
-        });
+        },extra.signal);
         checkBeforeWrite();
         const renamedMedia=Object.fromEntries(Object.entries(resolvedLoadArea).filter(([slot,value])=>value!==simulateLoad[slot]));
         const dispatchRows=Object.keys(renamedMedia).length ? prepared.rows.map(row=>{
@@ -2313,7 +2373,6 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
 
         for (const row of dispatchRows) {
           const i=row.index;
-          checkBeforeFirstPrompt();
           const plan: SubmitJobOptions = {
             prompt: row.effective!, outputNodes, ...(front ? { front: true } : {}), endpoint: pinnedUrl,
             verifiedCatalog:info.objectInfo, studioScope: context.contextId, reservedJobId: reservation?.jobIds[i],
@@ -2328,8 +2387,22 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
             plan.noticePlan = noticePlan || null;
             plans.push(plan);
           } else {
-            submittedJobs.push(await ctx.jobManager.submitWorkflow({...plan,signal:extra.signal,
-              ...(expectedWorkflowUpdatedAt!==undefined&&!promptAttempted?{beforeDispatch:checkBeforeFirstPrompt}:{})}));
+            try {
+              checkBeforeFirstPrompt();
+              submittedJobs.push(await ctx.jobManager.submitWorkflow({...plan,signal:extra.signal,beforeDispatch:checkBeforeFirstPrompt}));
+            } catch (error) {
+              if (!submittedJobs.length || extra.signal.aborted) throw error;
+              const interrupted = plan.reservedJobId ? ctx.store.getJob(plan.reservedJobId) : undefined;
+              const knownJobs = interrupted ? [...submittedJobs, interrupted] : submittedJobs;
+              return jsonTextResult({
+                ...submissionState(knownJobs), ...revisionEvidence, code: "BATCH_DISPATCH_INTERRUPTED", batchCount: count,
+                failedBatchIndex: i, remainingUnattempted: count-i-1,
+                ...(reservation ? { jobIds: reservation.jobIds } : {}),
+                job: summarizeJobForModel(knownJobs[0]), jobs: knownJobs.map(job => summarizeJobForModel(job)),
+                error: variantIssue("BATCH_DISPATCH_INTERRUPTED", error).message,
+                nextStep: "批次已中止。按已返回的任务 ID 或原幂等键核对，再决定是否单独提交剩余项。",
+              });
+            }
             // An attempted first POST may already have reached the device. Finish
             // the admitted batch with the frozen graphs rather than switching to
             // the newer template or reporting the whole operation as unsent.
@@ -2340,7 +2413,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           checkBeforeFirstPrompt();
           const batch = await ctx.batches!.create({
             id: batchId, scope: context.contextId, title: labelName, endpoint: pinnedUrl, paused: startPaused, plans,
-            ...(expectedWorkflowUpdatedAt!==undefined?{beforeCommit:checkBeforeFirstPrompt}:{}),
+            beforeCommit:checkBeforeFirstPrompt,
           });
           return jsonTextResult({ staged: true, batch, jobIds: reservation!.jobIds,...revisionEvidence });
         }
@@ -2401,7 +2474,15 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
             ...(mediaUploadAttempted?{mediaUploadAttempted:true}:{}),
           },[],true);
         }
-        if(!(error instanceof WorkflowRevisionError))throw error;
+        if (!(error instanceof WorkflowRevisionError)) {
+          if (extra.signal.aborted || (!reservedJobIds && !mediaUploadAttempted)) throw error;
+          return jsonTextResult({
+            code: "WORKFLOW_DISPATCH_INTERRUPTED", error: variantIssue("WORKFLOW_DISPATCH_INTERRUPTED", error).message,
+            ...(reservedJobIds ? { reservationRetained: true, jobIds: reservedJobIds, pendingConfirmation: true } : {}),
+            ...(mediaUploadAttempted ? { mediaUploadAttempted: true } : {}),
+            nextStep: reservedJobIds ? "使用原幂等键核对提交和已有任务，再决定是否继续。" : "请核对原设备上的媒体上传结果。",
+          }, [], true);
+        }
         return jsonTextResult({...error.detail,
           ...(reservedJobIds?{reservationRetained:true,jobIds:reservedJobIds}:{}),
           ...(mediaUploadAttempted?{mediaUploadAttempted:true}:{}),
@@ -2596,20 +2677,29 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       }
       const source = manager.failedPlans(scope, batchId, jobId);
       const serial=epoch.value;
+      const selection=ctx.client.getEndpointSignal();
       const check=()=>{
         extra.signal.throwIfAborted();
-        if(ctx.client.getBaseUrl()!==source.endpoint||serial!==epoch.value)throw Error("请先切换回原批次的设备。");
+        if(selection.aborted||ctx.client.getBaseUrl()!==source.endpoint||serial!==epoch.value)throw Error("请先切换回原批次的设备。");
       };
       check();
       const reservation = await reserveSubmission(root, scope, key,request,source.entries.length);
       const id = "batch_" + reservation.jobIds[0].slice(4);
       if (!reservation.fresh) return replay(reservation.jobIds);
-      check();
-      const batch = await manager.create({
-        id, scope, title: source.title, endpoint: source.endpoint,
-        plans: source.entries.map((entry, index) => ({...entry.plan, reservedJobId: reservation.jobIds[index], noticePlan: null})),
-      });
-      return jsonTextResult({ staged: true, batch,jobIds:reservation.jobIds });
+      try {
+        check();
+        const batch = await manager.create({
+          id, scope, title: source.title, endpoint: source.endpoint,
+          plans: source.entries.map((entry, index) => ({...entry.plan, reservedJobId: reservation.jobIds[index], requeuedFromJobId:entry.jobId, noticePlan: null})),
+          beforeCommit:check,
+        });
+        return jsonTextResult({ staged: true, batch,jobIds:reservation.jobIds });
+      } catch (error) {
+        extra.signal.throwIfAborted();
+        return jsonTextResult({code:"BATCH_RETRY_INTERRUPTED",batchId:id,jobIds:reservation.jobIds,
+          reservationRetained:true,pendingConfirmation:true,error:variantIssue("BATCH_RETRY_INTERRUPTED",error).message,
+          nextStep:"请用原幂等键核对批次和任务登记。"},[],true);
+      }
     },
   );
 
@@ -2757,6 +2847,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         subfolder,
         type: "input",
         overwrite,
+        signal: extra.signal,
       });
       return jsonTextResult({ uploaded });
     },
@@ -2974,6 +3065,9 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         channel: string;
         installMode?: string;
         localCommitSha?: string;
+        officialCommitSha?: string;
+        buildKind?: "official" | "experimental" | "unknown";
+        reloadPending?: boolean;
         lastCheckedAt?: string;
         lastUpdatedAt?: string;
       } = {
@@ -2986,9 +3080,13 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         pluginInfo = {
           version: info.currentVersion,
           isTestBuild: info.isTestBuild,
-          channel: UPDATE_BRANCH,
+          channel: info.localBranch && info.localBranch !== "HEAD" ? info.localBranch : UPDATE_BRANCH,
           installMode: info.installMode,
           localCommitSha: info.localCommitSha,
+          officialCommitSha: info.officialCommitSha,
+          buildKind: info.buildKind,
+          reloadPending: !!runningInstall && (info.currentVersion !== runningInstall.currentVersion ||
+            info.localCommitSha !== runningInstall.localCommitSha),
           lastCheckedAt: info.lastCheckedAt,
           lastUpdatedAt: info.lastUpdatedAt,
         };
@@ -3148,8 +3246,8 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         return jsonTextResult({ ok: true });
       }
       if (action === "interrupt_current") {
-        const res = await ctx.jobManager.interruptActive();
-        return jsonTextResult({ ok: true, ...res });
+        const {receipt,...res} = await ctx.jobManager.interruptActiveWithReceipt();
+        return queueControlResult(res,receipt);
       }
       if (action === "delete_asset" && assetId) {
         const ok = ctx.store.deleteAsset(assetId, {
@@ -3226,6 +3324,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         zipBase64: z.string().optional(),
         mediaBase64: z.string().optional(),
         filename: z.string().optional(),
+        format: z.enum(["original", "api"]).optional(),
         batchCount: z.number().int().min(1).max(8).optional().default(1),
         front: z.boolean().optional(),
         outputNodes: outputNodesSchema,
@@ -3239,6 +3338,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         overwrite: z.boolean().optional().default(false),
         confirm: z.boolean().optional(),
         params: z.record(z.string(), z.unknown()).optional(),
+        loadArea: loadAreaSchema,
         relPath: z.string().optional(),
         content: z.string().optional(),
         userDataFile: z.string().optional(),
@@ -3316,6 +3416,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           studioScope:callScope()?.contextId,
           type: "input",
           overwrite: false,
+          signal: extra.signal,
         });
         const comfyRef = uploaded.subfolder
           ? `${uploaded.subfolder}/${uploaded.name}`
@@ -3325,7 +3426,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
 
       if (args.action === "validate") {
         const validation=await validateNativeWorkflow({
-          workflowId:args.workflowId,workflowJson:args.jsonText,params:args.params,
+          workflowId:args.workflowId,workflowJson:args.jsonText,params:args.params,loadArea:args.loadArea,
           outputNodes:args.outputNodes,batchCount:args.batchCount,paramOverrides:args.paramOverrides,
           seedStrategy:args.seedStrategy,seedKey:args.seedKey,includePlan:args.includePlan,expectedWorkflowUpdatedAt:args.expectedWorkflowUpdatedAt,
           includeNodeCandidates:args.includeNodeCandidates,
@@ -3342,9 +3443,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           const wf=expected!==undefined ? pinnedWorkflow(ctx.store,expected,args.workflowId,args.jsonText!==undefined) : ctx.store.getWorkflow(args.workflowId!,true);
           if (!wf) return jsonTextResult({ error: "Workflow not found." }, [], true);
           const expectedUpdatedAt=expected??wf.updatedAt;
-          const { prompt, resolvedParams } = configuredPrompt(wf.apiPrompt, wf.params, args.params);
-          wf.apiPrompt = prompt;
-          wf.params = wf.params.map(p=>Object.hasOwn(resolvedParams,p.key)?{...p,currentValue:resolvedParams[p.key]}:p);
+          if (Object.keys(args.params).length) setWorkflowDefaults(wf, args.params);
           wf.updatedAt = new Date().toISOString();
           extra.signal.throwIfAborted();
           let saved: WorkflowRecord;
@@ -3353,9 +3452,11 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
             // under the persistence lock, not merely against the UI snapshot.
             saved=ctx.store.upsertWorkflow(wf,{overwrite:true,expectedUpdatedAt});
           } catch(error) {
-            if(expected!==undefined)assertWorkflowRevision(ctx.store,expected,wf.id);
+            if(error instanceof WorkflowRevisionConflictError)
+              failWorkflowRevision('WORKFLOW_REVISION_MISMATCH',expectedUpdatedAt,wf.id,error.currentUpdatedAt);
             throw error;
           }
+          ensureWorkflowSkillPack(ctx.store.paths.skillsDir, saved);
           return jsonTextResult({ok:true,workflow:expected!==undefined?{id:saved.id,updatedAt:saved.updatedAt}:
             summarizeWorkflowForUi(saved,listSkillPackFiles(ctx.store.paths.skillsDir,saved.id))});
         } catch(error) {
@@ -3393,36 +3494,26 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       }
 
       if (args.action === "list_comfy_userdata") {
-        const files = await ctx.client.listUserDataWorkflows();
+        const files = await ctx.client.listUserDataWorkflows(extra.signal);
         return jsonTextResult({ ok: true, files });
       }
 
       if (args.action === "sync_all_comfy_userdata") {
-        const files = await ctx.client.listUserDataWorkflows();
-        const existingNames = new Set(ctx.store.listWorkflows().map((w) => w.name.toLowerCase()));
-        const analyzeCtx = await gatherAnalyzeContext(ctx.client, []).catch(() => ({}));
-        const imported: string[] = [];
-        for (const file of files) {
-          const cleanName = path.basename(file, ".json");
-          if (existingNames.has(cleanName.toLowerCase())) continue;
-          try {
-            const rel = file.startsWith("workflows/") ? file : `workflows/${file}`;
-            const raw = parseWorkflowJson(await ctx.client.getUserDataFile(rel));
-            const wf = importWorkflowJson(ctx.store, raw, { name: cleanName, overwrite: false }, analyzeCtx);
-            imported.push(wf.name);
-            existingNames.add(cleanName.toLowerCase());
-          } catch {
-            // skip incompatible file cleanly
-          }
-        }
-        return jsonTextResult({ ok: true, found: files.length, importedCount: imported.length, imported });
+        const result = await syncUserDataWorkflows(extra.signal);
+        return jsonTextResult({ ...result, importedCount: result.imported.length, imported: result.imported.map(workflow => workflow.name) });
       }
 
       if (args.action === "import_comfy_userdata" && args.userDataFile) {
+        const serial = epoch.value, selection = ctx.client.getEndpointSignal();
+        const readSignal = AbortSignal.any([extra.signal, selection]);
         const cleanFile = args.userDataFile.replace(/^workflows\//i, "");
-        const jsonText = await ctx.client.getUserDataFile(`workflows/${cleanFile}`);
+        const jsonText = await ctx.client.getUserDataFile(`workflows/${cleanFile}`, readSignal);
         const raw = parseWorkflowJson(jsonText);
-        const analyzeCtx = await gatherAnalyzeContext(ctx.client, []).catch(() => ({}));
+        readSignal.throwIfAborted();
+        checkCurrent(serial);
+        const analyzeCtx = await gatherAnalyzeContext(ctx.client, [], undefined, readSignal);
+        readSignal.throwIfAborted();
+        checkCurrent(serial);
         const wf = importWorkflowJson(
           ctx.store,
           raw,
@@ -3443,11 +3534,10 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
 
       if (args.action === "save_comfy_userdata" && args.workflowId) {
         if (args.confirm !== true) throw Error("保存工作流到 ComfyUI Desktop 需要明确确认 (confirm:true)。");
-        const wf = ctx.store.getWorkflow(args.workflowId);
-        if (!wf) return jsonTextResult({ error: "Workflow not found." }, [], true);
-        const target = args.userDataFile || `${wf.name.replace(/[^\w.\-\u4e00-\u9fa5]+/g, "_")}.json`;
-        const savedPath = await ctx.client.saveUserDataFile(target, JSON.stringify(wf.rawWorkflow, null, 2));
-        return jsonTextResult({ ok: true, savedPath });
+        const result = await saveUserDataWorkflow(args.workflowId, {
+          filename: args.userDataFile, format: args.format, expectedWorkflowUpdatedAt: args.expectedWorkflowUpdatedAt,
+        }, extra.signal);
+        return jsonTextResult(result, [], 'error' in result);
       }
 
       if (args.action === "delete" && args.workflowId) {
@@ -3471,6 +3561,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         action: z.enum(["save", "auto_detect", "reconnect_ws","link_legacy","unlink_legacy","check_update","apply_update"]),
         confirm:z.boolean().optional(), sessionKey:z.string().regex(/^[a-f0-9]{32}$/).optional(),
         settings: z.record(z.string(), z.unknown()).optional(),
+        branch:updateBranchSchema,expectedCommitSha:expectedUpdateCommitSchema,
       }),
       _meta: {
         ui: {
@@ -3479,14 +3570,14 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         },
       },
     },
-    async ({ action, confirm, settings: rawPatch }) => {
+    async ({ action, confirm, settings: rawPatch, branch, expectedCommitSha }) => {
       if (action === "check_update") {
-        const res = await checkPluginUpdate({ dataDir: ctx.store.paths.dataDir });
+        const res = await checkPluginUpdate({ dataDir: ctx.store.paths.dataDir,branch });
         return jsonTextResult(res);
       }
 
       if (action === "apply_update") {
-        const res = await applyPluginUpdate({ confirm, dataDir: ctx.store.paths.dataDir });
+        const res = await applyPluginUpdate({ confirm, dataDir: ctx.store.paths.dataDir,branch,expectedCommitSha });
         return jsonTextResult(res, [], res.ok === false);
       }
 

@@ -86,9 +86,17 @@ test("the real stdio queue reports bounded coverage and keeps HTTP requests, own
     requests.push(`${req.method} ${req.url}`);
     const json=(value,status=200)=>{res.writeHead(status,{"content-type":"application/json"});res.end(JSON.stringify(value));};
     if(req.url==="/queue")return json({queue_running,queue_pending});
+    if(req.url==="/system_stats")return json({
+      system:{os:"test",argv:["sensitive launch argument"],ram_total:1024},
+      devices:[{name:"cpu",type:"cpu",privatePaths:["sensitive path"]}],
+    });
+    if(req.url==="/features")return json({});
     if(req.url.startsWith("/history?"))return json({
       "history-first":{status:{status_str:"success",completed:true}},
-      "history-second":{status:{status_str:"success",completed:true}},
+      "history-second":{status:{status_str:"success",completed:true},outputs:{
+        first:{files:[{filename:"sample.flac",type:"output"}]},
+        second:{images:[{filename:"sample.flac",type:"output"}, {filename:"ignore.txt",type:"output"}]},
+      }},
     }); // deliberately model a legacy server that ignores max_items
     return json({},404);
   });
@@ -132,8 +140,14 @@ test("the real stdio queue reports bounded coverage and keeps HTTP requests, own
   assert.equal(history.historyLimitReached,true);
   assert.equal(history.historyTruncated,true);
   assert.deepEqual(history.history.map(row=>row.promptId),["history-second"]);
+  assert.equal(history.history[0].outputsCount,1);
   const exact=await read({includeHistory:true,historyLimit:2});
   assert.equal(exact.historyLimitReached,true);
   assert.equal(exact.historyTruncated,undefined,"equal to the requested cap is not proof of unseen history");
-  assert.deepEqual(requests,["GET /queue","GET /queue","GET /history?max_items=1","GET /queue","GET /history?max_items=2"]);
+  assert.deepEqual([...requests].sort(),["GET /queue","GET /queue","GET /history?max_items=1","GET /queue","GET /history?max_items=2"].sort());
+  const system = await client.callTool({name:"comfyui_system_info",arguments:{includeQueueDetails:true}});
+  assert.ok(!system.isError,system.content[0]?.text);
+  const info = system.structuredContent ?? JSON.parse(system.content[0].text);
+  assert.deepEqual(info.systemStats,{system:{os:"test",ram_total:1024},devices:[{name:"cpu",type:"cpu"}]});
+  assert.deepEqual(info.queueDetails.pending.map(row=>row.promptId),selection(legacyPending(queue_pending).slice(0,50)));
 });

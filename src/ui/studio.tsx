@@ -86,6 +86,9 @@ interface PluginInfoView {
   channel: string;
   installMode?: "git" | "managed" | "bundle";
   localCommitSha?: string;
+  officialCommitSha?: string;
+  buildKind?: "official" | "experimental" | "unknown";
+  reloadPending?: boolean;
   lastCheckedAt?: string;
   lastUpdatedAt?: string;
 }
@@ -102,12 +105,16 @@ interface UpdateCheckView {
   dirty?: boolean;
   remoteVersion: string;
   remoteIsTestBuild: boolean;
+  localBuildKind?: "official" | "experimental" | "unknown";
+  remoteBuildKind?: "official" | "experimental" | "unknown";
+  officialCommitSha?: string;
+  remoteOfficialCommitSha?: string;
   remoteCommitSha?: string;
   remoteCommitMessage?: string;
   remoteCommitDate?: string;
   remoteCommitUrl?: string;
   updateAvailable: boolean;
-  updateReason: "version_newer" | "commit_ahead" | "up_to_date" | "version_match_only" | "local_ahead";
+  updateReason: "version_newer" | "commit_ahead" | "commit_unknown" | "branch_changed" | "up_to_date" | "version_match_only" | "local_ahead";
   checkedAt: string;
   commitCheckNote?: string;
   manualCommands?: string[];
@@ -321,21 +328,26 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [updateApplying, setUpdateApplying] = useState(false);
   const [updateConfirm, setUpdateConfirm] = useState(false);
   const [updateApplied, setUpdateApplied] = useState<UpdateApplyView | null>(null);
+  const [updateBranch,setUpdateBranch] = useState<string>();
+  const selectedUpdateBranch = updateBranch ?? state?.pluginInfo?.channel ?? "main";
+  const buildLabel = (kind?: "official" | "experimental" | "unknown") =>
+    t(lang,kind === "official" ? "officialBuild" : kind === "experimental" ? "experimentalBuild" : "unknownBuild");
 
   const handleCheckUpdate = async () => {
     const app = appRef.current;
-    if (!app || updateChecking || updateApplying) return;
+    if (!app || updateChecking || updateApplying || !selectedUpdateBranch.trim()) return;
     setUpdateChecking(true);
     setUpdateConfirm(false);
     try {
       const res = await callServerJson<UpdateCheckView>(app, "comfyui_ui_settings_action", {
         action: "check_update",
+        branch: selectedUpdateBranch.trim(),
       });
       setUpdateCheck(res);
       setUpdateApplied(null);
       if (res.updateAvailable) {
         setStatusBanner(
-          `${t(lang, "updateAvailable")}: ${res.remoteVersion}${res.remoteCommitSha ? ` (${res.remoteCommitSha.slice(0, 7)})` : ""}`,
+          `${t(lang, res.remoteBuildKind === "experimental" ? "experimentalUpdate" : "updateAvailable")} · ${res.remoteVersion}${res.remoteCommitSha ? ` (${res.remoteCommitSha.slice(0, 7)})` : ""}`,
         );
       } else {
         setStatusBanner(
@@ -353,15 +365,18 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
 
   const handleApplyUpdate = async () => {
     const app = appRef.current;
-    if (!app || updateApplying || updateChecking) return;
+    if (!app || updateApplying || updateChecking || !updateCheck?.remoteCommitSha) return;
     setUpdateApplying(true);
     setUpdateConfirm(false);
     try {
       const res = await callServerJson<UpdateApplyView>(app, "comfyui_ui_settings_action", {
         action: "apply_update",
         confirm: true,
+        branch: updateCheck.branch,
+        expectedCommitSha: updateCheck.remoteCommitSha,
       });
       setUpdateApplied(res);
+      if (res.updated) setUpdateCheck(null);
       setStatusBanner(res.message);
       await loadSnapshot();
     } catch (e) {
@@ -842,16 +857,17 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const handleSyncFromComfy = async () => {
     if (!appRef.current) return;
     try {
-      const res = await callServerJson<{ found: number; importedCount: number; imported: string[] }>(
+      const res = await callServerJson<{ found: number; importedCount: number; failed?: string[]; interrupted?: boolean }>(
         appRef.current,
         "comfyui_ui_workflow_action",
         { action: "sync_all_comfy_userdata" },
       );
-      setStatusBanner(
-        res.importedCount > 0
-          ? `已从 ComfyUI Desktop 同步 ${res.importedCount} 个新工作流：${res.imported.join("、")}`
-          : `已检查 ComfyUI Desktop（共 ${res.found} 个文件，均已同步或为空）。`,
-      );
+      const summary = lang === "en"
+        ? `Imported ${res.importedCount} of ${res.found} ComfyUI workflows.`
+        : `已导入 ${res.importedCount} 个工作流，共发现 ${res.found} 个 ComfyUI 文件。`;
+      const failed = res.failed?.length ?? 0;
+      setStatusBanner(summary + (failed ? (lang === "en" ? ` ${failed} could not be imported.` : ` ${failed} 个文件导入失败。`) : "")
+        + (res.interrupted ? (lang === "en" ? " Device changed during sync." : " 同步期间已切换设备。") : ""));
       await loadSnapshot();
     } catch (err: any) {
       setStatusBanner(err?.message || String(err));
@@ -1301,7 +1317,16 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     const retryKey = action === "retry_failed" ? batchKeys.current.get(batchId) || crypto.randomUUID() : undefined;
     if (retryKey) batchKeys.current.set(batchId, retryKey);
     try {
-      await callServerJson(app, "comfyui_batch_control", {action,batchId,...(confirm?{confirm:true}:{}),...(retryKey?{idempotencyKey:retryKey}:{})});
+      const result = await callServerJson<{unfinishedCount?:number;batch?:{id?:string}}>(app, "comfyui_batch_control", {action,batchId,...(confirm?{confirm:true}:{}),...(retryKey?{idempotencyKey:retryKey}:{})});
+      if (action === "retry_failed" && !result.batch?.id) {
+        setStatusBanner(lang === "en" ? "The retry batch is still unconfirmed. The original submission key was kept."
+          : "重跑批次仍待核对，已保留原提交键。");
+        return;
+      }
+      if(action === "cancel" && result.unfinishedCount && result.unfinishedCount > 0)
+        setStatusBanner(lang === "en"
+          ? `Batch submissions stopped. ${result.unfinishedCount} existing jobs still need readback.`
+          : `批次已停止提交。${result.unfinishedCount} 个原任务仍待核对。`);
       setBatchConfirm(""); batchKeys.current.delete(batchId);
       await loadSnapshot();
     } catch(error) { setStatusBanner(String(error)); }
@@ -1596,13 +1621,14 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                 const gFree = gpu.vram_free || 0;
                 const gUsed = Math.max(0, gTotal - gFree);
                 const gPct = gTotal > 0 ? Math.min(100, Math.round((gUsed / gTotal) * 100)) : 0;
+                const cpu = gpu.type?.toLowerCase() === "cpu";
                 return (
                   <span key={idx} class="gpu-chip">
                     <span class="gpu-name">
-                      {devices.length > 1 ? `[GPU${gpu.index ?? idx}] ` : ""}
+                      {!cpu && devices.length > 1 ? `[GPU${gpu.index ?? idx}] ` : ""}
                       {gpu.name}
                     </span>
-                    <span class="vram-meter">
+                    {!cpu && <span class="vram-meter">
                       <span class="muted">VRAM</span>
                       <span class="vram-track">
                         <span class={`vram-fill ${gPct >= 85 ? "high" : ""}`} style={{ width: `${gPct}%` }} />
@@ -1610,7 +1636,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                       <span class="mono">
                         {formatBytesGb(gUsed)} / {formatBytesGb(gTotal)} ({gPct}%)
                       </span>
-                    </span>
+                    </span>}
                   </span>
                 );
               })
@@ -3268,14 +3294,14 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                   <span class="endpoint-tag">
                     v{state?.pluginInfo?.version || version}
                   </span>
-                  {state?.pluginInfo?.version && state.pluginInfo.version !== version && (
+                  {state?.pluginInfo?.version && (state.pluginInfo.version !== version || state.pluginInfo.reloadPending || updateApplied?.requiresReload) && (
                     <span class="pill queued" title={`Running v${version} / Disk v${state.pluginInfo.version}`}>
                       {lang === "en" ? `Reload pending (running v${version})` : `待重载生效 (运行中 v${version})`}
                     </span>
                   )}
-                  {(state?.pluginInfo?.isTestBuild ?? version.includes("-")) && (
-                    <span class="pill queued">{t(lang, "testBuildBadge")}</span>
-                  )}
+                  <span class="pill" title={updateCheck?.officialCommitSha ?? state?.pluginInfo?.officialCommitSha}>
+                    {buildLabel(updateCheck?.localBuildKind ?? state?.pluginInfo?.buildKind)}
+                  </span>
                   {state?.pluginInfo?.installMode && (
                     <span class="pill">{state.pluginInfo.installMode}</span>
                   )}
@@ -3294,7 +3320,9 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                             : "completed"
                       }`}
                     >
-                      {updateCheck.updateReason === "version_newer"
+                      {updateCheck.updateAvailable && updateCheck.remoteBuildKind === "experimental"
+                        ? t(lang,"experimentalUpdate")
+                        : updateCheck.updateReason === "version_newer" || updateCheck.updateReason === "branch_changed" || updateCheck.updateReason === "commit_unknown"
                         ? t(lang, "updateAvailable")
                         : updateCheck.updateReason === "commit_ahead"
                           ? t(lang, "updateCommitAhead")
@@ -3306,15 +3334,21 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                 </div>
 
                 <div class="toolbar-group" style={{ flexWrap: "wrap" }}>
+                  <label>
+                    {t(lang,"updateBranch")}
+                    <input type="text" value={selectedUpdateBranch} placeholder="main" maxLength={120}
+                      disabled={updateChecking || updateApplying}
+                      onInput={e=>{setUpdateBranch(e.currentTarget.value);setUpdateCheck(null);setUpdateConfirm(false);}} />
+                  </label>
                   <button
                     class="btn sm"
-                    disabled={updateChecking || updateApplying}
+                    disabled={updateChecking || updateApplying || !selectedUpdateBranch.trim()}
                     onClick={() => void handleCheckUpdate()}
                   >
                     <IconRefresh size={12} />
                     {updateChecking ? t(lang, "checkingUpdate") : t(lang, "checkUpdate")}
                   </button>
-                  {updateCheck?.updateAvailable &&
+                  {updateCheck?.updateAvailable && updateCheck.remoteCommitSha &&
                     (updateConfirm ? (
                       <span style={{ display: "inline-flex", gap: "6px", alignItems: "center" }}>
                         <button class="btn sm" onClick={() => setUpdateConfirm(false)}>
@@ -3326,7 +3360,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                           onClick={() => void handleApplyUpdate()}
                         >
                           <IconDownload size={12} />
-                          {updateApplying ? t(lang, "applyingUpdate") : t(lang, "confirmApplyUpdate")}
+                          {updateApplying ? t(lang, "applyingUpdate") : `${t(lang, "confirmApplyUpdate")} · ${updateCheck.branch}`}
                         </button>
                       </span>
                     ) : (
@@ -3336,7 +3370,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                         onClick={() => setUpdateConfirm(true)}
                       >
                         <IconDownload size={12} />
-                        {t(lang, "applyUpdate")}
+                        {t(lang, updateCheck.remoteBuildKind === "experimental" ? "experimentalUpdate" : "applyUpdate")}
                       </button>
                     ))}
                 </div>
@@ -3348,12 +3382,16 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                   <span class="kv-val">
                     {updateCheck.repository} ({updateCheck.branch})
                   </span>
-                  <span class="kv-key">远端 main 版本</span>
+                  <span class="kv-key">目标版本</span>
                   <span class="kv-val">
                     v{updateCheck.remoteVersion}
-                    {updateCheck.remoteIsTestBuild ? ` (${t(lang, "testBuildBadge")})` : ""}
+                    {` · ${buildLabel(updateCheck.remoteBuildKind)}`}
                     {updateCheck.remoteCommitSha ? ` · @${updateCheck.remoteCommitSha.slice(0, 7)}` : ""}
                   </span>
+                  {updateCheck.remoteOfficialCommitSha && (
+                    <><span class="kv-key">版本对应的正式提交</span>
+                      <span class="kv-val mono" title={updateCheck.remoteOfficialCommitSha}>@{updateCheck.remoteOfficialCommitSha.slice(0,12)}</span></>
+                  )}
                   {updateCheck.remoteCommitMessage && (
                     <>
                       <span class="kv-key">最新提交</span>
@@ -3373,7 +3411,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                 </div>
               ) : (
                 <div class="muted" style={{ fontSize: "12px" }}>
-                  以 GitHub <code class="mono">main</code> 分支为基准检测新版本与新提交。点击右侧「{t(lang, "checkUpdate")}」获取最新状态。
+                  选择官方仓库分支，检测版本号和提交。版本号相同也可更新到所选分支的新提交。
                 </div>
               )}
 
@@ -3381,7 +3419,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                 <div class="panel-section" style={{ marginTop: "8px", borderColor: "var(--agy-warn)", fontSize: "11.5px" }}>
                   {updateCheck.dirty
                     ? "检测到 Git 工作区存在未提交修改，自动快进更新会被安全拦截；请先提交或暂存后再试。"
-                    : `当前处于 Git 分支 "${updateCheck.localBranch}"（非 ${updateCheck.branch}），自动更新会安全中止以避免覆盖本地分支。`}
+                    : `确认后将切换到 ${updateCheck.branch}。现有目标分支必须能够快进。`}
                 </div>
               )}
 

@@ -21,6 +21,7 @@ const priorMarker = "agy-comfyui:official-cli-installer:v2";
 const marker = "agy-comfyui:official-cli-installer:v3";
 const included = [
   "plugin.json",
+  "release-commits.json",
   "mcp_config.json",
   "hooks.json",
   "assets",

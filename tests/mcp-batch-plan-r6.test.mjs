@@ -118,6 +118,13 @@ test('batch preflight precedes media upload and every prompt uses the returned f
   assert.match(invalid.content[0].text,/第 2 \/ 2 项.*未提交/);
   assert.equal(device.uploads.length,0);
   assert.equal(device.wirePrompts.length,0);
+  const { mode, ...preview } = input;
+  const plan = await call('validate_workflow', {...preview, includePlan:true});
+  assert.equal(plan.valid, true);
+  assert.deepEqual(plan.executionPlan.loadArea, {overrideCount:1, uploadsRequired:1});
+  assert.ok(!JSON.stringify(plan.executionPlan).includes(filename));
+  assert.equal(device.uploads.length,0);
+  assert.equal(device.wirePrompts.length,0);
   await call('run_workflow',{...input,paramOverrides:[{'2.filename_prefix':'first'},{'2.filename_prefix':'second'}]});
   assert.equal(device.uploads.length,1);
   assert.deepEqual(device.posts.map(row=>[row.prompt[1].inputs.image,row.prompt[2].inputs.filename_prefix]),[

@@ -17,6 +17,7 @@ import { validHostId } from "../scoped/service/operator.js";
 export type NativeScope =
   | string
   | { contextId?: string; conversationId?: string };
+type MediaReadOptions = { offset?: number; limit?: number; mediaRevision?: string; signal?: AbortSignal };
 const MAX_CHUNK = 384 * 1024,
   INLINE = 320 * 1024,
   LIFETIME = 48 * 3600 * 1000;
@@ -145,19 +146,20 @@ async function readArchive(
   store: PluginStore,
   j: ComfyJob,
   id: string,
-  opts: { offset?: number; limit?: number },
+  opts: MediaReadOptions,
 ) {
+  opts.signal?.throwIfAborted();
   const { o, candidate } = rawOutput(store, j, id);
   const handle = await fs.open(
     candidate,
     constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
   );
   try {
-    const [st, named] = await Promise.all([handle.stat(), fs.lstat(candidate)]);
+    const [st, named] = await Promise.all([handle.stat({bigint:true}), fs.lstat(candidate,{bigint:true})]);
     if (
       !st.isFile() ||
       !named.isFile() ||
-      st.nlink !== 1 ||
+      st.nlink !== 1n ||
       named.ino !== st.ino ||
       named.dev !== st.dev ||
       assertPathAuthorized(candidate, [
@@ -165,24 +167,31 @@ async function readArchive(
       ]) !== candidate
     )
       throw Error("归档文件发生变化。");
-    const { offset, end, nextOffset } = range(st.size, opts);
+    const mediaRevision = hex(JSON.stringify(["archive", j.id, id, st.dev, st.ino, st.size, st.mtimeNs, st.ctimeNs].map(String)));
+    if (opts.mediaRevision !== undefined && opts.mediaRevision !== mediaRevision)
+      throw Error("归档媒体版本已变化；请从首块重新读取。");
+    const total = Number(st.size);
+    if (!Number.isSafeInteger(total)) throw Error("无效归档媒体大小。");
+    const { offset, end, nextOffset } = range(total, opts);
     const b = Buffer.alloc(end - offset);
     for (let pos = 0; pos < b.length; ) {
       const r = await handle.read(b, pos, b.length - pos, offset + pos);
       if (!r.bytesRead) throw Error("媒体文件读取不完整，请从首块重试。");
       pos += r.bytesRead;
     }
-    const [after, current] = await Promise.all([handle.stat(), fs.lstat(candidate)]);
-    if (!current.isFile() || after.nlink !== 1 || current.ino !== st.ino || current.dev !== st.dev ||
-        after.size !== st.size || after.mtimeMs !== st.mtimeMs || after.ctimeMs !== st.ctimeMs)
+    const [after, current] = await Promise.all([handle.stat({bigint:true}), fs.lstat(candidate,{bigint:true})]);
+    opts.signal?.throwIfAborted();
+    if (!current.isFile() || after.nlink !== 1n || current.ino !== st.ino || current.dev !== st.dev ||
+        after.size !== st.size || after.mtimeNs !== st.mtimeNs || after.ctimeNs !== st.ctimeNs)
       throw Error("归档文件在读取期间发生变化；请从首块重试。");
     return {
       data: b.toString("base64"),
       mime: mediaMime(o.filename),
       filename: o.filename,
-      total: st.size,
+      total,
       offset,
       nextOffset,
+      mediaRevision,
     };
   } finally {
     await handle.close();
@@ -244,7 +253,7 @@ export async function getNativeMedia(
   store: PluginStore,
   jobId: string,
   scope: NativeScope,
-  opts: { outputId: string; offset?: number; limit?: number },
+  opts: MediaReadOptions & { outputId: string; deviceSignal?: AbortSignal },
 ) {
   const j = ownJob(store, jobId, scope),
     o = visible(store, j).find((x) => x.id === opts.outputId);
@@ -266,12 +275,23 @@ export async function getNativeMedia(
       assertAllowedComfyUrl(selected, false)
   )
     throw Error("请先连接生成此媒体的原本机设备。");
+  const signals = [opts.signal, opts.deviceSignal].filter((signal): signal is AbortSignal => !!signal);
+  const signal = signals.length ? AbortSignal.any(signals) : undefined;
+  const assertSelected = () => {
+    signal?.throwIfAborted();
+    store.syncIfModifiedExternally();
+    if (store.getSettings().comfyUrl !== selected)
+      throw Error("读取媒体时已切换 ComfyUI 设备；请重新打开原设备的输出。");
+  };
+  assertSelected();
   const client = new ComfyClient(j.comfyUrl),
-    entry = (await client.getHistory(j.promptId))?.[j.promptId];
+    entry = (await client.getHistory(j.promptId,undefined,signal))?.[j.promptId];
+  assertSelected();
   const tuple = entry?.prompt,
     metadata = Array.isArray(tuple) ? tuple[3] : undefined;
   if (
-    (metadata?.agy_job_id && metadata.agy_job_id !== j.id) ||
+    (Array.isArray(tuple) && tuple[1] !== j.promptId) ||
+    (j.origin !== "external" && metadata?.agy_job_id && metadata.agy_job_id !== j.id) ||
     (metadata?.client_id && metadata.client_id !== j.clientId) ||
     !extractMediaRefsFromOutputMap(entry?.outputs || {}).some(
       (r) =>
@@ -281,7 +301,9 @@ export async function getNativeMedia(
     )
   )
     throw Error("原设备的历史未确认此任务输出。");
-  return client.viewOutputRange(o, opts.offset, opts.limit);
+  const part = await client.viewOutputRange(o, opts.offset, opts.limit, {mediaRevision:opts.mediaRevision,signal});
+  assertSelected();
+  return part;
 }
 export async function nativeOutputPath(
   store: PluginStore,
