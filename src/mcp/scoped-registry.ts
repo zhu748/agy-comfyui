@@ -22,6 +22,7 @@ import { assertNativeNodePolicy } from '../merged/node-policy.js';
 import { findSubmission,replaySubmission,reserveSubmission } from '../merged/submissions.js';
 import { waitForStudioChange } from '../merged/ui-events.js';
 import { guardedUiAction } from '../merged/guarded-ui.js';
+import { wholeLegacyMedia } from '../merged/legacy-media.js';
 import * as native from '../merged/receipts.js';
 import { summarizeJobForModel,compactDetailParams,submissionState,openLocalFolder,endpointMismatch,expectedComfyUrlSchema, type ToolRuntimeContext } from './tools.js';
 import { isTerminal } from '../jobs/job-manager.js';
@@ -96,6 +97,15 @@ function reservationEntry(jobId:string,index:number,job:ComfyJob|undefined) {
     ...(job.archiveIndexOnly ? {archiveIndexOnly:true} : {}),
     ...(job.submissionIssues?.length ? {submissionIssueCount:job.submissionIssues.length} : {})};
 }
+// Output/text enrichment can update an archived row without changing what a
+// retry would send. Fingerprint the source identity and actual execution inputs,
+// not the record's general revision or any mutable output metadata.
+const retrySourceFingerprint=(job:ComfyJob)=>createHash('sha256').update(JSON.stringify([
+  job.id,job.promptId,job.clientId??null,job.studioScope??null,job.conversationId??null,job.comfyUrl??null,
+  job.comfyEndpointInferred===true,job.status,job.createdAt,job.workflowId??null,job.workflowName,job.mode,
+  job.outputNodes??null,job.paramsUsed??null,job.promptGraph??null,
+])).digest('hex');
+class RetrySourceChanged extends Error {}
 function graft(a:Shape,b?:Shape):Shape {
   if(!b)return a;
   const props:Record<string,z.ZodType>={};
@@ -297,7 +307,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       if(h){
         if(h.origin==='legacy')requiredKey(key);
         const pinned = raw.expectedWorkflowUpdatedAt !== undefined && (k==='run_workflow'||k==='validate_workflow'||k==='get_workflow'||
-          k==='ui_workflow_action' && (raw.action==='run'||raw.action==='validate'||raw.action==='read_editor'||raw.action==='update_params'));
+          k==='ui_workflow_action' && (raw.action==='run'||raw.action==='validate'||raw.action==='read_editor'||raw.action==='update_params'||raw.action==='delete'));
         // A pinned native callback owns precise stale errors and, for submissions,
         // replay of an existing receipt even after the template was removed.
         if(h.origin==='native' && !pinned && ctx.store.getWorkflow(fid)?.id!==fid)throw Error('当前原生工作流不存在。');
@@ -358,6 +368,25 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
             ...(error.total === undefined ? {} : {total:error.total})},true);
         }
       }
+      if(k==='get_media'&&targetPrivate){
+        // The explicit sessionKey wire adapter above retains its original API.
+        // The common tool must not suggest appending unversioned bytes from a
+        // mutable device, even when both responses have the same size and MIME.
+        const sessionKey=requiredKey(key),{jobId,outputId}=raw,limit=raw.limit??384*1024;
+        const unverified=(total?:number)=>text({code:'MEDIA_CONTINUATION_UNVERIFIED',jobId,outputId,
+          ...(total===undefined?{}:{total}),
+          error:'已恢复的旧工作区无法证明多块数据来自同一媒体版本；未返回片段。请从偏移量 0 一次读取小文件，或使用原设备上的文件。'},true);
+        if((raw.offset??0)>0)return unverified();
+        const response=await broker.call('get_media',{sessionKey,jobId,outputId,offset:0,limit},e.signal);
+        e.signal.throwIfAborted();
+        const inspected=wholeLegacyMedia(response,limit);
+        if(inspected.kind==='too_large')return unverified(inspected.total);
+        if(inspected.kind!=='complete')return text({code:'MEDIA_RESPONSE_UNVERIFIED',jobId,outputId,
+          error:'旧工作区没有返回一份完整的媒体；未返回片段。'},true);
+        const {data,...metadata}=inspected.media;
+        return {structuredContent:inspected.media,
+          content:[{type:'text',text:JSON.stringify({...metadata,data:'[完整媒体见 structuredContent.data]'})}]};
+      }
       if(k==='get_preview'&&!targetPrivate)return text(await native.getNativePreview(ctx.store,raw.jobId,owner,raw));
       if(k==='output_path'&&!targetPrivate){
         const p=await native.nativeOutputPath(ctx.store,raw.jobId,owner,{outputId:raw.outputId,device:ctx.client,signal:e.signal});
@@ -404,27 +433,40 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
         if(key){const existing=await replaySubmission(root,scope.contextId,key,request,1);if(existing)return replay(existing.jobIds);}
         const source=visibleNativeJob(jobId);
         if(!['failed','completed','canceled'].includes(source.status)||!source.promptGraph)throw Error('此任务尚未确认终态或没有可重跑的图；不会重提。');
+        if(source.comfyEndpointInferred || !source.comfyUrl)return text({ok:false,code:'RETRY_SOURCE_DEVICE_UNVERIFIED',
+          jobId,submitted:false,pendingConfirmation:false,error:'原任务没有可核实的原始设备地址；不会在补填地址或当前设备上重跑。若需要重新生成，请先另行验证一份工作流。'},true);
         const endpoint=ctx.client.getBaseUrl(),serial=ctx.endpointEpoch?.value,selection=ctx.client.getEndpointSignal();
         const mismatch=endpointMismatch(raw.expectedComfyUrl,endpoint);
         if(mismatch)return text({ok:false,...mismatch},true);
         if(source.comfyUrl&&source.comfyUrl!==endpoint)throw Error('请先返回原设备端点；未提交。');
+        const sourceFingerprint=retrySourceFingerprint(source);
+        const verifySource=(j:ComfyJob|undefined)=>{
+          if(!j || !visibleJob(j) || retrySourceFingerprint(j)!==sourceFingerprint)
+            throw new RetrySourceChanged('原任务记录或用于重跑的配置已变化；没有发送新的生成请求。请重新核对原任务。');
+        };
         const info=await ctx.client.getObjectInfo(undefined,AbortSignal.any([selection,e.signal]));
         await assertNativeNodePolicy(source.promptGraph,info,endpoint,{mediaInputs:ctx.client.recentInputMedia(scope.contextId)});
         const check=()=>{
           e.signal.throwIfAborted();
           if(selection.aborted||ctx.client.getBaseUrl()!==endpoint||ctx.endpointEpoch?.value!==serial)throw Error('设备连接已切换；未提交。');
+          ctx.store.syncIfModifiedExternally();
+          verifySource(ctx.store.getJob(jobId));
         };
-        check();
-        const reservation=key?await reserveSubmission(root,scope.contextId,key,request,1):undefined;
-        if(reservation&&!reservation.fresh)return replay(reservation.jobIds);
+        let reservation:Awaited<ReturnType<typeof reserveSubmission>>|undefined;
         try {
+          check();
+          reservation=key?await reserveSubmission(root,scope.contextId,key,request,1):undefined;
+          if(reservation&&!reservation.fresh)return replay(reservation.jobIds);
           check();
           const job=await ctx.jobManager.retryJob(source.id,contexts.trustedConversationId(e),{
             studioScope:scope.contextId,reservedJobId:reservation?.jobIds[0],signal:e.signal,
-            verifiedCatalog:info,beforeDispatch:check,
+            verifiedCatalog:info,beforeDispatch:check,verifySource,
           });
           return text({ok:job.submissionStatus!=='rejected',job:summarizeJobForModel(job),jobIds:[job.id],...submissionState([job])},job.submissionStatus==='rejected');
         } catch (error) {
+          if(error instanceof RetrySourceChanged && !e.signal.aborted)return text({ok:false,code:'RETRY_SOURCE_CHANGED',
+            jobId,submitted:false,pendingConfirmation:false,error:error.message,
+            ...(reservation?{jobIds:reservation.jobIds,reservationRetained:true,nextStep:'保留原键并先查看原任务；不要自动重新生成。'}:{})},true);
           if (!reservation || e.signal.aborted) throw error;
           return text({ok:false,code:'RETRY_DISPATCH_INTERRUPTED',jobIds:reservation.jobIds,reservationRetained:true,pendingConfirmation:true,
             error:String(error instanceof Error ? error.message : error).slice(0,420),
@@ -678,7 +720,14 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
           if(o.kind!=='image'||result.content.length>=3)continue;
           try{
             let media:Obj;
-            if(o.guarded){media=await broker.call('get_media',{sessionKey:key,jobId:o.jobId,outputId:o.outputId,limit:Math.min(remaining,320*1024)},e.signal);}
+            if(o.guarded){
+              const limit=Math.min(remaining,320*1024);
+              if(limit<1)break;
+              const response=await broker.call('get_media',{sessionKey:key,jobId:o.jobId,outputId:o.outputId,limit},e.signal);
+              const checked=wholeLegacyMedia(response,limit);
+              if(checked.kind!=='complete')continue;
+              media=checked.media;
+            }
             else{
               const job=ctx.store.getJob(o.jobId);
               if(!job||!visibleJob(job))continue;
@@ -737,7 +786,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       if(k==='update_settings')pub=z.strictObject({baseUrl:z.string().max(180).optional(),waitTimeoutMs:z.number().int().min(1000).max(110000).optional(),notificationMode:z.literal('off').optional()});
       const purpose = k==='update_settings'?'更新可修改的地址/等待时长，或关闭通知。目录和通知路由由本机操作人单独授权。':
         k==='find_submission'?'按当前 Studio 的原幂等键查找原始提交。原生多项提交按预留顺序返回逐项本地记录，不核对实时队列。找不到也不要自动重新生成。':
-        k==='get_media'?'按任务和输出 ID 读取小块媒体。原生后续片段必须携带首块的 mediaRevision；设备无可信版本时不返回不能续读的片段。':
+        k==='get_media'?'按任务和输出 ID 读取媒体。原生后续片段必须携带首块的 mediaRevision。已关联旧工作区不能验证归档媒体版本，仅返回从偏移量 0 一次读完的小文件。':
         k==='retry_job'?'重跑已结束的任务。原生任务可带 expectedComfyUrl 锁定设备；使用原幂等键查询已产生的任务，不要在结果不明时盲目重试。':
         k==='debug_log'?'读取当前上下文最近的任务时间、状态和 ID；没有提示词、路径或其他上下文。':desc.replace(/本工作室/g,'当前上下文');
       publish(k,{description:purpose,inputSchema:opt,annotations:{readOnlyHint,openWorldHint:false}},(a,e)=>route(k,a,e),k==='open_session',pub);

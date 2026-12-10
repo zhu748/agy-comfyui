@@ -1,5 +1,6 @@
 import {
   checkCanvasLinks,
+  checkSubgraphPortLinks,
   identifyWorkflowSource,
   indexUiLinks,
   indexUiNodes,
@@ -293,11 +294,38 @@ function subgraphWidgets(node: UiNode, def: UiSubgraphDefinition): Map<number, s
   return promoted;
 }
 
+/** Current frontend exports can nest definition registries. All definitions
+ * are keyed by one workflow-wide ID; refuse conflicting IDs rather than picking
+ * whichever copy was encountered first. */
+function collectCanvasSubgraphs(canvas: UiWorkflowGraph): Map<string, UiSubgraphDefinition> {
+  const result = new Map<string, UiSubgraphDefinition>();
+  const pending: { defs: UiSubgraphDefinition[]; depth: number }[] = [];
+  let discovered = 0;
+  const include = (defs: UiSubgraphDefinition[] | undefined, depth: number) => {
+    if (defs === undefined) return;
+    if (!Array.isArray(defs) || (discovered += defs.length) > 5000 || depth > 32)
+      throw Error("Invalid or oversized canvas subgraph definitions. Export Workflow (API) from ComfyUI to resolve the graph.");
+    pending.push({ defs, depth });
+  };
+  include(canvas.definitions?.subgraphs, 0);
+  while (pending.length) {
+    const { defs, depth } = pending.pop()!;
+    for (const def of defs) {
+      if (typeof def?.id !== "string" || !def.id || result.has(def.id))
+        throw Error("Invalid or duplicate canvas subgraph definition ID. Export Workflow (API) from ComfyUI to resolve the graph.");
+      result.set(def.id, def);
+      include(def.definitions?.subgraphs, depth + 1);
+    }
+  }
+  return result;
+}
+
 function flattenUiSubgraphs(
   rootGraph: UiWorkflowGraph,
   subgraphsById: Map<string, UiSubgraphDefinition>,
   counters = { nextNode: 10000, nextLink: 10000, nodes: 0, links: 0, usedNodes: new Set<string>(), usedLinks: new Set<number>() },
   ancestry = new Set<string>(),
+  boundary?: UiSubgraphDefinition,
 ): UiWorkflowGraph {
   counters.nodes += rootGraph.nodes?.length ?? 0;
   counters.links += rootGraph.links?.length ?? 0;
@@ -310,7 +338,8 @@ function flattenUiSubgraphs(
   const scopedLinks = indexUiLinks(rootGraph);
   if (ancestry.size > 0 && (scopedNodes.has("-10") || scopedNodes.has("-20")))
     throw Error("Subgraph nodes cannot reuse virtual boundary IDs. Export Workflow (API) from ComfyUI to resolve the graph.");
-  checkCanvasLinks(scopedNodes, scopedLinks, ancestry.size > 0);
+  checkCanvasLinks(scopedNodes, scopedLinks, !!boundary);
+  if (boundary) checkSubgraphPortLinks(boundary, scopedLinks);
   if (!subgraphsById.size) return rootGraph;
 
   const nodes: UiNode[] = (rootGraph.nodes || []).map((n) => ({
@@ -377,6 +406,7 @@ function flattenUiSubgraphs(
       subgraphsById,
       counters,
       new Set([...ancestry, node.type]),
+      sgDef,
     );
 
     const innerIdMap = new Map<string, string>();
@@ -525,14 +555,8 @@ export function convertWorkflowToApi(
     return { format: "api", apiPrompt: cleaned };
   }
 
-  const subgraphsById = new Map<string, UiSubgraphDefinition>();
   const canvas = unwrapped as UiWorkflowGraph;
-  for (const def of canvas.definitions?.subgraphs || []) {
-    if (typeof def?.id !== "string" || !def.id || subgraphsById.has(def.id))
-      throw Error("Invalid or duplicate canvas subgraph definition ID. Export Workflow (API) from ComfyUI to resolve the graph.");
-    subgraphsById.set(def.id, def);
-  }
-  const graph = flattenUiSubgraphs(canvas, subgraphsById);
+  const graph = flattenUiSubgraphs(canvas, collectCanvasSubgraphs(canvas));
   const nodeMap = indexUiNodes(graph.nodes || []);
   const setNodeMap = new Map<string, UiNode[]>();
 

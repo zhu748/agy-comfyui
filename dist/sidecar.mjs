@@ -10505,6 +10505,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
     options.signal?.throwIfAborted();
     this.store.syncIfModifiedExternally();
     const prev = this.store.getJob(jobId);
+    options.verifySource?.(prev);
     if (!prev) {
       throw new Error(`Job "${jobId}" not found.`);
     }
@@ -10514,6 +10515,8 @@ var JobManager = class _JobManager extends EventEmitter2 {
       throw new Error(
         "Cannot retry a non-terminal job: wait for confirmation or cancel it first."
       );
+    if (prev.comfyEndpointInferred || !prev.comfyUrl)
+      throw new Error("Cannot verify the original ComfyUI endpoint of this job. No retry was sent.");
     if (!this.current(prev))
       throw new Error(
         "Switch back to the original ComfyUI endpoint before retrying."
@@ -11888,6 +11891,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
   pendingHttp = /* @__PURE__ */ new Set();
   submitFlights = /* @__PURE__ */ new Map();
   cancelFlights = /* @__PURE__ */ new Map();
+  shutdownAdmission = new AbortController();
   previews = /* @__PURE__ */ new Map();
   previewWriters = /* @__PURE__ */ new Map();
   dirty = /* @__PURE__ */ new Map();
@@ -11983,7 +11987,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     return s;
   }
   enforceOpen() {
-    if (this.closed) throw Error("Job engine has closed.");
+    if (this.closed || this.shutdownAdmission.signal.aborted) throw Error("Job engine has closed.");
   }
   get(scope, id) {
     return clone(this.owned(scope, id).job);
@@ -12197,7 +12201,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
         this.queueRemaining = void 0;
         clearInterval(this.pulse);
         this.pulse = void 0;
-        if (!this.closed) {
+        if (!this.closed && !this.shutdownAdmission.signal.aborted) {
           this.emit("connection", this.connection());
           this.schedule();
           if (this.tries >= 2 && Date.now() - this.lastOfflineCheck >= 3e3) {
@@ -12461,7 +12465,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     this.index(s);
     this.pendingHttp.add(id);
     try {
-      if (this.closed || this.base !== target || signal?.aborted) {
+      if (this.closed || this.shutdownAdmission.signal.aborted || this.base !== target || signal?.aborted) {
         if (signal?.aborted) delete s.notificationTag;
         this.setTerminal(s, "failed", "Request stopped before dispatch; no workflow was submitted.");
         await this.save(s).catch(() => {
@@ -13016,7 +13020,8 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     this.enforceOpen();
     const running = this.cancelFlights.get(id);
     if (running) return clone(await running);
-    const cancel = this.cancelOnce(s, signal);
+    const admission = this.shutdownAdmission.signal;
+    const cancel = this.cancelOnce(s, signal ? AbortSignal.any([signal, admission]) : admission);
     this.cancelFlights.set(id, cancel);
     try {
       return await cancel;
@@ -13232,13 +13237,16 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
   }
   close() {
     if (!this.shutdown) {
-      this.closed = true;
       this.shutdown = Promise.resolve().then(() => this.finishClose());
+      this.auto = false;
+      clearTimeout(this.reconnect);
+      this.shutdownAdmission.abort();
     }
     return this.shutdown;
   }
   async finishClose() {
-    this.auto = false;
+    if (this.cancelFlights.size) await Promise.allSettled(this.cancelFlights.values());
+    this.closed = true;
     this.recoveryAbort.abort();
     this.reconnectRecoveryAbort.abort();
     this.emit("closed");
@@ -13951,8 +13959,7 @@ var Runtime = class {
         id: j.id,
         status: j.status,
         finishedAt: j.finishedAt,
-        elapsedMs: j.startedAt && j.finishedAt ? j.finishedAt - j.startedAt : void 0,
-        outputs: j.outputs.map((o) => ({ kind: o.kind, mime: o.mime }))
+        elapsedMs: j.startedAt && j.finishedAt ? j.finishedAt - j.startedAt : void 0
       }
     };
     if (a.includeImage) {
@@ -13984,6 +13991,9 @@ var Runtime = class {
       }
       if (candidates.length && !result._image) result.inlineImageUnavailable = true;
     }
+    result.job.outputs = j.outputs.filter((o) => !s.state.hidden.includes(hid(j.id, o.id))).map((o) => ({ kind: o.kind, mime: o.mime }));
+    if (result.inlineImageUnavailable && !result.job.outputs.some((o) => o.kind === "image"))
+      delete result.inlineImageUnavailable;
     return result;
   }
   async notice(signal) {
@@ -14499,6 +14509,8 @@ var Runtime = class {
         );
         const dest = await authorizedDir(root, fromComfy);
         if (!(await fs12.stat(dest)).isFile()) fail("\u8F93\u51FA\u6587\u4EF6\u4E0D\u5B58\u5728");
+        if (s.state.hidden.includes(hid(a.jobId, a.outputId))) fail("\u8BE5\u8D44\u4EA7\u8BB0\u5F55\u5DF2\u79FB\u9664\u3002");
+        if (this.closing || signal?.aborted) fail("\u5DE5\u4F5C\u5BA4\u8BF7\u6C42\u5DF2\u505C\u6B62\u3002");
         const dir = path12.dirname(dest);
         if (a.openDirectory) {
           if (process.platform !== "win32") fail("\u6253\u5F00\u672C\u5730\u8F93\u51FA\u76EE\u5F55\u4EC5\u9002\u7528\u4E8E Windows\u3002");
@@ -15948,10 +15960,13 @@ var PluginStore = class {
       );
     }
   }
-  deleteWorkflow(id) {
+  deleteWorkflow(id, options = {}) {
     return this.change(() => {
-      if (!Object.hasOwn(this.state.workflows, id) || !/^[\p{L}\p{N}_-]{1,80}$/u.test(id))
-        return false;
+      if (!/^[\p{L}\p{N}_-]{1,80}$/u.test(id)) return false;
+      const existing = Object.hasOwn(this.state.workflows, id) ? this.state.workflows[id] : void 0;
+      if (options.expectedUpdatedAt !== void 0 && existing?.updatedAt !== options.expectedUpdatedAt)
+        throw new WorkflowRevisionConflictError(existing?.updatedAt);
+      if (!existing) return false;
       const floor = Math.max(this.workflowUpdatedAtFloor(), workflowTime(this.state.workflows[id].updatedAt));
       const wfFile = path14.join(this.paths.workflowsDir, `${id}.json`);
       if (fs14.existsSync(wfFile)) {
@@ -16059,11 +16074,16 @@ var PluginStore = class {
         }
         return false;
       }
-      if (current && !current.pendingPromptAck && job.pendingPromptAck) {
-        delete job.pendingPromptAck;
-        job.promptId = current.promptId;
-      }
       if (current && (current.revision ?? 0) !== (job.revision ?? 0)) {
+        if (current.promptId !== job.promptId && current.submissionStatus === "accepted")
+          return false;
+        if (current.submissionStatus === "accepted") {
+          if (job.pendingPromptAck && job.status === "unresolved" && !job.historySignalAt && current.status !== "unresolved") return false;
+          delete job.pendingPromptAck;
+          delete job.pendingAckSearchStoppedAt;
+          job.submissionStatus = current.submissionStatus;
+          job.submissionIssues = current.submissionIssues;
+        }
         job.textOutputs = current.textOutputs;
         job.textRetention = current.textRetention;
         job.observedMediaNodes = current.observedMediaNodes;
@@ -16071,6 +16091,10 @@ var PluginStore = class {
         if (current.status === "unresolved" && (current.historySignalAt || current.pendingAckSearchStoppedAt)) {
           return false;
         }
+      }
+      if (current && !current.pendingPromptAck && job.pendingPromptAck) {
+        delete job.pendingPromptAck;
+        job.promptId = current.promptId;
       }
       job.revision = (current?.revision ?? 0) + 1;
       if (current?.notifiedAgent) job.notifiedAgent = true;
@@ -16261,6 +16285,10 @@ var PluginStore = class {
         job.textOutputs = prev.textOutputs;
         job.textRetention = prev.textRetention;
       }
+      if (prev.submissionStatus === "accepted") {
+        job.submissionStatus = prev.submissionStatus;
+        job.submissionIssues = prev.submissionIssues;
+      }
       if (job.pendingTerminalOutputs) job.observedMediaNodes = prev.observedMediaNodes;
       mergeText?.(job);
       job.revision = (prev.revision ?? 0) + 1;
@@ -16417,6 +16445,8 @@ var ComfySidecarDaemon = class {
       this.client.setEndpoint(cfg.comfyUrl, cfg.allowRemote);
       this.ws.setEndpoint(cfg.comfyUrl, cfg.allowRemote);
       this.appliedEndpoint = key;
+      this.observed.clear();
+      this.storeChanged = true;
     } catch {
     }
   }
@@ -16508,10 +16538,11 @@ var ComfySidecarDaemon = class {
       const activeIds = /* @__PURE__ */ new Set();
       const jobs = changed || firstPass || this.observed.size ? this.store.listJobs() : [];
       firstPass = false;
+      const endpoint = this.client.getBaseUrl();
+      const ownClient = this.ws.getClientId();
       for (const j of jobs) {
-        if (j.status !== "running" && j.status !== "queued") continue;
+        if (j.status !== "running" && j.status !== "queued" || j.comfyUrl && j.comfyUrl !== endpoint || j.clientId === ownClient) continue;
         activeIds.add(j.id);
-        if (j.clientId === this.ws.getClientId()) continue;
         const hash = JSON.stringify([j.status, j.progress, j.preview?.updatedAt]), old = this.observed.get(j.id);
         if (!old || old.hash !== hash) this.observed.set(j.id, { hash, at: now });
         else if (now - old.at > 15e3) needsRecovery = true;

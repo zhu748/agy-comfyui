@@ -17,6 +17,8 @@ const id = "agy-comfyui";
 const source = fileURLToPath(new URL("../../", import.meta.url));
 const target = resolve(homedir(), ".gemini", "config", "plugins", id);
 const receiptName = "agy-comfyui.install-receipt.json";
+const rulePath = "rules/AGENTS.md";
+const skillPath = "skills/comfyui-studio/SKILL.md";
 const legacyMarker = "agy-comfyui:official-cli-installer:v1";
 const priorMarker = "agy-comfyui:official-cli-installer:v2";
 const marker = "agy-comfyui:official-cli-installer:v3";
@@ -72,6 +74,8 @@ const required = [
 ];
 const sidecarPath = "sidecars/comfyui-watcher/sidecar.json";
 const sha = (b) => createHash("sha256").update(b).digest("hex");
+const listsOnly = (value, expected) =>
+  Array.isArray(value) && value.length === 1 && value[0] === expected;
 const fail = (s) => {
   throw Error(s);
 };
@@ -165,6 +169,12 @@ function diff(a, b) {
     (k) => !Object.hasOwn(a, k) || !Object.hasOwn(b, k) || a[k] !== b[k],
   );
 }
+async function missingGuidance(dir, files) {
+  for (const rel of [rulePath, skillPath]) {
+    if (!Object.hasOwn(files, rel) || !(await readFile(join(dir, rel), "utf8")).trim())
+      return rel;
+  }
+}
 async function manifest(dir) {
   const m = JSON.parse(await readFile(join(dir, "plugin.json"), "utf8"));
   if (
@@ -193,7 +203,7 @@ async function readInstalled() {
   if (
     !dst?.isDirectory() ||
     matches.length !== 1 ||
-    typeof matches[0].path !== "string" ||
+    typeof matches[0].path !== "string" || !isAbsolute(matches[0].path) ||
     canon(matches[0].path) !== canon(target)
   )
     fail(
@@ -236,10 +246,14 @@ async function readInstalled() {
   )
     fail("Installed Sidecar definition does not match its receipt.");
   const registration = matches[0];
-  const hostRegistration = Array.isArray(registration.mcpServers) &&
-    registration.mcpServers.length === 1 && registration.mcpServers[0] === "comfyui" &&
-    Array.isArray(registration.hooks) && registration.hooks.includes("comfyui-events") &&
-    Array.isArray(registration.skills) && registration.skills.includes("comfyui-studio");
+  // File integrity and host discovery are independent. The CLI may accept a
+  // structurally valid plugin with no rule, or count a differently named rule.
+  const hostRegistration = registration.name === id && registration.version === installed.version &&
+    listsOnly(registration.mcpServers, "comfyui") &&
+    listsOnly(registration.hooks, "comfyui-events") &&
+    listsOnly(registration.rules, "AGENTS.md") &&
+    listsOnly(registration.skills, "comfyui-studio") &&
+    !(await missingGuidance(target, got));
   return {
     version: installed.version,
     sidecarDefinition,
@@ -366,17 +380,21 @@ async function install({ sidecar, checkOnly, validateOnly }) {
     }
     const files = await walk(stage); // Also validate a manually rebuilt source without sums.
     await checkReleasedFiles(inputs, files);
+    const missing = await missingGuidance(stage, files);
+    if (missing)
+      fail("Missing or empty ComfyUI guidance file " + missing + ". Nothing installed.");
     const report = JSON.parse(await agy(["plugin", "validate", stage, "--strict", "--json"]));
     if (
-      report.name !== id ||
-      !Array.isArray(report.findings) ||
+      report?.name !== id ||
+      !Array.isArray(report?.findings) ||
       report.findings.length !== 0 ||
       report.components?.mcpServers !== 1 ||
       report.components?.hooks !== 1 ||
-      !(report.components?.skills >= 1) ||
+      report.components?.rules !== 1 ||
+      report.components?.skills !== 1 ||
       report.components?.sidecars !== (sidecar ? 1 : 0)
     )
-      fail("Unexpected components found by official strict validation.");
+      fail("Official strict validation did not confirm one ComfyUI MCP server, hook group, rule and skill, and the requested Sidecar count. Nothing installed.");
     await verifyRuntime(stage, meta.version);
     if (checkOnly || validateOnly) {
       console.log(
@@ -408,7 +426,7 @@ async function install({ sidecar, checkOnly, validateOnly }) {
     )
       fail("Installed inventory differs. Nothing automatically deleted: inspect " + target);
     if (!got.hostRegistration)
-      fail("Files are installed, but the official CLI did not confirm the ComfyUI MCP server, hooks and skill. Nothing automatically deleted: inspect " + target);
+      fail("Files are installed, but the official CLI did not confirm the exact ComfyUI MCP server, hook group, AGENTS.md rule and skill. Nothing automatically deleted: inspect " + target);
     console.log(
       "Installed " +
         id +

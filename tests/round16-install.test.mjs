@@ -50,7 +50,8 @@ test("interrupted bundle recovery checks every row before changing the install",
 test("portable validation rejects inert or incomplete named ComfyUI hook groups", t => {
   const root = fixture(t);
   const copy = file => write(path.join(root, file), fs.readFileSync(new URL("../" + file, import.meta.url)));
-  for (const file of ["plugin.json", "mcp_config.json", "hooks.json", "assets/logo.svg"]) copy(file);
+  for (const file of ["plugin.json", "mcp_config.json", "hooks.json", "assets/logo.svg", "rules/AGENTS.md",
+    "skills/comfyui-studio/SKILL.md"]) copy(file);
   for (const file of ["dist/mcp-server.mjs", "dist/hook.mjs", "dist/scoped/hook.mjs",
     "dist/ui/studio.html", "dist/ui/inline-card.html"]) write(path.join(root, file), "");
   const config = path.join(root, "hooks.json"), original = JSON.parse(read(config));

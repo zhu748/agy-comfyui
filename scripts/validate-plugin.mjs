@@ -184,6 +184,11 @@ export function validatePluginDirectory(targetDir) {
   }
 
   // 5. Skills validation
+  for (const rel of ["rules/AGENTS.md", "skills/comfyui-studio/SKILL.md"]) {
+    const file = path.join(absDir, rel);
+    if (!fs.existsSync(file) || !fs.lstatSync(file).isFile() || !fs.readFileSync(file, "utf8").trim())
+      errors.push("Missing or empty ComfyUI guidance file " + rel + ".");
+  }
   const skillsDir = path.join(absDir, "skills");
   if (fs.existsSync(skillsDir)) {
     for (const entry of fs.readdirSync(skillsDir, { withFileTypes: true })) {

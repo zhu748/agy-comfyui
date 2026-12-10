@@ -46,6 +46,7 @@ export interface UiSubgraphDefinition {
   outputs?: Array<{ id?: string; name?: string; type?: string; linkIds?: number[] }>;
   nodes?: UiNode[];
   links?: UiLinkRow[];
+  definitions?: { subgraphs?: UiSubgraphDefinition[] };
 }
 
 export interface UiWorkflowGraph {
@@ -254,6 +255,43 @@ export function checkCanvasLinks(
       subgraphOutputSlots.add(link.targetSlot);
     } else if (canvasLinkForInput(target, link.targetSlot, links)?.id !== link.id) {
       throw Error(`Canvas link ${link.id} has no matching socket at node ${target.id} input slot ${link.targetSlot}. ${repair}`);
+    }
+  }
+}
+
+/** Modern subgraph boundary ports carry a second set of link pointers. When
+ * present they must agree with the local link table, not with an outer graph's
+ * IDs. Older files without these pointers can still use the link table alone. */
+export function checkSubgraphPortLinks(def: UiSubgraphDefinition, links: Map<number, UiGraphLink>) {
+  for (const direction of ["inputs", "outputs"] as const) {
+    const ports = def[direction];
+    if (ports === undefined) continue;
+    const invalid = () => Error(`Subgraph ${direction} port links conflict with the local link table. Correct the connections in ComfyUI or export Workflow (API).`);
+    if (!Array.isArray(ports) || ports.length > 5000) throw invalid();
+    const entering = direction === "inputs";
+    const slotLinks = new Map<number, Set<number>>();
+    for (const link of links.values()) {
+      const slot = entering
+        ? link.originNodeId === "-10" ? link.originSlot : undefined
+        : link.targetNodeId === "-20" ? link.targetSlot : undefined;
+      if (slot === undefined) continue;
+      if (slot >= ports.length) throw invalid();
+      const ids = slotLinks.get(slot) ?? new Set<number>();
+      ids.add(link.id);
+      slotLinks.set(slot, ids);
+    }
+    for (const [slot, port] of ports.entries()) {
+      if (!workflowObject(port)) throw invalid();
+      if (!Object.hasOwn(port, "linkIds")) continue;
+      const recorded = port.linkIds;
+      const actual = slotLinks.get(slot) ?? new Set<number>();
+      if (!Array.isArray(recorded) || recorded.length !== actual.size) throw invalid();
+      const seen = new Set<number>();
+      for (const pointer of recorded) {
+        const id = canvasLinkId(pointer);
+        if (id === undefined || seen.has(id) || !actual.has(id)) throw invalid();
+        seen.add(id);
+      }
     }
   }
 }

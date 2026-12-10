@@ -23,6 +23,7 @@ import { controlReadback, controlReceipt, type OperatorAction } from "./operator
 import { workflowRevision, workflowRevisionRefusal } from "./workflow-revision.js";
 import { archivedValueFits, useWorkflowEditor, type EditorParameter } from "./workflow-editor.js";
 import { parseAsset } from "../merged/projection.js";
+import { decodeWorkflowHandle } from "../merged/workflow-identity.js";
 import { JobTextPreviews } from "./job-text-output.js";
 import { DeviceQueueDrawer, isQueueAttachReceipt, useDeviceQueuePeek, type QueueAttachSelection } from "./device-queue.js";
 import { NodeCandidateReview } from "./node-candidate-review.js";
@@ -161,6 +162,17 @@ const studioEndpoint = (snapshot?: StudioStatePayload | null) =>
 
 type TabKey = "queue" | "workflows" | "assets" | "settings";
 const MAX_CHAT_IMAGE = 650*1024;
+type QueueImageApproval = {
+  jobId: string; outputId: string; displayId: string; filename: string; page: number; scope: number;
+};
+
+function queueImageTarget(output: ComfyJob["outputs"][number] | undefined) {
+  if (!output) return;
+  const outputId = (output as typeof output & {outputId?: string}).outputId ?? output.id;
+  if (output.kind !== "image" || typeof outputId !== "string" || !outputId ||
+    typeof output.id !== "string" || !output.id || typeof output.filename !== "string" || !output.filename) return;
+  return {outputId, displayId: output.id, filename: output.filename};
+}
 
 type PageTrail = { offset: number; previous: number[] };
 const firstPage: PageTrail = { offset: 0, previous: [] };
@@ -234,7 +246,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [detailJob,setDetailJob]=useState<string|null>(null),[copyFallback,setCopyFallback]=useState(''),[assetAttach,setAssetAttach]=useState(false);
   const lightboxIdentity=useRef(''),lightboxVisit=useRef(0),rerunLedger=useRef<RetryLedger>(new Map());
-  const [attachJob,setAttachJob]=useState<string|null>(null), sending=useRef(false);
+  const [attachJob,setAttachJob]=useState<QueueImageApproval|null>(null), sending=useRef(false);
+  const queueAttachmentFlight=useRef<{approval:QueueImageApproval; abort:AbortController}>();
   const [supportsCurrentChatMessage, setSupportsCurrentChatMessage] = useState<boolean>(true);
 
   // Queue filter
@@ -256,6 +269,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [draftIdentity,setDraftIdentity]=useState('');
   const [paramDraft, setParamDraft] = useState<Record<string, unknown>>({});
   const editedSpecs = useRef(new Map<string, WorkflowParamSpec>());
+  const manuallyEdited = useRef(new Set<string>());
   const [editorValues,setEditorValues] = useState<ReadonlyMap<string,EditorParameter>>(()=>new Map());
   const [archiveGap,setArchiveGap]=useState<{form:string;message:string}|null>(null);
   const [batchCount, setBatchCount] = useState<number>(1);
@@ -271,7 +285,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [advOverrides, setAdvOverrides] = useState<Record<string, unknown>>({});
   const [advKey, setAdvKey] = useState("");
   const [advVal, setAdvVal] = useState("");
-  const [wfConfirmDelete, setWfConfirmDelete] = useState<string | null>(null);
+  const [wfConfirmDelete, setWfConfirmDelete] = useState<{id:string;revision:string;scope:number;navigation:number}|null>(null);
+  const deletingWorkflow = useRef(false);
   const [wfConfirmPush, setWfConfirmPush] = useState<{
     id:string; revision:string; endpoint:string; device:number; scope:number; navigation:number;
   } | null>(null);
@@ -706,7 +721,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   useLayoutEffect(() => {
     if (!selectedWf || !formIdentity) {setDraftIdentity('');return;}
     skillRead.current++;setSkillLoaded(false);uploadEpoch.current++;editEpoch.current++;setUploadBlocks({});setSkillOpen(false);setSkillPath("SKILL.md");setSkillContent('');
-    editedSpecs.current.clear();setEditorValues(new Map());setArchiveGap(null);
+    editedSpecs.current.clear();manuallyEdited.current.clear();setEditorValues(new Map());setArchiveGap(null);
     const draft: Record<string, unknown> = Object.create(null);
     for (const p of pagedWorkflow ? [] : selectedWf.params) {
       draft[p.key] = p.currentValue ?? p.defaultValue ?? "";
@@ -875,9 +890,35 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     finally { pendingRechecks.current.delete(jobId); }
   };
 
-  const handleSendJobToAgent = async (job: Pick<ComfyJob,'id'|'outputs'> & Partial<Pick<ComfyJob,'status'>>, forceNewThread = false, image=false, selectedOutput?:string) => {
+  const queueImageCurrent = (approval: QueueImageApproval) => {
+    if (visibleTab.current.tab !== "queue" || pageVisit.current.stamp !== approval.page ||
+      scopeEpoch.current !== approval.scope || acceptedQuery.current !== wantedQuery.current) return false;
+    const job = telemetry.current?.jobs.find(item => item.id === approval.jobId);
+    if (job?.status !== "completed" || !Array.isArray(job.outputs)) return false;
+    let found = false;
+    for (const row of job.outputs) {
+      const output = queueImageTarget(row);
+      if (output?.outputId !== approval.outputId) continue;
+      if (found || output.displayId !== approval.displayId || output.filename !== approval.filename) return false;
+      found = true;
+    }
+    return found;
+  };
+  useLayoutEffect(() => {
+    if (attachJob && !queueImageCurrent(attachJob)) setAttachJob(null);
+    const flight = queueAttachmentFlight.current;
+    if (flight && !queueImageCurrent(flight.approval)) flight.abort.abort();
+  });
+
+  const handleSendJobToAgent = async (
+    job: Pick<ComfyJob,'id'> & Partial<Pick<ComfyJob,'status'>>,
+    image?: {selectedOutput: string} | {queue: QueueImageApproval},
+  ) => {
     if (!appRef.current) return;
     if(!/^[a-zA-Z0-9._:-]{1,128}$/.test(job.id))return;
+    const queue = image && "queue" in image ? image.queue : undefined;
+    const selectedOutput = image && "selectedOutput" in image ? image.selectedOutput : undefined;
+    if (queue && (queue.jobId !== job.id || !queueImageCurrent(queue))) return;
     // Approval in the lightbox is for the bytes that were shown, not a
     // newly read file which might now contain different image content.
     const selected = selectedOutput ? currentBlob.current : null;
@@ -885,10 +926,13 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       selected.blob.size>MAX_CHAT_IMAGE || !selected.blob.type.startsWith('image/'))) return;
     if(sending.current)return;sending.current=true;setAttachJob(null);
     const app=appRef.current;
-    const scope=scopeEpoch.current, visit=lightboxVisit.current;
+    const scope=scopeEpoch.current, visit=lightboxVisit.current, navigation=visibleTab.current.revision;
+    const controller = queue ? new AbortController() : undefined;
+    if (queue && controller) queueAttachmentFlight.current = {approval:queue, abort:controller};
     const permitted=()=>appRef.current===app && scopeEpoch.current===scope &&
+      navigation===visibleTab.current.revision && (!queue || !controller?.signal.aborted && queueImageCurrent(queue)) &&
       (!selectedOutput || lightboxIdentity.current===selectedOutput && lightboxVisit.current===visit && currentBlob.current===selected);
-    const useNew = forceNewThread || !supportsCurrentChatMessage;
+    const useNew = !supportsCurrentChatMessage;
     try {
       // An output can exist even when later workflow steps fail or are
       // interrupted. The asset itself does not prove the parent job succeeded.
@@ -897,16 +941,15 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         job.status==='canceled'?' 已取消；附件是已取得的部分输出。':' 附带了一项输出；请核对任务状态。');
       let text=subject+'请在原 Studio 中查看结果，不要重复生成。';
       try {
-        const r=await callServerJson<{receipt?:string}>(app,'comfyui_create_receipt',{jobId:job.id});
+        const r=await callServerJson<{receipt?:string}>(app,'comfyui_create_receipt',{jobId:job.id},controller?.signal);
         if(/^[a-f0-9]{48}$/.test(r.receipt||''))text=subject+'可用 comfyui_read_completion 查看这个任务的只读回执：'+r.receipt+'。不要重复生成。';
       }catch{/* Older host: send the informational ID only, not filesystem paths or a write capability. */}
       if(!permitted())return;
       const content:any[]=[{type:'text',text}];
       if(image){
         if(useNew || !app.getHostCapabilities()?.message?.image)throw Error('当前对话不支持附图。');
-        const out=job.outputs.find(o=>o.kind==='image' && (!selectedOutput || o.id===selectedOutput)) as (ComfyJob["outputs"][number]&{outputId?:string})|undefined;
-        if(!out)throw Error('此任务没有可发送的图片。');
-        const blob=selected?.blob ?? await readBlob(app,job.id,out.outputId||out.id,undefined,{cap:MAX_CHAT_IMAGE});
+        const blob=selected?.blob ?? (queue && await readBlob(app,job.id,queue.outputId,controller?.signal,{cap:MAX_CHAT_IMAGE}));
+        if(!blob)throw Error('此任务没有可发送的图片。');
         if(!blob.type.startsWith('image/'))throw Error('输出不是可附加图片。');
         const data=toBase64(new Uint8Array(await blob.arrayBuffer()));
         if(!permitted())return;
@@ -922,7 +965,10 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       }
     } catch (err: any) {
       if(permitted())setStatusBanner(`无法发送消息：${err?.message || err}`);
-    }finally{sending.current=false;}
+    }finally{
+      if (queueAttachmentFlight.current?.abort === controller) queueAttachmentFlight.current = undefined;
+      sending.current=false;
+    }
   };
 
   const handleOpenFileInAntigravity = async (jobId: string, outputId: string, selectedAssetId?: string) => {
@@ -1054,6 +1100,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   };
 
   const setFieldValue = (p:WorkflowParamSpec,value:unknown,uploaded=false) => {
+    if (!uploaded) manuallyEdited.current.add(p.key);
     if (!uploaded && (uploading.current.has(p.key) || uploadBlocks[p.key])) {
       retireUpload(p.key);
       editEpoch.current++;
@@ -1065,6 +1112,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     ? paramDraft[p.key] : p.currentValue ?? p.defaultValue ?? "";
   const resetFieldValue = (p:WorkflowParamSpec) => {
     editedSpecs.current.delete(p.key);
+    manuallyEdited.current.delete(p.key);
     if(!pagedWorkflow){setParamDraft(d=>({...d,[p.key]:p.currentValue??p.defaultValue}));return;}
     setParamDraft(d=>Object.fromEntries(Object.entries(d).filter(([key])=>key!==p.key)));
   };
@@ -1237,9 +1285,29 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         if (!Number.isFinite(n)||p.valueType==='integer'&&!Number.isSafeInteger(n)||p.min!==undefined&&n<p.min||p.max!==undefined&&n>p.max)
           throw Error(p.labelZh+' 数值无效');
       }
-      if (!Object.is(val,baseline)) params[p.key]=val;
+      if (!Object.is(val,baseline)) {
+        // A field selected by the operator identifies one node, even if an old
+        // saved template still calls its field "positive_prompt". Do not infer
+        // a node from a restored archive label or a raw advanced override.
+        const exactPrompt = !w.guarded && manuallyEdited.current.has(p.key) &&
+          (p.kind === "positive_prompt" || p.kind === "negative_prompt") &&
+          typeof p.nodeId === "string" && /^[^.\r\n]+$/.test(p.nodeId) &&
+          typeof p.inputName === "string" && /^[^\r\n]+$/.test(p.inputName);
+        const key = exactPrompt ? `${p.nodeId}.${p.inputName}` : p.key;
+        if (Object.hasOwn(params,key) && !Object.is(params[key],val))
+          throw Error(lang==="en" ? "Two edited fields target the same workflow input with different values."
+            : "两个编辑栏为同一工作流输入指定了不同的值。");
+        params[key]=val;
+      }
     }
-    if (!w.guarded) Object.assign(params,advOverrides);
+    if (!w.guarded) {
+      for (const [key,value] of Object.entries(advOverrides)) {
+        if (Object.hasOwn(params,key) && !Object.is(params[key],value))
+          throw Error(lang==="en" ? "A form field and an advanced override disagree on the same input."
+            : "编辑栏和高级覆盖为同一输入指定了不同的值。");
+        params[key]=value;
+      }
+    }
     const targets = !w.guarded && outputNodes.length ? {outputNodes} : {};
     return {params,...targets};
   };
@@ -1248,6 +1316,42 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   // same revision checked under the server's persistence lock.
   const displayedWorkflowRevision = (w: UiWorkflowSummary) => w.guarded ? undefined :
     pagedWorkflow ? pagedRevision : workflowRevision(legacyLarge ? w.detailUpdatedAt : w.updatedAt);
+
+  const deleteRevision = !selectedWf?.guarded && workflowRevision(listedWf?.updatedAt);
+  const currentDelete = (target:NonNullable<typeof wfConfirmDelete>) =>
+    selectedWorkflowRef.current===target.id && scopeEpoch.current===target.scope &&
+    visibleTab.current.tab==="workflows" && visibleTab.current.revision===target.navigation &&
+    telemetry.current?.workflows.some(row=>row.id===target.id && !row.guarded && row.updatedAt===target.revision);
+  const confirmWorkflowDelete = async (target:NonNullable<typeof wfConfirmDelete>) => {
+    const app=appRef.current;
+    if (!app || deletingWorkflow.current || !currentDelete(target)) return;
+    deletingWorkflow.current=true;
+    setWfConfirmDelete(null);
+    const sameScope=()=>appRef.current===app && scopeEpoch.current===target.scope;
+    const sameView=()=>sameScope() && visibleTab.current.revision===target.navigation && showWorkflowFeedback(target.id);
+    try {
+      const r=await callServerJson<{ok?:boolean;workflowId?:string;deletedWorkflowUpdatedAt?:string}>(
+        app,"comfyui_ui_workflow_action",{action:"delete",workflowId:target.id,confirm:true,expectedWorkflowUpdatedAt:target.revision},
+      );
+      const handle=decodeWorkflowHandle(target.id);
+      const projectedId=handle?.origin==="native" ? handle.id : undefined;
+      if (r.ok!==true || (r.workflowId!==target.id && (!projectedId || r.workflowId!==projectedId)) ||
+        r.deletedWorkflowUpdatedAt!==target.revision)
+        throw Error(lang==="en" ? "Deletion was not confirmed. Check the workflow library before trying again."
+          : "未核实删除结果。请先检查工作流库，再决定是否重试。");
+      if (sameView()) {
+        // The current catalog may already contain a newer template with the
+        // same ID. Do not clear its selection as if it were the deleted one.
+        if (currentDelete(target)) setSelectedWfId(current=>current===target.id ? null : current);
+        setStatusBanner(lang==="en" ? "The confirmed workflow revision was deleted." : "已删除确认的工作流版本。");
+      }
+    } catch (error) {
+      if (sameView()) setStatusBanner(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (sameScope()) await loadSnapshot();
+      deletingWorkflow.current=false;
+    }
+  };
 
   const currentPushTarget=()=>{
     const w=selectedWf, endpoint=studioEndpoint(telemetry.current);
@@ -2276,7 +2380,11 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
               </div>
             ) : (
               <div class="jobs-grid">
-                {filteredJobs.map((job) => (
+                {filteredJobs.map((job) => {
+                  const imageTarget = job.status === "completed" && Array.isArray(job.outputs)
+                    ? queueImageTarget(job.outputs.find(output=>!!queueImageTarget(output))) : undefined;
+                  const imageApproval = attachJob?.jobId === job.id && queueImageCurrent(attachJob) ? attachJob : null;
+                  return (
                   <article class="card job-card" key={job.id}>
                     <div class="job-card-head">
                       <div class="job-card-titles">
@@ -2423,25 +2531,31 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                       {job.status === "completed" &&
                         supportsCurrentChatMessage &&
                         appRef.current?.getHostCapabilities()?.message?.image &&
-                        job.outputs.some((o) => o.kind === "image") &&
-                        (attachJob === job.id ? (
+                        imageTarget &&
+                        (imageApproval ? (
                           <div
                             role="group"
                             aria-label="确认将图片发送到当前对话"
-                            style={{ display: "inline-flex", gap: "4px" }}
+                            style={{ display: "inline-flex", gap: "4px", maxWidth: "100%", flexWrap: "wrap" }}
                           >
+                            <span class="muted" style={{overflowWrap:"anywhere"}}>
+                              {lang === "en" ? "Attach" : "将发送"} <b>{imageApproval.filename}</b>
+                            </span>
                             <button class="btn sm" onClick={() => setAttachJob(null)}>
                               返回，不发送
                             </button>
                             <button
                               class="btn primary sm"
-                              onClick={() => void handleSendJobToAgent(job, false, true)}
+                              onClick={() => void handleSendJobToAgent(job, {queue:imageApproval})}
                             >
                               确认附图发送
                             </button>
                           </div>
                         ) : (
-                          <button class="btn sm" onClick={() => setAttachJob(job.id)}>
+                          <button class="btn sm" onClick={() => {
+                            const approval = {...imageTarget, jobId:job.id, page:pageVisit.current.stamp, scope:scopeEpoch.current};
+                            if (queueImageCurrent(approval)) setAttachJob(approval);
+                          }}>
                             将图片附到当前对话…
                           </button>
                         ))}
@@ -2453,7 +2567,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                       )}
                     </div>
                   </article>
-                ))}
+                  );
+                })}
               </div>
             )}
           </>
@@ -2632,34 +2747,23 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                             </button>
                           ))}
                         {!selectedWf.guarded &&
-                          (wfConfirmDelete === selectedWf.id ? (
+                          (wfConfirmDelete && currentDelete(wfConfirmDelete) ? (
                             <span style={{ display: "inline-flex", gap: "4px" }}>
                               <button class="btn sm" onClick={() => setWfConfirmDelete(null)}>
                                 {t(lang, "goBack")}
                               </button>
                               <button
                                 class="btn danger sm"
-                                onClick={() => {
-                                  const wid = selectedWf.id;
-                                  setWfConfirmDelete(null);
-                                  void callServerJson(appRef.current!, "comfyui_ui_workflow_action", {
-                                    action: "delete",
-                                    workflowId: wid,
-                                    confirm: true,
-                                  })
-                                    .then(async () => {
-                                      setSelectedWfId(current => current===wid ? null : current);
-                                      setStatusBanner("工作流已删除");
-                                      await loadSnapshot();
-                                    })
-                                    .catch((e) => setStatusBanner(String(e)));
-                                }}
+                                onClick={() => void confirmWorkflowDelete(wfConfirmDelete)}
                               >
                                 {t(lang, "confirmDelete")}
                               </button>
                             </span>
                           ) : (
-                            <button class="btn danger sm" onClick={() => setWfConfirmDelete(selectedWf.id)}>
+                            <button class="btn danger sm" disabled={!deleteRevision} onClick={() => {
+                              if (deleteRevision) setWfConfirmDelete({id:selectedWf.id,revision:deleteRevision,
+                                scope:scopeEpoch.current,navigation:visibleTab.current.revision});
+                            }}>
                               <IconTrash size={12} />
                               {t(lang, "delete")}
                             </button>
@@ -4288,11 +4392,9 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                       onClick={() => {
                         setAssetAttach(false);
                         void handleSendJobToAgent(
-                          { id: lightboxAsset.jobId, outputs: [lightboxAsset],
+                          { id: lightboxAsset.jobId,
                             status: state?.jobs.find(job=>job.id===lightboxAsset.jobId)?.status },
-                          false,
-                          true,
-                          lightboxAsset.id,
+                          {selectedOutput:lightboxAsset.id},
                         );
                       }}
                     >

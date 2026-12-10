@@ -5,6 +5,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import net from 'node:net';
+import { nestedInvertCanvas, assertNestedGraph } from './nested-invert-fixture.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -115,6 +116,21 @@ try {
     assert.deepEqual(plan.executionPlan.parameterEffects.changedNodeIds,['3']);
     assert.deepEqual(await (await read('/api/history')).json(),{});
     console.log('PASS device-declared output ancestry: MCP prompt alias and edit plan select only the sampler feeding SaveImage; no model loaded or job submitted.');
+    // Both positive text inputs now feed independently declared stock outputs.
+    // A shorthand must not silently change one of the two captions.
+    const twoBranches={...branched,7:n('VAEDecode',{samples:['2',0]}),
+      8:n('SaveImage',{images:['7',0],filename_prefix:'other'})};
+    const both=(await call('import_workflow',{name:'Two active captions',workflowJson:twoBranches,autoValidate:false})).workflow;
+    const parameters={workflowId:both.id,includePlan:true,checkRemoteServer:false};
+    const ambiguous=await call('validate_workflow',{...parameters,params:{positive_prompt:'replacement'}});
+    assert.equal(ambiguous.valid,false);
+    assert.ok(ambiguous.issues.some(issue=>issue.code==='INVALID_OVERRIDE'));
+    for (const id of ['1','3']){
+      const explicit=await call('validate_workflow',{...parameters,params:{[id+'.text']:'replacement'}});
+      assert.deepEqual(explicit.executionPlan.parameterEffects.changedNodeIds,[id]);
+    }
+    assert.deepEqual(await (await read('/api/history')).json(),{});
+    console.log('PASS two active stock output branches: semantic override rejected, each exact node edit affects only that encoder; planning only.');
   }
   // R21: use the device's raw numeric tokens here; JSON numbers above
   // MAX_SAFE_INTEGER must never be compared after binary64 rounding.
@@ -447,6 +463,31 @@ try {
   assert.equal(removed.receipt.verificationStatus,'confirmed');
   assert.deepEqual(Object.keys(await (await read('/api/history')).json()).sort(),fullIds.filter(x=>x!==mediaJob.promptId));
   console.log('PASS real history: blank prompt ID made no change, exact delete removed one fixture row and preserved '+(fullIds.length-1)+' siblings.');
+  // The model-free nested canvas must execute the same exact graph shown
+  // in preflight, not merely contain three independently available classes.
+  {
+    const canvas=nestedInvertCanvas();
+    const bad=structuredClone(canvas);
+    bad.definitions.subgraphs[0].definitions.subgraphs[0].outputs[0].linkIds=[22];
+    const before=Object.keys(await (await read('/api/history')).json()).sort();
+    const invalid=await call('validate_workflow',{workflowJson:bad,expectedComfyUrl:endpoint});
+    assert.equal(invalid.valid,false); assert.match(invalid.issues[0].message,/outputs port links conflict/);
+    const {workflow:nested}=await call('import_workflow',{name:'CPU nested inversion',workflowJson:canvas});
+    const pinned={workflowId:nested.id,expectedComfyUrl:endpoint,expectedWorkflowUpdatedAt:nested.updatedAt};
+    const details=await call('get_workflow',{...pinned,includePromptGraph:true});
+    assertNestedGraph(details.apiPrompt);
+    assert.deepEqual(Object.keys(await (await read('/api/history')).json()).sort(),before);
+    const {job:inversion}=await call('run_workflow',{...pinned,mode:'async',idempotencyKey:'real-nested-invert'});
+    assert.equal((await call('wait_job',{jobId:inversion.id,timeoutSec:30})).job.status,'completed');
+    const rows=await (await read('/api/history')).json();
+    assert.deepEqual(Object.keys(rows).sort(),[...before,inversion.promptId].sort());
+    const row=rows[inversion.promptId]; assertNestedGraph(row.prompt[2]);assert.equal(row.prompt[3].agy_job_id,inversion.id);
+    assert.deepEqual(Object.keys(row.outputs),['3']);
+    const image=row.outputs['3'].images[0],png=Buffer.from(await (await read('/api/view?'+new URLSearchParams(image))).arrayBuffer());
+    const pixels=imageScript("from PIL import Image; import io,sys; im=Image.open(io.BytesIO(sys.stdin.buffer.read())); assert im.size==(64,64) and im.mode=='RGB'; sys.stdout.buffer.write(im.tobytes())",png);
+    assert.deepEqual(pixels,Buffer.alloc(64*64*3,255));
+    console.log('PASS real nested canvas: mismatched inner pointer rejected; one pinned EmptyImage→ImageInvert→SaveImage job returned all 4,096 expected white pixels.');
+  }
   // Exercise the installed compatibility adapter against real stored output
   // representations, not synthetic chunks. Use a separate disposable scope.
   const linked=new Client({name:'linked-asset-acceptance',version:'1'});
@@ -491,7 +532,26 @@ try {
       if(id==='2') assert.deepEqual(Buffer.from(r.dataUrl.split(',')[1],'base64'),raw);
       else { assert.ok(raw.length>384*1024);assert.equal(r.tooLargeForInline,true);assert.equal(r.dataUrl,undefined); }
     }
-    console.log('PASS real linked Studio: full small PNG ('+sizes[0]+' B) equals /view, large PNG ('+sizes[1]+' B) returned accurate metadata only.');
+    for(const [index,total] of sizes.entries()){
+      const descriptor=history.outputs[index===0?'2':'4'].images[0];
+      const asset=assets.find(a=>a.filename===descriptor.filename);
+      const args={jobId:job.id,outputId:asset.outputId};
+      const refused=async overrides=>{
+        const response=await linked.callTool({name:'comfyui_get_media',arguments:{...args,...overrides}});
+        const detail=response.structuredContent??JSON.parse(response.content[0].text);
+        assert.equal(response.isError,true); assert.equal(detail.code,'MEDIA_CONTINUATION_UNVERIFIED');
+        assert.equal(detail.data,undefined); assert.equal(detail.nextOffset,undefined);
+        return detail;
+      };
+      if(index===0){
+        const whole=await tool('get_media',args);
+        const original=Buffer.from(await (await read('/api/view?'+new URLSearchParams(descriptor))).arrayBuffer());
+        assert.deepEqual(Buffer.from(whole.data,'base64'),original);assert.equal(whole.total,total);
+        assert.equal((await refused({limit:24})).total,total);
+      } else assert.equal((await refused({})).total,total);
+      await refused({offset:1});
+    }
+    console.log('PASS real linked Studio and canonical MCP: full small PNG ('+sizes[0]+' B) equals /view; large PNG ('+sizes[1]+' B) and short/unpinned ranges return no partial data.');
   } finally { await linked.close(); }
   await stopDevice(); // Range reads must now come from the archive, not an online device.
   const {outputs:clips}=await call('get_outputs',{jobId:clip.id,includeImageBlocks:false});

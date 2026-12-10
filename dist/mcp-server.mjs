@@ -45514,6 +45514,37 @@ function checkCanvasLinks(nodes, links, inSubgraph) {
     }
   }
 }
+function checkSubgraphPortLinks(def, links) {
+  for (const direction of ["inputs", "outputs"]) {
+    const ports = def[direction];
+    if (ports === void 0) continue;
+    const invalid = () => Error(`Subgraph ${direction} port links conflict with the local link table. Correct the connections in ComfyUI or export Workflow (API).`);
+    if (!Array.isArray(ports) || ports.length > 5e3) throw invalid();
+    const entering = direction === "inputs";
+    const slotLinks = /* @__PURE__ */ new Map();
+    for (const link2 of links.values()) {
+      const slot = entering ? link2.originNodeId === "-10" ? link2.originSlot : void 0 : link2.targetNodeId === "-20" ? link2.targetSlot : void 0;
+      if (slot === void 0) continue;
+      if (slot >= ports.length) throw invalid();
+      const ids = slotLinks.get(slot) ?? /* @__PURE__ */ new Set();
+      ids.add(link2.id);
+      slotLinks.set(slot, ids);
+    }
+    for (const [slot, port] of ports.entries()) {
+      if (!workflowObject(port)) throw invalid();
+      if (!Object.hasOwn(port, "linkIds")) continue;
+      const recorded = port.linkIds;
+      const actual = slotLinks.get(slot) ?? /* @__PURE__ */ new Set();
+      if (!Array.isArray(recorded) || recorded.length !== actual.size) throw invalid();
+      const seen = /* @__PURE__ */ new Set();
+      for (const pointer of recorded) {
+        const id2 = canvasLinkId(pointer);
+        if (id2 === void 0 || seen.has(id2) || !actual.has(id2)) throw invalid();
+        seen.add(id2);
+      }
+    }
+  }
+}
 function resolveUiInputOrigin(node2, inputSlot, nodeMap, linkMap, setNodeMap, visited = /* @__PURE__ */ new Set()) {
   const link2 = canvasLinkForInput(node2, inputSlot, linkMap);
   if (!link2) return null;
@@ -48104,6 +48135,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
     options2.signal?.throwIfAborted();
     this.store.syncIfModifiedExternally();
     const prev = this.store.getJob(jobId);
+    options2.verifySource?.(prev);
     if (!prev) {
       throw new Error(`Job "${jobId}" not found.`);
     }
@@ -48113,6 +48145,8 @@ var JobManager = class _JobManager extends EventEmitter3 {
       throw new Error(
         "Cannot retry a non-terminal job: wait for confirmation or cancel it first."
       );
+    if (prev.comfyEndpointInferred || !prev.comfyUrl)
+      throw new Error("Cannot verify the original ComfyUI endpoint of this job. No retry was sent.");
     if (!this.current(prev))
       throw new Error(
         "Switch back to the original ComfyUI endpoint before retrying."
@@ -49254,10 +49288,13 @@ var PluginStore = class {
       );
     }
   }
-  deleteWorkflow(id2) {
+  deleteWorkflow(id2, options2 = {}) {
     return this.change(() => {
-      if (!Object.hasOwn(this.state.workflows, id2) || !/^[\p{L}\p{N}_-]{1,80}$/u.test(id2))
-        return false;
+      if (!/^[\p{L}\p{N}_-]{1,80}$/u.test(id2)) return false;
+      const existing = Object.hasOwn(this.state.workflows, id2) ? this.state.workflows[id2] : void 0;
+      if (options2.expectedUpdatedAt !== void 0 && existing?.updatedAt !== options2.expectedUpdatedAt)
+        throw new WorkflowRevisionConflictError(existing?.updatedAt);
+      if (!existing) return false;
       const floor = Math.max(this.workflowUpdatedAtFloor(), workflowTime(this.state.workflows[id2].updatedAt));
       const wfFile = path11.join(this.paths.workflowsDir, `${id2}.json`);
       if (fs11.existsSync(wfFile)) {
@@ -49365,11 +49402,16 @@ var PluginStore = class {
         }
         return false;
       }
-      if (current && !current.pendingPromptAck && job2.pendingPromptAck) {
-        delete job2.pendingPromptAck;
-        job2.promptId = current.promptId;
-      }
       if (current && (current.revision ?? 0) !== (job2.revision ?? 0)) {
+        if (current.promptId !== job2.promptId && current.submissionStatus === "accepted")
+          return false;
+        if (current.submissionStatus === "accepted") {
+          if (job2.pendingPromptAck && job2.status === "unresolved" && !job2.historySignalAt && current.status !== "unresolved") return false;
+          delete job2.pendingPromptAck;
+          delete job2.pendingAckSearchStoppedAt;
+          job2.submissionStatus = current.submissionStatus;
+          job2.submissionIssues = current.submissionIssues;
+        }
         job2.textOutputs = current.textOutputs;
         job2.textRetention = current.textRetention;
         job2.observedMediaNodes = current.observedMediaNodes;
@@ -49377,6 +49419,10 @@ var PluginStore = class {
         if (current.status === "unresolved" && (current.historySignalAt || current.pendingAckSearchStoppedAt)) {
           return false;
         }
+      }
+      if (current && !current.pendingPromptAck && job2.pendingPromptAck) {
+        delete job2.pendingPromptAck;
+        job2.promptId = current.promptId;
       }
       job2.revision = (current?.revision ?? 0) + 1;
       if (current?.notifiedAgent) job2.notifiedAgent = true;
@@ -49566,6 +49612,10 @@ var PluginStore = class {
       if (mergeText || (prev.revision ?? 0) !== (job2.revision ?? 0)) {
         job2.textOutputs = prev.textOutputs;
         job2.textRetention = prev.textRetention;
+      }
+      if (prev.submissionStatus === "accepted") {
+        job2.submissionStatus = prev.submissionStatus;
+        job2.submissionIssues = prev.submissionIssues;
       }
       if (job2.pendingTerminalOutputs) job2.observedMediaNodes = prev.observedMediaNodes;
       mergeText?.(job2);
@@ -50300,6 +50350,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
   pendingHttp = /* @__PURE__ */ new Set();
   submitFlights = /* @__PURE__ */ new Map();
   cancelFlights = /* @__PURE__ */ new Map();
+  shutdownAdmission = new AbortController();
   previews = /* @__PURE__ */ new Map();
   previewWriters = /* @__PURE__ */ new Map();
   dirty = /* @__PURE__ */ new Map();
@@ -50395,7 +50446,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
     return s;
   }
   enforceOpen() {
-    if (this.closed) throw Error("Job engine has closed.");
+    if (this.closed || this.shutdownAdmission.signal.aborted) throw Error("Job engine has closed.");
   }
   get(scope, id2) {
     return clone2(this.owned(scope, id2).job);
@@ -50609,7 +50660,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
         this.queueRemaining = void 0;
         clearInterval(this.pulse);
         this.pulse = void 0;
-        if (!this.closed) {
+        if (!this.closed && !this.shutdownAdmission.signal.aborted) {
           this.emit("connection", this.connection());
           this.schedule();
           if (this.tries >= 2 && Date.now() - this.lastOfflineCheck >= 3e3) {
@@ -50873,7 +50924,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
     this.index(s);
     this.pendingHttp.add(id2);
     try {
-      if (this.closed || this.base !== target || signal?.aborted) {
+      if (this.closed || this.shutdownAdmission.signal.aborted || this.base !== target || signal?.aborted) {
         if (signal?.aborted) delete s.notificationTag;
         this.setTerminal(s, "failed", "Request stopped before dispatch; no workflow was submitted.");
         await this.save(s).catch(() => {
@@ -51428,7 +51479,8 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
     this.enforceOpen();
     const running = this.cancelFlights.get(id2);
     if (running) return clone2(await running);
-    const cancel = this.cancelOnce(s, signal);
+    const admission = this.shutdownAdmission.signal;
+    const cancel = this.cancelOnce(s, signal ? AbortSignal.any([signal, admission]) : admission);
     this.cancelFlights.set(id2, cancel);
     try {
       return await cancel;
@@ -51644,13 +51696,16 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
   }
   close() {
     if (!this.shutdown) {
-      this.closed = true;
       this.shutdown = Promise.resolve().then(() => this.finishClose());
+      this.auto = false;
+      clearTimeout(this.reconnect);
+      this.shutdownAdmission.abort();
     }
     return this.shutdown;
   }
   async finishClose() {
-    this.auto = false;
+    if (this.cancelFlights.size) await Promise.allSettled(this.cancelFlights.values());
+    this.closed = true;
     this.recoveryAbort.abort();
     this.reconnectRecoveryAbort.abort();
     this.emit("closed");
@@ -52363,8 +52418,7 @@ var Runtime = class {
         id: j.id,
         status: j.status,
         finishedAt: j.finishedAt,
-        elapsedMs: j.startedAt && j.finishedAt ? j.finishedAt - j.startedAt : void 0,
-        outputs: j.outputs.map((o) => ({ kind: o.kind, mime: o.mime }))
+        elapsedMs: j.startedAt && j.finishedAt ? j.finishedAt - j.startedAt : void 0
       }
     };
     if (a.includeImage) {
@@ -52396,6 +52450,9 @@ var Runtime = class {
       }
       if (candidates.length && !result3._image) result3.inlineImageUnavailable = true;
     }
+    result3.job.outputs = j.outputs.filter((o) => !s.state.hidden.includes(hid(j.id, o.id))).map((o) => ({ kind: o.kind, mime: o.mime }));
+    if (result3.inlineImageUnavailable && !result3.job.outputs.some((o) => o.kind === "image"))
+      delete result3.inlineImageUnavailable;
     return result3;
   }
   async notice(signal) {
@@ -52911,6 +52968,8 @@ var Runtime = class {
         );
         const dest = await authorizedDir(root, fromComfy);
         if (!(await fs12.stat(dest)).isFile()) fail("\u8F93\u51FA\u6587\u4EF6\u4E0D\u5B58\u5728");
+        if (s.state.hidden.includes(hid(a.jobId, a.outputId))) fail("\u8BE5\u8D44\u4EA7\u8BB0\u5F55\u5DF2\u79FB\u9664\u3002");
+        if (this.closing || signal?.aborted) fail("\u5DE5\u4F5C\u5BA4\u8BF7\u6C42\u5DF2\u505C\u6B62\u3002");
         const dir = path12.dirname(dest);
         if (a.openDirectory) {
           if (process.platform !== "win32") fail("\u6253\u5F00\u672C\u5730\u8F93\u51FA\u76EE\u5F55\u4EC5\u9002\u7528\u4E8E Windows\u3002");
@@ -55195,6 +55254,19 @@ async function guardedUiAction(k, a, sessionKey, broker, extra) {
   return void 0;
 }
 
+// src/merged/legacy-media.ts
+function wholeLegacyMedia(response, limit) {
+  const { offset, total, mime, filename, data, nextOffset } = response;
+  if (offset !== 0 || typeof total !== "number" || !Number.isSafeInteger(total) || total <= 0 || typeof filename !== "string" || typeof mime !== "string" || mime === "application/octet-stream" || mediaMime(filename) !== mime)
+    return { kind: "invalid" };
+  if (total > limit) return { kind: "too_large", total, mime };
+  if (nextOffset !== void 0 || typeof data !== "string" || data.length !== Math.ceil(total / 3) * 4)
+    return { kind: "invalid" };
+  const decoded = Buffer.from(data, "base64");
+  if (decoded.length !== total || decoded.toString("base64") !== data) return { kind: "invalid" };
+  return { kind: "complete", media: { offset, total, filename, mime, data } };
+}
+
 // src/merged/directory-policy.ts
 import fs15 from "node:fs";
 import os3 from "node:os";
@@ -55397,6 +55469,24 @@ function visible(store, j) {
     return a && a.jobId === j.id && a.promptId === j.promptId && a.filename === o.filename && safePart(o.filename) && ["audio", "image", "video"].includes(o.kind ?? "") && mediaMime(o.filename).split("/")[0] === o.kind;
   });
 }
+function sameVisibleOutput(store, job2, output2, current) {
+  const asset = current && identity(current) === identity(job2) && current.comfyUrl === job2.comfyUrl && current.comfyEndpointInferred === job2.comfyEndpointInferred && current.origin === job2.origin ? visible(store, current).find((o) => o.id === output2.id) : void 0;
+  const identityFields = (o) => JSON.stringify([
+    o.filename,
+    o.subfolder,
+    o.type,
+    o.kind,
+    o.localPath,
+    o.nodeId,
+    o.nodeIds
+  ]);
+  return !!asset && identityFields(asset) === identityFields(output2);
+}
+function requireSameVisibleOutput(store, job2, output2) {
+  store.syncIfModifiedExternally();
+  if (!sameVisibleOutput(store, job2, output2, store.getJob(job2.id)))
+    throw Error("\u6B64\u5A92\u4F53\u5DF2\u79FB\u9664\u6216\u5F52\u5C5E\u53D1\u751F\u53D8\u5316\uFF1B\u672A\u8FD4\u56DE\u6570\u636E\u3002");
+}
 function rawOutput(store, j, id2) {
   const o = visible(store, j).find((v) => v.id === id2);
   const a = o ? store.getAsset(o.id) : void 0;
@@ -55420,6 +55510,7 @@ function raster(b, mime) {
 async function readArchive(store, j, id2, opts) {
   opts.signal?.throwIfAborted();
   const { o, candidate } = rawOutput(store, j, id2);
+  requireSameVisibleOutput(store, j, o);
   const handle = await fs16.open(
     candidate,
     constants2.O_RDONLY | (constants2.O_NOFOLLOW ?? 0) | (constants2.O_NONBLOCK ?? 0)
@@ -55448,6 +55539,7 @@ async function readArchive(store, j, id2, opts) {
     opts.signal?.throwIfAborted();
     if (!current.isFile() || after.nlink !== 1n || current.ino !== st.ino || current.dev !== st.dev || after.size !== st.size || after.mtimeNs !== st.mtimeNs || after.ctimeNs !== st.ctimeNs)
       throw Error("\u5F52\u6863\u6587\u4EF6\u5728\u8BFB\u53D6\u671F\u95F4\u53D1\u751F\u53D8\u5316\uFF1B\u8BF7\u4ECE\u9996\u5757\u91CD\u8BD5\u3002");
+    requireSameVisibleOutput(store, j, o);
     return {
       data: b.toString("base64"),
       mime: mediaMime(o.filename),
@@ -55469,7 +55561,7 @@ async function inline(store, j, outs) {
     try {
       const b = await readArchive(store, j, o.id, { limit: INLINE, requireWholeFile: true });
       if (b.total <= INLINE && b.data && raster(Buffer.from(b.data, "base64"), b.mime))
-        return { data: b.data, mimeType: b.mime };
+        return { output: o, image: { data: b.data, mimeType: b.mime } };
     } catch {
     }
   }
@@ -55529,6 +55621,7 @@ async function withVerifiedNativeDeviceOutput(store, j, o, opts, read2) {
       throw Error("\u8BFB\u53D6\u5A92\u4F53\u65F6\u5DF2\u5207\u6362 ComfyUI \u8BBE\u5907\uFF1B\u8BF7\u91CD\u65B0\u6253\u5F00\u539F\u8BBE\u5907\u7684\u8F93\u51FA\u3002");
   };
   assertSelected();
+  requireSameVisibleOutput(store, j, o);
   const client = opts.device ?? new ComfyClient(j.comfyUrl), entry = (await client.getHistory(j.promptId, void 0, signal))?.[j.promptId];
   assertSelected();
   const tuple2 = entry?.prompt, metadata = Array.isArray(tuple2) ? tuple2[3] : void 0;
@@ -55537,8 +55630,10 @@ async function withVerifiedNativeDeviceOutput(store, j, o, opts, read2) {
     (r) => r.type === o.type && r.filename === o.filename && r.subfolder === o.subfolder && (!knownNodes.size || (r.nodeIds ?? [r.nodeId]).some((id2) => id2 !== void 0 && knownNodes.has(id2)))
   ))
     throw Error("\u539F\u8BBE\u5907\u7684\u5386\u53F2\u672A\u786E\u8BA4\u6B64\u4EFB\u52A1\u8F93\u51FA\u3002");
+  requireSameVisibleOutput(store, j, o);
   const part = await read2(client, signal);
   assertSelected();
+  requireSameVisibleOutput(store, j, o);
   return part;
 }
 async function nativeOutputPath(store, jobId, scope, opts) {
@@ -55548,6 +55643,7 @@ async function nativeOutputPath(store, jobId, scope, opts) {
     const { candidate } = rawOutput(store, j, opts.outputId);
     try {
       if (!(await fs16.lstat(candidate)).isFile()) throw Error("\u4E0D\u662F\u666E\u901A\u5F52\u6863\u6587\u4EF6\u3002");
+      requireSameVisibleOutput(store, j, o);
       return { path: candidate };
     } catch (e) {
       if (e.code !== "ENOENT") throw e;
@@ -55670,11 +55766,16 @@ async function readNativeCompletion(store, receipt, includeImage = false) {
   const j = store.getJob(r.id);
   if (!j || !owner(j) || !terminal3(j) || identity(j) !== r.fingerprint)
     return noReceipt();
-  const outs = visible(store, j);
+  const candidate = includeImage ? await inline(store, j, visible(store, j)) : void 0;
+  store.syncIfModifiedExternally();
+  const current = store.getJob(r.id);
+  if (!current || !owner(current) || !terminal3(current) || identity(current) !== r.fingerprint || r.expiresAt <= Date.now())
+    return noReceipt();
+  const image = candidate && sameVisibleOutput(store, j, candidate.output, current) ? candidate.image : void 0;
   return {
     expiresAt: r.expiresAt,
-    job: receiptSummary(j, outs),
-    ...includeImage ? { _image: await inline(store, j, outs) } : {}
+    job: receiptSummary(current, visible(store, current)),
+    ...includeImage ? { _image: image } : {}
   };
 }
 
@@ -56531,7 +56632,29 @@ function subgraphWidgets(node2, def) {
   }
   return promoted;
 }
-function flattenUiSubgraphs(rootGraph, subgraphsById, counters = { nextNode: 1e4, nextLink: 1e4, nodes: 0, links: 0, usedNodes: /* @__PURE__ */ new Set(), usedLinks: /* @__PURE__ */ new Set() }, ancestry = /* @__PURE__ */ new Set()) {
+function collectCanvasSubgraphs(canvas) {
+  const result3 = /* @__PURE__ */ new Map();
+  const pending = [];
+  let discovered = 0;
+  const include = (defs, depth) => {
+    if (defs === void 0) return;
+    if (!Array.isArray(defs) || (discovered += defs.length) > 5e3 || depth > 32)
+      throw Error("Invalid or oversized canvas subgraph definitions. Export Workflow (API) from ComfyUI to resolve the graph.");
+    pending.push({ defs, depth });
+  };
+  include(canvas.definitions?.subgraphs, 0);
+  while (pending.length) {
+    const { defs, depth } = pending.pop();
+    for (const def of defs) {
+      if (typeof def?.id !== "string" || !def.id || result3.has(def.id))
+        throw Error("Invalid or duplicate canvas subgraph definition ID. Export Workflow (API) from ComfyUI to resolve the graph.");
+      result3.set(def.id, def);
+      include(def.definitions?.subgraphs, depth + 1);
+    }
+  }
+  return result3;
+}
+function flattenUiSubgraphs(rootGraph, subgraphsById, counters = { nextNode: 1e4, nextLink: 1e4, nodes: 0, links: 0, usedNodes: /* @__PURE__ */ new Set(), usedLinks: /* @__PURE__ */ new Set() }, ancestry = /* @__PURE__ */ new Set(), boundary) {
   counters.nodes += rootGraph.nodes?.length ?? 0;
   counters.links += rootGraph.links?.length ?? 0;
   if (counters.nodes > 5e3 || counters.links > 5e4)
@@ -56540,7 +56663,8 @@ function flattenUiSubgraphs(rootGraph, subgraphsById, counters = { nextNode: 1e4
   const scopedLinks = indexUiLinks(rootGraph);
   if (ancestry.size > 0 && (scopedNodes.has("-10") || scopedNodes.has("-20")))
     throw Error("Subgraph nodes cannot reuse virtual boundary IDs. Export Workflow (API) from ComfyUI to resolve the graph.");
-  checkCanvasLinks(scopedNodes, scopedLinks, ancestry.size > 0);
+  checkCanvasLinks(scopedNodes, scopedLinks, !!boundary);
+  if (boundary) checkSubgraphPortLinks(boundary, scopedLinks);
   if (!subgraphsById.size) return rootGraph;
   const nodes = (rootGraph.nodes || []).map((n) => ({
     ...n,
@@ -56595,7 +56719,8 @@ function flattenUiSubgraphs(rootGraph, subgraphsById, counters = { nextNode: 1e4
       },
       subgraphsById,
       counters,
-      /* @__PURE__ */ new Set([...ancestry, node2.type])
+      /* @__PURE__ */ new Set([...ancestry, node2.type]),
+      sgDef
     );
     const innerIdMap = /* @__PURE__ */ new Map();
     const clonedInners = /* @__PURE__ */ new Map();
@@ -56725,14 +56850,8 @@ function convertWorkflowToApi(rawWorkflow, objectInfo) {
     }
     return { format: "api", apiPrompt: cleaned };
   }
-  const subgraphsById = /* @__PURE__ */ new Map();
   const canvas = unwrapped;
-  for (const def of canvas.definitions?.subgraphs || []) {
-    if (typeof def?.id !== "string" || !def.id || subgraphsById.has(def.id))
-      throw Error("Invalid or duplicate canvas subgraph definition ID. Export Workflow (API) from ComfyUI to resolve the graph.");
-    subgraphsById.set(def.id, def);
-  }
-  const graph2 = flattenUiSubgraphs(canvas, subgraphsById);
+  const graph2 = flattenUiSubgraphs(canvas, collectCanvasSubgraphs(canvas));
   const nodeMap = indexUiNodes(graph2.nodes || []);
   const setNodeMap = /* @__PURE__ */ new Map();
   for (const node2 of graph2.nodes || []) {
@@ -56859,38 +56978,55 @@ var MEDIA_LOAD_NODES = [
 function promptKey(negative, field2) {
   return field2 === "text" ? negative ? "negative_prompt" : "positive_prompt" : `${negative ? "negative" : "positive"}_${field2}`;
 }
-function resolveSharedPromptAliases(graph2, specs2, overrides2) {
-  const friendly = ["positive_prompt", "negative_prompt", "prompt"];
-  if (!friendly.some((key2) => Object.hasOwn(overrides2, key2))) return overrides2;
-  const generic = [...promptRoles(graph2)].flatMap(([nodeId, role]) => {
+var friendlyPromptKeys = /* @__PURE__ */ new Set([
+  "prompt",
+  "positive_prompt",
+  "negative_prompt",
+  ...["text_l", "text_g", "clip_l", "t5xxl"].flatMap((field2) => [promptKey(false, field2), promptKey(true, field2)])
+]);
+var isWorkflowPromptAlias = (key2) => friendlyPromptKeys.has(key2);
+function activePromptBindings(graph2, objectInfo, roles = promptRoles(graph2, objectInfo)) {
+  const bindings = /* @__PURE__ */ new Map();
+  for (const [nodeId, role] of roles) {
     const node2 = graph2[nodeId];
-    const inputName = primitiveTextNodes.has(node2.class_type) ? "value" : conditioningTextFields(node2.class_type).includes("text") ? "text" : void 0;
-    return inputName && typeof node2.inputs[inputName] === "string" ? [{ nodeId, role, inputName }] : [];
-  });
-  if (!generic.some((binding) => binding.role.size === 2)) return overrides2;
-  const values = { ...overrides2 };
-  for (const key2 of friendly) {
-    if (!Object.hasOwn(values, key2)) continue;
-    const alias = key2 === "prompt" ? "positive_prompt" : key2;
-    const role = alias === "positive_prompt" ? "positive" : "negative";
-    const candidates = generic.filter((binding) => binding.role.has(role));
-    const matches = (spec, candidate) => spec.nodeId === candidate.nodeId && spec.inputName === candidate.inputName;
-    const existing = specs2.find((spec) => spec.key === key2) ?? specs2.find((spec) => spec.key === alias);
-    if (existing) {
-      if (!candidates.some((candidate) => matches(existing, candidate)))
-        throw Error("\u4FDD\u5B58\u7684\u63D0\u793A\u8BCD\u522B\u540D\u4E0E\u5B9E\u9645\u8FDE\u7EBF\u4E0D\u7B26\u3002\u8BF7\u4F7F\u7528\u786E\u5207\u7684\u8282\u70B9 ID.\u8F93\u5165\u540D\uFF0C\u6216\u91CD\u65B0\u5BFC\u5165\u540E\u6838\u5BF9\u53C2\u6570\u3002");
-      continue;
+    const primitive = primitiveTextNodes.has(node2.class_type);
+    for (const inputName of primitive ? ["value"] : conditioningTextFields(node2.class_type)) {
+      if (typeof node2.inputs[inputName] !== "string") continue;
+      const target = { nodeId, inputName, shared: role.size === 2 };
+      const keys = [...role].map((active2) => promptKey(active2 === "negative", primitive ? "text" : inputName));
+      if (role.has("positive")) keys.push("prompt");
+      for (const key2 of keys) {
+        const targets = bindings.get(key2) ?? [];
+        targets.push(target);
+        bindings.set(key2, targets);
+      }
     }
-    if (candidates.length !== 1 || candidates[0].role.size !== 2)
+  }
+  return bindings;
+}
+function resolvePromptAliases(graph2, specs2, overrides2, objectInfo) {
+  const requested = Object.keys(overrides2).filter(isWorkflowPromptAlias);
+  if (!requested.length) return overrides2;
+  const bindings = activePromptBindings(graph2, objectInfo);
+  const values = { ...overrides2 };
+  for (const key2 of requested) {
+    const candidates = bindings.get(key2);
+    if (!candidates?.length) continue;
+    if (candidates.length !== 1)
       throw Error("\u63D0\u793A\u8BCD\u522B\u540D\u5BF9\u5E94\u4E0D\u552F\u4E00\u7684\u6D3B\u52A8\u8F93\u5165\uFF0C\u8BF7\u4F7F\u7528\u786E\u5207\u7684\u8282\u70B9 ID.\u8F93\u5165\u540D\u3002");
-    const target = specs2.find((spec) => matches(spec, candidates[0]));
-    if (!target)
-      throw Error("\u5DF2\u4FDD\u5B58\u7684\u53C2\u6570\u6CA1\u6709\u5217\u51FA\u5171\u4EAB\u63D0\u793A\u8BCD\u8F93\u5165\u3002\u8BF7\u4F7F\u7528\u786E\u5207\u7684\u8282\u70B9 ID.\u8F93\u5165\u540D\uFF0C\u6216\u91CD\u65B0\u5BFC\u5165\u540E\u6838\u5BF9\u53C2\u6570\u3002");
-    if (Object.hasOwn(values, target.key) && values[target.key] !== values[key2])
-      throw Error("\u6B64\u5DE5\u4F5C\u6D41\u7684\u6B63\u53CD\u63D0\u793A\u8BCD\u8FDE\u63A5\u540C\u4E00\u6587\u672C\u8F93\u5165\uFF0C\u4E0D\u80FD\u5355\u72EC\u8986\u76D6\u4E0D\u540C\u503C\u3002");
-    const value = values[key2];
+    const target = candidates[0];
+    const matches = (spec) => spec.nodeId === target.nodeId && spec.inputName === target.inputName;
+    const existing = specs2.find((spec) => spec.key === key2) ?? (key2 === "prompt" ? specs2.find((spec) => spec.key === "positive_prompt") : void 0);
+    if (existing && !matches(existing))
+      throw Error("\u4FDD\u5B58\u7684\u63D0\u793A\u8BCD\u522B\u540D\u4E0E\u5B9E\u9645\u8FDE\u7EBF\u4E0D\u7B26\u3002\u8BF7\u4F7F\u7528\u786E\u5207\u7684\u8282\u70B9 ID.\u8F93\u5165\u540D\uFF0C\u6216\u91CD\u65B0\u5BFC\u5165\u540E\u6838\u5BF9\u53C2\u6570\u3002");
+    const exact = existing ?? specs2.find(matches);
+    if (!exact)
+      throw Error("\u5DF2\u4FDD\u5B58\u7684\u53C2\u6570\u6CA1\u6709\u5217\u51FA\u8BE5\u63D0\u793A\u8BCD\u8F93\u5165\u3002\u8BF7\u4F7F\u7528\u786E\u5207\u7684\u8282\u70B9 ID.\u8F93\u5165\u540D\uFF0C\u6216\u91CD\u65B0\u5BFC\u5165\u540E\u6838\u5BF9\u53C2\u6570\u3002");
+    if (exact.key === key2) continue;
+    if (Object.hasOwn(values, exact.key) && values[exact.key] !== values[key2])
+      throw Error(target.shared ? "\u6B64\u5DE5\u4F5C\u6D41\u7684\u6B63\u53CD\u63D0\u793A\u8BCD\u8FDE\u63A5\u540C\u4E00\u6587\u672C\u8F93\u5165\uFF0C\u4E0D\u80FD\u5355\u72EC\u8986\u76D6\u4E0D\u540C\u503C\u3002" : "\u540C\u4E00\u63D0\u793A\u8BCD\u8F93\u5165\u6307\u5B9A\u4E86\u51B2\u7A81\u7684\u503C\u3002\u8BF7\u53EA\u4F7F\u7528\u4E00\u4E2A\u53C2\u6570\u952E\u3002");
+    values[exact.key] = values[key2];
     delete values[key2];
-    values[target.key] = value;
   }
   return values;
 }
@@ -56898,14 +57034,7 @@ function extractWorkflowParams(apiPrompt, objectInfo) {
   const params = [];
   const loadArea = [];
   const roles = promptRoles(apiPrompt, objectInfo);
-  const connectedPromptKeys = /* @__PURE__ */ new Set();
-  for (const [id2, role] of roles) {
-    const { class_type: classType, inputs } = apiPrompt[id2];
-    const fields2 = primitiveTextNodes.has(classType) ? ["text"] : conditioningTextFields(classType).filter((field2) => typeof inputs[field2] === "string");
-    for (const field2 of fields2)
-      for (const active2 of role)
-        connectedPromptKeys.add(promptKey(active2 === "negative", field2));
-  }
+  const promptBindings = activePromptBindings(apiPrompt, objectInfo, roles);
   let imgIdx = 0;
   let vidIdx = 0;
   let audIdx = 0;
@@ -56971,7 +57100,7 @@ function extractWorkflowParams(apiPrompt, objectInfo) {
         if (typeof inputs[field2] !== "string") continue;
         const preferred = promptKey(isNegative, linkedPrompt ? "text" : field2);
         params.push({
-          key: claimKey(preferred, nodeId, field2, !role && connectedPromptKeys.has(preferred)),
+          key: claimKey(preferred, nodeId, field2, (promptBindings.get(preferred)?.length ?? 0) > (role ? 1 : 0)),
           label: `${role?.size === 2 ? "Shared Positive/Negative" : isNegative ? "Negative" : "Positive"} Prompt (${field2})`,
           labelZh: role?.size === 2 ? "\u6B63\u53CD\u5171\u7528\u63D0\u793A\u8BCD" : isNegative ? "\u53CD\u5411\u63D0\u793A\u8BCD" : "\u6B63\u5411\u63D0\u793A\u8BCD",
           kind,
@@ -57636,7 +57765,7 @@ function applyWorkflowParams(baseApiPrompt, paramSpecs, overrides2 = {}, options
   const pending = /* @__PURE__ */ new Map();
   for (const layer of [overrides2, ...options2.additionalOverrideLayers ?? []]) {
     const writes = /* @__PURE__ */ new Map();
-    for (const [rawKey, rawVal] of Object.entries(layer)) {
+    for (const [rawKey, rawVal] of Object.entries(resolvePromptAliases(baseApiPrompt, paramSpecs, layer, options2.promptRoleCatalog))) {
       if (rawVal === void 0) continue;
       const direct = /^([^.]+)\.(.+)$/.exec(rawKey);
       let nodeId, inputName, value = rawVal;
@@ -57655,7 +57784,10 @@ function applyWorkflowParams(baseApiPrompt, paramSpecs, overrides2 = {}, options
         if (matches.length > 1)
           throw Error("\u53C2\u6570 " + rawKey + " \u5BF9\u5E94\u591A\u4E2A\u8F93\u5165\uFF0C\u8BF7\u660E\u786E\u4F7F\u7528 " + matches.slice(0, 6).map((s) => s.nodeId + "." + s.inputName).join(" / ") + "\u3002");
         const spec = matches[0];
-        if (!spec || !prompt[spec.nodeId]?.inputs) continue;
+        if (!spec || !prompt[spec.nodeId]?.inputs) {
+          if (isWorkflowPromptAlias(rawKey)) throw Error("\u672A\u77E5\u5DE5\u4F5C\u6D41\u53C2\u6570\uFF1A" + rawKey + "\u3002\u8BF7\u7528 get_workflow \u67E5\u770B\u53EF\u7528\u53C2\u6570\u3002");
+          continue;
+        }
         ({ nodeId, inputName } = spec);
         for (const related of specsByLocation.get(locationKey(nodeId, inputName)) ?? []) keys.add(related.key);
         if (spec.kind === "seed") value = normalizeSeed(rawVal);
@@ -60638,7 +60770,6 @@ function summarizeParameterEffects(base, configured, selected2, redactedSeeds) {
 }
 function configuredPrompt(base, specs2, values = {}, options2) {
   const checkLayer = (values2) => {
-    values2 = resolveSharedPromptAliases(base, specs2, values2);
     for (const [key2, v] of Object.entries(values2)) {
       if (!["string", "number", "boolean"].includes(typeof v) || typeof v === "number" && !Number.isFinite(v)) throw Error("\u53C2\u6570\u5FC5\u987B\u662F\u6709\u9650\u6807\u91CF\u503C\uFF1A" + key2);
       const dot = /^([^.]+)\.(.+)$/.exec(key2);
@@ -60646,7 +60777,7 @@ function configuredPrompt(base, specs2, values = {}, options2) {
         const inputs = base[dot[1]]?.inputs;
         if (!inputs || !Object.hasOwn(inputs, dot[2]) || !["string", "number", "boolean"].includes(typeof inputs[dot[2]]))
           throw Error("\u53EA\u80FD\u8986\u76D6\u56FE\u4E2D\u5DF2\u6709\u7684\u6807\u91CF\u8F93\u5165\uFF1A" + key2);
-      } else if (!specs2.some((s) => s.key === key2 || s.loadAreaSlot === key2 || s.inputName === key2 || key2 === "prompt" && s.kind === "positive_prompt"))
+      } else if (!isWorkflowPromptAlias(key2) && !specs2.some((s) => s.key === key2 || s.loadAreaSlot === key2 || s.inputName === key2))
         throw Error("\u672A\u77E5\u5DE5\u4F5C\u6D41\u53C2\u6570\uFF1A" + key2 + "\u3002\u8BF7\u7528 get_workflow \u67E5\u770B\u53EF\u7528\u53C2\u6570\u3002");
     }
     return values2;
@@ -60718,7 +60849,7 @@ function prepareWorkflowVariants(base, specs2, args, catalog, media) {
     const overrideLayers = [args.paramOverrides?.[index], media].filter((layer) => layer !== void 0);
     const redactedSeeds = /* @__PURE__ */ new Set();
     try {
-      return { index, redactedSeeds, configured: configuredPrompt(base, specs2, args.params, { additionalOverrideLayers: overrideLayers, randomSeed: ({ nodeId, nodeType, inputName }, inputs) => {
+      return { index, redactedSeeds, configured: configuredPrompt(base, specs2, args.params, { additionalOverrideLayers: overrideLayers, promptRoleCatalog: catalog, randomSeed: ({ nodeId, nodeType, inputName }, inputs) => {
         redactedSeeds.add(seedEffectKey(nodeId, inputName));
         if (retained && !Object.hasOwn(retained, nodeId)) return seedValue(seedInteger(base[nodeId]?.inputs?.[inputName]) ?? 0n);
         try {
@@ -61284,7 +61415,7 @@ function registerComfyTools(server, ctx) {
     } catch (error62) {
       return { valid: false, staticValid: false, liveValidated: false, issues: [variantIssue("INVALID_WORKFLOW", error62)] };
     }
-    const specs2 = saved?.params ?? extractWorkflowParams(base).params;
+    const specs2 = saved?.params ?? extractWorkflowParams(base, catalog).params;
     const prepared = prepareWorkflowVariants(base, specs2, args, catalog, Object.fromEntries(mediaPlan.map((item) => [item.slot, item.value])));
     const rows = await checkVariants(prepared.rows, note, checkRemoteServer, signal);
     let nodeCandidates;
@@ -62612,8 +62743,8 @@ function registerComfyTools(server, ctx) {
         const info = await gatherAnalyzeContextForWorkflow(ctx.client, wf?.apiPrompt ?? raw, extra.signal);
         checkBeforeFirstPrompt();
         const basePrompt = wf?.apiPrompt ?? validateWorkflow2(raw, info).apiPrompt;
-        const paramSpecs = wf?.params ?? extractWorkflowParams(basePrompt).params;
         const catalog = catalogFrom(info);
+        const paramSpecs = wf?.params ?? extractWorkflowParams(basePrompt, catalog).params;
         if (!catalog) {
           throw new WorkflowPreflightError({
             submitted: false,
@@ -63632,7 +63763,7 @@ function registerComfyTools(server, ctx) {
     "comfyui_ui_workflow_action",
     {
       title: "UI Workflow Manager Action",
-      description: "App-only action handler for importing/validating/running/deleting workflows, batch execution, Load Area uploads, syncing/saving ComfyUI Desktop workflows, editing parameters/skills, and .zip presets.",
+      description: "App-only action handler for workflow management, execution, media uploads and .zip presets. Native deletion requires confirm:true, an exact workflow ID and the approved expectedWorkflowUpdatedAt.",
       inputSchema: external_exports.strictObject({
         action: external_exports.enum([
           "import_json",
@@ -63906,9 +64037,28 @@ function registerComfyTools(server, ctx) {
       }
       if (args.action === "delete" && args.workflowId) {
         if (args.confirm !== true) throw Error("\u5220\u9664\u5DE5\u4F5C\u6D41\u9700\u8981\u660E\u786E\u786E\u8BA4 (confirm:true)\u3002");
-        const wf = ctx.store.getWorkflow(args.workflowId);
-        const ok = !!wf && ctx.store.deleteWorkflow(wf.id);
-        return jsonTextResult({ ok, workflowId: wf?.id });
+        const expected = args.expectedWorkflowUpdatedAt;
+        if (expected === void 0)
+          return jsonTextResult({ ok: false, error: "\u5220\u9664\u9700\u8981\u6240\u9009\u539F\u751F\u5DE5\u4F5C\u6D41\u7684\u7CBE\u786E\u4FDD\u5B58\u7248\u672C\uFF1B\u672A\u5220\u9664\u5DE5\u4F5C\u6D41\u3002" }, [], true);
+        if (!/^[\p{L}\p{N}_-]{1,80}$/u.test(args.workflowId))
+          return jsonTextResult({ ok: false, error: "\u5220\u9664\u9700\u8981\u7CBE\u786E\u7684\u539F\u751F\u5DE5\u4F5C\u6D41 ID\uFF1B\u672A\u5220\u9664\u5DE5\u4F5C\u6D41\u3002" }, [], true);
+        extra.signal.throwIfAborted();
+        try {
+          const ok = ctx.store.deleteWorkflow(args.workflowId, { expectedUpdatedAt: expected });
+          return jsonTextResult({ ok, workflowId: args.workflowId, ...ok ? { deletedWorkflowUpdatedAt: expected } : {} }, [], !ok);
+        } catch (error62) {
+          if (error62 instanceof WorkflowRevisionConflictError)
+            return jsonTextResult({
+              ok: false,
+              code: "WORKFLOW_REVISION_MISMATCH",
+              deleted: false,
+              workflowId: args.workflowId,
+              expectedWorkflowUpdatedAt: expected,
+              ...error62.currentUpdatedAt ? { currentWorkflowUpdatedAt: error62.currentUpdatedAt } : {},
+              error: "\u5DF2\u4FDD\u5B58\u5DE5\u4F5C\u6D41\u5DF2\u7F16\u8F91\u6216\u5220\u9664\uFF1B\u672C\u6B21\u672A\u5220\u9664\u3002\u8BF7\u91CD\u65B0\u8BFB\u53D6\u5F53\u524D\u7248\u672C\u3002"
+            }, [], true);
+          throw error62;
+        }
       }
       return jsonTextResult({ error: "Unsupported workflow action" }, [], true);
     }
@@ -64109,6 +64259,25 @@ function reservationEntry(jobId, index, job2) {
     ...job2.submissionIssues?.length ? { submissionIssueCount: job2.submissionIssues.length } : {}
   };
 }
+var retrySourceFingerprint = (job2) => createHash15("sha256").update(JSON.stringify([
+  job2.id,
+  job2.promptId,
+  job2.clientId ?? null,
+  job2.studioScope ?? null,
+  job2.conversationId ?? null,
+  job2.comfyUrl ?? null,
+  job2.comfyEndpointInferred === true,
+  job2.status,
+  job2.createdAt,
+  job2.workflowId ?? null,
+  job2.workflowName,
+  job2.mode,
+  job2.outputNodes ?? null,
+  job2.paramsUsed ?? null,
+  job2.promptGraph ?? null
+])).digest("hex");
+var RetrySourceChanged = class extends Error {
+};
 function graft(a, b) {
   if (!b) return a;
   const props = {};
@@ -64349,7 +64518,7 @@ function combinedRegistry(server, broker, ctx) {
       if (!h2 && typeof fid === "string" && overlap2.has(fid)) throw Error("\u8BE5\u5DE5\u4F5C\u6D41 ID \u5728\u4E24\u4E2A\u5DF2\u6388\u6743\u7684\u6765\u6E90\u4E2D\u90FD\u5B58\u5728\u3002\u8BF7\u4ECE\u5F53\u524D\u5DE5\u4F5C\u6D41\u5217\u8868\u9009\u62E9\u5E26 native: \u6216 legacy: \u7684\u7CBE\u786E ID\uFF1B\u672A\u6267\u884C\u3002");
       if (h2) {
         if (h2.origin === "legacy") requiredKey(key2);
-        const pinned = raw.expectedWorkflowUpdatedAt !== void 0 && (k === "run_workflow" || k === "validate_workflow" || k === "get_workflow" || k === "ui_workflow_action" && (raw.action === "run" || raw.action === "validate" || raw.action === "read_editor" || raw.action === "update_params"));
+        const pinned = raw.expectedWorkflowUpdatedAt !== void 0 && (k === "run_workflow" || k === "validate_workflow" || k === "get_workflow" || k === "ui_workflow_action" && (raw.action === "run" || raw.action === "validate" || raw.action === "read_editor" || raw.action === "update_params" || raw.action === "delete"));
         if (h2.origin === "native" && !pinned && ctx.store.getWorkflow(fid)?.id !== fid) throw Error("\u5F53\u524D\u539F\u751F\u5DE5\u4F5C\u6D41\u4E0D\u5B58\u5728\u3002");
         raw = { ...raw, ...raw.workflowId !== void 0 ? { workflowId: fid } : {}, ...raw.id !== void 0 ? { id: fid } : {} };
       }
@@ -64411,6 +64580,32 @@ function combinedRegistry(server, broker, ctx) {
               ...error62.total === void 0 ? {} : { total: error62.total }
             }, true);
           }
+        }
+        if (k === "get_media" && targetPrivate) {
+          const sessionKey = requiredKey(key2), { jobId, outputId } = raw, limit = raw.limit ?? 384 * 1024;
+          const unverified = (total) => text2({
+            code: "MEDIA_CONTINUATION_UNVERIFIED",
+            jobId,
+            outputId,
+            ...total === void 0 ? {} : { total },
+            error: "\u5DF2\u6062\u590D\u7684\u65E7\u5DE5\u4F5C\u533A\u65E0\u6CD5\u8BC1\u660E\u591A\u5757\u6570\u636E\u6765\u81EA\u540C\u4E00\u5A92\u4F53\u7248\u672C\uFF1B\u672A\u8FD4\u56DE\u7247\u6BB5\u3002\u8BF7\u4ECE\u504F\u79FB\u91CF 0 \u4E00\u6B21\u8BFB\u53D6\u5C0F\u6587\u4EF6\uFF0C\u6216\u4F7F\u7528\u539F\u8BBE\u5907\u4E0A\u7684\u6587\u4EF6\u3002"
+          }, true);
+          if ((raw.offset ?? 0) > 0) return unverified();
+          const response = await broker.call("get_media", { sessionKey, jobId, outputId, offset: 0, limit }, e.signal);
+          e.signal.throwIfAborted();
+          const inspected = wholeLegacyMedia(response, limit);
+          if (inspected.kind === "too_large") return unverified(inspected.total);
+          if (inspected.kind !== "complete") return text2({
+            code: "MEDIA_RESPONSE_UNVERIFIED",
+            jobId,
+            outputId,
+            error: "\u65E7\u5DE5\u4F5C\u533A\u6CA1\u6709\u8FD4\u56DE\u4E00\u4EFD\u5B8C\u6574\u7684\u5A92\u4F53\uFF1B\u672A\u8FD4\u56DE\u7247\u6BB5\u3002"
+          }, true);
+          const { data, ...metadata } = inspected.media;
+          return {
+            structuredContent: inspected.media,
+            content: [{ type: "text", text: JSON.stringify({ ...metadata, data: "[\u5B8C\u6574\u5A92\u4F53\u89C1 structuredContent.data]" }) }]
+          };
         }
         if (k === "get_preview" && !targetPrivate) return text2(await getNativePreview(ctx.store, raw.jobId, owner2, raw));
         if (k === "output_path" && !targetPrivate) {
@@ -64477,30 +64672,56 @@ function combinedRegistry(server, broker, ctx) {
           }
           const source = visibleNativeJob(jobId);
           if (!["failed", "completed", "canceled"].includes(source.status) || !source.promptGraph) throw Error("\u6B64\u4EFB\u52A1\u5C1A\u672A\u786E\u8BA4\u7EC8\u6001\u6216\u6CA1\u6709\u53EF\u91CD\u8DD1\u7684\u56FE\uFF1B\u4E0D\u4F1A\u91CD\u63D0\u3002");
+          if (source.comfyEndpointInferred || !source.comfyUrl) return text2({
+            ok: false,
+            code: "RETRY_SOURCE_DEVICE_UNVERIFIED",
+            jobId,
+            submitted: false,
+            pendingConfirmation: false,
+            error: "\u539F\u4EFB\u52A1\u6CA1\u6709\u53EF\u6838\u5B9E\u7684\u539F\u59CB\u8BBE\u5907\u5730\u5740\uFF1B\u4E0D\u4F1A\u5728\u8865\u586B\u5730\u5740\u6216\u5F53\u524D\u8BBE\u5907\u4E0A\u91CD\u8DD1\u3002\u82E5\u9700\u8981\u91CD\u65B0\u751F\u6210\uFF0C\u8BF7\u5148\u53E6\u884C\u9A8C\u8BC1\u4E00\u4EFD\u5DE5\u4F5C\u6D41\u3002"
+          }, true);
           const endpoint = ctx.client.getBaseUrl(), serial = ctx.endpointEpoch?.value, selection = ctx.client.getEndpointSignal();
           const mismatch = endpointMismatch(raw.expectedComfyUrl, endpoint);
           if (mismatch) return text2({ ok: false, ...mismatch }, true);
           if (source.comfyUrl && source.comfyUrl !== endpoint) throw Error("\u8BF7\u5148\u8FD4\u56DE\u539F\u8BBE\u5907\u7AEF\u70B9\uFF1B\u672A\u63D0\u4EA4\u3002");
+          const sourceFingerprint = retrySourceFingerprint(source);
+          const verifySource = (j) => {
+            if (!j || !visibleJob(j) || retrySourceFingerprint(j) !== sourceFingerprint)
+              throw new RetrySourceChanged("\u539F\u4EFB\u52A1\u8BB0\u5F55\u6216\u7528\u4E8E\u91CD\u8DD1\u7684\u914D\u7F6E\u5DF2\u53D8\u5316\uFF1B\u6CA1\u6709\u53D1\u9001\u65B0\u7684\u751F\u6210\u8BF7\u6C42\u3002\u8BF7\u91CD\u65B0\u6838\u5BF9\u539F\u4EFB\u52A1\u3002");
+          };
           const info = await ctx.client.getObjectInfo(void 0, AbortSignal.any([selection, e.signal]));
           await assertNativeNodePolicy(source.promptGraph, info, endpoint, { mediaInputs: ctx.client.recentInputMedia(scope.contextId) });
           const check2 = () => {
             e.signal.throwIfAborted();
             if (selection.aborted || ctx.client.getBaseUrl() !== endpoint || ctx.endpointEpoch?.value !== serial) throw Error("\u8BBE\u5907\u8FDE\u63A5\u5DF2\u5207\u6362\uFF1B\u672A\u63D0\u4EA4\u3002");
+            ctx.store.syncIfModifiedExternally();
+            verifySource(ctx.store.getJob(jobId));
           };
-          check2();
-          const reservation = key3 ? await reserveSubmission(root, scope.contextId, key3, request, 1) : void 0;
-          if (reservation && !reservation.fresh) return replay(reservation.jobIds);
+          let reservation;
           try {
+            check2();
+            reservation = key3 ? await reserveSubmission(root, scope.contextId, key3, request, 1) : void 0;
+            if (reservation && !reservation.fresh) return replay(reservation.jobIds);
             check2();
             const job2 = await ctx.jobManager.retryJob(source.id, contexts.trustedConversationId(e), {
               studioScope: scope.contextId,
               reservedJobId: reservation?.jobIds[0],
               signal: e.signal,
               verifiedCatalog: info,
-              beforeDispatch: check2
+              beforeDispatch: check2,
+              verifySource
             });
             return text2({ ok: job2.submissionStatus !== "rejected", job: summarizeJobForModel(job2), jobIds: [job2.id], ...submissionState([job2]) }, job2.submissionStatus === "rejected");
           } catch (error62) {
+            if (error62 instanceof RetrySourceChanged && !e.signal.aborted) return text2({
+              ok: false,
+              code: "RETRY_SOURCE_CHANGED",
+              jobId,
+              submitted: false,
+              pendingConfirmation: false,
+              error: error62.message,
+              ...reservation ? { jobIds: reservation.jobIds, reservationRetained: true, nextStep: "\u4FDD\u7559\u539F\u952E\u5E76\u5148\u67E5\u770B\u539F\u4EFB\u52A1\uFF1B\u4E0D\u8981\u81EA\u52A8\u91CD\u65B0\u751F\u6210\u3002" } : {}
+            }, true);
             if (!reservation || e.signal.aborted) throw error62;
             return text2({
               ok: false,
@@ -64837,7 +65058,12 @@ function combinedRegistry(server, broker, ctx) {
           try {
             let media;
             if (o.guarded) {
-              media = await broker.call("get_media", { sessionKey: key2, jobId: o.jobId, outputId: o.outputId, limit: Math.min(remaining, 320 * 1024) }, e.signal);
+              const limit2 = Math.min(remaining, 320 * 1024);
+              if (limit2 < 1) break;
+              const response = await broker.call("get_media", { sessionKey: key2, jobId: o.jobId, outputId: o.outputId, limit: limit2 }, e.signal);
+              const checked = wholeLegacyMedia(response, limit2);
+              if (checked.kind !== "complete") continue;
+              media = checked.media;
             } else {
               const job2 = ctx.store.getJob(o.jobId);
               if (!job2 || !visibleJob(job2)) continue;
@@ -64892,7 +65118,7 @@ function combinedRegistry(server, broker, ctx) {
       const desc = k === "bind_chat" ? "\u786E\u8BA4\u672C\u673A\u914D\u7F6E\u7A0B\u5E8F\u7B7E\u53D1\u7684\u7968\u636E\uFF1B\u7ED1\u5B9A\u5DE5\u4F5C\u7531\u5BBF\u4E3B PostToolUse \u5904\u7406\u3002" : k === "snapshot" ? "\u8BFB\u53D6\u5F53\u524D Studio \u53EF\u89C1\u7684\u7EDF\u4E00\u961F\u5217\u3001\u5DE5\u4F5C\u6D41\u548C\u8D44\u4EA7\u5FEB\u7167\u3002" : description;
       let pub = snapshot ?? (shape.shape.sessionKey ? shape.omit({ sessionKey: true }) : shape);
       if (k === "update_settings") pub = external_exports.strictObject({ baseUrl: external_exports.string().max(180).optional(), waitTimeoutMs: external_exports.number().int().min(1e3).max(11e4).optional(), notificationMode: external_exports.literal("off").optional() });
-      const purpose = k === "update_settings" ? "\u66F4\u65B0\u53EF\u4FEE\u6539\u7684\u5730\u5740/\u7B49\u5F85\u65F6\u957F\uFF0C\u6216\u5173\u95ED\u901A\u77E5\u3002\u76EE\u5F55\u548C\u901A\u77E5\u8DEF\u7531\u7531\u672C\u673A\u64CD\u4F5C\u4EBA\u5355\u72EC\u6388\u6743\u3002" : k === "find_submission" ? "\u6309\u5F53\u524D Studio \u7684\u539F\u5E42\u7B49\u952E\u67E5\u627E\u539F\u59CB\u63D0\u4EA4\u3002\u539F\u751F\u591A\u9879\u63D0\u4EA4\u6309\u9884\u7559\u987A\u5E8F\u8FD4\u56DE\u9010\u9879\u672C\u5730\u8BB0\u5F55\uFF0C\u4E0D\u6838\u5BF9\u5B9E\u65F6\u961F\u5217\u3002\u627E\u4E0D\u5230\u4E5F\u4E0D\u8981\u81EA\u52A8\u91CD\u65B0\u751F\u6210\u3002" : k === "get_media" ? "\u6309\u4EFB\u52A1\u548C\u8F93\u51FA ID \u8BFB\u53D6\u5C0F\u5757\u5A92\u4F53\u3002\u539F\u751F\u540E\u7EED\u7247\u6BB5\u5FC5\u987B\u643A\u5E26\u9996\u5757\u7684 mediaRevision\uFF1B\u8BBE\u5907\u65E0\u53EF\u4FE1\u7248\u672C\u65F6\u4E0D\u8FD4\u56DE\u4E0D\u80FD\u7EED\u8BFB\u7684\u7247\u6BB5\u3002" : k === "retry_job" ? "\u91CD\u8DD1\u5DF2\u7ED3\u675F\u7684\u4EFB\u52A1\u3002\u539F\u751F\u4EFB\u52A1\u53EF\u5E26 expectedComfyUrl \u9501\u5B9A\u8BBE\u5907\uFF1B\u4F7F\u7528\u539F\u5E42\u7B49\u952E\u67E5\u8BE2\u5DF2\u4EA7\u751F\u7684\u4EFB\u52A1\uFF0C\u4E0D\u8981\u5728\u7ED3\u679C\u4E0D\u660E\u65F6\u76F2\u76EE\u91CD\u8BD5\u3002" : k === "debug_log" ? "\u8BFB\u53D6\u5F53\u524D\u4E0A\u4E0B\u6587\u6700\u8FD1\u7684\u4EFB\u52A1\u65F6\u95F4\u3001\u72B6\u6001\u548C ID\uFF1B\u6CA1\u6709\u63D0\u793A\u8BCD\u3001\u8DEF\u5F84\u6216\u5176\u4ED6\u4E0A\u4E0B\u6587\u3002" : desc.replace(/本工作室/g, "\u5F53\u524D\u4E0A\u4E0B\u6587");
+      const purpose = k === "update_settings" ? "\u66F4\u65B0\u53EF\u4FEE\u6539\u7684\u5730\u5740/\u7B49\u5F85\u65F6\u957F\uFF0C\u6216\u5173\u95ED\u901A\u77E5\u3002\u76EE\u5F55\u548C\u901A\u77E5\u8DEF\u7531\u7531\u672C\u673A\u64CD\u4F5C\u4EBA\u5355\u72EC\u6388\u6743\u3002" : k === "find_submission" ? "\u6309\u5F53\u524D Studio \u7684\u539F\u5E42\u7B49\u952E\u67E5\u627E\u539F\u59CB\u63D0\u4EA4\u3002\u539F\u751F\u591A\u9879\u63D0\u4EA4\u6309\u9884\u7559\u987A\u5E8F\u8FD4\u56DE\u9010\u9879\u672C\u5730\u8BB0\u5F55\uFF0C\u4E0D\u6838\u5BF9\u5B9E\u65F6\u961F\u5217\u3002\u627E\u4E0D\u5230\u4E5F\u4E0D\u8981\u81EA\u52A8\u91CD\u65B0\u751F\u6210\u3002" : k === "get_media" ? "\u6309\u4EFB\u52A1\u548C\u8F93\u51FA ID \u8BFB\u53D6\u5A92\u4F53\u3002\u539F\u751F\u540E\u7EED\u7247\u6BB5\u5FC5\u987B\u643A\u5E26\u9996\u5757\u7684 mediaRevision\u3002\u5DF2\u5173\u8054\u65E7\u5DE5\u4F5C\u533A\u4E0D\u80FD\u9A8C\u8BC1\u5F52\u6863\u5A92\u4F53\u7248\u672C\uFF0C\u4EC5\u8FD4\u56DE\u4ECE\u504F\u79FB\u91CF 0 \u4E00\u6B21\u8BFB\u5B8C\u7684\u5C0F\u6587\u4EF6\u3002" : k === "retry_job" ? "\u91CD\u8DD1\u5DF2\u7ED3\u675F\u7684\u4EFB\u52A1\u3002\u539F\u751F\u4EFB\u52A1\u53EF\u5E26 expectedComfyUrl \u9501\u5B9A\u8BBE\u5907\uFF1B\u4F7F\u7528\u539F\u5E42\u7B49\u952E\u67E5\u8BE2\u5DF2\u4EA7\u751F\u7684\u4EFB\u52A1\uFF0C\u4E0D\u8981\u5728\u7ED3\u679C\u4E0D\u660E\u65F6\u76F2\u76EE\u91CD\u8BD5\u3002" : k === "debug_log" ? "\u8BFB\u53D6\u5F53\u524D\u4E0A\u4E0B\u6587\u6700\u8FD1\u7684\u4EFB\u52A1\u65F6\u95F4\u3001\u72B6\u6001\u548C ID\uFF1B\u6CA1\u6709\u63D0\u793A\u8BCD\u3001\u8DEF\u5F84\u6216\u5176\u4ED6\u4E0A\u4E0B\u6587\u3002" : desc.replace(/本工作室/g, "\u5F53\u524D\u4E0A\u4E0B\u6587");
       publish(k, { description: purpose, inputSchema: opt2, annotations: { readOnlyHint, openWorldHint: false } }, (a, e) => route(k, a, e), k === "open_session", pub);
     }
     publish("restore_legacy", {

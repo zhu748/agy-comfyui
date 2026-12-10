@@ -49,9 +49,14 @@ test('DualCFGGuider conditioning beats disconnected canvas text for native and s
     '6': { class_type: 'DualCFGGuider', inputs: { cond1: ['5', 0], cond2: ['3', 0], negative: ['4', 0] } },
   };
   const { params } = extractWorkflowParams(graph);
-  const { prompt } = applyWorkflowParams(graph, params, { prompt: 'replacement' });
+  // Both cond1 and cond2 are active positive inputs. Do not choose one
+  // because of its title, insertion order, or the old shorthand.
+  assert.throws(() => applyWorkflowParams(graph, params, { prompt: 'replacement' }), /不唯一/);
+  const { prompt } = applyWorkflowParams(graph, params, { '2.text': 'replacement' });
   assert.equal(prompt[1].inputs.text, 'unused');
   assert.equal(prompt[2].inputs.text, 'replacement');
+  assert.equal(prompt[3].inputs.text, 'style');
+  assert.equal(params.find(p => p.nodeId === '2').kind, 'positive_prompt');
   assert.equal(params.find(p => p.nodeId === '3').kind, 'positive_prompt');
   assert.equal(params.find(p => p.key === 'negative_prompt').nodeId, '4');
   const guarded = Object.fromEntries(inspectWorkflow(graph).parameters.map(p => [p.key, p.kind]));

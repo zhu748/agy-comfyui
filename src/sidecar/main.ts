@@ -86,6 +86,8 @@ export class ComfySidecarDaemon {
       this.client.setEndpoint(cfg.comfyUrl, cfg.allowRemote);
       this.ws.setEndpoint(cfg.comfyUrl, cfg.allowRemote);
       this.appliedEndpoint=key;
+      this.observed.clear();
+      this.storeChanged = true;
     } catch {
       /* Invalid setting; preserve existing socket. */
     }
@@ -201,10 +203,12 @@ export class ComfySidecarDaemon {
       const activeIds = new Set<string>();
       const jobs = changed || firstPass || this.observed.size ? this.store.listJobs() : [];
       firstPass = false;
+      const endpoint = this.client.getBaseUrl();
+      const ownClient = this.ws.getClientId();
       for (const j of jobs) {
-        if (j.status !== "running" && j.status !== "queued") continue;
+        if ((j.status !== "running" && j.status !== "queued") ||
+            (j.comfyUrl && j.comfyUrl !== endpoint) || j.clientId === ownClient) continue;
         activeIds.add(j.id);
-        if (j.clientId === this.ws.getClientId()) continue;
         const hash = JSON.stringify([j.status, j.progress, j.preview?.updatedAt]),
           old = this.observed.get(j.id);
         if (!old || old.hash !== hash) this.observed.set(j.id, { hash, at: now });

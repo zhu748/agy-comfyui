@@ -147,6 +147,7 @@ export class JobEngine extends EventEmitter {
   private pendingHttp = new Set<string>();
   private submitFlights = new Map<string, { signature: string; promise: Promise<Job> }>();
   private cancelFlights = new Map<string, Promise<Job>>();
+  private readonly shutdownAdmission = new AbortController();
   private previews = new Map<string, BytesMedia>();
   private previewWriters = new Map<string, Promise<void>>();
   private dirty = new Map<string, NodeJS.Timeout>();
@@ -262,7 +263,7 @@ export class JobEngine extends EventEmitter {
     return s;
   }
   private enforceOpen() {
-    if (this.closed) throw Error('Job engine has closed.');
+    if (this.closed || this.shutdownAdmission.signal.aborted) throw Error('Job engine has closed.');
   }
   get(scope: string, id: string) {
     return clone(this.owned(scope, id).job);
@@ -488,7 +489,7 @@ export class JobEngine extends EventEmitter {
         this.queueRemaining = undefined;
         clearInterval(this.pulse);
         this.pulse = undefined;
-        if (!this.closed) {
+        if (!this.closed && !this.shutdownAdmission.signal.aborted) {
           this.emit('connection', this.connection());
           this.schedule();
           // Recovery traffic only while WS is down, never a healthy-connection poll.
@@ -804,7 +805,7 @@ export class JobEngine extends EventEmitter {
     this.pendingHttp.add(id);
     try {
       // Write the request identity BEFORE dispatch. A crash or timeout never replays POST /prompt.
-      if (this.closed || this.base !== target || signal?.aborted) {
+      if (this.closed || this.shutdownAdmission.signal.aborted || this.base !== target || signal?.aborted) {
         if (signal?.aborted) delete s.notificationTag;
         this.setTerminal(s, 'failed', 'Request stopped before dispatch; no workflow was submitted.');
         await this.save(s).catch(() => {});
@@ -1482,7 +1483,10 @@ export class JobEngine extends EventEmitter {
     this.enforceOpen();
     const running = this.cancelFlights.get(id);
     if (running) return clone(await running);
-    const cancel = this.cancelOnce(s, signal);
+    // Closing stops ownership probes and prevents a second (legacy fallback)
+    // dispatch, but must not abandon an already-sent cancellation.
+    const admission = this.shutdownAdmission.signal;
+    const cancel = this.cancelOnce(s, signal ? AbortSignal.any([signal, admission]) : admission);
     this.cancelFlights.set(id, cancel);
     try {
       return await cancel;
@@ -1724,15 +1728,20 @@ export class JobEngine extends EventEmitter {
   }
   close(): Promise<void> {
     if (!this.shutdown) {
-      this.closed = true;
       // Publish the barrier before emitting any close event. Every caller,
       // including a reentrant listener, waits for the same persistence flush.
       this.shutdown = Promise.resolve().then(() => this.finishClose());
+      this.auto = false;
+      clearTimeout(this.reconnect);
+      this.shutdownAdmission.abort();
     }
     return this.shutdown;
   }
   private async finishClose() {
-    this.auto = false;
+    // Keep device readback, WS evidence and local saves available through a
+    // previously dispatched exact cancel. Each upstream hop has a timeout.
+    if (this.cancelFlights.size) await Promise.allSettled(this.cancelFlights.values());
+    this.closed = true;
     this.recoveryAbort.abort();
     this.reconnectRecoveryAbort.abort();
     this.emit('closed');

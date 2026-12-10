@@ -522,13 +522,13 @@ export class PluginStore {
     }
   }
 
-  deleteWorkflow(id: string): boolean {
+  deleteWorkflow(id: string, options: { expectedUpdatedAt?: string } = {}): boolean {
     return this.change(() => {
-      if (
-        !Object.hasOwn(this.state.workflows, id) ||
-        !/^[\p{L}\p{N}_-]{1,80}$/u.test(id)
-      )
-        return false;
+      if (!/^[\p{L}\p{N}_-]{1,80}$/u.test(id)) return false;
+      const existing = Object.hasOwn(this.state.workflows, id) ? this.state.workflows[id] : undefined;
+      if (options.expectedUpdatedAt !== undefined && existing?.updatedAt !== options.expectedUpdatedAt)
+        throw new WorkflowRevisionConflictError(existing?.updatedAt);
+      if (!existing) return false;
       const floor = Math.max(this.workflowUpdatedAtFloor(), workflowTime(this.state.workflows[id].updatedAt));
       const wfFile = path.join(this.paths.workflowsDir, `${id}.json`);
       if (fs.existsSync(wfFile)) {
@@ -672,11 +672,20 @@ export class PluginStore {
         }
         return false;
       }
-      if (current && !current.pendingPromptAck && job.pendingPromptAck) {
-        delete job.pendingPromptAck;
-        job.promptId = current.promptId;
-      }
       if (current && (current.revision ?? 0) !== (job.revision ?? 0)) {
+        // A stale draft may have been made before a peer accepted the prompt,
+        // including a device-assigned replacement ID. Do not apply old-ID
+        // progress to the new ID or erase evidence of the accepted request.
+        if (current.promptId !== job.promptId && current.submissionStatus === "accepted")
+          return false;
+        if (current.submissionStatus === "accepted") {
+          if (job.pendingPromptAck && job.status === "unresolved" && !job.historySignalAt &&
+              current.status !== "unresolved") return false;
+          delete job.pendingPromptAck;
+          delete job.pendingAckSearchStoppedAt;
+          job.submissionStatus = current.submissionStatus;
+          job.submissionIssues = current.submissionIssues;
+        }
         // Preserve evidence committed by a peer after this progress
         // snapshot; it may prevent a premature terminal history commit.
         job.textOutputs = current.textOutputs;
@@ -690,6 +699,10 @@ export class PluginStore {
           // queued/running snapshot arrived. Exact history/ACK can still resolve it.
           return false;
         }
+      }
+      if (current && !current.pendingPromptAck && job.pendingPromptAck) {
+        delete job.pendingPromptAck;
+        job.promptId = current.promptId;
       }
       job.revision = (current?.revision ?? 0) + 1;
       if (current?.notifiedAgent) job.notifiedAgent = true;
@@ -932,6 +945,10 @@ export class PluginStore {
       if (mergeText || (prev.revision ?? 0) !== (job.revision ?? 0)) {
         job.textOutputs = prev.textOutputs;
         job.textRetention = prev.textRetention;
+      }
+      if (prev.submissionStatus === "accepted") {
+        job.submissionStatus = prev.submissionStatus;
+        job.submissionIssues = prev.submissionIssues;
       }
       if (job.pendingTerminalOutputs) job.observedMediaNodes = prev.observedMediaNodes;
       mergeText?.(job);

@@ -65,44 +65,62 @@ function promptKey(negative: boolean, field: string): string {
   return field === "text" ? (negative ? "negative_prompt" : "positive_prompt") : `${negative ? "negative" : "positive"}_${field}`;
 }
 
-/** Bridge the missing friendly aliases of one shared text socket without
- * silently redirecting a stored key that points at a different input. */
-export function resolveSharedPromptAliases(
-  graph: Record<string, any>, specs: readonly WorkflowParamSpec[], overrides: Record<string, unknown>,
-): Record<string, unknown> {
-  const friendly = ["positive_prompt", "negative_prompt", "prompt"] as const;
-  if (!friendly.some(key => Object.hasOwn(overrides, key))) return overrides;
-  const generic = [...promptRoles(graph)].flatMap(([nodeId, role]) => {
+const friendlyPromptKeys = new Set(["prompt", "positive_prompt", "negative_prompt",
+  ...["text_l", "text_g", "clip_l", "t5xxl"].flatMap(field => [promptKey(false, field), promptKey(true, field)])]);
+export const isWorkflowPromptAlias = (key: string) => friendlyPromptKeys.has(key);
+
+function activePromptBindings(graph: Record<string, any>, objectInfo?: Record<string, unknown>,
+  roles = promptRoles(graph, objectInfo)) {
+  const bindings = new Map<string, Array<{ nodeId: string; inputName: string; shared: boolean }>>();
+  for (const [nodeId, role] of roles) {
     const node = graph[nodeId];
-    const inputName = primitiveTextNodes.has(node.class_type) ? "value" :
-      conditioningTextFields(node.class_type).includes("text") ? "text" : undefined;
-    return inputName && typeof node.inputs[inputName] === "string" ? [{ nodeId, role, inputName }] : [];
-  });
-  if (!generic.some(binding => binding.role.size === 2)) return overrides;
-  const values = { ...overrides };
-  for (const key of friendly) {
-    if (!Object.hasOwn(values, key)) continue;
-    const alias = key === "prompt" ? "positive_prompt" : key;
-    const role = alias === "positive_prompt" ? "positive" : "negative";
-    const candidates = generic.filter(binding => binding.role.has(role));
-    const matches = (spec: WorkflowParamSpec, candidate: typeof generic[number]) =>
-      spec.nodeId === candidate.nodeId && spec.inputName === candidate.inputName;
-    const existing = specs.find(spec => spec.key === key) ?? specs.find(spec => spec.key === alias);
-    if (existing) {
-      if (!candidates.some(candidate => matches(existing, candidate)))
-        throw Error("保存的提示词别名与实际连线不符。请使用确切的节点 ID.输入名，或重新导入后核对参数。");
-      continue;
+    const primitive = primitiveTextNodes.has(node.class_type);
+    for (const inputName of primitive ? ["value"] : conditioningTextFields(node.class_type)) {
+      if (typeof node.inputs[inputName] !== "string") continue;
+      const target = { nodeId, inputName, shared: role.size === 2 };
+      const keys = [...role].map(active => promptKey(active === "negative", primitive ? "text" : inputName));
+      if (role.has("positive")) keys.push("prompt");
+      for (const key of keys) {
+        const targets = bindings.get(key) ?? [];
+        targets.push(target);
+        bindings.set(key, targets);
+      }
     }
-    if (candidates.length !== 1 || candidates[0].role.size !== 2)
+  }
+  return bindings;
+}
+
+/** A friendly alias must identify one graph input, not whichever branch was
+ * inserted first. Stored bindings may be used when still correct, but must
+ * never be silently redirected. Explicit node/input edits are unaffected. */
+function resolvePromptAliases(
+  graph: Record<string, any>, specs: readonly WorkflowParamSpec[], overrides: Record<string, unknown>,
+  objectInfo?: Record<string, unknown>,
+): Record<string, unknown> {
+  const requested = Object.keys(overrides).filter(isWorkflowPromptAlias);
+  if (!requested.length) return overrides;
+  const bindings = activePromptBindings(graph, objectInfo);
+  const values = { ...overrides };
+  for (const key of requested) {
+    const candidates = bindings.get(key);
+    if (!candidates?.length) continue; // Offline snippets or unclassified roles retain legacy keys.
+    if (candidates.length !== 1)
       throw Error("提示词别名对应不唯一的活动输入，请使用确切的节点 ID.输入名。");
-    const target = specs.find(spec => matches(spec, candidates[0]));
-    if (!target)
-      throw Error("已保存的参数没有列出共享提示词输入。请使用确切的节点 ID.输入名，或重新导入后核对参数。");
-    if (Object.hasOwn(values, target.key) && values[target.key] !== values[key])
-      throw Error("此工作流的正反提示词连接同一文本输入，不能单独覆盖不同值。");
-    const value = values[key];
+    const target = candidates[0];
+    const matches = (spec: WorkflowParamSpec) => spec.nodeId === target.nodeId && spec.inputName === target.inputName;
+    const existing = specs.find(spec => spec.key === key) ??
+      (key === "prompt" ? specs.find(spec => spec.key === "positive_prompt") : undefined);
+    if (existing && !matches(existing))
+      throw Error("保存的提示词别名与实际连线不符。请使用确切的节点 ID.输入名，或重新导入后核对参数。");
+    const exact = existing ?? specs.find(matches);
+    if (!exact)
+      throw Error("已保存的参数没有列出该提示词输入。请使用确切的节点 ID.输入名，或重新导入后核对参数。");
+    if (exact.key === key) continue;
+    if (Object.hasOwn(values, exact.key) && values[exact.key] !== values[key])
+      throw Error(target.shared ? "此工作流的正反提示词连接同一文本输入，不能单独覆盖不同值。"
+        : "同一提示词输入指定了冲突的值。请只使用一个参数键。");
+    values[exact.key] = values[key];
     delete values[key];
-    values[target.key] = value;
   }
   return values;
 }
@@ -117,15 +135,7 @@ export function extractWorkflowParams(apiPrompt: Record<string, any>, objectInfo
   // Follow executable conditioning through common wrappers instead of guessing from
   // encoder order or titles. This is shared with the guarded API workflow library.
   const roles = promptRoles(apiPrompt, objectInfo);
-  const connectedPromptKeys = new Set<string>();
-  for (const [id, role] of roles) {
-    const { class_type: classType, inputs } = apiPrompt[id];
-    const fields = primitiveTextNodes.has(classType) ? ["text"] :
-      conditioningTextFields(classType).filter(field => typeof inputs[field] === "string");
-    for (const field of fields)
-      for (const active of role)
-        connectedPromptKeys.add(promptKey(active === "negative", field));
-  }
+  const promptBindings = activePromptBindings(apiPrompt, objectInfo, roles);
 
   let imgIdx = 0;
   let vidIdx = 0;
@@ -198,7 +208,7 @@ export function extractWorkflowParams(apiPrompt: Record<string, any>, objectInfo
         if (typeof inputs[field] !== "string") continue;
         const preferred = promptKey(isNegative, linkedPrompt ? "text" : field);
         params.push({
-          key: claimKey(preferred, nodeId, field, !role && connectedPromptKeys.has(preferred)),
+          key: claimKey(preferred, nodeId, field, (promptBindings.get(preferred)?.length ?? 0) > (role ? 1 : 0)),
           label: `${role?.size === 2 ? "Shared Positive/Negative" : isNegative ? "Negative" : "Positive"} Prompt (${field})`,
           labelZh: role?.size === 2 ? "正反共用提示词" : isNegative ? "反向提示词" : "正向提示词",
           kind,
@@ -925,6 +935,7 @@ export function applyWorkflowParams(
   options: {
     randomSeed?: (target: SeedTarget, inputs: Readonly<Record<string, unknown>>) => number | string;
     additionalOverrideLayers?: readonly Record<string, unknown>[];
+    promptRoleCatalog?: Record<string, unknown>;
   } = {},
 ): { prompt: Record<string, any>; resolvedParams: Record<string, unknown> } {
   const prompt = structuredClone(baseApiPrompt);
@@ -948,7 +959,7 @@ export function applyWorkflowParams(
   const pending = new Map<string, Write>();
   for (const layer of [overrides, ...(options.additionalOverrideLayers ?? [])]) {
     const writes = new Map<string, Write>();
-    for (const [rawKey, rawVal] of Object.entries(layer)) {
+    for (const [rawKey, rawVal] of Object.entries(resolvePromptAliases(baseApiPrompt, paramSpecs, layer, options.promptRoleCatalog))) {
       if (rawVal === undefined) continue;
 
       const direct = /^([^.]+)\.(.+)$/.exec(rawKey);
@@ -972,7 +983,10 @@ export function applyWorkflowParams(
           throw Error("参数 " + rawKey + " 对应多个输入，请明确使用 " +
             matches.slice(0, 6).map(s => s.nodeId + "." + s.inputName).join(" / ") + "。");
         const spec = matches[0];
-        if (!spec || !prompt[spec.nodeId]?.inputs) continue;
+        if (!spec || !prompt[spec.nodeId]?.inputs) {
+          if (isWorkflowPromptAlias(rawKey)) throw Error("未知工作流参数：" + rawKey + "。请用 get_workflow 查看可用参数。");
+          continue;
+        }
         ({ nodeId, inputName } = spec);
         for (const related of specsByLocation.get(locationKey(nodeId, inputName)) ?? []) keys.add(related.key);
         if (spec.kind === "seed") value = normalizeSeed(rawVal);

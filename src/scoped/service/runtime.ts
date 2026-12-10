@@ -548,7 +548,6 @@ export class Runtime {
         status: j.status,
         finishedAt: j.finishedAt,
         elapsedMs: j.startedAt && j.finishedAt ? j.finishedAt - j.startedAt : undefined,
-        outputs: j.outputs.map((o) => ({ kind: o.kind, mime: o.mime })),
       },
     };
     if (a.includeImage) {
@@ -582,6 +581,13 @@ export class Runtime {
       }
       if (candidates.length && !result._image) result.inlineImageUnavailable = true;
     }
+    // Redemption may spend several seconds reading image bytes. Do not
+    // return a stale inventory (or inline-image availability warning) for
+    // an asset hidden after the initial local snapshot.
+    result.job.outputs = j.outputs.filter((o) => !s.state.hidden.includes(hid(j.id, o.id)))
+      .map((o) => ({ kind: o.kind, mime: o.mime }));
+    if (result.inlineImageUnavailable && !result.job.outputs.some((o: Obj) => o.kind === 'image'))
+      delete result.inlineImageUnavailable;
     return result;
   }
   private async notice(signal?: AbortSignal): Promise<Obj> {
@@ -1129,6 +1135,11 @@ export class Runtime {
         );
         const dest = await authorizedDir(root, fromComfy);
         if (!(await fs.stat(dest)).isFile()) fail('输出文件不存在');
+        // Path resolution can wait on disk while a different Studio call
+        // hides the selected record. Keep path readback and Explorer scoped
+        // to an asset that is still visible at the point of use.
+        if (s.state.hidden.includes(hid(a.jobId, a.outputId))) fail('该资产记录已移除。');
+        if (this.closing || signal?.aborted) fail('工作室请求已停止。');
         const dir = path.dirname(dest);
         if (a.openDirectory) {
           if (process.platform !== 'win32') fail('打开本地输出目录仅适用于 Windows。');

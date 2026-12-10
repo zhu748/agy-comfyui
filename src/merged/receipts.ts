@@ -105,6 +105,19 @@ function visible(store: PluginStore, j: ComfyJob) {
     );
   });
 }
+function sameVisibleOutput(store:PluginStore,job:ComfyJob,output:JobOutputMedia,current:ComfyJob|undefined) {
+  const asset=current && identity(current)===identity(job) && current.comfyUrl===job.comfyUrl &&
+    current.comfyEndpointInferred===job.comfyEndpointInferred && current.origin===job.origin
+    ? visible(store,current).find(o=>o.id===output.id) : undefined;
+  const identityFields=(o:JobOutputMedia)=>JSON.stringify([o.filename,o.subfolder,o.type,o.kind,o.localPath,
+    o.nodeId,o.nodeIds]);
+  return !!asset && identityFields(asset)===identityFields(output);
+}
+function requireSameVisibleOutput(store:PluginStore,job:ComfyJob,output:JobOutputMedia) {
+  store.syncIfModifiedExternally();
+  if(!sameVisibleOutput(store,job,output,store.getJob(job.id)))
+    throw Error("此媒体已移除或归属发生变化；未返回数据。");
+}
 function rawOutput(store: PluginStore, j: ComfyJob, id: string) {
   const o = visible(store, j).find((v) => v.id === id);
   const a = o ? store.getAsset(o.id) : undefined;
@@ -157,6 +170,7 @@ async function readArchive(
 ) {
   opts.signal?.throwIfAborted();
   const { o, candidate } = rawOutput(store, j, id);
+  requireSameVisibleOutput(store,j,o);
   const handle = await fs.open(
     candidate,
     constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
@@ -193,6 +207,7 @@ async function readArchive(
     if (!current.isFile() || after.nlink !== 1n || current.ino !== st.ino || current.dev !== st.dev ||
         after.size !== st.size || after.mtimeNs !== st.mtimeNs || after.ctimeNs !== st.ctimeNs)
       throw Error("归档文件在读取期间发生变化；请从首块重试。");
+    requireSameVisibleOutput(store,j,o);
     return {
       data: b.toString("base64"),
       mime: mediaMime(o.filename),
@@ -218,7 +233,7 @@ async function inline(store: PluginStore, j: ComfyJob, outs: JobOutputMedia[]) {
         b.data &&
         raster(Buffer.from(b.data, "base64"), b.mime)
       )
-        return { data: b.data, mimeType: b.mime };
+        return { output:o, image:{data:b.data,mimeType:b.mime} };
     } catch {
       /* missing/oversized/not archivable: do not disclose a path or fallback to a remote URL */
     }
@@ -245,18 +260,21 @@ export async function getNativeOutputs(
   scope: NativeScope,
   opts: { includeImage?: boolean } = {},
 ) {
-  const j = ownJob(store, jobId, scope),
-    outs = visible(store, j);
+  const j = ownJob(store, jobId, scope);
+  const candidate=opts.includeImage ? await inline(store,j,visible(store,j)) : undefined;
+  const current=ownJob(store,jobId,scope);
+  if(identity(current)!==identity(j))return denied();
+  const image=candidate && sameVisibleOutput(store,j,candidate.output,current) ? candidate.image:undefined;
   return {
     jobId,
-    outputs: outs.map((o) => ({
+    outputs: visible(store,current).map((o) => ({
       id: o.id,
       kind: o.kind,
       filename: o.filename,
       mime: mediaMime(o.filename),
       sizeBytes: o.sizeBytes,
     })),
-    ...(opts.includeImage ? { _image: await inline(store, j, outs) } : {}),
+    ...(opts.includeImage ? { _image:image } : {}),
   };
 }
 export async function getNativeMedia(
@@ -333,6 +351,7 @@ async function withVerifiedNativeDeviceOutput<T>(
       throw Error("读取媒体时已切换 ComfyUI 设备；请重新打开原设备的输出。");
   };
   assertSelected();
+  requireSameVisibleOutput(store,j,o);
   const client = opts.device ?? new ComfyClient(j.comfyUrl),
     entry = (await client.getHistory(j.promptId,undefined,signal))?.[j.promptId];
   assertSelected();
@@ -352,8 +371,10 @@ async function withVerifiedNativeDeviceOutput<T>(
     )
   )
     throw Error("原设备的历史未确认此任务输出。");
+  requireSameVisibleOutput(store,j,o);
   const part = await read(client, signal);
   assertSelected();
+  requireSameVisibleOutput(store,j,o);
   return part;
 }
 export async function nativeOutputPath(
@@ -367,6 +388,7 @@ export async function nativeOutputPath(
   if(o.localPath){
     const {candidate}=rawOutput(store,j,opts.outputId);
     try{if(!(await fs.lstat(candidate)).isFile())throw Error("不是普通归档文件。");
+      requireSameVisibleOutput(store,j,o);
       return {path:candidate};
     }catch(e){if((e as NodeJS.ErrnoException).code!=="ENOENT")throw e;}
   }
@@ -538,10 +560,15 @@ export async function readNativeCompletion(
   const j = store.getJob(r.id);
   if (!j || !owner(j) || !terminal(j) || identity(j) !== r.fingerprint)
     return noReceipt();
-  const outs = visible(store, j);
+  const candidate=includeImage ? await inline(store,j,visible(store,j)) : undefined;
+  store.syncIfModifiedExternally();
+  const current=store.getJob(r.id);
+  if(!current || !owner(current) || !terminal(current) || identity(current)!==r.fingerprint || r.expiresAt<=Date.now())
+    return noReceipt();
+  const image=candidate && sameVisibleOutput(store,j,candidate.output,current) ? candidate.image:undefined;
   return {
     expiresAt: r.expiresAt,
-    job: receiptSummary(j, outs),
-    ...(includeImage ? { _image: await inline(store, j, outs) } : {}),
+    job: receiptSummary(current, visible(store,current)),
+    ...(includeImage ? { _image:image } : {}),
   };
 }

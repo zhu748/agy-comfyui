@@ -1682,10 +1682,13 @@ var PluginStore = class {
       );
     }
   }
-  deleteWorkflow(id) {
+  deleteWorkflow(id, options = {}) {
     return this.change(() => {
-      if (!Object.hasOwn(this.state.workflows, id) || !/^[\p{L}\p{N}_-]{1,80}$/u.test(id))
-        return !1;
+      if (!/^[\p{L}\p{N}_-]{1,80}$/u.test(id)) return !1;
+      let existing = Object.hasOwn(this.state.workflows, id) ? this.state.workflows[id] : void 0;
+      if (options.expectedUpdatedAt !== void 0 && existing?.updatedAt !== options.expectedUpdatedAt)
+        throw new WorkflowRevisionConflictError(existing?.updatedAt);
+      if (!existing) return !1;
       let floor = Math.max(this.workflowUpdatedAtFloor(), workflowTime(this.state.workflows[id].updatedAt)), wfFile = path4.join(this.paths.workflowsDir, `${id}.json`);
       return fs4.existsSync(wfFile) && fs4.rmSync(wfFile, { force: !0 }), delete this.state.workflows[id], this.state.workflowUpdatedAtFloor = floor, this.save(), !0;
     });
@@ -1742,7 +1745,21 @@ var PluginStore = class {
   saveJob(job, observed) {
     return this.change(() => {
       let current = this.state.jobs[job.id];
-      return observed && (!current || (current.revision ?? 0) !== observed.revision || current.promptId !== observed.promptId || current.comfyUrl !== observed.comfyUrl) ? !1 : current && ["canceled", "failed", "completed"].includes(current.status) ? (job.notifiedAgent && !current.notifiedAgent && (current.notifiedAgent = !0, this.save()), !1) : (current && !current.pendingPromptAck && job.pendingPromptAck && (delete job.pendingPromptAck, job.promptId = current.promptId), current && (current.revision ?? 0) !== (job.revision ?? 0) && (job.textOutputs = current.textOutputs, job.textRetention = current.textRetention, job.observedMediaNodes = current.observedMediaNodes, current.historySignalAt && (job.historySignalAt = current.historySignalAt), current.status === "unresolved" && (current.historySignalAt || current.pendingAckSearchStoppedAt)) ? !1 : (job.revision = (current?.revision ?? 0) + 1, current?.notifiedAgent && (job.notifiedAgent = !0), this.state.jobs[job.id] = job, this.save(), !0));
+      if (observed && (!current || (current.revision ?? 0) !== observed.revision || current.promptId !== observed.promptId || current.comfyUrl !== observed.comfyUrl))
+        return !1;
+      if (current && ["canceled", "failed", "completed"].includes(current.status))
+        return job.notifiedAgent && !current.notifiedAgent && (current.notifiedAgent = !0, this.save()), !1;
+      if (current && (current.revision ?? 0) !== (job.revision ?? 0)) {
+        if (current.promptId !== job.promptId && current.submissionStatus === "accepted")
+          return !1;
+        if (current.submissionStatus === "accepted") {
+          if (job.pendingPromptAck && job.status === "unresolved" && !job.historySignalAt && current.status !== "unresolved") return !1;
+          delete job.pendingPromptAck, delete job.pendingAckSearchStoppedAt, job.submissionStatus = current.submissionStatus, job.submissionIssues = current.submissionIssues;
+        }
+        if (job.textOutputs = current.textOutputs, job.textRetention = current.textRetention, job.observedMediaNodes = current.observedMediaNodes, current.historySignalAt && (job.historySignalAt = current.historySignalAt), current.status === "unresolved" && (current.historySignalAt || current.pendingAckSearchStoppedAt))
+          return !1;
+      }
+      return current && !current.pendingPromptAck && job.pendingPromptAck && (delete job.pendingPromptAck, job.promptId = current.promptId), job.revision = (current?.revision ?? 0) + 1, current?.notifiedAgent && (job.notifiedAgent = !0), this.state.jobs[job.id] = job, this.save(), !0;
     });
   }
   /** Serialize a text-state merge with the other runtime writer, using the real prompt identity. */
@@ -1870,7 +1887,7 @@ var PluginStore = class {
       if (!prev || ["completed", "failed", "canceled"].includes(prev.status))
         return prev || job;
       if (prev.promptId !== job.promptId || job.comfyUrl !== void 0 && prev.comfyUrl !== job.comfyUrl || prev.studioScope !== job.studioScope || observed && ((prev.revision ?? 0) !== observed.revision || prev.promptId !== observed.promptId || prev.comfyUrl !== observed.comfyUrl) || mayCommit && !mayCommit(prev)) return prev;
-      (mergeText || (prev.revision ?? 0) !== (job.revision ?? 0)) && (job.textOutputs = prev.textOutputs, job.textRetention = prev.textRetention), job.pendingTerminalOutputs && (job.observedMediaNodes = prev.observedMediaNodes), mergeText?.(job), job.revision = (prev.revision ?? 0) + 1, job.notifiedAgent ||= prev.notifiedAgent, this.state.jobs[job.id] = job;
+      (mergeText || (prev.revision ?? 0) !== (job.revision ?? 0)) && (job.textOutputs = prev.textOutputs, job.textRetention = prev.textRetention), prev.submissionStatus === "accepted" && (job.submissionStatus = prev.submissionStatus, job.submissionIssues = prev.submissionIssues), job.pendingTerminalOutputs && (job.observedMediaNodes = prev.observedMediaNodes), mergeText?.(job), job.revision = (prev.revision ?? 0) + 1, job.notifiedAgent ||= prev.notifiedAgent, this.state.jobs[job.id] = job;
       for (let asset of assets) this.state.assets[asset.id] = asset;
       return (job.status !== "canceled" || job.noticePlan) && !job.notifiedAgent && !this.state.pendingWakeups.some((w) => w.jobId === job.id) && this.state.pendingWakeups.push({
         jobId: job.id,

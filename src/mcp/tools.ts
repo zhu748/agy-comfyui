@@ -51,7 +51,7 @@ import {
   enrichWorkflowParamsLive,
   extractWorkflowParams,
   extractWorkflowTopology,
-  resolveSharedPromptAliases,
+  isWorkflowPromptAlias,
 } from "../workflows/params.js";
 import {
   ensureWorkflowSkillPack, validateSkillReferenceImports, writeWorkflowReferenceImports,
@@ -575,7 +575,6 @@ function summarizeParameterEffects(base: Record<string, any>, configured: Record
 // workflow import, and misspelt names must never silently re-run the original graph.
 export function configuredPrompt(base:Record<string,any>,specs:WorkflowRecord['params'],values:Record<string,unknown>={},options?:Parameters<typeof applyWorkflowParams>[3]){
   const checkLayer = (values:Record<string,unknown>) => {
-    values=resolveSharedPromptAliases(base,specs,values);
     for(const [key,v] of Object.entries(values)){
       if(!['string','number','boolean'].includes(typeof v)||typeof v==='number'&&!Number.isFinite(v))throw Error('参数必须是有限标量值：'+key);
       const dot=/^([^.]+)\.(.+)$/.exec(key);
@@ -583,7 +582,7 @@ export function configuredPrompt(base:Record<string,any>,specs:WorkflowRecord['p
         const inputs=base[dot[1]]?.inputs;
         if(!inputs||!Object.hasOwn(inputs,dot[2])||!['string','number','boolean'].includes(typeof inputs[dot[2]]))
           throw Error('只能覆盖图中已有的标量输入：'+key);
-      }else if(!specs.some(s=>s.key===key||s.loadAreaSlot===key||s.inputName===key||(key==='prompt'&&s.kind==='positive_prompt')))
+      }else if(!isWorkflowPromptAlias(key)&&!specs.some(s=>s.key===key||s.loadAreaSlot===key||s.inputName===key))
         throw Error('未知工作流参数：'+key+'。请用 get_workflow 查看可用参数。');
     }
     return values;
@@ -651,7 +650,7 @@ function prepareWorkflowVariants(base: Record<string, any>, specs: WorkflowRecor
     const overrideLayers=[args.paramOverrides?.[index],media].filter((layer): layer is Record<string,unknown> => layer !== undefined);
     const redactedSeeds=new Set<string>();
     try {
-      return {index,redactedSeeds,configured:configuredPrompt(base,specs,args.params,{additionalOverrideLayers:overrideLayers,randomSeed: ({nodeId,nodeType,inputName},inputs) => {
+      return {index,redactedSeeds,configured:configuredPrompt(base,specs,args.params,{additionalOverrideLayers:overrideLayers,promptRoleCatalog:catalog,randomSeed: ({nodeId,nodeType,inputName},inputs) => {
         redactedSeeds.add(seedEffectKey(nodeId,inputName));
         if(retained&&!Object.hasOwn(retained,nodeId))return seedValue(seedInteger(base[nodeId]?.inputs?.[inputName])??0n);
         try {
@@ -1180,7 +1179,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       if(saved){base=saved.apiPrompt;format=saved.sourceFormat;}
       else {const inspected=validateWorkflow(raw,note.info);base=inspected.apiPrompt;format=inspected.format;}
     } catch(error) { return{valid:false,staticValid:false,liveValidated:false,issues:[variantIssue('INVALID_WORKFLOW',error)]}; }
-    const specs=saved?.params??extractWorkflowParams(base).params;
+    const specs=saved?.params??extractWorkflowParams(base,catalog).params;
     const prepared=prepareWorkflowVariants(base,specs,args,catalog,Object.fromEntries(mediaPlan.map(item=>[item.slot,item.value])));
     const rows=await checkVariants(prepared.rows,note,checkRemoteServer,signal);
     let nodeCandidates:unknown;
@@ -2525,8 +2524,8 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         // Convert raw UI graphs and validate the effective graph against one device
         // catalog, instead of downloading /object_info twice for an ad-hoc run.
         const basePrompt = wf?.apiPrompt ?? validateWorkflow(raw!, info).apiPrompt;
-        const paramSpecs = wf?.params ?? extractWorkflowParams(basePrompt).params;
         const catalog=catalogFrom(info);
+        const paramSpecs = wf?.params ?? extractWorkflowParams(basePrompt,catalog).params;
         if (!catalog) {
           throw new WorkflowPreflightError({
             submitted: false,
@@ -3529,7 +3528,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     "comfyui_ui_workflow_action",
     {
       title: "UI Workflow Manager Action",
-      description: "App-only action handler for importing/validating/running/deleting workflows, batch execution, Load Area uploads, syncing/saving ComfyUI Desktop workflows, editing parameters/skills, and .zip presets.",
+      description: "App-only action handler for workflow management, execution, media uploads and .zip presets. Native deletion requires confirm:true, an exact workflow ID and the approved expectedWorkflowUpdatedAt.",
       inputSchema: z.strictObject({
         action: z.enum([
           "import_json",
@@ -3808,9 +3807,23 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
 
       if (args.action === "delete" && args.workflowId) {
         if (args.confirm !== true) throw Error("删除工作流需要明确确认 (confirm:true)。");
-        const wf=ctx.store.getWorkflow(args.workflowId);
-        const ok = !!wf&&ctx.store.deleteWorkflow(wf.id);
-        return jsonTextResult({ ok,workflowId:wf?.id });
+        const expected = args.expectedWorkflowUpdatedAt;
+        if (expected === undefined)
+          return jsonTextResult({ok:false,error:"删除需要所选原生工作流的精确保存版本；未删除工作流。"},[],true);
+        if (!/^[\p{L}\p{N}_-]{1,80}$/u.test(args.workflowId))
+          return jsonTextResult({ok:false,error:"删除需要精确的原生工作流 ID；未删除工作流。"},[],true);
+        extra.signal.throwIfAborted();
+        try {
+          const ok = ctx.store.deleteWorkflow(args.workflowId,{expectedUpdatedAt:expected});
+          return jsonTextResult({ok, workflowId:args.workflowId,...(ok ? {deletedWorkflowUpdatedAt:expected} : {})},[],!ok);
+        } catch (error) {
+          if (error instanceof WorkflowRevisionConflictError)
+            return jsonTextResult({ok:false,code:"WORKFLOW_REVISION_MISMATCH",deleted:false,
+              workflowId:args.workflowId,expectedWorkflowUpdatedAt:expected,
+              ...(error.currentUpdatedAt ? {currentWorkflowUpdatedAt:error.currentUpdatedAt} : {}),
+              error:"已保存工作流已编辑或删除；本次未删除。请重新读取当前版本。"},[],true);
+          throw error;
+        }
       }
 
       return jsonTextResult({ error: "Unsupported workflow action" }, [], true);

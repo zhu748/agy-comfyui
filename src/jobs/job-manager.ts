@@ -1752,11 +1752,15 @@ export class JobManager extends EventEmitter {
   async retryJob(
     jobId: string,
     overrideConversationId?: string,
-    options: Pick<SubmitJobOptions, "reservedJobId" | "studioScope" | "signal" | "verifiedCatalog" | "beforeDispatch"> = {},
+    options: Pick<SubmitJobOptions, "reservedJobId" | "studioScope" | "signal" | "verifiedCatalog" | "beforeDispatch"> & {
+      /** Validate the exact row this method will copy, not a preceding store snapshot. */
+      verifySource?: (source: ComfyJob | undefined) => void;
+    } = {},
   ): Promise<ComfyJob> {
     options.signal?.throwIfAborted();
     this.store.syncIfModifiedExternally();
     const prev = this.store.getJob(jobId);
+    options.verifySource?.(prev);
     if (!prev) {
       throw new Error(`Job "${jobId}" not found.`);
     }
@@ -1770,6 +1774,8 @@ export class JobManager extends EventEmitter {
       throw new Error(
         "Cannot retry a non-terminal job: wait for confirmation or cancel it first.",
       );
+    if (prev.comfyEndpointInferred || !prev.comfyUrl)
+      throw new Error("Cannot verify the original ComfyUI endpoint of this job. No retry was sent.");
     if (!this.current(prev))
       throw new Error(
         "Switch back to the original ComfyUI endpoint before retrying.",

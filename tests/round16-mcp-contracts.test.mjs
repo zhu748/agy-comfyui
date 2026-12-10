@@ -121,8 +121,18 @@ test('output catalog exposes unambiguous addresses across native and restored jo
   for(const page of [first,second]){
     const row=page.outputs[0];
     assert.equal(row.filename,'same-name.png');assert.equal(row.outputId,row.id);
-    const media=await call('get_media',{jobId:row.jobId,outputId:row.outputId,limit:12});
-    assert.deepEqual(Buffer.from(media.data,'base64'),PNG.subarray(0,12));
+    const ref={jobId:row.jobId,outputId:row.outputId};
+    if(row.jobId===old.job.id){
+      const partial=await raw('get_media',{...ref,limit:12});
+      assert.equal(partial.isError,true);
+      assert.equal(value(partial).code,'MEDIA_CONTINUATION_UNVERIFIED');
+      assert.equal(value(partial).data,undefined);
+      const full=await call('get_media',ref);
+      assert.deepEqual(Buffer.from(full.data,'base64'),PNG);
+    } else {
+      const media=await call('get_media',{...ref,limit:12});
+      assert.deepEqual(Buffer.from(media.data,'base64'),PNG.subarray(0,12));
+    }
   }
   assert.equal(m.posts.length,2);
 });

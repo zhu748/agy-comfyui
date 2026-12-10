@@ -536,3 +536,26 @@ agy plugin validate release/agy-comfyui-0.2.0.zip --strict --json
 - **原子与故障**：`tests/store-edge-variant-r13.test.mjs` 经真实并发写锁验证旧索引、未编目文件、相似大小写/规范化形式、孤立 Skill 目录均不被覆盖。分别验证原始文件创建失败、原始文件出现但索引写入失败、以及已落盘但后续确认出错，保留用户已有信息、不谎报新图已验证。`tests/workflow-edge-draft-r13.test.mjs` 核对必要的图值及 64 位 Seed 精度，同时排除原注解、Skill/媒体回执等外围信息。
 - **权限与界面**：`tests/scoped/review/r13-edge-variant-routing.test.mjs` 走 stdio 实际验证匿名、显式旧会话、同名歧义、跨用户上下文和已关联工作区路由；旧库/源图不改，错误作用域不访问设备。`tests/ui-device-queue-r10.test.mjs` 经 Chromium 分开显示设备编号、已知顺序、抽样类和历史上限，不新增设备请求。
 - **边界**：所有 ComfyUI 行为由本机协议替身提供。未验证真实 Windows Antigravity、GPU/第三方模型、Manager 现场及官方 agy CLI/历史发行包。兼容引擎 R12 的延迟输出修复不表示原生历史必定完整。
+
+# 第二十七轮：从两个提示词到原设备上的产物
+
+在 `cb9e6ff` 的 356 项 Git 跟踪文件上划分审查范围：99 项 `src/`、20 项 `scripts/`、179 项 `tests/`、7 项 `dist/`，其余为清单、工作流示例、CI、说明、技能与许可。独立分区提交反例和测试，整合后再跑全套和发行包。这是按入口和失败场景审查，不是声称每一行都经真实宿主执行。
+
+| 代码与材料 | 复查场景及证据 |
+| --- | --- |
+| `src/mcp/` 的 server、tools、scoped 注册/路由、call-scope、各类目录/分页/收据、工作流和 UI bridge；`src/merged/` 的身份、视图、提交、目录/节点许可和媒体投影 | 正常工具与显式旧协议分开；原生重试在校验前、留号后及 HTTP 派发前均检查来源，推测地址与修改的图未送出，单独输出补录仍能重试。旧库统一工具用的短首段与非零偏移不会暴露数据或游标；无归属的客户端拿不到文件信息。旧原生归档和设备 /view 读取中途被隐藏，最终答复不交付此前选中的字节；完成收据仍有效，但不列已隐藏项。覆盖真实 stdio 和受控设备，见 `round27-mcp-{legacy-media,retry-source,native-media-visibility}`。 |
+| 全部 `src/workflows/`（图、转换、条件、参数、Seed、类型/选项、输出裁剪、接线、依赖、预设/传输）、`src/comfyui/{discovery,system-stats}`、兼容图形库与五份示例 | 旧版四个新增专项全失败：两个活动正向输入、同节点多文本字段、嵌套边界证据和有实况声明的临时图。修后可逐插口编辑，缺少唯一证据不改；定义表、内外同号边、错误的显式指针、有效旧格式都覆盖。另审查回环发现及 /api 挂载、API/画布导出优先级、模型选择、精确大 Seed、参数分页与预设安全；邻近独立测试 94/94。参照 [ComfyUI 前端子图展开](https://github.com/Comfy-Org/ComfyUI_frontend/blob/main/src/platform/workflow/core/utils/workflowFlattening.ts)和[官方嵌套画布示例](https://github.com/Comfy-Org/workflow_templates/blob/main/templates/image_krea2_turbo_t2i.json)。不以导入成功代替授权或执行成功。 |
+| `src/comfyui/{client,queue-readback,ws-monitor}`、`src/jobs/`、`src/store/store.ts`、`src/{sidecar,shared}/` | HTTP 路由/写前检查、二进制帧与 WS 归属、队列优先级、丢回执、恢复、批次/终态、媒体和文字归档、进程间锁、通知授权。新增两组四个旧版反例；带原设备确认的 ID、状态及诊断经另一进程写进度/终态后仍保留；Sidecar 切机不对新端点打听旧作业。邻近测试 57/57。不把文件系统锁说成横跨 HTTP 的事务。 |
+| `src/scoped/{contracts,configure,hook,library,engine,service}` | 两个 Broker 的写权限、旧协议、恢复、上传、媒体/路径、文字、Sidecar 绑定及通知。从关停前的所有权读取、已派发取消、旧设备 404 回退到重新打开的结果共六个基线反例；等待图片时隐藏后，完成收据和目录查询不再列出当项。未删除文件、没有重发任务，未调用实际宿主会话。 |
+| 全部 `src/ui/`（Studio/内联卡、RPC、设备/批次、工作流/媒体/编辑器、语言与样式）、`src/hooks/main.ts`、`hooks.json` | 实际 Chromium + 测试宿主：两张图重排，确认仍取原图；换页往返，迟到回执不送图；草稿选定的文字按确切插口发给预检。模板删除用两台独立 stdio 客户端：原版本、同名而非 ID、重复删除和不完整回执均不冒充成功。UI/Hook 邻近测试 123/123，通过窗口、权限、Hook 与通知回归；不等同 Windows 桌面或已登录宿主。 |
+| `src/config/{paths,updater,bundle-update,bundle-checksums,managed-backup}`、PS/CMD 启动器、`scripts/{windows,verify}/*`、build/package/test/validate、清单、CI、规则/技能及项目文档 | 复核路径重定向、分支与提交锁、ZIP 路径/校验成员、更新事务/备份、安装收据、版本/规则和宿主预检。真实旧版在删掉规则的干净源码副本上仍能安装并报告 recognized，官方 list 实际没有规则。现版提供错名规则或仅含空白的技能均在安装前拒绝；实装的旧收据字节未变但规则名不对，inspect 为 verified + unconfirmed，而不是擅自修复或不能卸载。新增测试在 Windows CI 的便携环节登记；真实规则识别另用 Linux 官方 CLI。 |
+
+**独立 SDK 与真实设备。** 使用[官方 ComfyUI 0.48.0 源码版本](https://github.com/Comfy-Org/ComfyUI/tree/96489a738aa2b10cf8505d63348543d5d9e0595a)启动独立回环 CPU 实例，禁用自定义节点、隔离 HOME/输入输出。两段活动文字使用实际设备声明，通用别名被拒，分别使用 `1.text`、`3.text` 的计划只改指定节点，设备历史仍空；没有加载文本或图像模型。真实保存的小 PNG 为 633 B、大 PNG 为 443,923 B：统一 MCP 和 Studio 均能交付完整小图；大图有限回复不返回未固定的首段，小图只要求前 24 B 也不返回供拼接的片段。另核对真实节点和模型目录、两个同名上传及设备重命名、失败前的 16×16 输出、只删除指定历史、停机后的 PNG/FLAC 和三帧 H.264（2,123 B 分五个版本固定的块读回）。
+
+**定向取消的独立实机反例。** 另一套夹具暂停了取队时机；真实设备取消接口和 WS 未替换。在 `POST /api/jobs/{id}/cancel` 已发后暂缓把应答交还给插件，关闭协调器，释放应答再重开：记录为 cancelled，同键仍查回原编号，没有再次排队，没有请求全局中断。释放 worker 后另一项普通作业成功产生 PNG。这个受控时机检验的是恢复顺序，不是 GPU 调度或吞吐量。
+
+**嵌套画布的执行证明。** 可复跑 `node tests/real/selected-outputs.mjs COMFY_DIR PYTHON`，或用 `AGY_BUNDLE_DIR` 指向已经安装的插件。内层输出误用外层的连线 ID 时验证拒绝、原设备历史不动；修正后，读回的三节点 API 图和设备实际执行图均为 EmptyImage → ImageInvert → SaveImage。创建且只创建一项任务，读取最终 PNG，逐像素验证 64×64 的 4,096 个 RGB 像素全部从黑色变为白色。这验证的是内置 CPU 图转换，不代表外部模型或任意自定义节点。
+
+**宿主边界。** 官方 Linux AGY CLI 1.5.28 在新临时配置从解开的安装 ZIP 实际安装；列表中恰好一项启用的插件，注册唯一 MCP `comfyui`、`AGENTS.md`、`comfyui-events`、`comfyui-studio`；安装收据和已安装运行字节一致，无可选 Sidecar。卸载后列表无此项。设备验证使用独立 SDK 直接启动这份 MCP，不登录或经过 AGY 模型回合。未测真实 Windows AGY、GPU、自定义节点或将通知投递到真实对话。
+
+**完整回归与交付。** Linux、Node 24.22.3、Chromium 158.0.8127.0，`npm run verify`：类型检查、构建、**782 项：774 通过、0 失败、8 条件跳过**，官方严格校验、两包各文件 SHA、共用运行字节相等及两次独立解压 MCP 握手均通过。8 项依赖未提供的历史原版 ZIP，未用重建包顶替。两条旧测试本身要求如今明确禁止的行为（双正向文本任选第一个、旧媒体固定返回前 12 B），已改为检验精确编辑/整文件正例与拒绝歧义/片段反例，不是删除测试。另从解开的源码包启动套件，外置相同锁定依赖，新增的 30 项全部通过。构建目录仍只公布 45 个工具及两项 UI 资源。
