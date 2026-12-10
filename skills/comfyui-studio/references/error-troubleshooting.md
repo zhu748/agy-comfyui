@@ -9,14 +9,16 @@
   3. 若 ComfyUI 绑定在自定义本机端口，在设置中修改或显式调用 `comfyui_connect({ url: "http://127.0.0.1:<端口>" })`。
   4. 出于安全隔离，插件默认拒绝连接非 `127.0.0.1/localhost` 地址。
 
-## 2. 缺失节点或缺失模型
+## 2. 缺失节点、未信任节点或缺失模型
 
-- 调用 `comfyui_validate_workflow` 查看 `missingNodes` 和 `missingModels`。
+- 调用 `comfyui_validate_workflow` 查看 `missingNodes`、`untrustedNodes` 和 `missingModels`；直接调用 `comfyui_run_workflow` 在预检失败时也会在结构化结果中返回 `code`、`missingNodes`、`missingModels`、`untrustedNodes` 和 `nextStep`。
+- 若为未授权的本机自定义节点（`UNTRUSTED_NODE`），须提示用户由本机终端操作 `configure --trust-device-node <classType>` 显式授权（AI 不可自行信任或自动安装插件）。
 - 对原生工作流显式开启 `includeNodeCandidates:true`，可以从操作者预先放置的本机 Manager 快照寻找候选。说明哪些是设备确实缺少的**类名**，哪些只是本地快照中的**候选包**，哪些仍然未知。不能从没命中推断未安装、禁用或加载失败。不要把候选当作可执行证明，也不要自行安装、下载、重启、授权或修改用户 Python/CUDA 环境。
 
-## 3. 显存不足 (CUDA Out of Memory)
+## 3. 显存不足与执行期报错
 
-- 在 ComfyUI Studio 面板点击 **释放显存 (Free VRAM)**，或适当降低 `width`/`height`、`batch_size` 或视频帧数 `length`。
+- 若返回 `CUDA out of memory`，调用 `comfyui_control({ action: "free_vram" })` 释放显存，适当降低 `width`/`height`、`batch_size` 或视频帧数 `length`，或改用 `VAEDecodeTiled`。
+- 失败任务会保留有界的 `job.error.nodeId`、`nodeType`、`exceptionType`、`traceback` 以及 `failureHint`；需要更完整上下文时调用 `comfyui_system_info({ includeLogs: true })` 查看服务端日志。
 
 ## 4. 进度百分比不固定 / 显示“正在执行 XXX”
 

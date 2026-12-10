@@ -12,6 +12,40 @@ const SAMPLER_NODE_TYPES = new Set([
   "BasicScheduler",
   "KSamplerSelect",
   "CFGGuider",
+  "DualCFGGuider",
+  "BasicGuider",
+  "PerpNegGuider",
+  "FluxGuidance",
+  "Flux2Scheduler",
+  "LTXVScheduler",
+  "BetaSamplingScheduler",
+  "AlignYourStepsScheduler",
+  "GITScheduler",
+  "PolyexponentialScheduler",
+  "SDTurboScheduler",
+  "KarrasScheduler",
+  "ExponentialScheduler",
+  "VPScheduler",
+  "LaplaceScheduler",
+  "SplitSigmas",
+  "SplitSigmasDenoise",
+  "SamplingPercentToSigma",
+  "SamplerDPMPP_2M_SDE",
+  "SamplerDPMPP_SDE",
+  "SamplerDPMPP_3M_SDE",
+  "SamplerDPMAdaptative",
+  "SamplerER_SDE",
+  "SamplerEulerAncestral",
+  "SamplerEulerAncestralCFGPP",
+  "SamplerLCMUpscale",
+  "SamplerLMS",
+  "SamplerLCMS",
+  "ModelSamplingFlux",
+  "ModelSamplingSD3",
+  "ModelSamplingAuraFlow",
+  "ModelSamplingDiscrete",
+  "ModelSamplingContinuousEDM",
+  "ModelSamplingContinuousV",
 ]);
 
 const MEDIA_LOAD_NODES: Array<{
@@ -162,11 +196,22 @@ export function extractWorkflowParams(apiPrompt: Record<string, any>): {
         { inputName: "noise_seed", preferred: "seed", label: "Noise Seed", labelZh: "随机种子 (Seed)", kind: "seed", valueType: "integer", min: -1 },
         { inputName: "steps", preferred: "steps", label: "Steps", labelZh: "采样步数 (Steps)", kind: "steps", valueType: "integer", min: 1, max: 200, step: 1 },
         { inputName: "cfg", preferred: "cfg", label: "CFG Scale", labelZh: "提示词引导 (CFG)", kind: "cfg", valueType: "number", min: 0, max: 30, step: 0.5 },
+        { inputName: "cfg_conds", preferred: "cfg_conds", label: "CFG Conds", labelZh: "主引导强度 (CFG Conds)", kind: "cfg", valueType: "number", min: 0, max: 100, step: 0.5 },
+        { inputName: "cfg_cond2_negative", preferred: "cfg_cond2_negative", label: "CFG Negative", labelZh: "次引导强度 (CFG Neg)", kind: "cfg", valueType: "number", min: 0, max: 100, step: 0.5 },
+        { inputName: "style", preferred: "style", label: "Guider Style", labelZh: "引导风格 (Style)", kind: "string", valueType: "string" },
+        { inputName: "guidance", preferred: "guidance", label: "Guidance", labelZh: "Flux 引导强度 (Guidance)", kind: "cfg", valueType: "number", min: 0, max: 100, step: 0.5 },
         { inputName: "sampler_name", preferred: "sampler", label: "Sampler", labelZh: "采样器", kind: "sampler", valueType: "string" },
         { inputName: "scheduler", preferred: "scheduler", label: "Scheduler", labelZh: "调度器", kind: "scheduler", valueType: "string" },
         { inputName: "denoise", preferred: "denoise", label: "Denoise", labelZh: "重绘幅度 (Denoise)", kind: "denoise", valueType: "number", min: 0, max: 1, step: 0.05 },
-        { inputName: "start_at_step", preferred: "start_at_step", label: "Start Step", labelZh: "起始步数", kind: "number", valueType: "integer", min: 0, max: 200, step: 1 },
+        { inputName: "start_at_step", preferred: "start_at_step", label: "Start Step", labelZh: "起始步数", kind: "number", valueType: "integer", min: 0, max: 10000, step: 1 },
         { inputName: "end_at_step", preferred: "end_at_step", label: "End Step", labelZh: "结束步数", kind: "number", valueType: "integer", min: 1, max: 10000, step: 1 },
+        { inputName: "max_shift", preferred: "max_shift", label: "Max Shift", labelZh: "最大偏移 (Max Shift)", kind: "number", valueType: "number", min: 0, max: 100, step: 0.01 },
+        { inputName: "base_shift", preferred: "base_shift", label: "Base Shift", labelZh: "基础偏移 (Base Shift)", kind: "number", valueType: "number", min: 0, max: 100, step: 0.01 },
+        { inputName: "shift", preferred: "shift", label: "Shift", labelZh: "时间步偏移 (Shift)", kind: "number", valueType: "number", min: 0, max: 100, step: 0.1 },
+        { inputName: "stretch", preferred: "stretch", label: "Stretch", labelZh: "LTXV 拉伸", kind: "boolean", valueType: "boolean" },
+        { inputName: "terminal", preferred: "terminal", label: "Terminal", labelZh: "终止步长 (Terminal)", kind: "number", valueType: "number", min: 0, max: 1, step: 0.01 },
+        { inputName: "sampling", preferred: "sampling", label: "Sampling Mode", labelZh: "采样模式", kind: "string", valueType: "string" },
+        { inputName: "zsnr", preferred: "zsnr", label: "Zero SNR", labelZh: "零终端信噪比 (ZSNR)", kind: "boolean", valueType: "boolean" },
         { inputName: "add_noise", preferred: "add_noise", label: "Add Noise", labelZh: "添加噪声", kind: "string", valueType: "string" },
         { inputName: "return_with_leftover_noise", preferred: "return_with_leftover_noise", label: "Return Leftover Noise", labelZh: "保留剩余噪声", kind: "string", valueType: "string" },
       ];
@@ -193,13 +238,13 @@ export function extractWorkflowParams(apiPrompt: Record<string, any>): {
       }
     }
 
-    // 3. Latent resolution & batch size
-    if (/Latent/i.test(classType) || (typeof inputs.width === "number" && typeof inputs.height === "number")) {
+    // 3. Latent resolution, video length, scale, tiled VAE, and batch size
+    if (/Latent|Wan|ImageScale|ImageCrop|EmptyImage/i.test(classType) || typeof inputs.width === "number" || typeof inputs.height === "number" || typeof inputs.length === "number") {
       for (const dim of [
-        { name: "width", key: "width", label: "Width", labelZh: "宽度 (Width)", kind: "width" as const, min: 64, max: 4096, step: 8 },
-        { name: "height", key: "height", label: "Height", labelZh: "高度 (Height)", kind: "height" as const, min: 64, max: 4096, step: 8 },
-        { name: "batch_size", key: "batch_size", label: "Batch Size", labelZh: "生成批次 (Batch Size)", kind: "batch_size" as const, min: 1, max: 16, step: 1 },
-        { name: "length", key: "frames", label: "Frames", labelZh: "视频帧数 (Length)", kind: "frames" as const, min: 1, max: 512, step: 1 },
+        { name: "width", key: "width", label: "Width", labelZh: "宽度 (Width)", kind: "width" as const, min: 64, max: 8192, step: 8 },
+        { name: "height", key: "height", label: "Height", labelZh: "高度 (Height)", kind: "height" as const, min: 64, max: 8192, step: 8 },
+        { name: "batch_size", key: "batch_size", label: "Batch Size", labelZh: "生成批次 (Batch Size)", kind: "batch_size" as const, min: 1, max: 64, step: 1 },
+        { name: "length", key: "frames", label: "Frames", labelZh: "视频帧数 (Length)", kind: "frames" as const, min: 1, max: 4096, step: 1 },
       ]) {
         const val = inputs[dim.name];
         if (typeof val !== "number") continue;
@@ -219,6 +264,79 @@ export function extractWorkflowParams(apiPrompt: Record<string, any>): {
           max: dim.max,
           step: dim.step,
         });
+      }
+      if (typeof inputs.scale_by === "number") {
+        params.push({
+          key: claimKey("scale_by", nodeId, "scale_by"),
+          label: "Scale Factor",
+          labelZh: "缩放倍率",
+          kind: "number",
+          valueType: "number",
+          nodeId,
+          nodeType: classType,
+          nodeTitle: title,
+          inputName: "scale_by",
+          defaultValue: inputs.scale_by,
+          currentValue: inputs.scale_by,
+          min: 0.01,
+          max: 16,
+          step: 0.1,
+        });
+      }
+    }
+    if (/Tiled/i.test(classType)) {
+      for (const [field, pref, label, labelZh, min, max] of [
+        ["tile_size", "tile_size", "Tile Size", "分块大小", 64, 4096],
+        ["overlap", "tile_overlap", "Tile Overlap", "分块重叠", 0, 1024],
+        ["temporal_size", "temporal_size", "Temporal Tile Size", "时序分块大小", 8, 512],
+        ["temporal_overlap", "temporal_overlap", "Temporal Overlap", "时序重叠", 0, 256],
+      ] as const) {
+        if (typeof inputs[field] === "number") {
+          params.push({
+            key: claimKey(pref, nodeId, field),
+            label,
+            labelZh,
+            kind: "number",
+            valueType: "integer",
+            nodeId,
+            nodeType: classType,
+            nodeTitle: title,
+            inputName: field,
+            defaultValue: inputs[field],
+            currentValue: inputs[field],
+            min,
+            max,
+            step: 8,
+          });
+        }
+      }
+    }
+    if (/Audio/i.test(classType)) {
+      for (const [field, pref, label, labelZh, vt, min, max] of [
+        ["duration", "duration", "Audio Duration", "音频时长 (秒)", "number", 0.01, 600],
+        ["seconds", "duration", "Audio Duration", "音频时长 (秒)", "number", 0.01, 600],
+        ["sample_rate", "sample_rate", "Sample Rate", "采样率", "integer", 1000, 192000],
+        ["channels", "channels", "Channels", "声道数", "integer", 1, 8],
+        ["seconds_start", "seconds_start", "Start Seconds", "起始时间 (秒)", "number", 0, 600],
+        ["seconds_total", "seconds_total", "Total Seconds", "总时长 (秒)", "number", 0.01, 600],
+      ] as const) {
+        if (typeof inputs[field] === "number") {
+          params.push({
+            key: claimKey(pref, nodeId, field),
+            label,
+            labelZh,
+            kind: "number",
+            valueType: vt,
+            nodeId,
+            nodeType: classType,
+            nodeTitle: title,
+            inputName: field,
+            defaultValue: inputs[field],
+            currentValue: inputs[field],
+            min,
+            max,
+          });
+        }
       }
     }
 
@@ -281,11 +399,11 @@ export function extractWorkflowParams(apiPrompt: Record<string, any>): {
           defaultValue: val,
           currentValue: val,
         });
-      } else if (inName === "model_name" && /Upscale/i.test(classType)) {
+      } else if (inName === "model_name" && /Upscale|ModelPatch|Controlnet/i.test(classType)) {
         params.push({
-          key: claimKey("upscale_model", nodeId, inName),
-          label: "Upscale Model",
-          labelZh: "超分放大模型",
+          key: claimKey(/Upscale/i.test(classType) ? "upscale_model" : "model_patch", nodeId, inName),
+          label: /Upscale/i.test(classType) ? "Upscale Model" : "Model Patch",
+          labelZh: /Upscale/i.test(classType) ? "超分放大模型" : "模型补丁",
           kind: "model",
           valueType: "string",
           nodeId,
@@ -295,7 +413,7 @@ export function extractWorkflowParams(apiPrompt: Record<string, any>): {
           defaultValue: val,
           currentValue: val,
         });
-      } else if (["clip_name", "clip_name1", "clip_name2", "clip_name3"].includes(inName)) {
+      } else if (["clip_name", "clip_name1", "clip_name2", "clip_name3", "clip_name4"].includes(inName)) {
         params.push({
           key: claimKey(inName, nodeId, inName),
           label: `CLIP (${inName})`,
@@ -306,6 +424,68 @@ export function extractWorkflowParams(apiPrompt: Record<string, any>): {
           nodeType: classType,
           nodeTitle: title,
           inputName: inName,
+          defaultValue: val,
+          currentValue: val,
+        });
+      } else if (
+        ["audio_encoder_name", "style_model_name", "gligen_name", "hypernetwork_name", "photomaker_model_name", "ipadapter_file"].includes(inName)
+      ) {
+        const shortPref = inName.replace(/_name$|_file$/, "");
+        params.push({
+          key: claimKey(shortPref, nodeId, inName),
+          label: `Model (${inName})`,
+          labelZh: inName === "audio_encoder_name" ? "音频编码器" : `附加模型 (${shortPref})`,
+          kind: "model",
+          valueType: "string",
+          nodeId,
+          nodeType: classType,
+          nodeTitle: title,
+          inputName: inName,
+          defaultValue: val,
+          currentValue: val,
+        });
+      }
+    }
+
+    if (classType === "CLIPSetLastLayer" && typeof inputs.stop_at_clip_layer === "number") {
+      params.push({
+        key: claimKey("stop_at_clip_layer", nodeId, "stop_at_clip_layer"),
+        label: "CLIP Stop At Layer",
+        labelZh: "CLIP 截断层数",
+        kind: "number",
+        valueType: "integer",
+        nodeId,
+        nodeType: classType,
+        nodeTitle: title,
+        inputName: "stop_at_clip_layer",
+        defaultValue: inputs.stop_at_clip_layer,
+        currentValue: inputs.stop_at_clip_layer,
+        min: -24,
+        max: -1,
+        step: 1,
+      });
+    }
+    if (/^Primitive(?:Int|Float|String|StringMultiline|Boolean)$/i.test(classType) && inputs.value !== undefined && !Array.isArray(inputs.value)) {
+      const val = inputs.value;
+      if (typeof val === "string" || typeof val === "number" || typeof val === "boolean") {
+        const vt: WorkflowParamSpec["valueType"] =
+          typeof val === "boolean"
+            ? "boolean"
+            : typeof val === "string"
+              ? "string"
+              : classType === "PrimitiveInt"
+                ? "integer"
+                : "number";
+        params.push({
+          key: claimKey("primitive_value", nodeId, "value"),
+          label: title || `${classType} #${nodeId}`,
+          labelZh: title || `全局参数 #${nodeId}`,
+          kind: vt === "boolean" ? "boolean" : vt === "string" ? "string" : "number",
+          valueType: vt,
+          nodeId,
+          nodeType: classType,
+          nodeTitle: title,
+          inputName: "value",
           defaultValue: val,
           currentValue: val,
         });
@@ -437,7 +617,7 @@ export function extractWorkflowParams(apiPrompt: Record<string, any>): {
         step: 1,
       });
     }
-    if (/SaveVideo|VHS_VideoCombine|SaveWEBM/i.test(classType)) {
+    if (/SaveVideo|VHS_VideoCombine|SaveWEBM|SaveAnimatedPNG|SaveAnimatedWEBP/i.test(classType)) {
       if (typeof inputs.crf === "number") {
         params.push({
           key: claimKey("crf", nodeId, "crf"),
@@ -486,6 +666,75 @@ export function extractWorkflowParams(apiPrompt: Record<string, any>): {
           currentValue: inputs.codec,
         });
       }
+      if (typeof inputs.lossless === "boolean") {
+        params.push({
+          key: claimKey("lossless", nodeId, "lossless"),
+          label: "Lossless",
+          labelZh: "无损压缩",
+          kind: "boolean",
+          valueType: "boolean",
+          nodeId,
+          nodeType: classType,
+          nodeTitle: title,
+          inputName: "lossless",
+          defaultValue: inputs.lossless,
+          currentValue: inputs.lossless,
+        });
+      }
+      for (const [k, v] of Object.entries(inputs)) {
+        if (!/^format\.(?:codec(?:\.encoding(?:\.crf)?)?|quality)$/.test(k) || Array.isArray(v)) continue;
+        if (typeof v === "number") {
+          params.push({
+            key: claimKey("crf", nodeId, k),
+            label: `Video ${k}`,
+            labelZh: `编码参数 (${k})`,
+            kind: "number",
+            valueType: "number",
+            nodeId,
+            nodeType: classType,
+            nodeTitle: title,
+            inputName: k,
+            defaultValue: v,
+            currentValue: v,
+            min: 0,
+            max: 63,
+            step: 1,
+          });
+        } else if (typeof v === "string") {
+          const last = k.split(".").at(-1) || k;
+          params.push({
+            key: claimKey(last === "codec" ? "video_codec" : last, nodeId, k),
+            label: `Video ${k}`,
+            labelZh: last === "codec" ? "视频编码" : `格式选项 (${k})`,
+            kind: "string",
+            valueType: "string",
+            nodeId,
+            nodeType: classType,
+            nodeTitle: title,
+            inputName: k,
+            defaultValue: v,
+            currentValue: v,
+          });
+        }
+      }
+    }
+    if (/Audio/i.test(classType)) {
+      for (const [k, v] of Object.entries(inputs)) {
+        if (!["format", "quality", "format.quality"].includes(k) || typeof v !== "string" || Array.isArray(v)) continue;
+        params.push({
+          key: claimKey(k === "format" ? "audio_format" : "audio_quality", nodeId, k),
+          label: `Audio ${k}`,
+          labelZh: k === "format" ? "音频格式" : "音频音质",
+          kind: "string",
+          valueType: "string",
+          nodeId,
+          nodeType: classType,
+          nodeTitle: title,
+          inputName: k,
+          defaultValue: v,
+          currentValue: v,
+        });
+      }
     }
     if (typeof inputs.filename_prefix === "string" && /Save/i.test(classType)) {
       params.push({
@@ -529,6 +778,26 @@ function resolveChoicesFromObjectInfoSpec(spec: unknown): string[] | undefined {
   return undefined;
 }
 
+function lookupInputSpec(nodeDef: any, inputName: string, currentParams?: readonly WorkflowParamSpec[], nodeId?: string): unknown {
+  const direct = nodeDef?.input?.required?.[inputName] || nodeDef?.input?.optional?.[inputName];
+  if (direct) return direct;
+  if (!inputName.includes(".")) return undefined;
+  const parts = inputName.split(".");
+  let rootSpec = nodeDef?.input?.required?.[parts[0]] || nodeDef?.input?.optional?.[parts[0]];
+  for (let i = 1; i < parts.length; i++) {
+    if (!Array.isArray(rootSpec) || String(rootSpec[0] || "").toUpperCase() !== "COMFY_DYNAMICCOMBO_V3") return undefined;
+    const options = rootSpec[1]?.options;
+    if (!Array.isArray(options)) return undefined;
+    const prefix = parts.slice(0, i).join(".");
+    const parentVal = currentParams?.find((p) => p.nodeId === nodeId && p.inputName === prefix)?.currentValue;
+    const branch = options.find((opt: any) => opt?.key === parentVal);
+    if (!branch) return undefined;
+    const childName = parts[i];
+    rootSpec = branch.inputs?.required?.[childName] || branch.inputs?.optional?.[childName];
+  }
+  return rootSpec;
+}
+
 export function enrichWorkflowParamsLive(
   params: WorkflowParamSpec[],
   objectInfo?: Record<string, any>,
@@ -536,9 +805,7 @@ export function enrichWorkflowParamsLive(
   if (!objectInfo) return params;
   return params.map((param) => {
     const nodeDef = Object.hasOwn(objectInfo, param.nodeType) ? objectInfo[param.nodeType] : undefined;
-    const spec =
-      nodeDef?.input?.required?.[param.inputName] ||
-      nodeDef?.input?.optional?.[param.inputName];
+    const spec = lookupInputSpec(nodeDef, param.inputName, params, param.nodeId);
     if (!Array.isArray(spec)) return param;
     const choices = resolveChoicesFromObjectInfoSpec(spec);
     const enriched = { ...param };
@@ -554,10 +821,24 @@ export function enrichWorkflowParamsLive(
   });
 }
 
-export function extractWorkflowTopology(apiPrompt: Record<string, any>) {
+export function extractWorkflowTopology(
+  apiPrompt: Record<string, any>,
+  options: { offset?: number; limit?: number; classFilter?: string } = {},
+) {
+  const offset = typeof options.offset === "number" && Number.isFinite(options.offset) && options.offset > 0
+    ? Math.floor(options.offset)
+    : 0;
+  const limit = typeof options.limit === "number" && Number.isFinite(options.limit) && options.limit > 0
+    ? Math.min(200, Math.floor(options.limit))
+    : 200;
+  const filter = options.classFilter?.trim().toLowerCase();
   return Object.entries(apiPrompt || {})
-    .filter(([, n]) => n && typeof n === "object")
-    .slice(0, 200)
+    .filter(([, n]) => {
+      if (!n || typeof n !== "object") return false;
+      if (filter && !String((n as any).class_type || "").toLowerCase().includes(filter)) return false;
+      return true;
+    })
+    .slice(offset, offset + limit)
     .map(([id, node]) => {
       const inputs: Record<string, unknown> = {};
       for (const [k, v] of Object.entries((node as any).inputs || {})) {
@@ -625,11 +906,22 @@ export function applyWorkflowParams(
     const dotMatch = /^([^.]+)\.(.+)$/.exec(rawKey);
     if (dotMatch && Object.hasOwn(prompt, dotMatch[1]) && prompt[dotMatch[1]]?.inputs) {
       const [, nId, inName] = dotMatch;
-      const value = isSeedInput(inName) ? resolveSeed(rawVal, () => rollSeed(nId, inName)) : rawVal;
+      const matchingSpecs = paramSpecs.filter((s) => s.nodeId === nId && s.inputName === inName);
+      let value: unknown;
+      if (isSeedInput(inName)) {
+        value = resolveSeed(rawVal, () => rollSeed(nId, inName));
+      } else if (
+        matchingSpecs.some((s) => s.valueType === "integer") &&
+        typeof rawVal === "number" &&
+        Number.isFinite(rawVal)
+      ) {
+        value = Math.round(rawVal);
+      } else {
+        value = rawVal;
+      }
       prompt[nId].inputs[inName] = value;
       resolvedParams[rawKey] = value;
-      for (const s of paramSpecs)
-        if (s.nodeId === nId && s.inputName === inName) resolvedParams[s.key] = value;
+      for (const s of matchingSpecs) resolvedParams[s.key] = value;
       continue;
     }
 

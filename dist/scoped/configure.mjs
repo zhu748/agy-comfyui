@@ -1910,21 +1910,23 @@ var MAX_SEED = (1n << 64n) - 1n;
 // src/scoped/library/graph.ts
 var MAX_GRAPH_BYTES = 1024 * 1024;
 var record = (v) => v !== null && typeof v == "object" && !Array.isArray(v) && [Object.prototype, null].includes(Object.getPrototypeOf(v)), LOCAL_NODE_CLASSES = new Set(`
-CheckpointLoaderSimple VAELoader UNETLoader CLIPLoader DualCLIPLoader TripleCLIPLoader CLIPVisionLoader CLIPVisionEncode
-LoraLoader LoraLoaderModelOnly UpscaleModelLoader ImageUpscaleWithModel CLIPSetLastLayer
+CheckpointLoader CheckpointLoaderSimple unCLIPCheckpointLoader VAELoader UNETLoader CLIPLoader DualCLIPLoader TripleCLIPLoader QuadrupleCLIPLoader CLIPVisionLoader CLIPVisionEncode AudioEncoderLoader
+LoraLoader LoraLoaderModelOnly UpscaleModelLoader LatentUpscaleModelLoader ImageUpscaleWithModel HypernetworkLoader PhotoMakerLoader CLIPSetLastLayer
+PrimitiveInt PrimitiveFloat PrimitiveString PrimitiveStringMultiline PrimitiveBoolean
 CLIPTextEncode CLIPTextEncodeSDXL CLIPTextEncodeSDXLRefiner CLIPTextEncodeFlux FluxGuidance
-ConditioningCombine ConditioningConcat ConditioningAverage ConditioningZeroOut ConditioningSetArea ConditioningSetAreaPercentage ConditioningSetMask ConditioningSetTimestepRange
-KSampler KSamplerAdvanced EmptyLatentImage EmptySD3LatentImage EmptyHunyuanLatentVideo EmptyHunyuanLatentVideo15 EmptyLTXVLatentVideo EmptyWanLatentVideo
-ModelSamplingDiscrete ModelSamplingSD3 ModelSamplingFlux ModelSamplingAuraFlow
+ConditioningCombine ConditioningConcat ConditioningAverage ConditioningZeroOut ConditioningSetArea ConditioningSetAreaPercentage ConditioningSetMask ConditioningSetTimestepRange ConditioningSetProperties InstructPixToPixConditioning SD_4XUpscale_Conditioning LTXVConditioning
+KSampler KSamplerAdvanced EmptyLatentImage EmptySD3LatentImage EmptyFlux2LatentImage EmptyHunyuanLatentVideo EmptyHunyuanLatentVideo15 EmptyLTXVLatentVideo EmptyMochiLatentVideo EmptyWanLatentVideo
+ModelSamplingDiscrete ModelSamplingSD3 ModelSamplingFlux ModelSamplingAuraFlow ModelSamplingContinuousEDM ModelSamplingContinuousV
 VAEEncode VAEEncodeTiled VAEEncodeForInpaint VAEDecode VAEDecodeTiled InpaintModelConditioning
-ImageScale ImageScaleBy ImageCrop ImageBatch ImageFromBatch ImagePadForOutpaint ImageCompositeMasked EmptyImage
-SolidMask FeatherMask InvertMask GrowMask MaskComposite MaskToImage ImageToMask LatentCompositeMasked SetLatentNoiseMask
-LatentUpscale LatentUpscaleBy RepeatLatentBatch LatentFromBatch LatentComposite LatentCrop
+ImageScale ImageScaleBy ImageScaleToTotalPixels ImageCrop ImageBatch ImageFromBatch ImagePadForOutpaint ImageCompositeMasked ImageInvert ImageBlur ImageSharpen ImageQuantize EmptyImage
+SolidMask FeatherMask InvertMask GrowMask CropMask ThresholdMask MaskComposite MaskToImage ImageToMask LatentCompositeMasked SetLatentNoiseMask
+LatentUpscale LatentUpscaleBy LatentAdd LatentSubtract LatentMultiply LatentInterpolate LatentCut LatentBlend RepeatLatentBatch LatentFromBatch LatentComposite LatentCrop
 LoadImage LoadImageMask PreviewImage SaveImage SaveAnimatedWEBP SaveAnimatedPNG ControlNetLoader DiffControlNetLoader ControlNetApply ControlNetApplyAdvanced
-StyleModelLoader StyleModelApply DifferentialDiffusion PerturbedAttentionGuidance
-RandomNoise DisableNoise KSamplerSelect BasicScheduler BasicGuider CFGGuider DualCFGGuider SamplerCustom SamplerCustomAdvanced
-SplitSigmas SplitSigmasDenoise FlipSigmas KarrasScheduler ExponentialScheduler BetaSamplingScheduler SDTurboScheduler
-WanImageToVideo WanFirstLastFrameToVideo WanVaceToVideo Wan22ImageToVideoLatent WanCameraImageToVideo
+StyleModelLoader StyleModelApply GLIGENLoader GLIGENTextBoxApply DifferentialDiffusion PerturbedAttentionGuidance
+RandomNoise DisableNoise KSamplerSelect BasicScheduler Flux2Scheduler LTXVScheduler BasicGuider CFGGuider DualCFGGuider PerpNegGuider SamplerCustom SamplerCustomAdvanced
+SamplerDPMPP_2M_SDE SamplerDPMPP_SDE SamplerDPMPP_3M_SDE SamplerDPMAdaptative SamplerER_SDE SamplerEulerAncestral SamplerEulerAncestralCFGPP SamplerLCMUpscale SamplerLMS SamplerLCMS
+SplitSigmas SplitSigmasDenoise SamplingPercentToSigma FlipSigmas KarrasScheduler ExponentialScheduler PolyexponentialScheduler VPScheduler LaplaceScheduler AlignYourStepsScheduler GITScheduler BetaSamplingScheduler SDTurboScheduler
+WanImageToVideo WanFirstLastFrameToVideo WanVaceToVideo Wan22ImageToVideoLatent WanCameraImageToVideo WanPhantomSubjectToVideo
 LoadVideo CreateVideo SaveVideo SaveWEBM GetVideoComponents LoadAudio PreviewAudio SaveAudio SaveAudioAdvanced SaveAudioMP3 SaveAudioOpus EmptyAudio
 VAEDecodeAudio VAEEncodeAudio EmptyLatentAudio ConditioningStableAudioSeconds
 `.trim().split(/\s+/));
@@ -1939,13 +1941,22 @@ var specs = {
   denoise: [0, 1, 0],
   guidance: [0, 1e3, 0],
   fps: [1e-3, 240, 0],
+  frame_rate: [1e-3, 240, 0],
   length: [1, 4096, 1],
   start_at_step: [0, 1e4, 1],
   end_at_step: [0, 1e4, 1],
   strength_model: [-100, 100, 0],
   strength_clip: [-100, 100, 0],
+  strength: [-100, 100, 0],
+  max_shift: [0, 100, 0],
+  base_shift: [0, 100, 0],
+  shift: [0, 100, 0],
+  scale_by: [0.01, 16, 0],
+  tile_size: [64, 4096, 1],
+  overlap: [0, 1024, 1],
   crf: [0, 63, 0],
   duration: [0.01, 600, 0],
+  seconds: [0.01, 600, 0],
   sample_rate: [1e3, 192e3, 1],
   channels: [1, 2, 1]
 };
@@ -2608,6 +2619,7 @@ var UPDATE_REPO_OWNER = "zhu748", UPDATE_REPO_NAME = "agy-comfyui", UPDATE_BRANC
   "skills/comfyui-studio/SKILL.md"
 ], MANAGED_SYNC_ENTRIES = [
   "plugin.json",
+  ".antigravity-plugin",
   "mcp_config.json",
   "hooks.json",
   "dist",
@@ -2627,6 +2639,7 @@ var UPDATE_REPO_OWNER = "zhu748", UPDATE_REPO_NAME = "agy-comfyui", UPDATE_BRANC
   "NOTICES.md",
   "licenses",
   "README.md",
+  "REVIEW.zh-CN.md",
   "CHANGELOG.md",
   "ARCHITECTURE.md",
   "RESEARCH.md",
@@ -2760,7 +2773,8 @@ function detectInstallInfo(pluginRootInput, dataDir) {
   if (fs11.existsSync(receiptFile)) {
     let receiptSidecar = !1;
     try {
-      receiptSidecar = !!JSON.parse(fs11.readFileSync(receiptFile, "utf8")).sidecarDefinition;
+      let receipt = JSON.parse(fs11.readFileSync(receiptFile, "utf8"));
+      receiptSidecar = typeof receipt.sidecarDefinition == "boolean" ? receipt.sidecarDefinition : fs11.existsSync(path11.join(pluginRoot, "sidecars"));
     } catch {
     }
     return {
@@ -2825,7 +2839,7 @@ async function fetchBoundedBuffer(url, maxBytes, timeoutMs, headers = {}) {
 function buildManualCommands(info) {
   return info.installMode === "git" ? [`git -C "${info.pluginRoot}" fetch origin main && git -C "${info.pluginRoot}" merge --ff-only origin/main`] : [
     `\u4E0B\u8F7D\u5E76\u89E3\u538B ${UPDATE_REPO_URL}/archive/refs/heads/${UPDATE_BRANCH}.zip`,
-    info.installMode === "managed" ? `\u5728\u539F\u76EE\u5F55\u8FD0\u884C .\\Uninstall.ps1 \u540E\uFF0C\u5728\u65B0\u76EE\u5F55\u8FD0\u884C .\\Install.ps1${info.receiptSidecar ? " -WithSidecar" : ""}\uFF0C\u7136\u540E\u91CD\u8F7D Antigravity` : "\u5C06\u65B0\u7248\u672C\u76EE\u5F55\u8986\u76D6\u63D2\u4EF6\u76EE\u5F55\u540E\u91CD\u8F7D Antigravity"
+    info.installMode === "managed" ? `\u5148\u9000\u51FA Antigravity \u5E76\u4ECE\u5176\u4ED6\u76EE\u5F55\u6267\u884C node "${path11.join(info.pluginRoot, "scripts", "windows", "manage.mjs")}" uninstall\uFF0C\u518D\u5728\u65B0\u89E3\u538B\u76EE\u5F55\u8FD0\u884C .\\Install.ps1${info.receiptSidecar ? " -WithSidecar" : ""}\uFF0C\u968F\u540E\u91CD\u8F7D Antigravity` : "\u5C06\u65B0\u7248\u672C\u76EE\u5F55\u8986\u76D6\u63D2\u4EF6\u76EE\u5F55\u540E\u91CD\u8F7D Antigravity"
   ];
 }
 async function checkPluginUpdate(options = {}) {
@@ -2924,22 +2938,47 @@ function validateExtractedPluginDir(dir) {
     throw new Error("\u66F4\u65B0\u5305\u7684 plugin.json \u6821\u9A8C\u5931\u8D25\u3002");
   return meta.version.trim();
 }
+function isExecutableFile(candidatePath) {
+  try {
+    return fs11.statSync(candidatePath).isFile() ? (process.platform !== "win32" && fs11.accessSync(candidatePath, fs11.constants.X_OK), !0) : !1;
+  } catch {
+    return !1;
+  }
+}
 function findOfficialAgyCli(explicitPath) {
-  if (explicitPath)
-    try {
-      if (fs11.existsSync(explicitPath)) return explicitPath;
-    } catch {
-      return null;
-    }
   let leaf = process.platform === "win32" ? "agy.exe" : "agy";
-  for (let dir of (process.env.PATH || "").split(path11.delimiter)) {
-    if (dir = dir.replace(/^"(.*)"$/, "$1"), !dir || !path11.isAbsolute(dir)) continue;
-    let p = path11.join(dir, leaf);
-    try {
-      let st = fs11.lstatSync(p);
-      if (st.isFile() || st.isSymbolicLink()) return p;
-    } catch {
-    }
+  for (let direct of [explicitPath, process.env.AGY_CLI]) {
+    let cleaned = direct?.trim();
+    if (cleaned && path11.isAbsolute(cleaned) && isExecutableFile(cleaned))
+      return cleaned;
+  }
+  let searchDirs = [];
+  for (let dir of (process.env.PATH || "").split(path11.delimiter))
+    dir = dir.replace(/^"(.*)"$/, "$1"), dir && path11.isAbsolute(dir) && searchDirs.push(dir);
+  let home = os3.homedir();
+  if (process.platform === "win32") {
+    let localAppData = process.env.LOCALAPPDATA?.trim() || path11.join(home, "AppData", "Local");
+    searchDirs.push(
+      path11.join(localAppData, "Programs", "antigravity", "bin"),
+      path11.join(localAppData, "Antigravity", "bin"),
+      path11.join(localAppData, "Programs", "Antigravity"),
+      path11.join(home, ".gemini", "bin")
+    );
+  } else
+    searchDirs.push(
+      path11.join(home, ".gemini", "bin"),
+      path11.join(home, ".local", "bin"),
+      "/opt/antigravity/bin",
+      "/usr/local/bin",
+      ...process.platform === "darwin" ? ["/Applications/Antigravity.app/Contents/Resources/app/bin"] : []
+    );
+  let seen = /* @__PURE__ */ new Set();
+  for (let dir of searchDirs) {
+    let resolvedDir = path11.resolve(dir);
+    if (seen.has(resolvedDir)) continue;
+    seen.add(resolvedDir);
+    let p = path11.join(resolvedDir, leaf);
+    if (isExecutableFile(p)) return p;
   }
   return null;
 }
@@ -3058,8 +3097,33 @@ async function applyCheckedUpdate(options) {
     if (compareSemver(stagedVersion, info.currentVersion) < 0)
       throw new Error(`\u8FDC\u7A0B\u5305\u7248\u672C (${stagedVersion}) \u4F4E\u4E8E\u5F53\u524D\u7248\u672C (${info.currentVersion})\uFF0C\u5DF2\u4E2D\u6B62\u3002`);
     if (info.installMode === "managed") {
-      let agyCli = findOfficialAgyCli(options.agyBin), oldManage = path11.join(info.pluginRoot, "scripts", "windows", "manage.mjs"), newManage = path11.join(stageDir, "scripts", "windows", "manage.mjs"), sidecarFlag = info.receiptSidecar ? ["--with-sidecar"] : [];
-      if (agyCli && fs11.existsSync(oldManage) && fs11.existsSync(newManage)) {
+      let agyCli = findOfficialAgyCli(options.agyBin), oldManage = path11.join(info.pluginRoot, "scripts", "windows", "manage.mjs"), newManage = path11.join(stageDir, "scripts", "windows", "manage.mjs"), sidecarFlag = info.receiptSidecar ? ["--with-sidecar"] : [], stageManualResult = (message) => {
+        let updatesRoot = options.dataDir ? path11.join(options.dataDir, "updates") : path11.join(os3.tmpdir(), "agy-comfyui-updates");
+        fs11.mkdirSync(updatesRoot, { recursive: !0 });
+        let stagedPersistent = fs11.mkdtempSync(path11.join(updatesRoot, `main-${stagedVersion}-`));
+        return fs11.cpSync(stageDir, stagedPersistent, { recursive: !0 }), keepStage = !1, {
+          ok: !0,
+          updated: !1,
+          stagedForManualInstall: !0,
+          stagedDir: stagedPersistent,
+          method: "staged_manual",
+          requiresReload: !1,
+          repository: check.repository,
+          branch: check.branch,
+          pluginRoot: info.pluginRoot,
+          installMode: info.installMode,
+          previousVersion: info.currentVersion,
+          newVersion: stagedVersion,
+          previousSha: info.localCommitSha,
+          newSha: check.remoteCommitSha,
+          message,
+          manualCommands: [
+            `node "${path11.join(info.pluginRoot, "scripts", "windows", "manage.mjs")}" uninstall`,
+            `node "${path11.join(stagedPersistent, "scripts", "windows", "manage.mjs")}" install${info.receiptSidecar ? " --with-sidecar" : ""}`
+          ]
+        };
+      }, winProcessLocksRoot = process.platform === "win32" && isWithinDir(info.pluginRoot, process.cwd());
+      if (agyCli && !winProcessLocksRoot && fs11.existsSync(oldManage) && fs11.existsSync(newManage)) {
         let extraEnv = {
           ...process.env,
           PATH: `${path11.dirname(agyCli)}${path11.delimiter}${process.env.PATH || ""}`
@@ -3072,7 +3136,7 @@ async function applyCheckedUpdate(options) {
           windowsHide: !0
         });
         let checked = JSON.parse(execFileSync(process.execPath, [oldManage, "inspect"], {
-          cwd: info.pluginRoot,
+          cwd: stageDir,
           env: extraEnv,
           encoding: "utf8",
           timeout: 45e3,
@@ -3080,18 +3144,18 @@ async function applyCheckedUpdate(options) {
         }));
         if (checked.installed !== !0 || checked.version !== info.currentVersion || checked.integrity !== "verified")
           throw Error("\u65E0\u6CD5\u6838\u9A8C\u5F53\u524D\u53D7\u7BA1\u7248\u672C\uFF0C\u672A\u5378\u8F7D\u3002");
-        let updatesRoot2 = path11.join(options.dataDir || path11.join(os3.homedir(), ".gemini", "agy-comfyui"), "updates"), backup = snapshotManagedInstall(info.pluginRoot, updatesRoot2), common = { env: extraEnv, encoding: "utf8", timeout: 12e4, windowsHide: !0 };
+        let updatesRoot = path11.join(options.dataDir || path11.join(os3.homedir(), ".gemini", "agy-comfyui"), "updates"), backup = snapshotManagedInstall(info.pluginRoot, updatesRoot), common = { env: extraEnv, encoding: "utf8", timeout: 12e4, windowsHide: !0 };
         managedHandoff(backup, () => {
-          execFileSync(process.execPath, [oldManage, "uninstall"], { ...common, cwd: info.pluginRoot }), execFileSync(process.execPath, [newManage, "install", ...sidecarFlag], { ...common, cwd: stageDir });
+          execFileSync(process.execPath, [oldManage, "uninstall"], { ...common, cwd: stageDir }), execFileSync(process.execPath, [newManage, "install", ...sidecarFlag], { ...common, cwd: stageDir });
         }, () => {
-          let rows = JSON.parse(execFileSync(agyCli, ["plugin", "list", "--json"], common));
+          let rows = JSON.parse(execFileSync(agyCli, ["plugin", "list", "--json"], { ...common, cwd: stageDir }));
           return Array.isArray(rows) && !rows.some((row) => String(row?.name).toLowerCase() === UPDATE_REPO_NAME) && !fs11.lstatSync(info.pluginRoot, { throwIfNoEntry: !1 });
         }, () => {
-          execFileSync(agyCli, ["plugin", "install", backup], common);
+          execFileSync(agyCli, ["plugin", "install", backup], { ...common, cwd: stageDir });
           let restored = JSON.parse(execFileSync(
             process.execPath,
             [path11.join(backup, "scripts", "windows", "manage.mjs"), "inspect"],
-            { ...common, cwd: backup }
+            { ...common, cwd: stageDir }
           ));
           if (restored.version !== info.currentVersion || restored.installed !== !0 || restored.integrity !== "verified")
             throw Error("\u6CA1\u6709\u539F\u7248\u6062\u590D\u6210\u529F\u7684\u6536\u636E\u3002");
@@ -3119,30 +3183,9 @@ async function applyCheckedUpdate(options) {
           message: `\u5DF2\u901A\u8FC7 agy \u53D7\u7BA1\u6D41\u7A0B\u4ECE main \u5206\u652F\u5347\u7EA7\u5230 ${stagedVersion}\uFF0C\u8BF7\u91CD\u8F7D Antigravity\u3002`
         };
       }
-      let updatesRoot = options.dataDir ? path11.join(options.dataDir, "updates") : path11.join(os3.tmpdir(), "agy-comfyui-updates");
-      fs11.mkdirSync(updatesRoot, { recursive: !0 });
-      let stagedPersistent = fs11.mkdtempSync(path11.join(updatesRoot, `main-${stagedVersion}-`));
-      return fs11.cpSync(stageDir, stagedPersistent, { recursive: !0 }), keepStage = !1, {
-        ok: !0,
-        updated: !1,
-        stagedForManualInstall: !0,
-        stagedDir: stagedPersistent,
-        method: "staged_manual",
-        requiresReload: !1,
-        repository: check.repository,
-        branch: check.branch,
-        pluginRoot: info.pluginRoot,
-        installMode: info.installMode,
-        previousVersion: info.currentVersion,
-        newVersion: stagedVersion,
-        previousSha: info.localCommitSha,
-        newSha: check.remoteCommitSha,
-        message: `\u5F53\u524D\u4E3A\u53D7\u7BA1\u5B89\u88C5\u76EE\u5F55\uFF0C\u4E14 MCP \u8FD0\u884C\u73AF\u5883\u672A\u68C0\u6D4B\u5230 agy CLI\uFF1B\u5DF2\u4E0B\u8F7D\u5E76\u6821\u9A8C\u66F4\u65B0\u5305\u81F3 ${stagedPersistent}\uFF0C\u8BF7\u5728\u7EC8\u7AEF\u6267\u884C\u6307\u5F15\u547D\u4EE4\u5B8C\u6210\u5347\u7EA7\u3002`,
-        manualCommands: [
-          `cd "${info.pluginRoot}" && node scripts/windows/manage.mjs uninstall`,
-          `cd "${stagedPersistent}" && node scripts/windows/manage.mjs install${info.receiptSidecar ? " --with-sidecar" : ""}`
-        ]
-      };
+      return stageManualResult(
+        winProcessLocksRoot ? "\u5F53\u524D MCP \u670D\u52A1\u8FD0\u884C\u76EE\u5F55\u4F4D\u4E8E\u63D2\u4EF6\u5B89\u88C5\u76EE\u5F55\u5185\uFF08Windows \u65E0\u6CD5\u5378\u8F7D\u81EA\u8EAB\u5DE5\u4F5C\u76EE\u5F55\uFF09\uFF1B\u5DF2\u4E0B\u8F7D\u5E76\u6821\u9A8C\u66F4\u65B0\u5305\uFF0C\u8BF7\u5728\u5173\u95ED Antigravity \u540E\u8FD0\u884C\u4EE5\u4E0B\u5347\u7EA7\u547D\u4EE4\u3002" : "\u5F53\u524D\u4E3A\u53D7\u7BA1\u5B89\u88C5\u76EE\u5F55\uFF0C\u4E14 MCP \u8FD0\u884C\u73AF\u5883\u672A\u68C0\u6D4B\u5230 agy CLI\uFF1B\u5DF2\u4E0B\u8F7D\u5E76\u6821\u9A8C\u66F4\u65B0\u5305\uFF0C\u8BF7\u5728\u5173\u95ED Antigravity \u540E\u5728\u7EC8\u7AEF\u8FD0\u884C\u4EE5\u4E0B\u5347\u7EA7\u547D\u4EE4\u3002"
+      );
     }
     let entriesToSync = [...MANAGED_SYNC_ENTRIES];
     fs11.existsSync(path11.join(info.pluginRoot, "sidecars")) && entriesToSync.push("sidecars"), swapBundleEntries(info.pluginRoot, stageDir, managedEntries, entriesToSync);

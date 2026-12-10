@@ -7,7 +7,7 @@ import { unzipSync } from "fflate";
 import locks from "proper-lockfile";
 import { BUNDLE_TRANSACTION_DIR, recoverBundleSwap, swapBundleEntries } from "./bundle-update.js";
 import { snapshotManagedInstall, managedHandoff } from "./managed-backup.js";
-import { atomicWriteJson } from "./paths.js";
+import { atomicWriteJson, isWithinDir } from "./paths.js";
 import { VERSION } from "../scoped/service/common.js";
 
 export const UPDATE_REPO_OWNER = "zhu748";
@@ -38,6 +38,7 @@ const REQUIRED_RUNTIME_FILES = [
 
 const MANAGED_SYNC_ENTRIES = [
   "plugin.json",
+  ".antigravity-plugin",
   "mcp_config.json",
   "hooks.json",
   "dist",
@@ -57,6 +58,7 @@ const MANAGED_SYNC_ENTRIES = [
   "NOTICES.md",
   "licenses",
   "README.md",
+  "REVIEW.zh-CN.md",
   "CHANGELOG.md",
   "ARCHITECTURE.md",
   "RESEARCH.md",
@@ -343,7 +345,10 @@ export function detectInstallInfo(pluginRootInput?: string, dataDir?: string): L
       const receipt = JSON.parse(fs.readFileSync(receiptFile, "utf8")) as {
         sidecarDefinition?: boolean;
       };
-      receiptSidecar = Boolean(receipt.sidecarDefinition);
+      receiptSidecar =
+        typeof receipt.sidecarDefinition === "boolean"
+          ? receipt.sidecarDefinition
+          : fs.existsSync(path.join(pluginRoot, "sidecars"));
     } catch {
       // ignore malformed optional hint
     }
@@ -434,7 +439,7 @@ function buildManualCommands(info: LocalInstallInfo): string[] {
   return [
     `下载并解压 ${UPDATE_REPO_URL}/archive/refs/heads/${UPDATE_BRANCH}.zip`,
     info.installMode === "managed"
-      ? `在原目录运行 .\\Uninstall.ps1 后，在新目录运行 .\\Install.ps1${info.receiptSidecar ? " -WithSidecar" : ""}，然后重载 Antigravity`
+      ? `先退出 Antigravity 并从其他目录执行 node "${path.join(info.pluginRoot, "scripts", "windows", "manage.mjs")}" uninstall，再在新解压目录运行 .\\Install.ps1${info.receiptSidecar ? " -WithSidecar" : ""}，随后重载 Antigravity`
       : `将新版本目录覆盖插件目录后重载 Antigravity`,
   ];
 }
@@ -615,25 +620,57 @@ function validateExtractedPluginDir(dir: string): string {
   return meta.version.trim();
 }
 
-function findOfficialAgyCli(explicitPath?: string): string | null {
-  if (explicitPath) {
-    try {
-      if (fs.existsSync(explicitPath)) return explicitPath;
-    } catch {
-      return null;
+function isExecutableFile(candidatePath: string): boolean {
+  try {
+    const st = fs.statSync(candidatePath);
+    if (!st.isFile()) return false;
+    if (process.platform !== "win32") {
+      fs.accessSync(candidatePath, fs.constants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function findOfficialAgyCli(explicitPath?: string): string | null {
+  const leaf = process.platform === "win32" ? "agy.exe" : "agy";
+  for (const direct of [explicitPath, process.env.AGY_CLI]) {
+    const cleaned = direct?.trim();
+    if (cleaned && path.isAbsolute(cleaned) && isExecutableFile(cleaned)) {
+      return cleaned;
     }
   }
-  const leaf = process.platform === "win32" ? "agy.exe" : "agy";
+  const searchDirs: string[] = [];
   for (let dir of (process.env.PATH || "").split(path.delimiter)) {
     dir = dir.replace(/^"(.*)"$/, "$1");
-    if (!dir || !path.isAbsolute(dir)) continue;
-    const p = path.join(dir, leaf);
-    try {
-      const st = fs.lstatSync(p);
-      if (st.isFile() || st.isSymbolicLink()) return p;
-    } catch {
-      // keep scanning
-    }
+    if (dir && path.isAbsolute(dir)) searchDirs.push(dir);
+  }
+  const home = os.homedir();
+  if (process.platform === "win32") {
+    const localAppData = process.env.LOCALAPPDATA?.trim() || path.join(home, "AppData", "Local");
+    searchDirs.push(
+      path.join(localAppData, "Programs", "antigravity", "bin"),
+      path.join(localAppData, "Antigravity", "bin"),
+      path.join(localAppData, "Programs", "Antigravity"),
+      path.join(home, ".gemini", "bin"),
+    );
+  } else {
+    searchDirs.push(
+      path.join(home, ".gemini", "bin"),
+      path.join(home, ".local", "bin"),
+      "/opt/antigravity/bin",
+      "/usr/local/bin",
+      ...(process.platform === "darwin" ? ["/Applications/Antigravity.app/Contents/Resources/app/bin"] : []),
+    );
+  }
+  const seen = new Set<string>();
+  for (const dir of searchDirs) {
+    const resolvedDir = path.resolve(dir);
+    if (seen.has(resolvedDir)) continue;
+    seen.add(resolvedDir);
+    const p = path.join(resolvedDir, leaf);
+    if (isExecutableFile(p)) return p;
   }
   return null;
 }
@@ -800,8 +837,41 @@ async function applyCheckedUpdate(options: UpdateOptions): Promise<UpdateApplyRe
       const oldManage = path.join(info.pluginRoot, "scripts", "windows", "manage.mjs");
       const newManage = path.join(stageDir, "scripts", "windows", "manage.mjs");
       const sidecarFlag = info.receiptSidecar ? ["--with-sidecar"] : [];
+      const stageManualResult = (message: string): UpdateApplyResult => {
+        const updatesRoot = options.dataDir
+          ? path.join(options.dataDir, "updates")
+          : path.join(os.tmpdir(), "agy-comfyui-updates");
+        fs.mkdirSync(updatesRoot, { recursive: true });
+        const stagedPersistent = fs.mkdtempSync(path.join(updatesRoot, `main-${stagedVersion}-`));
+        fs.cpSync(stageDir, stagedPersistent, { recursive: true });
+        keepStage = false;
+        return {
+          ok: true,
+          updated: false,
+          stagedForManualInstall: true,
+          stagedDir: stagedPersistent,
+          method: "staged_manual",
+          requiresReload: false,
+          repository: check.repository,
+          branch: check.branch,
+          pluginRoot: info.pluginRoot,
+          installMode: info.installMode,
+          previousVersion: info.currentVersion,
+          newVersion: stagedVersion,
+          previousSha: info.localCommitSha,
+          newSha: check.remoteCommitSha,
+          message,
+          manualCommands: [
+            `node "${path.join(info.pluginRoot, "scripts", "windows", "manage.mjs")}" uninstall`,
+            `node "${path.join(stagedPersistent, "scripts", "windows", "manage.mjs")}" install${info.receiptSidecar ? " --with-sidecar" : ""}`,
+          ],
+        };
+      };
 
-      if (agyCli && fs.existsSync(oldManage) && fs.existsSync(newManage)) {
+      const winProcessLocksRoot =
+        process.platform === "win32" && isWithinDir(info.pluginRoot, process.cwd());
+
+      if (agyCli && !winProcessLocksRoot && fs.existsSync(oldManage) && fs.existsSync(newManage)) {
         const extraEnv = {
           ...process.env,
           PATH: `${path.dirname(agyCli)}${path.delimiter}${process.env.PATH || ""}`,
@@ -813,27 +883,35 @@ async function applyCheckedUpdate(options: UpdateOptions): Promise<UpdateApplyRe
           timeout: 45000,
           windowsHide: true,
         });
-        const checked = JSON.parse(execFileSync(process.execPath,[oldManage,"inspect"],{
-          cwd:info.pluginRoot,env:extraEnv,encoding:"utf8",timeout:45000,windowsHide:true,
+        // Run oldManage from stageDir (never info.pluginRoot) so the child
+        // process never holds an OS directory handle lock on info.pluginRoot.
+        const checked = JSON.parse(execFileSync(process.execPath, [oldManage, "inspect"], {
+          cwd: stageDir,
+          env: extraEnv,
+          encoding: "utf8",
+          timeout: 45000,
+          windowsHide: true,
         }));
-        if(checked.installed!==true || checked.version!==info.currentVersion || checked.integrity!=="verified")
+        if (checked.installed !== true || checked.version !== info.currentVersion || checked.integrity !== "verified") {
           throw Error("无法核验当前受管版本，未卸载。");
-        const updatesRoot=path.join(options.dataDir || path.join(os.homedir(),".gemini","agy-comfyui"),"updates");
-        const backup=snapshotManagedInstall(info.pluginRoot,updatesRoot);
-        const common={env:extraEnv,encoding:"utf8" as const,timeout:120000,windowsHide:true};
-        managedHandoff(backup,()=>{
-          execFileSync(process.execPath,[oldManage,"uninstall"],{...common,cwd:info.pluginRoot});
-          execFileSync(process.execPath,[newManage,"install",...sidecarFlag],{...common,cwd:stageDir});
-        },()=>{
-          const rows=JSON.parse(execFileSync(agyCli,["plugin","list","--json"],common));
-          return Array.isArray(rows) && !rows.some(row=>String(row?.name).toLowerCase()===UPDATE_REPO_NAME)
-            && !fs.lstatSync(info.pluginRoot,{throwIfNoEntry:false});
-        },()=>{
-          execFileSync(agyCli,["plugin","install",backup],common);
-          const restored=JSON.parse(execFileSync(process.execPath,
-            [path.join(backup,"scripts","windows","manage.mjs"),"inspect"],{...common,cwd:backup}));
-          if(restored.version!==info.currentVersion || restored.installed!==true || restored.integrity!=="verified")
+        }
+        const updatesRoot = path.join(options.dataDir || path.join(os.homedir(), ".gemini", "agy-comfyui"), "updates");
+        const backup = snapshotManagedInstall(info.pluginRoot, updatesRoot);
+        const common = { env: extraEnv, encoding: "utf8" as const, timeout: 120000, windowsHide: true };
+        managedHandoff(backup, () => {
+          execFileSync(process.execPath, [oldManage, "uninstall"], { ...common, cwd: stageDir });
+          execFileSync(process.execPath, [newManage, "install", ...sidecarFlag], { ...common, cwd: stageDir });
+        }, () => {
+          const rows = JSON.parse(execFileSync(agyCli, ["plugin", "list", "--json"], { ...common, cwd: stageDir }));
+          return Array.isArray(rows) && !rows.some((row) => String(row?.name).toLowerCase() === UPDATE_REPO_NAME)
+            && !fs.lstatSync(info.pluginRoot, { throwIfNoEntry: false });
+        }, () => {
+          execFileSync(agyCli, ["plugin", "install", backup], { ...common, cwd: stageDir });
+          const restored = JSON.parse(execFileSync(process.execPath,
+            [path.join(backup, "scripts", "windows", "manage.mjs"), "inspect"], { ...common, cwd: stageDir }));
+          if (restored.version !== info.currentVersion || restored.installed !== true || restored.integrity !== "verified") {
             throw Error("没有原版恢复成功的收据。");
+          }
         });
         const now = new Date().toISOString();
         writeUpdateState(options.dataDir, {
@@ -860,32 +938,11 @@ async function applyCheckedUpdate(options: UpdateOptions): Promise<UpdateApplyRe
         };
       }
 
-      const updatesRoot = options.dataDir ? path.join(options.dataDir, "updates") : path.join(os.tmpdir(), "agy-comfyui-updates");
-      fs.mkdirSync(updatesRoot, { recursive: true });
-      const stagedPersistent = fs.mkdtempSync(path.join(updatesRoot, `main-${stagedVersion}-`));
-      fs.cpSync(stageDir, stagedPersistent, { recursive: true });
-      keepStage = false;
-      return {
-        ok: true,
-        updated: false,
-        stagedForManualInstall: true,
-        stagedDir: stagedPersistent,
-        method: "staged_manual",
-        requiresReload: false,
-        repository: check.repository,
-        branch: check.branch,
-        pluginRoot: info.pluginRoot,
-        installMode: info.installMode,
-        previousVersion: info.currentVersion,
-        newVersion: stagedVersion,
-        previousSha: info.localCommitSha,
-        newSha: check.remoteCommitSha,
-        message: `当前为受管安装目录，且 MCP 运行环境未检测到 agy CLI；已下载并校验更新包至 ${stagedPersistent}，请在终端执行指引命令完成升级。`,
-        manualCommands: [
-          `cd "${info.pluginRoot}" && node scripts/windows/manage.mjs uninstall`,
-          `cd "${stagedPersistent}" && node scripts/windows/manage.mjs install${info.receiptSidecar ? " --with-sidecar" : ""}`,
-        ],
-      };
+      return stageManualResult(
+        winProcessLocksRoot
+          ? "当前 MCP 服务运行目录位于插件安装目录内（Windows 无法卸载自身工作目录）；已下载并校验更新包，请在关闭 Antigravity 后运行以下升级命令。"
+          : "当前为受管安装目录，且 MCP 运行环境未检测到 agy CLI；已下载并校验更新包，请在关闭 Antigravity 后在终端运行以下升级命令。",
+      );
     }
 
     // bundle mode: sync validated entries cleanly without deleting user data/node_modules

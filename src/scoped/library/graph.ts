@@ -50,37 +50,43 @@ export const record = (v: unknown): v is Record<string, unknown> => v !== null &
  * Third-party Python implementations with a matching class, and pickled model files, must
  * already be trusted by the owner of the running ComfyUI instance. */
 export const LOCAL_NODE_CLASSES = new Set(`
-CheckpointLoaderSimple VAELoader UNETLoader CLIPLoader DualCLIPLoader TripleCLIPLoader CLIPVisionLoader CLIPVisionEncode
-LoraLoader LoraLoaderModelOnly UpscaleModelLoader ImageUpscaleWithModel CLIPSetLastLayer
+CheckpointLoader CheckpointLoaderSimple unCLIPCheckpointLoader VAELoader UNETLoader CLIPLoader DualCLIPLoader TripleCLIPLoader QuadrupleCLIPLoader CLIPVisionLoader CLIPVisionEncode AudioEncoderLoader
+LoraLoader LoraLoaderModelOnly UpscaleModelLoader LatentUpscaleModelLoader ImageUpscaleWithModel HypernetworkLoader PhotoMakerLoader CLIPSetLastLayer
+PrimitiveInt PrimitiveFloat PrimitiveString PrimitiveStringMultiline PrimitiveBoolean
 CLIPTextEncode CLIPTextEncodeSDXL CLIPTextEncodeSDXLRefiner CLIPTextEncodeFlux FluxGuidance
-ConditioningCombine ConditioningConcat ConditioningAverage ConditioningZeroOut ConditioningSetArea ConditioningSetAreaPercentage ConditioningSetMask ConditioningSetTimestepRange
-KSampler KSamplerAdvanced EmptyLatentImage EmptySD3LatentImage EmptyHunyuanLatentVideo EmptyHunyuanLatentVideo15 EmptyLTXVLatentVideo EmptyWanLatentVideo
-ModelSamplingDiscrete ModelSamplingSD3 ModelSamplingFlux ModelSamplingAuraFlow
+ConditioningCombine ConditioningConcat ConditioningAverage ConditioningZeroOut ConditioningSetArea ConditioningSetAreaPercentage ConditioningSetMask ConditioningSetTimestepRange ConditioningSetProperties InstructPixToPixConditioning SD_4XUpscale_Conditioning LTXVConditioning
+KSampler KSamplerAdvanced EmptyLatentImage EmptySD3LatentImage EmptyFlux2LatentImage EmptyHunyuanLatentVideo EmptyHunyuanLatentVideo15 EmptyLTXVLatentVideo EmptyMochiLatentVideo EmptyWanLatentVideo
+ModelSamplingDiscrete ModelSamplingSD3 ModelSamplingFlux ModelSamplingAuraFlow ModelSamplingContinuousEDM ModelSamplingContinuousV
 VAEEncode VAEEncodeTiled VAEEncodeForInpaint VAEDecode VAEDecodeTiled InpaintModelConditioning
-ImageScale ImageScaleBy ImageCrop ImageBatch ImageFromBatch ImagePadForOutpaint ImageCompositeMasked EmptyImage
-SolidMask FeatherMask InvertMask GrowMask MaskComposite MaskToImage ImageToMask LatentCompositeMasked SetLatentNoiseMask
-LatentUpscale LatentUpscaleBy RepeatLatentBatch LatentFromBatch LatentComposite LatentCrop
+ImageScale ImageScaleBy ImageScaleToTotalPixels ImageCrop ImageBatch ImageFromBatch ImagePadForOutpaint ImageCompositeMasked ImageInvert ImageBlur ImageSharpen ImageQuantize EmptyImage
+SolidMask FeatherMask InvertMask GrowMask CropMask ThresholdMask MaskComposite MaskToImage ImageToMask LatentCompositeMasked SetLatentNoiseMask
+LatentUpscale LatentUpscaleBy LatentAdd LatentSubtract LatentMultiply LatentInterpolate LatentCut LatentBlend RepeatLatentBatch LatentFromBatch LatentComposite LatentCrop
 LoadImage LoadImageMask PreviewImage SaveImage SaveAnimatedWEBP SaveAnimatedPNG ControlNetLoader DiffControlNetLoader ControlNetApply ControlNetApplyAdvanced
-StyleModelLoader StyleModelApply DifferentialDiffusion PerturbedAttentionGuidance
-RandomNoise DisableNoise KSamplerSelect BasicScheduler BasicGuider CFGGuider DualCFGGuider SamplerCustom SamplerCustomAdvanced
-SplitSigmas SplitSigmasDenoise FlipSigmas KarrasScheduler ExponentialScheduler BetaSamplingScheduler SDTurboScheduler
-WanImageToVideo WanFirstLastFrameToVideo WanVaceToVideo Wan22ImageToVideoLatent WanCameraImageToVideo
+StyleModelLoader StyleModelApply GLIGENLoader GLIGENTextBoxApply DifferentialDiffusion PerturbedAttentionGuidance
+RandomNoise DisableNoise KSamplerSelect BasicScheduler Flux2Scheduler LTXVScheduler BasicGuider CFGGuider DualCFGGuider PerpNegGuider SamplerCustom SamplerCustomAdvanced
+SamplerDPMPP_2M_SDE SamplerDPMPP_SDE SamplerDPMPP_3M_SDE SamplerDPMAdaptative SamplerER_SDE SamplerEulerAncestral SamplerEulerAncestralCFGPP SamplerLCMUpscale SamplerLMS SamplerLCMS
+SplitSigmas SplitSigmasDenoise SamplingPercentToSigma FlipSigmas KarrasScheduler ExponentialScheduler PolyexponentialScheduler VPScheduler LaplaceScheduler AlignYourStepsScheduler GITScheduler BetaSamplingScheduler SDTurboScheduler
+WanImageToVideo WanFirstLastFrameToVideo WanVaceToVideo Wan22ImageToVideoLatent WanCameraImageToVideo WanPhantomSubjectToVideo
 LoadVideo CreateVideo SaveVideo SaveWEBM GetVideoComponents LoadAudio PreviewAudio SaveAudio SaveAudioAdvanced SaveAudioMP3 SaveAudioOpus EmptyAudio
 VAEDecodeAudio VAEEncodeAudio EmptyLatentAudio ConditioningStableAudioSeconds
 `.trim().split(/\s+/));
 const pathClasses: Record<string, Record<string, ParamKind>> = {
-    CheckpointLoaderSimple: { ckpt_name: 'model' }, VAELoader: { vae_name: 'model' }, UNETLoader: { unet_name: 'model' }, CLIPLoader: { clip_name: 'model' },
+    CheckpointLoader: { ckpt_name: 'model' }, CheckpointLoaderSimple: { ckpt_name: 'model' }, unCLIPCheckpointLoader: { ckpt_name: 'model' },
+    VAELoader: { vae_name: 'model' }, UNETLoader: { unet_name: 'model' }, CLIPLoader: { clip_name: 'model' },
     DualCLIPLoader: { clip_name1: 'model', clip_name2: 'model' }, TripleCLIPLoader: { clip_name1: 'model', clip_name2: 'model', clip_name3: 'model' },
+    QuadrupleCLIPLoader: { clip_name1: 'model', clip_name2: 'model', clip_name3: 'model', clip_name4: 'model' },
     LoraLoader: { lora_name: 'model' }, LoraLoaderModelOnly: { lora_name: 'model' }, ControlNetLoader: { control_net_name: 'model' }, DiffControlNetLoader: { control_net_name: 'model' },
-    StyleModelLoader: { style_model_name: 'model' }, GLIGENLoader: { gligen_name: 'model' },
-    UpscaleModelLoader: { model_name: 'model' }, CLIPVisionLoader: { clip_name: 'model' }, LoadImage: { image: 'image' }, LoadImageMask: { image: 'image' }, LoadAudio: { audio: 'audio' }, LoadVideo: { file: 'video', video: 'video' }
+    StyleModelLoader: { style_model_name: 'model' }, GLIGENLoader: { gligen_name: 'model' }, HypernetworkLoader: { hypernetwork_name: 'model' }, PhotoMakerLoader: { photomaker_model_name: 'model' },
+    AudioEncoderLoader: { audio_encoder_name: 'model' }, UpscaleModelLoader: { model_name: 'model' }, LatentUpscaleModelLoader: { model_name: 'model' }, CLIPVisionLoader: { clip_name: 'model' },
+    LoadImage: { image: 'image' }, LoadImageMask: { image: 'image' }, LoadAudio: { audio: 'audio' }, LoadVideo: { file: 'video', video: 'video' }
 };
 const labels: Record<ParamKind, string> = { positive: '正向提示词', negative: '反向提示词', prompt: '提示词', seed: 'Seed', width: '宽度', height: '高度', steps: '采样步数', batch: '批量', model: '模型', image: '输入图片', video: '输入视频', audio: '输入音频', option: '选项', number: '数值' };
 const specs = {
     seed: [0, Number.MAX_SAFE_INTEGER, 1], noise_seed: [0, Number.MAX_SAFE_INTEGER, 1], width: [1, 8192, 1], height: [1, 8192, 1],
-    steps: [1, 1000, 1], batch_size: [1, 64, 1], cfg: [0, 1000, 0], denoise: [0, 1, 0], guidance: [0, 1000, 0], fps: [0.001, 240, 0],
+    steps: [1, 1000, 1], batch_size: [1, 64, 1], cfg: [0, 1000, 0], denoise: [0, 1, 0], guidance: [0, 1000, 0], fps: [0.001, 240, 0], frame_rate: [0.001, 240, 0],
     length: [1, 4096, 1], start_at_step: [0, 10000, 1], end_at_step: [0, 10000, 1], strength_model: [-100, 100, 0], strength_clip: [-100, 100, 0],
-    crf: [0, 63, 0], duration: [0.01, 600, 0], sample_rate: [1000, 192000, 1], channels: [1, 2, 1]
+    strength: [-100, 100, 0], max_shift: [0, 100, 0], base_shift: [0, 100, 0], shift: [0, 100, 0], scale_by: [0.01, 16, 0],
+    tile_size: [64, 4096, 1], overlap: [0, 1024, 1], crf: [0, 63, 0], duration: [0.01, 600, 0], seconds: [0.01, 600, 0], sample_rate: [1000, 192000, 1], channels: [1, 2, 1]
 } as const;
 function guardJSON(x: unknown, depth = 0, count = { n: 0 }): void {
     if (++count.n > 50000 || depth > 40)
@@ -231,12 +237,23 @@ function getSpec(spec: unknown): {
 const numericNodeKeys: Readonly<Record<string, readonly string[]>> = {
     KSampler: ['seed', 'steps', 'cfg', 'denoise'], KSamplerAdvanced: ['noise_seed', 'steps', 'cfg', 'start_at_step', 'end_at_step'],
     RandomNoise: ['noise_seed'], BasicScheduler: ['steps', 'denoise'], SamplerCustom: ['noise_seed', 'cfg'], CFGGuider: ['cfg'], FluxGuidance: ['guidance'],
+    Flux2Scheduler: ['steps', 'width', 'height'], LTXVScheduler: ['steps', 'max_shift', 'base_shift'],
+    BetaSamplingScheduler: ['steps'], AlignYourStepsScheduler: ['steps'], GITScheduler: ['steps'], KarrasScheduler: ['steps'],
+    ModelSamplingFlux: ['max_shift', 'base_shift', 'width', 'height'], ModelSamplingSD3: ['shift'], ModelSamplingAuraFlow: ['shift'],
+    ControlNetApply: ['strength'], ControlNetApplyAdvanced: ['strength', 'start_percent', 'end_percent'], StyleModelApply: ['strength'],
+    VAEDecodeTiled: ['tile_size', 'overlap', 'temporal_size', 'temporal_overlap'], VAEEncodeTiled: ['tile_size', 'overlap', 'temporal_size', 'temporal_overlap'],
     CLIPTextEncodeFlux: ['guidance'], CLIPTextEncodeSDXL: ['width', 'height'], LoraLoader: ['strength_model', 'strength_clip'], LoraLoaderModelOnly: ['strength_model'],
-    ImageScale: ['width', 'height'], EmptyImage: ['width', 'height', 'batch_size'], CreateVideo: ['fps'], SaveWEBM: ['fps', 'crf'], EmptyAudio: ['duration', 'sample_rate', 'channels']
+    ImageScale: ['width', 'height'], ImageScaleBy: ['scale_by'], LatentUpscale: ['width', 'height'], LatentUpscaleBy: ['scale_by'],
+    EmptyImage: ['width', 'height', 'batch_size'], CreateVideo: ['fps'], LTXVConditioning: ['frame_rate'],
+    SaveWEBM: ['fps', 'crf'], SaveAnimatedWEBP: ['fps'], SaveAnimatedPNG: ['fps'],
+    EmptyAudio: ['duration', 'sample_rate', 'channels'], EmptyLatentAudio: ['seconds', 'batch_size'],
+    ConditioningStableAudioSeconds: ['seconds_start', 'seconds_total'], PrimitiveInt: ['value'], PrimitiveFloat: ['value']
 };
 function classify(cls: string, k: string, val: Primitive, role: Set<string> | undefined): ParamKind | undefined {
     if (textNodes.has(cls) && ['text', 'text_l', 'text_g', 'clip_l', 't5xxl'].includes(k) && typeof val === 'string')
         return role?.size === 1 && role.has('positive') ? 'positive' : role?.size === 1 && role.has('negative') ? 'negative' : 'prompt';
+    if (cls === 'PrimitiveString' || cls === 'PrimitiveStringMultiline')
+        if (k === 'value' && typeof val === 'string') return 'prompt';
     const pc = own(pathClasses, cls) ? pathClasses[cls] : undefined;
     if (pc && own(pc, k) && typeof val === 'string')
         return pc[k];
@@ -251,9 +268,9 @@ function classify(cls: string, k: string, val: Primitive, role: Set<string> | un
             return 'batch';
         return 'number';
     }
-    if (typeof val === 'string' && LOCAL_NODE_CLASSES.has(cls) && ['sampler_name', 'scheduler', 'weight_dtype', 'type', 'device', 'upscale_method', 'crop', 'format', 'codec', 'add_noise', 'return_with_leftover_noise'].includes(k))
+    if (typeof val === 'string' && LOCAL_NODE_CLASSES.has(cls) && ['sampler_name', 'scheduler', 'weight_dtype', 'type', 'device', 'upscale_method', 'crop', 'format', 'codec', 'add_noise', 'return_with_leftover_noise', 'sampling', 'strength_type'].includes(k))
         return 'option';
-    if (cls === 'SaveVideo' && typeof val === 'string' && /^(?:format\.)?codec(?:\.encoding)?$/.test(k))
+    if ((cls === 'SaveVideo' || cls === 'SaveAudioAdvanced') && typeof val === 'string' && /^(?:format\.)?(?:codec(?:\.encoding)?|quality)$/.test(k))
         return 'option';
     if (cls === 'SaveVideo' && typeof val === 'number' && /^(?:format\.)?codec\.encoding\.crf$/.test(k))
         return 'number';

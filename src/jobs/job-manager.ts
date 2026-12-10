@@ -1818,6 +1818,12 @@ export class JobManager extends EventEmitter {
         (m: any) => Array.isArray(m) && m[0] === "execution_error",
       );
       const errPayload = (errTuple?.[1] || {}) as Record<string, any>;
+      const rawTraceback = Array.isArray(errPayload.traceback)
+        ? errPayload.traceback
+            .filter((line: unknown): line is string => typeof line === "string")
+            .slice(-24)
+            .map((line: string) => (line.length > 400 ? `${line.slice(0, 400)}...` : line))
+        : undefined;
       this.finalizeError(job, {
         message: String(
           errPayload.exception_message || "Execution failed (from history)",
@@ -1829,6 +1835,7 @@ export class JobManager extends EventEmitter {
         exceptionType: errPayload.exception_type
           ? String(errPayload.exception_type)
           : undefined,
+        ...(rawTraceback && rawTraceback.length > 0 ? { traceback: rawTraceback } : {}),
       }, entry.outputs);
       return;
     }

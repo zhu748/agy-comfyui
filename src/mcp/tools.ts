@@ -35,7 +35,7 @@ import { formatJobTextView } from "../shared/job-text-view.js";
 import { jobTextViewSchema } from "./job-text-schema.js";
 import type { ComfyJob, PluginSettings, WorkflowRecord } from "../shared/types.js";
 import { WorkflowVariantStoreError, type PluginStore } from "../store/store.js";
-import { alignInstalledModelOptions, gatherAnalyzeContext, validateWorkflow } from "../workflows/analyze.js";
+import { alignInstalledModelOptions, gatherAnalyzeContext, gatherAnalyzeContextForWorkflow, validateWorkflow } from "../workflows/analyze.js";
 import { findApiConnectedComponents } from "../workflows/graph.js";
 import { buildWorkflowEdgeDraft, isWorkflowEdgeDraftId, isWorkflowEdgeDraftName } from "../workflows/edge-draft.js";
 import { isConnectionInputName, isConnectionNodeId, prepareWorkflowEdgeVariant, workflowConnectionView, WORKFLOW_CONNECTION_LIMITS } from "../workflows/connection-view.js";
@@ -159,6 +159,19 @@ type WorkflowRevisionFailure = {
 };
 class WorkflowRevisionError extends Error {
   constructor(readonly detail: WorkflowRevisionFailure) { super(detail.error); }
+}
+class WorkflowPreflightError extends Error {
+  constructor(readonly detail: {
+    submitted: false;
+    code: string;
+    error: string;
+    failedBatchIndex?: number;
+    issues?: Array<{ severity?: string; code: string; message: string; nodeId?: string; inputName?: string }>;
+    missingNodes?: string[];
+    missingModels?: Array<{ nodeId: string; inputName: string; value: string; modelType?: string }>;
+    untrustedNodes?: NonNullable<Awaited<ReturnType<typeof checkNativeNodePolicy>>["untrustedNodes"]>;
+    nextStep: string;
+  }) { super(detail.error); }
 }
 function failWorkflowRevision(code:WorkflowRevisionFailureCode,expectedWorkflowUpdatedAt:string,workflowId?:string,currentWorkflowUpdatedAt?:string):never {
   const error=code==='WORKFLOW_REVISION_MISMATCH'?'已保存工作流已编辑或删除；未提交新任务。':
@@ -345,6 +358,19 @@ export function summarizeJobForModel(job: ComfyJob, includePreview = false) {
     })),
     ...(job.textOutputs?.length ? { textOutputs: job.textOutputs } : {}),
     error: job.error,
+    ...(job.status === "failed" && job.error?.message
+      ? {
+          failureHint: /out of memory|allocation on device|cuda.*oom/i.test(
+            `${job.error.exceptionType || ""} ${job.error.message}`,
+          )
+            ? "GPU 显存不足：建议降低分辨率/batch_size/帧数，启用 VAEDecodeTiled，或先调用 comfyui_control({ action: 'free_vram' }) 释放显存。"
+            : /not in list|value not in|no such file|not found/i.test(job.error.message)
+              ? "输入选项或文件路径未匹配：请用 comfyui_list_models 或 comfyui_get_workflow({ parameterView: { includeChoices: true } }) 核对设备真实文件名。"
+              : /size of tensor|shape|mat1 and mat2|dimension|expected.*got/i.test(job.error.message)
+                ? "张量维度或架构不匹配：请检查底模、CLIP、ControlNet、LoRA 是否同架构配套，或用 comfyui_get_workflow({ connectionView }) 核对节点连线。"
+                : "可调用 comfyui_system_info({ includeLogs: true }) 查看服务端堆栈日志，并检查报错节点参数与连线。",
+        }
+      : {}),
     origin: job.origin,
     submissionStatus: job.origin === "external" ? "attached" : job.submissionStatus ??
       (job.pendingPromptAck ? "unconfirmed" : "accepted"),
@@ -911,7 +937,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     catch(error) { return{valid:false,staticValid:false,liveValidated:false,issues:[variantIssue('INVALID_WORKFLOW',error)]}; }
 
     const note:LiveNote={url:ctx.client.getBaseUrl(),serial:epoch.value,info:{}};
-    if(checkRemoteServer)note.info=await gatherAnalyzeContext(ctx.client);
+    if(checkRemoteServer)note.info=await gatherAnalyzeContextForWorkflow(ctx.client, raw);
     signal.throwIfAborted();
     if (note.serial !== epoch.value || note.url !== ctx.client.getBaseUrl())throw Error("核对工作流期间连接已切换；请重新校验当前设备。");
     const catalog=catalogFrom(note.info);
@@ -1373,16 +1399,17 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Search Installed ComfyUI Nodes",
       description:
-        "Search installed ComfyUI node types and custom nodes with bounded results. Use nextOffset to continue or nodeType for the exact schema of one node.",
+        "Search installed ComfyUI node types and custom nodes with bounded results. Use nextOffset to continue or nodeType for the exact schema of one node (long enum lists capped via maxChoices).",
       inputSchema: z.strictObject({
         search: z.string().optional().describe("Substring match against node type, display name, or category"),
         category: z.string().optional().describe("Exact or prefix category filter"),
         nodeType: z.string().optional().describe("If provided, fetch full schema of this exact single node type"),
+        maxChoices: z.number().int().min(0).max(500).optional().describe("When querying nodeType, cap each input enum/combo list to at most N items (default 50; pass 0 for type-only schema, or use comfyui_list_models for paginated filenames)."),
         offset:z.number().int().min(0).max(1000000).optional().default(0),
         limit: z.number().int().min(1).max(150).optional().default(40),
       }),
     },
-    async ({ search, category, nodeType, offset,limit }) => {
+    async ({ search, category, nodeType, maxChoices, offset,limit }) => {
       const serial = epoch.value;
       const checkCatalogEndpoint = () => {
         if (serial !== epoch.value) throw Error("读取节点期间连接已切换；请重试查看当前设备的节点。");
@@ -1397,7 +1424,38 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           code: "NODE_NOT_FOUND", nodeType,
           error: "This exact node type is not installed on the current ComfyUI endpoint. Search for its classType or display name using search.",
         }, [], true);
-        return jsonTextResult(info);
+        const cap = maxChoices ?? 50;
+        const rawDef = info[nodeType];
+        const choicesTruncated: Record<string, number> = {};
+        let outDef = rawDef;
+        if (rawDef && typeof rawDef === "object" && rawDef.input && typeof rawDef.input === "object") {
+          const cloned = structuredClone(rawDef);
+          for (const section of ["required", "optional"] as const) {
+            const fields = cloned.input?.[section];
+            if (!fields || typeof fields !== "object") continue;
+            for (const [fname, fspec] of Object.entries<any>(fields)) {
+              if (!Array.isArray(fspec)) continue;
+              if (Array.isArray(fspec[0]) && fspec[0].length > cap) {
+                choicesTruncated[fname] = fspec[0].length;
+                fspec[0] = fspec[0].slice(0, cap);
+              } else if (
+                (fspec[0] === "COMBO" || fspec[0] === "COMFY_DYNAMICCOMBO_V3") &&
+                fspec[1] &&
+                typeof fspec[1] === "object" &&
+                Array.isArray(fspec[1].options) &&
+                fspec[1].options.length > cap
+              ) {
+                choicesTruncated[fname] = fspec[1].options.length;
+                fspec[1].options = fspec[1].options.slice(0, cap);
+              }
+            }
+          }
+          outDef = cloned;
+        }
+        return jsonTextResult({
+          [nodeType]: outDef,
+          ...(Object.keys(choicesTruncated).length > 0 ? { choicesTruncated } : {}),
+        });
       }
       const all = await ctx.client.getObjectInfo();
       checkCatalogEndpoint();
@@ -1519,11 +1577,16 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         includePromptGraph: z.boolean().optional().default(false),
         includeOutputNodes: z.boolean().optional(),
         includeTopology: z.boolean().optional().default(false),
+        topologyOffset: z.number().int().min(0).max(1000000).optional(),
+        topologyLimit: z.number().int().min(1).max(200).optional(),
+        topologyClassFilter: z.string().max(160).optional(),
         liveChoices: z.boolean().optional().default(true),
         expectedWorkflowUpdatedAt:workflowRevisionSchema,
         connectionView:workflowConnectionSchema.optional().describe("Native exact saved-workflow ID only; not combinable with parameterView, full graph, topology or output-node listing."),
         parameterView: z.strictObject({
           search: z.string().max(pageLimits.searchLength).optional(),
+          kind: z.enum(["positive_prompt", "negative_prompt", "seed", "steps", "cfg", "sampler", "scheduler", "denoise", "width", "height", "batch_size", "frames", "fps", "model", "vae", "lora", "image", "video", "audio", "number", "string", "boolean"]).optional(),
+          exactKeys: z.array(z.string().min(1).max(256)).max(32).optional(),
           offset: z.number().int().min(0).max(1000000).optional(),
           limit: z.number().int().min(1).max(pageLimits.limit).optional(),
           includeChoices: z.boolean().optional(),
@@ -1532,12 +1595,12 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         }).optional().describe("Compact native parameter lookup; not combinable with a full graph, topology or output-node response."),
       }),
     },
-    async ({ workflowId, includePromptGraph, includeOutputNodes, includeTopology, liveChoices, parameterView, connectionView, expectedWorkflowUpdatedAt }, extra) => {
+    async ({ workflowId, includePromptGraph, includeOutputNodes, includeTopology, topologyOffset, topologyLimit, topologyClassFilter, liveChoices, parameterView, connectionView, expectedWorkflowUpdatedAt }, extra) => {
       ctx.store.syncIfModifiedExternally();
       if(connectionView!==undefined || expectedWorkflowUpdatedAt!==undefined){
         const proposedSource=connectionView?.proposedSource;
         const fail=(code:string,error:string,details:Record<string,unknown>={})=>jsonTextResult({code,error,...details,...(proposedSource?edgePreviewFlags:{})},[],true);
-        if(!connectionView || parameterView || includePromptGraph || includeTopology || includeOutputNodes)
+        if(!connectionView || parameterView || includePromptGraph || includeTopology || includeOutputNodes || topologyOffset!==undefined || topologyLimit!==undefined || topologyClassFilter!==undefined)
           return fail('WORKFLOW_CONNECTION_OPTION_CONFLICT','版本条件必须与 connectionView 一起使用；连线视图不能与参数页、完整图、拓扑或输出清单混用。');
         if(proposedSource){
           if(!connectionView.inputName||connectionView.offset!==undefined||connectionView.limit!==undefined)
@@ -1672,7 +1735,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         return jsonTextResult({ error: `Workflow "${workflowId}" not found.` }, [], true);
       }
       if (parameterView) {
-        if (includePromptGraph || includeTopology || includeOutputNodes)
+        if (includePromptGraph || includeTopology || includeOutputNodes || topologyOffset!==undefined || topologyLimit!==undefined || topologyClassFilter!==undefined)
           return jsonTextResult({ error: "parameterView 只返回参数页；完整图、拓扑或输出清单应另行读取。" },[],true);
         const wantCatalog = liveChoices && parameterView.includeChoices === true;
         const serial=epoch.value;
@@ -1695,6 +1758,16 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       if (serial !== epoch.value) throw Error("读取工作流期间连接已切换；请重试查看当前设备的参数。");
       const liveCatalogAvailable = !!objectInfo && typeof objectInfo === "object" && !Array.isArray(objectInfo) && Object.keys(objectInfo).length > 0;
       const params = liveChoices && liveCatalogAvailable ? enrichWorkflowParamsLive(wf.params, objectInfo) : wf.params;
+      const wantTopology = Boolean(includeTopology || topologyOffset !== undefined || topologyLimit !== undefined || topologyClassFilter !== undefined);
+      const topologyFilter = topologyClassFilter?.trim().toLowerCase();
+      const matchingTopologyTotal = wantTopology
+        ? Object.values(wf.apiPrompt || {}).filter((n) => n && typeof n === "object" && (!topologyFilter || String((n as any).class_type || "").toLowerCase().includes(topologyFilter))).length
+        : 0;
+      const topologyPage = wantTopology
+        ? extractWorkflowTopology(wf.apiPrompt, { offset: topologyOffset, limit: topologyLimit, classFilter: topologyClassFilter })
+        : undefined;
+      const effectiveTopoOffset = topologyOffset ?? 0;
+      const topologyTruncated = wantTopology && topologyPage !== undefined && effectiveTopoOffset + topologyPage.length < matchingTopologyTotal;
 
       return jsonTextResult({
         id: wf.id,
@@ -1711,7 +1784,17 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         loadArea: wf.loadArea,
         componentsCount: components.length,
         ...(includeOutputNodes ? { outputNodes: listOutputNodes(wf.apiPrompt, liveCatalogAvailable ? objectInfo : {}) } : {}),
-        ...(includeTopology ? { topology: extractWorkflowTopology(wf.apiPrompt) } : {}),
+        ...(wantTopology && topologyPage ? {
+          topology: topologyPage,
+          ...(topologyTruncated || topologyOffset !== undefined || topologyLimit !== undefined || topologyClassFilter !== undefined
+            ? {
+                topologyTotal: matchingTopologyTotal,
+                topologyOffset: effectiveTopoOffset,
+                topologyTruncated,
+                ...(topologyTruncated ? { topologyNextOffset: effectiveTopoOffset + topologyPage.length } : {}),
+              }
+            : {}),
+        } : {}),
         skillFiles,
         ...(includePromptGraph ? { apiPrompt: wf.apiPrompt } : {}),
       });
@@ -1723,9 +1806,10 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Update Saved ComfyUI Workflow",
       description:
-        "Update metadata (name, category, tags, description, notes) or default scalar parameters on an existing saved native workflow.",
+        "Update metadata (name, category, tags, description, notes) or default scalar parameters on an existing saved native workflow. Pass expectedWorkflowUpdatedAt to guard against concurrent edits.",
       inputSchema: z.strictObject({
         workflowId: z.string().describe("Workflow ID or exact name"),
+        expectedWorkflowUpdatedAt: workflowRevisionSchema,
         name: z.string().trim().min(1).max(160).optional(),
         category: z.string().max(100).optional(),
         tags: z.array(z.string().max(64)).max(24).optional(),
@@ -1734,20 +1818,37 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         params: z.record(z.string(), z.unknown()).optional(),
       }),
     },
-    async ({ workflowId, name, category, tags, description, notes, params }) => {
+    async ({ workflowId, expectedWorkflowUpdatedAt, name, category, tags, description, notes, params }) => {
       validateSkillReferenceImports(notes, undefined);
       ctx.store.syncIfModifiedExternally();
-      const wf = ctx.store.getWorkflow(workflowId,true);
+      let wf: WorkflowRecord | undefined;
+      if (expectedWorkflowUpdatedAt !== undefined) {
+        try {
+          wf = pinnedWorkflow(ctx.store, expectedWorkflowUpdatedAt, workflowId, false, true);
+        } catch (error) {
+          if (error instanceof WorkflowRevisionError) {
+            return jsonTextResult(error.detail, [], true);
+          }
+          throw error;
+        }
+      } else {
+        wf = ctx.store.getWorkflow(workflowId, true);
+      }
       if (!wf) {
         return jsonTextResult({ error: `Workflow "${workflowId}" not found.` }, [], true);
       }
-      const expectedUpdatedAt=wf.updatedAt;
+      const expectedUpdatedAt = wf.updatedAt;
       if (params && Object.keys(params).length > 0) {
         const { prompt, resolvedParams } = configuredPrompt(wf.apiPrompt, wf.params, params);
         wf.apiPrompt = prompt;
         wf.params = wf.params.map((p) =>
           p.key in resolvedParams ? { ...p, currentValue: resolvedParams[p.key] } : p,
         );
+        wf.loadArea = wf.loadArea.map((slot) => {
+          const liveVal = wf.apiPrompt[slot.nodeId]?.inputs?.[slot.inputName];
+          return typeof liveVal === "string" ? { ...slot, filename: liveVal } : slot;
+        });
+        wf.verified = false;
       }
       if (name !== undefined) wf.name = name;
       if (category !== undefined) wf.category = category;
@@ -1755,7 +1856,22 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       if (description !== undefined) wf.description = description;
       if (notes !== undefined) wf.notes = notes;
       wf.updatedAt = new Date().toISOString();
-      const saved = ctx.store.upsertWorkflow(wf, { overwrite: true,expectedUpdatedAt });
+      let saved: WorkflowRecord;
+      try {
+        saved = ctx.store.upsertWorkflow(wf, { overwrite: true, expectedUpdatedAt });
+      } catch (error) {
+        if (expectedWorkflowUpdatedAt !== undefined && error instanceof WorkflowVariantStoreError) {
+          try {
+            assertWorkflowRevision(ctx.store, expectedWorkflowUpdatedAt, wf.id);
+          } catch (revErr) {
+            if (revErr instanceof WorkflowRevisionError) {
+              return jsonTextResult(revErr.detail, [], true);
+            }
+          }
+        }
+        throw error;
+      }
+      ensureWorkflowSkillPack(ctx.store.paths.skillsDir, saved);
       if (notes !== undefined) {
         writeWorkflowReferenceImports(ctx.store.paths.skillsDir, saved.id, notes, undefined);
       }
@@ -1876,7 +1992,9 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       }
 
       checkCurrent(serial);
-      const analyzeCtx = await gatherAnalyzeContext(ctx.client, autoValidate ? undefined : []);
+      const analyzeCtx = autoValidate
+        ? await gatherAnalyzeContextForWorkflow(ctx.client, raw)
+        : await gatherAnalyzeContext(ctx.client, []);
       const validation = autoValidate ? await verifiedGraph(raw,true,{serial,url,info:analyzeCtx}) : undefined;
       checkCurrent(serial);
       const saved = importWorkflowJson(
@@ -2112,14 +2230,21 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         };
         const uploadPlan=planLoadArea(ctx,loadArea);
         const simulateLoad=Object.fromEntries(uploadPlan.map(p=>[p.slot,p.value]));
-        const info=await gatherAnalyzeContext(ctx.client);
+        const info=await gatherAnalyzeContextForWorkflow(ctx.client, wf?.apiPrompt ?? raw);
         checkBeforeFirstPrompt();
         // Convert raw UI graphs and validate the effective graph against one device
         // catalog, instead of downloading /object_info twice for an ad-hoc run.
         const basePrompt = wf?.apiPrompt ?? validateWorkflow(raw!, info).apiPrompt;
         const paramSpecs = wf?.params ?? extractWorkflowParams(basePrompt).params;
         const catalog=catalogFrom(info);
-        if (outputNodes && !catalog) throw Error('不能从当前设备获取节点目录，未核对指定输出；未提交。');
+        if (outputNodes && !catalog) {
+          throw new WorkflowPreflightError({
+            submitted: false,
+            code: "CATALOG_UNAVAILABLE",
+            error: "不能从当前设备获取节点目录，未核对指定输出；未提交。",
+            nextStep: "请确认 ComfyUI 已连接并可通过 /object_info 获取节点目录，或移除 outputNodes 后重验。",
+          });
+        }
         const prepared=prepareWorkflowVariants(basePrompt,paramSpecs,input,catalog,simulateLoad);
         const ensureAdmitted = async (rows:PreparedVariant[],mediaInputs?:LocalMedia[]) => {
           const checked=await checkVariants(rows,{url:pinnedUrl,serial:requestEpoch,info,mediaInputs},true,extra.signal);
@@ -2128,10 +2253,39 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           if (failed) {
             const errors=failed.issue?[failed.issue]:failed.validation?.issues.filter(i=>i.severity==='error')??[];
             const where=count>1?`第 ${failed.index+1} / ${count} 项`:'工作流';
-            throw Error(`${where}未通过本机执行检查；未提交：`+errors.slice(0,6).map(i=>i.message).join('；'));
+            const errorMsg=`${where}未通过本机执行检查；未提交：`+errors.slice(0,6).map(i=>i.message).join('；');
+            const v=failed.validation;
+            const nextStep = v?.untrustedNodes?.length
+              ? "检测到未授权的本地自定义节点：请用户在本机终端使用 configure --trust-device-node 授权后重试（AI 不可自行信任）。"
+              : v?.missingModels?.length
+                ? "请调用 comfyui_list_models 查找当前设备可用模型，并通过 params 覆盖对应模型文件名。"
+                : v?.missingNodes?.length
+                  ? "请调用 comfyui_validate_workflow({ includeNodeCandidates: true }) 排查缺失节点或改用已安装节点。"
+                  : "请调用 comfyui_validate_workflow({ includePlan: true }) 查看详细问题并修正参数后重试。";
+            throw new WorkflowPreflightError({
+              submitted: false,
+              code: failed.issue?.code || (v?.untrustedNodes?.length ? "UNTRUSTED_NODE" : v?.missingNodes?.length ? "MISSING_NODE" : v?.missingModels?.length ? "MISSING_MODEL" : "WORKFLOW_VALIDATION_FAILED"),
+              error: errorMsg,
+              ...(count > 1 ? { failedBatchIndex: failed.index } : {}),
+              issues: errors.slice(0, 12),
+              ...(v ? {
+                missingNodes: v.missingNodes,
+                missingModels: v.missingModels,
+                ...(v.untrustedNodes?.length ? { untrustedNodes: v.untrustedNodes } : {}),
+              } : {}),
+              nextStep,
+            });
           }
         };
-        if (prepared.batchIssue) throw Error('批次 Seed 策略未通过本机执行检查；未提交：'+prepared.batchIssue.message);
+        if (prepared.batchIssue) {
+          throw new WorkflowPreflightError({
+            submitted: false,
+            code: prepared.batchIssue.code,
+            error: "批次 Seed 策略未通过本机执行检查；未提交：" + prepared.batchIssue.message,
+            issues: [prepared.batchIssue],
+            nextStep: "请调整 seedStrategy / seedKey / batchCount 或改用 fixed 策略后重试。",
+          });
+        }
         await ensureAdmitted(prepared.rows,uploadPlan.flatMap(p=>p.media?[p.media]:[]));
         checkBeforeFirstPrompt();
         if (managed && !ctx.batches) throw Error("本机批次管理器不可用。");
@@ -2240,6 +2394,13 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           });
         }
       } catch(error) {
+        if (error instanceof WorkflowPreflightError) {
+          return jsonTextResult({
+            ...error.detail,
+            ...(reservedJobIds?{reservationRetained:true,jobIds:reservedJobIds}:{}),
+            ...(mediaUploadAttempted?{mediaUploadAttempted:true}:{}),
+          },[],true);
+        }
         if(!(error instanceof WorkflowRevisionError))throw error;
         return jsonTextResult({...error.detail,
           ...(reservedJobIds?{reservationRetained:true,jobIds:reservedJobIds}:{}),

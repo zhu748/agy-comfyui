@@ -43597,10 +43597,15 @@ var ComfyClient = class {
     }
   }
   async getObjectInfo(nodeType) {
-    const route = nodeType ? `/object_info/${encodeURIComponent(nodeType)}` : "/object_info";
-    const revision = this.endpointRevision, info = await this.requestJson(route, {}, 3e4, parseObjectInfoJson);
-    if (!nodeType && revision === this.endpointRevision)
+    if (nodeType) {
+      const route = `/object_info/${encodeURIComponent(nodeType)}`;
+      return this.requestJson(route, {}, 3e4, parseObjectInfoJson);
+    }
+    const revision = this.endpointRevision;
+    const info = await this.requestJson("/object_info", {}, 3e4, parseObjectInfoJson);
+    if (revision === this.endpointRevision) {
       this.catalog = { endpoint: this.baseUrl, at: Date.now(), info };
+    }
     return info;
   }
   /** Accept only this client's own fresh /object_info result (never caller-provided MCP metadata). */
@@ -45116,38 +45121,47 @@ var idRe = /^[a-zA-Z0-9_:-]{1,96}$/;
 var own2 = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 var record2 = (v) => v !== null && typeof v === "object" && !Array.isArray(v) && [Object.prototype, null].includes(Object.getPrototypeOf(v));
 var LOCAL_NODE_CLASSES = new Set(`
-CheckpointLoaderSimple VAELoader UNETLoader CLIPLoader DualCLIPLoader TripleCLIPLoader CLIPVisionLoader CLIPVisionEncode
-LoraLoader LoraLoaderModelOnly UpscaleModelLoader ImageUpscaleWithModel CLIPSetLastLayer
+CheckpointLoader CheckpointLoaderSimple unCLIPCheckpointLoader VAELoader UNETLoader CLIPLoader DualCLIPLoader TripleCLIPLoader QuadrupleCLIPLoader CLIPVisionLoader CLIPVisionEncode AudioEncoderLoader
+LoraLoader LoraLoaderModelOnly UpscaleModelLoader LatentUpscaleModelLoader ImageUpscaleWithModel HypernetworkLoader PhotoMakerLoader CLIPSetLastLayer
+PrimitiveInt PrimitiveFloat PrimitiveString PrimitiveStringMultiline PrimitiveBoolean
 CLIPTextEncode CLIPTextEncodeSDXL CLIPTextEncodeSDXLRefiner CLIPTextEncodeFlux FluxGuidance
-ConditioningCombine ConditioningConcat ConditioningAverage ConditioningZeroOut ConditioningSetArea ConditioningSetAreaPercentage ConditioningSetMask ConditioningSetTimestepRange
-KSampler KSamplerAdvanced EmptyLatentImage EmptySD3LatentImage EmptyHunyuanLatentVideo EmptyHunyuanLatentVideo15 EmptyLTXVLatentVideo EmptyWanLatentVideo
-ModelSamplingDiscrete ModelSamplingSD3 ModelSamplingFlux ModelSamplingAuraFlow
+ConditioningCombine ConditioningConcat ConditioningAverage ConditioningZeroOut ConditioningSetArea ConditioningSetAreaPercentage ConditioningSetMask ConditioningSetTimestepRange ConditioningSetProperties InstructPixToPixConditioning SD_4XUpscale_Conditioning LTXVConditioning
+KSampler KSamplerAdvanced EmptyLatentImage EmptySD3LatentImage EmptyFlux2LatentImage EmptyHunyuanLatentVideo EmptyHunyuanLatentVideo15 EmptyLTXVLatentVideo EmptyMochiLatentVideo EmptyWanLatentVideo
+ModelSamplingDiscrete ModelSamplingSD3 ModelSamplingFlux ModelSamplingAuraFlow ModelSamplingContinuousEDM ModelSamplingContinuousV
 VAEEncode VAEEncodeTiled VAEEncodeForInpaint VAEDecode VAEDecodeTiled InpaintModelConditioning
-ImageScale ImageScaleBy ImageCrop ImageBatch ImageFromBatch ImagePadForOutpaint ImageCompositeMasked EmptyImage
-SolidMask FeatherMask InvertMask GrowMask MaskComposite MaskToImage ImageToMask LatentCompositeMasked SetLatentNoiseMask
-LatentUpscale LatentUpscaleBy RepeatLatentBatch LatentFromBatch LatentComposite LatentCrop
+ImageScale ImageScaleBy ImageScaleToTotalPixels ImageCrop ImageBatch ImageFromBatch ImagePadForOutpaint ImageCompositeMasked ImageInvert ImageBlur ImageSharpen ImageQuantize EmptyImage
+SolidMask FeatherMask InvertMask GrowMask CropMask ThresholdMask MaskComposite MaskToImage ImageToMask LatentCompositeMasked SetLatentNoiseMask
+LatentUpscale LatentUpscaleBy LatentAdd LatentSubtract LatentMultiply LatentInterpolate LatentCut LatentBlend RepeatLatentBatch LatentFromBatch LatentComposite LatentCrop
 LoadImage LoadImageMask PreviewImage SaveImage SaveAnimatedWEBP SaveAnimatedPNG ControlNetLoader DiffControlNetLoader ControlNetApply ControlNetApplyAdvanced
-StyleModelLoader StyleModelApply DifferentialDiffusion PerturbedAttentionGuidance
-RandomNoise DisableNoise KSamplerSelect BasicScheduler BasicGuider CFGGuider DualCFGGuider SamplerCustom SamplerCustomAdvanced
-SplitSigmas SplitSigmasDenoise FlipSigmas KarrasScheduler ExponentialScheduler BetaSamplingScheduler SDTurboScheduler
-WanImageToVideo WanFirstLastFrameToVideo WanVaceToVideo Wan22ImageToVideoLatent WanCameraImageToVideo
+StyleModelLoader StyleModelApply GLIGENLoader GLIGENTextBoxApply DifferentialDiffusion PerturbedAttentionGuidance
+RandomNoise DisableNoise KSamplerSelect BasicScheduler Flux2Scheduler LTXVScheduler BasicGuider CFGGuider DualCFGGuider PerpNegGuider SamplerCustom SamplerCustomAdvanced
+SamplerDPMPP_2M_SDE SamplerDPMPP_SDE SamplerDPMPP_3M_SDE SamplerDPMAdaptative SamplerER_SDE SamplerEulerAncestral SamplerEulerAncestralCFGPP SamplerLCMUpscale SamplerLMS SamplerLCMS
+SplitSigmas SplitSigmasDenoise SamplingPercentToSigma FlipSigmas KarrasScheduler ExponentialScheduler PolyexponentialScheduler VPScheduler LaplaceScheduler AlignYourStepsScheduler GITScheduler BetaSamplingScheduler SDTurboScheduler
+WanImageToVideo WanFirstLastFrameToVideo WanVaceToVideo Wan22ImageToVideoLatent WanCameraImageToVideo WanPhantomSubjectToVideo
 LoadVideo CreateVideo SaveVideo SaveWEBM GetVideoComponents LoadAudio PreviewAudio SaveAudio SaveAudioAdvanced SaveAudioMP3 SaveAudioOpus EmptyAudio
 VAEDecodeAudio VAEEncodeAudio EmptyLatentAudio ConditioningStableAudioSeconds
 `.trim().split(/\s+/));
 var pathClasses = {
+  CheckpointLoader: { ckpt_name: "model" },
   CheckpointLoaderSimple: { ckpt_name: "model" },
+  unCLIPCheckpointLoader: { ckpt_name: "model" },
   VAELoader: { vae_name: "model" },
   UNETLoader: { unet_name: "model" },
   CLIPLoader: { clip_name: "model" },
   DualCLIPLoader: { clip_name1: "model", clip_name2: "model" },
   TripleCLIPLoader: { clip_name1: "model", clip_name2: "model", clip_name3: "model" },
+  QuadrupleCLIPLoader: { clip_name1: "model", clip_name2: "model", clip_name3: "model", clip_name4: "model" },
   LoraLoader: { lora_name: "model" },
   LoraLoaderModelOnly: { lora_name: "model" },
   ControlNetLoader: { control_net_name: "model" },
   DiffControlNetLoader: { control_net_name: "model" },
   StyleModelLoader: { style_model_name: "model" },
   GLIGENLoader: { gligen_name: "model" },
+  HypernetworkLoader: { hypernetwork_name: "model" },
+  PhotoMakerLoader: { photomaker_model_name: "model" },
+  AudioEncoderLoader: { audio_encoder_name: "model" },
   UpscaleModelLoader: { model_name: "model" },
+  LatentUpscaleModelLoader: { model_name: "model" },
   CLIPVisionLoader: { clip_name: "model" },
   LoadImage: { image: "image" },
   LoadImageMask: { image: "image" },
@@ -45166,13 +45180,22 @@ var specs = {
   denoise: [0, 1, 0],
   guidance: [0, 1e3, 0],
   fps: [1e-3, 240, 0],
+  frame_rate: [1e-3, 240, 0],
   length: [1, 4096, 1],
   start_at_step: [0, 1e4, 1],
   end_at_step: [0, 1e4, 1],
   strength_model: [-100, 100, 0],
   strength_clip: [-100, 100, 0],
+  strength: [-100, 100, 0],
+  max_shift: [0, 100, 0],
+  base_shift: [0, 100, 0],
+  shift: [0, 100, 0],
+  scale_by: [0.01, 16, 0],
+  tile_size: [64, 4096, 1],
+  overlap: [0, 1024, 1],
   crf: [0, 63, 0],
   duration: [0.01, 600, 0],
+  seconds: [0.01, 600, 0],
   sample_rate: [1e3, 192e3, 1],
   channels: [1, 2, 1]
 };
@@ -45321,19 +45344,46 @@ var numericNodeKeys = {
   SamplerCustom: ["noise_seed", "cfg"],
   CFGGuider: ["cfg"],
   FluxGuidance: ["guidance"],
+  Flux2Scheduler: ["steps", "width", "height"],
+  LTXVScheduler: ["steps", "max_shift", "base_shift"],
+  BetaSamplingScheduler: ["steps"],
+  AlignYourStepsScheduler: ["steps"],
+  GITScheduler: ["steps"],
+  KarrasScheduler: ["steps"],
+  ModelSamplingFlux: ["max_shift", "base_shift", "width", "height"],
+  ModelSamplingSD3: ["shift"],
+  ModelSamplingAuraFlow: ["shift"],
+  ControlNetApply: ["strength"],
+  ControlNetApplyAdvanced: ["strength", "start_percent", "end_percent"],
+  StyleModelApply: ["strength"],
+  VAEDecodeTiled: ["tile_size", "overlap", "temporal_size", "temporal_overlap"],
+  VAEEncodeTiled: ["tile_size", "overlap", "temporal_size", "temporal_overlap"],
   CLIPTextEncodeFlux: ["guidance"],
   CLIPTextEncodeSDXL: ["width", "height"],
   LoraLoader: ["strength_model", "strength_clip"],
   LoraLoaderModelOnly: ["strength_model"],
   ImageScale: ["width", "height"],
+  ImageScaleBy: ["scale_by"],
+  LatentUpscale: ["width", "height"],
+  LatentUpscaleBy: ["scale_by"],
   EmptyImage: ["width", "height", "batch_size"],
   CreateVideo: ["fps"],
+  LTXVConditioning: ["frame_rate"],
   SaveWEBM: ["fps", "crf"],
-  EmptyAudio: ["duration", "sample_rate", "channels"]
+  SaveAnimatedWEBP: ["fps"],
+  SaveAnimatedPNG: ["fps"],
+  EmptyAudio: ["duration", "sample_rate", "channels"],
+  EmptyLatentAudio: ["seconds", "batch_size"],
+  ConditioningStableAudioSeconds: ["seconds_start", "seconds_total"],
+  PrimitiveInt: ["value"],
+  PrimitiveFloat: ["value"]
 };
 function classify(cls, k, val, role) {
   if (textNodes.has(cls) && ["text", "text_l", "text_g", "clip_l", "t5xxl"].includes(k) && typeof val === "string")
     return role?.size === 1 && role.has("positive") ? "positive" : role?.size === 1 && role.has("negative") ? "negative" : "prompt";
+  if (cls === "PrimitiveString" || cls === "PrimitiveStringMultiline") {
+    if (k === "value" && typeof val === "string") return "prompt";
+  }
   const pc = own2(pathClasses, cls) ? pathClasses[cls] : void 0;
   if (pc && own2(pc, k) && typeof val === "string")
     return pc[k];
@@ -45347,9 +45397,9 @@ function classify(cls, k, val, role) {
       return "batch";
     return "number";
   }
-  if (typeof val === "string" && LOCAL_NODE_CLASSES.has(cls) && ["sampler_name", "scheduler", "weight_dtype", "type", "device", "upscale_method", "crop", "format", "codec", "add_noise", "return_with_leftover_noise"].includes(k))
+  if (typeof val === "string" && LOCAL_NODE_CLASSES.has(cls) && ["sampler_name", "scheduler", "weight_dtype", "type", "device", "upscale_method", "crop", "format", "codec", "add_noise", "return_with_leftover_noise", "sampling", "strength_type"].includes(k))
     return "option";
-  if (cls === "SaveVideo" && typeof val === "string" && /^(?:format\.)?codec(?:\.encoding)?$/.test(k))
+  if ((cls === "SaveVideo" || cls === "SaveAudioAdvanced") && typeof val === "string" && /^(?:format\.)?(?:codec(?:\.encoding)?|quality)$/.test(k))
     return "option";
   if (cls === "SaveVideo" && typeof val === "number" && /^(?:format\.)?codec\.encoding\.crf$/.test(k))
     return "number";
@@ -47311,13 +47361,15 @@ var JobManager = class _JobManager extends EventEmitter3 {
         (m) => Array.isArray(m) && m[0] === "execution_error"
       );
       const errPayload = errTuple?.[1] || {};
+      const rawTraceback = Array.isArray(errPayload.traceback) ? errPayload.traceback.filter((line2) => typeof line2 === "string").slice(-24).map((line2) => line2.length > 400 ? `${line2.slice(0, 400)}...` : line2) : void 0;
       this.finalizeError(job2, {
         message: String(
           errPayload.exception_message || "Execution failed (from history)"
         ),
         nodeId: errPayload.node_id ? String(errPayload.node_id) : void 0,
         nodeType: errPayload.node_type ? String(errPayload.node_type) : void 0,
-        exceptionType: errPayload.exception_type ? String(errPayload.exception_type) : void 0
+        exceptionType: errPayload.exception_type ? String(errPayload.exception_type) : void 0,
+        ...rawTraceback && rawTraceback.length > 0 ? { traceback: rawTraceback } : {}
       }, entry.outputs);
       return;
     }
@@ -54606,36 +54658,89 @@ var BUILTIN_WIDGET_FALLBACKS = {
   BasicScheduler: ["scheduler", "steps", "denoise"],
   KSamplerSelect: ["sampler_name"],
   CFGGuider: ["cfg"],
+  BasicGuider: [],
+  DualCFGGuider: ["cfg_conds", "cfg_cond2_negative", "style"],
+  FluxGuidance: ["guidance"],
+  Flux2Scheduler: ["steps", "width", "height"],
+  LTXVScheduler: ["steps", "max_shift", "base_shift", "stretch", "terminal"],
+  LTXVConditioning: ["frame_rate"],
+  ModelSamplingFlux: ["max_shift", "base_shift", "width", "height"],
+  ModelSamplingSD3: ["shift"],
+  ModelSamplingAuraFlow: ["shift"],
+  ModelSamplingDiscrete: ["sampling", "zsnr"],
+  SamplerCustomAdvanced: [],
   CLIPTextEncode: ["text"],
   CLIPTextEncodeSDXL: ["width", "height", "crop_w", "crop_h", "target_width", "target_height", "text_g", "text_l"],
   CLIPTextEncodeFlux: ["clip_l", "t5xxl", "guidance"],
+  CLIPSetLastLayer: ["stop_at_clip_layer"],
   CheckpointLoaderSimple: ["ckpt_name"],
+  CheckpointLoader: ["config_name", "ckpt_name"],
   UNETLoader: ["unet_name", "weight_dtype"],
   DualCLIPLoader: ["clip_name1", "clip_name2", "type", "device"],
+  TripleCLIPLoader: ["clip_name1", "clip_name2", "clip_name3"],
+  QuadrupleCLIPLoader: ["clip_name1", "clip_name2", "clip_name3", "clip_name4"],
   CLIPLoader: ["clip_name", "type", "device"],
+  CLIPVisionLoader: ["clip_name"],
+  AudioEncoderLoader: ["audio_encoder_name"],
   VAELoader: ["vae_name"],
   LoraLoader: ["lora_name", "strength_model", "strength_clip"],
   LoraLoaderModelOnly: ["lora_name", "strength_model"],
+  ControlNetLoader: ["control_net_name"],
+  DiffControlNetLoader: ["control_net_name"],
+  ControlNetApply: ["strength"],
+  ControlNetApplyAdvanced: ["strength", "start_percent", "end_percent"],
+  UpscaleModelLoader: ["model_name"],
+  LatentUpscaleModelLoader: ["model_name"],
+  StyleModelLoader: ["style_model_name"],
+  StyleModelApply: ["strength", "strength_type"],
+  GLIGENLoader: ["gligen_name"],
+  HypernetworkLoader: ["hypernetwork_name", "strength"],
+  PhotoMakerLoader: ["photomaker_model_name"],
   EmptyImage: ["width", "height", "batch_size", "color"],
   EmptyLatentImage: ["width", "height", "batch_size"],
   EmptySD3LatentImage: ["width", "height", "batch_size"],
+  EmptyFlux2LatentImage: ["width", "height", "batch_size"],
   EmptyHunyuanLatentVideo: ["width", "height", "length", "batch_size"],
+  EmptyLTXVLatentVideo: ["width", "height", "length", "batch_size"],
   EmptyWanLatentVideo: ["width", "height", "length", "batch_size"],
+  ImageScale: ["upscale_method", "width", "height", "crop"],
+  ImageScaleBy: ["upscale_method", "scale_by"],
+  LatentUpscale: ["upscale_method", "width", "height", "crop"],
+  LatentUpscaleBy: ["upscale_method", "scale_by"],
+  VAEDecodeTiled: ["tile_size", "overlap", "temporal_size", "temporal_overlap"],
+  VAEEncodeTiled: ["tile_size", "overlap", "temporal_size", "temporal_overlap"],
   LoadImage: ["image", "upload"],
   LoadImageMask: ["image", "channel", "upload"],
   LoadVideo: ["file", "upload"],
   LoadAudio: ["audio", "upload"],
+  CreateVideo: ["fps"],
   VHS_LoadVideo: ["video", "force_rate", "force_size", "custom_width", "custom_height", "frame_load_cap", "skip_first_frames", "select_every_nth"],
   VHS_VideoCombine: ["frame_rate", "loop_count", "filename_prefix", "format", "pingpong", "save_output"],
   SaveImage: ["filename_prefix"],
   SaveAnimatedWEBP: ["filename_prefix", "fps", "lossless", "quality", "method"],
+  SaveAnimatedPNG: ["filename_prefix", "fps", "compress_level"],
+  SaveWEBM: ["filename_prefix", "codec", "fps", "crf"],
+  EmptyAudio: ["duration", "sample_rate", "channels"],
+  EmptyLatentAudio: ["seconds", "batch_size"],
   SaveAudio: ["filename_prefix"],
+  SaveAudioMP3: ["filename_prefix", "quality"],
+  SaveAudioOpus: ["filename_prefix", "quality"],
   SaveVideo: ["filename_prefix", "format", "codec"],
+  PrimitiveInt: ["value"],
+  PrimitiveFloat: ["value"],
+  PrimitiveString: ["value"],
+  PrimitiveStringMultiline: ["value"],
+  PrimitiveBoolean: ["value"],
   PreviewImage: [],
   VAEDecode: [],
   VAEEncode: [],
+  VAEDecodeAudio: [],
+  VAEEncodeAudio: [],
   ConditioningZeroOut: [],
-  ConditioningCombine: []
+  ConditioningCombine: [],
+  ConditioningConcat: [],
+  ConditioningAverage: ["conditioning_to_strength"],
+  ConditioningSetAreaPercentage: ["width", "height", "x", "y", "strength"]
 };
 var CONTROL_WIDGET_INPUTS = /* @__PURE__ */ new Set(["seed", "noise_seed", "rand_seed"]);
 var DYNAMIC_COMBO_V3 = "COMFY_DYNAMICCOMBO_V3";
@@ -55011,7 +55116,41 @@ var SAMPLER_NODE_TYPES = /* @__PURE__ */ new Set([
   "RandomNoise",
   "BasicScheduler",
   "KSamplerSelect",
-  "CFGGuider"
+  "CFGGuider",
+  "DualCFGGuider",
+  "BasicGuider",
+  "PerpNegGuider",
+  "FluxGuidance",
+  "Flux2Scheduler",
+  "LTXVScheduler",
+  "BetaSamplingScheduler",
+  "AlignYourStepsScheduler",
+  "GITScheduler",
+  "PolyexponentialScheduler",
+  "SDTurboScheduler",
+  "KarrasScheduler",
+  "ExponentialScheduler",
+  "VPScheduler",
+  "LaplaceScheduler",
+  "SplitSigmas",
+  "SplitSigmasDenoise",
+  "SamplingPercentToSigma",
+  "SamplerDPMPP_2M_SDE",
+  "SamplerDPMPP_SDE",
+  "SamplerDPMPP_3M_SDE",
+  "SamplerDPMAdaptative",
+  "SamplerER_SDE",
+  "SamplerEulerAncestral",
+  "SamplerEulerAncestralCFGPP",
+  "SamplerLCMUpscale",
+  "SamplerLMS",
+  "SamplerLCMS",
+  "ModelSamplingFlux",
+  "ModelSamplingSD3",
+  "ModelSamplingAuraFlow",
+  "ModelSamplingDiscrete",
+  "ModelSamplingContinuousEDM",
+  "ModelSamplingContinuousV"
 ]);
 var MEDIA_LOAD_NODES = [
   { types: /^LoadImage(Mask)?$/i, mediaType: "image", inputName: "image", labelZh: "\u8F93\u5165\u56FE\u7247" },
@@ -55122,11 +55261,22 @@ function extractWorkflowParams(apiPrompt) {
         { inputName: "noise_seed", preferred: "seed", label: "Noise Seed", labelZh: "\u968F\u673A\u79CD\u5B50 (Seed)", kind: "seed", valueType: "integer", min: -1 },
         { inputName: "steps", preferred: "steps", label: "Steps", labelZh: "\u91C7\u6837\u6B65\u6570 (Steps)", kind: "steps", valueType: "integer", min: 1, max: 200, step: 1 },
         { inputName: "cfg", preferred: "cfg", label: "CFG Scale", labelZh: "\u63D0\u793A\u8BCD\u5F15\u5BFC (CFG)", kind: "cfg", valueType: "number", min: 0, max: 30, step: 0.5 },
+        { inputName: "cfg_conds", preferred: "cfg_conds", label: "CFG Conds", labelZh: "\u4E3B\u5F15\u5BFC\u5F3A\u5EA6 (CFG Conds)", kind: "cfg", valueType: "number", min: 0, max: 100, step: 0.5 },
+        { inputName: "cfg_cond2_negative", preferred: "cfg_cond2_negative", label: "CFG Negative", labelZh: "\u6B21\u5F15\u5BFC\u5F3A\u5EA6 (CFG Neg)", kind: "cfg", valueType: "number", min: 0, max: 100, step: 0.5 },
+        { inputName: "style", preferred: "style", label: "Guider Style", labelZh: "\u5F15\u5BFC\u98CE\u683C (Style)", kind: "string", valueType: "string" },
+        { inputName: "guidance", preferred: "guidance", label: "Guidance", labelZh: "Flux \u5F15\u5BFC\u5F3A\u5EA6 (Guidance)", kind: "cfg", valueType: "number", min: 0, max: 100, step: 0.5 },
         { inputName: "sampler_name", preferred: "sampler", label: "Sampler", labelZh: "\u91C7\u6837\u5668", kind: "sampler", valueType: "string" },
         { inputName: "scheduler", preferred: "scheduler", label: "Scheduler", labelZh: "\u8C03\u5EA6\u5668", kind: "scheduler", valueType: "string" },
         { inputName: "denoise", preferred: "denoise", label: "Denoise", labelZh: "\u91CD\u7ED8\u5E45\u5EA6 (Denoise)", kind: "denoise", valueType: "number", min: 0, max: 1, step: 0.05 },
-        { inputName: "start_at_step", preferred: "start_at_step", label: "Start Step", labelZh: "\u8D77\u59CB\u6B65\u6570", kind: "number", valueType: "integer", min: 0, max: 200, step: 1 },
+        { inputName: "start_at_step", preferred: "start_at_step", label: "Start Step", labelZh: "\u8D77\u59CB\u6B65\u6570", kind: "number", valueType: "integer", min: 0, max: 1e4, step: 1 },
         { inputName: "end_at_step", preferred: "end_at_step", label: "End Step", labelZh: "\u7ED3\u675F\u6B65\u6570", kind: "number", valueType: "integer", min: 1, max: 1e4, step: 1 },
+        { inputName: "max_shift", preferred: "max_shift", label: "Max Shift", labelZh: "\u6700\u5927\u504F\u79FB (Max Shift)", kind: "number", valueType: "number", min: 0, max: 100, step: 0.01 },
+        { inputName: "base_shift", preferred: "base_shift", label: "Base Shift", labelZh: "\u57FA\u7840\u504F\u79FB (Base Shift)", kind: "number", valueType: "number", min: 0, max: 100, step: 0.01 },
+        { inputName: "shift", preferred: "shift", label: "Shift", labelZh: "\u65F6\u95F4\u6B65\u504F\u79FB (Shift)", kind: "number", valueType: "number", min: 0, max: 100, step: 0.1 },
+        { inputName: "stretch", preferred: "stretch", label: "Stretch", labelZh: "LTXV \u62C9\u4F38", kind: "boolean", valueType: "boolean" },
+        { inputName: "terminal", preferred: "terminal", label: "Terminal", labelZh: "\u7EC8\u6B62\u6B65\u957F (Terminal)", kind: "number", valueType: "number", min: 0, max: 1, step: 0.01 },
+        { inputName: "sampling", preferred: "sampling", label: "Sampling Mode", labelZh: "\u91C7\u6837\u6A21\u5F0F", kind: "string", valueType: "string" },
+        { inputName: "zsnr", preferred: "zsnr", label: "Zero SNR", labelZh: "\u96F6\u7EC8\u7AEF\u4FE1\u566A\u6BD4 (ZSNR)", kind: "boolean", valueType: "boolean" },
         { inputName: "add_noise", preferred: "add_noise", label: "Add Noise", labelZh: "\u6DFB\u52A0\u566A\u58F0", kind: "string", valueType: "string" },
         { inputName: "return_with_leftover_noise", preferred: "return_with_leftover_noise", label: "Return Leftover Noise", labelZh: "\u4FDD\u7559\u5269\u4F59\u566A\u58F0", kind: "string", valueType: "string" }
       ];
@@ -55151,12 +55301,12 @@ function extractWorkflowParams(apiPrompt) {
         });
       }
     }
-    if (/Latent/i.test(classType) || typeof inputs.width === "number" && typeof inputs.height === "number") {
+    if (/Latent|Wan|ImageScale|ImageCrop|EmptyImage/i.test(classType) || typeof inputs.width === "number" || typeof inputs.height === "number" || typeof inputs.length === "number") {
       for (const dim of [
-        { name: "width", key: "width", label: "Width", labelZh: "\u5BBD\u5EA6 (Width)", kind: "width", min: 64, max: 4096, step: 8 },
-        { name: "height", key: "height", label: "Height", labelZh: "\u9AD8\u5EA6 (Height)", kind: "height", min: 64, max: 4096, step: 8 },
-        { name: "batch_size", key: "batch_size", label: "Batch Size", labelZh: "\u751F\u6210\u6279\u6B21 (Batch Size)", kind: "batch_size", min: 1, max: 16, step: 1 },
-        { name: "length", key: "frames", label: "Frames", labelZh: "\u89C6\u9891\u5E27\u6570 (Length)", kind: "frames", min: 1, max: 512, step: 1 }
+        { name: "width", key: "width", label: "Width", labelZh: "\u5BBD\u5EA6 (Width)", kind: "width", min: 64, max: 8192, step: 8 },
+        { name: "height", key: "height", label: "Height", labelZh: "\u9AD8\u5EA6 (Height)", kind: "height", min: 64, max: 8192, step: 8 },
+        { name: "batch_size", key: "batch_size", label: "Batch Size", labelZh: "\u751F\u6210\u6279\u6B21 (Batch Size)", kind: "batch_size", min: 1, max: 64, step: 1 },
+        { name: "length", key: "frames", label: "Frames", labelZh: "\u89C6\u9891\u5E27\u6570 (Length)", kind: "frames", min: 1, max: 4096, step: 1 }
       ]) {
         const val = inputs[dim.name];
         if (typeof val !== "number") continue;
@@ -55176,6 +55326,79 @@ function extractWorkflowParams(apiPrompt) {
           max: dim.max,
           step: dim.step
         });
+      }
+      if (typeof inputs.scale_by === "number") {
+        params.push({
+          key: claimKey("scale_by", nodeId, "scale_by"),
+          label: "Scale Factor",
+          labelZh: "\u7F29\u653E\u500D\u7387",
+          kind: "number",
+          valueType: "number",
+          nodeId,
+          nodeType: classType,
+          nodeTitle: title,
+          inputName: "scale_by",
+          defaultValue: inputs.scale_by,
+          currentValue: inputs.scale_by,
+          min: 0.01,
+          max: 16,
+          step: 0.1
+        });
+      }
+    }
+    if (/Tiled/i.test(classType)) {
+      for (const [field, pref, label, labelZh, min, max2] of [
+        ["tile_size", "tile_size", "Tile Size", "\u5206\u5757\u5927\u5C0F", 64, 4096],
+        ["overlap", "tile_overlap", "Tile Overlap", "\u5206\u5757\u91CD\u53E0", 0, 1024],
+        ["temporal_size", "temporal_size", "Temporal Tile Size", "\u65F6\u5E8F\u5206\u5757\u5927\u5C0F", 8, 512],
+        ["temporal_overlap", "temporal_overlap", "Temporal Overlap", "\u65F6\u5E8F\u91CD\u53E0", 0, 256]
+      ]) {
+        if (typeof inputs[field] === "number") {
+          params.push({
+            key: claimKey(pref, nodeId, field),
+            label,
+            labelZh,
+            kind: "number",
+            valueType: "integer",
+            nodeId,
+            nodeType: classType,
+            nodeTitle: title,
+            inputName: field,
+            defaultValue: inputs[field],
+            currentValue: inputs[field],
+            min,
+            max: max2,
+            step: 8
+          });
+        }
+      }
+    }
+    if (/Audio/i.test(classType)) {
+      for (const [field, pref, label, labelZh, vt, min, max2] of [
+        ["duration", "duration", "Audio Duration", "\u97F3\u9891\u65F6\u957F (\u79D2)", "number", 0.01, 600],
+        ["seconds", "duration", "Audio Duration", "\u97F3\u9891\u65F6\u957F (\u79D2)", "number", 0.01, 600],
+        ["sample_rate", "sample_rate", "Sample Rate", "\u91C7\u6837\u7387", "integer", 1e3, 192e3],
+        ["channels", "channels", "Channels", "\u58F0\u9053\u6570", "integer", 1, 8],
+        ["seconds_start", "seconds_start", "Start Seconds", "\u8D77\u59CB\u65F6\u95F4 (\u79D2)", "number", 0, 600],
+        ["seconds_total", "seconds_total", "Total Seconds", "\u603B\u65F6\u957F (\u79D2)", "number", 0.01, 600]
+      ]) {
+        if (typeof inputs[field] === "number") {
+          params.push({
+            key: claimKey(pref, nodeId, field),
+            label,
+            labelZh,
+            kind: "number",
+            valueType: vt,
+            nodeId,
+            nodeType: classType,
+            nodeTitle: title,
+            inputName: field,
+            defaultValue: inputs[field],
+            currentValue: inputs[field],
+            min,
+            max: max2
+          });
+        }
       }
     }
     for (const [inName, val] of Object.entries(inputs)) {
@@ -55236,11 +55459,11 @@ function extractWorkflowParams(apiPrompt) {
           defaultValue: val,
           currentValue: val
         });
-      } else if (inName === "model_name" && /Upscale/i.test(classType)) {
+      } else if (inName === "model_name" && /Upscale|ModelPatch|Controlnet/i.test(classType)) {
         params.push({
-          key: claimKey("upscale_model", nodeId, inName),
-          label: "Upscale Model",
-          labelZh: "\u8D85\u5206\u653E\u5927\u6A21\u578B",
+          key: claimKey(/Upscale/i.test(classType) ? "upscale_model" : "model_patch", nodeId, inName),
+          label: /Upscale/i.test(classType) ? "Upscale Model" : "Model Patch",
+          labelZh: /Upscale/i.test(classType) ? "\u8D85\u5206\u653E\u5927\u6A21\u578B" : "\u6A21\u578B\u8865\u4E01",
           kind: "model",
           valueType: "string",
           nodeId,
@@ -55250,7 +55473,7 @@ function extractWorkflowParams(apiPrompt) {
           defaultValue: val,
           currentValue: val
         });
-      } else if (["clip_name", "clip_name1", "clip_name2", "clip_name3"].includes(inName)) {
+      } else if (["clip_name", "clip_name1", "clip_name2", "clip_name3", "clip_name4"].includes(inName)) {
         params.push({
           key: claimKey(inName, nodeId, inName),
           label: `CLIP (${inName})`,
@@ -55261,6 +55484,58 @@ function extractWorkflowParams(apiPrompt) {
           nodeType: classType,
           nodeTitle: title,
           inputName: inName,
+          defaultValue: val,
+          currentValue: val
+        });
+      } else if (["audio_encoder_name", "style_model_name", "gligen_name", "hypernetwork_name", "photomaker_model_name", "ipadapter_file"].includes(inName)) {
+        const shortPref = inName.replace(/_name$|_file$/, "");
+        params.push({
+          key: claimKey(shortPref, nodeId, inName),
+          label: `Model (${inName})`,
+          labelZh: inName === "audio_encoder_name" ? "\u97F3\u9891\u7F16\u7801\u5668" : `\u9644\u52A0\u6A21\u578B (${shortPref})`,
+          kind: "model",
+          valueType: "string",
+          nodeId,
+          nodeType: classType,
+          nodeTitle: title,
+          inputName: inName,
+          defaultValue: val,
+          currentValue: val
+        });
+      }
+    }
+    if (classType === "CLIPSetLastLayer" && typeof inputs.stop_at_clip_layer === "number") {
+      params.push({
+        key: claimKey("stop_at_clip_layer", nodeId, "stop_at_clip_layer"),
+        label: "CLIP Stop At Layer",
+        labelZh: "CLIP \u622A\u65AD\u5C42\u6570",
+        kind: "number",
+        valueType: "integer",
+        nodeId,
+        nodeType: classType,
+        nodeTitle: title,
+        inputName: "stop_at_clip_layer",
+        defaultValue: inputs.stop_at_clip_layer,
+        currentValue: inputs.stop_at_clip_layer,
+        min: -24,
+        max: -1,
+        step: 1
+      });
+    }
+    if (/^Primitive(?:Int|Float|String|StringMultiline|Boolean)$/i.test(classType) && inputs.value !== void 0 && !Array.isArray(inputs.value)) {
+      const val = inputs.value;
+      if (typeof val === "string" || typeof val === "number" || typeof val === "boolean") {
+        const vt = typeof val === "boolean" ? "boolean" : typeof val === "string" ? "string" : classType === "PrimitiveInt" ? "integer" : "number";
+        params.push({
+          key: claimKey("primitive_value", nodeId, "value"),
+          label: title || `${classType} #${nodeId}`,
+          labelZh: title || `\u5168\u5C40\u53C2\u6570 #${nodeId}`,
+          kind: vt === "boolean" ? "boolean" : vt === "string" ? "string" : "number",
+          valueType: vt,
+          nodeId,
+          nodeType: classType,
+          nodeTitle: title,
+          inputName: "value",
           defaultValue: val,
           currentValue: val
         });
@@ -55379,7 +55654,7 @@ function extractWorkflowParams(apiPrompt) {
         step: 1
       });
     }
-    if (/SaveVideo|VHS_VideoCombine|SaveWEBM/i.test(classType)) {
+    if (/SaveVideo|VHS_VideoCombine|SaveWEBM|SaveAnimatedPNG|SaveAnimatedWEBP/i.test(classType)) {
       if (typeof inputs.crf === "number") {
         params.push({
           key: claimKey("crf", nodeId, "crf"),
@@ -55428,6 +55703,75 @@ function extractWorkflowParams(apiPrompt) {
           currentValue: inputs.codec
         });
       }
+      if (typeof inputs.lossless === "boolean") {
+        params.push({
+          key: claimKey("lossless", nodeId, "lossless"),
+          label: "Lossless",
+          labelZh: "\u65E0\u635F\u538B\u7F29",
+          kind: "boolean",
+          valueType: "boolean",
+          nodeId,
+          nodeType: classType,
+          nodeTitle: title,
+          inputName: "lossless",
+          defaultValue: inputs.lossless,
+          currentValue: inputs.lossless
+        });
+      }
+      for (const [k, v] of Object.entries(inputs)) {
+        if (!/^format\.(?:codec(?:\.encoding(?:\.crf)?)?|quality)$/.test(k) || Array.isArray(v)) continue;
+        if (typeof v === "number") {
+          params.push({
+            key: claimKey("crf", nodeId, k),
+            label: `Video ${k}`,
+            labelZh: `\u7F16\u7801\u53C2\u6570 (${k})`,
+            kind: "number",
+            valueType: "number",
+            nodeId,
+            nodeType: classType,
+            nodeTitle: title,
+            inputName: k,
+            defaultValue: v,
+            currentValue: v,
+            min: 0,
+            max: 63,
+            step: 1
+          });
+        } else if (typeof v === "string") {
+          const last = k.split(".").at(-1) || k;
+          params.push({
+            key: claimKey(last === "codec" ? "video_codec" : last, nodeId, k),
+            label: `Video ${k}`,
+            labelZh: last === "codec" ? "\u89C6\u9891\u7F16\u7801" : `\u683C\u5F0F\u9009\u9879 (${k})`,
+            kind: "string",
+            valueType: "string",
+            nodeId,
+            nodeType: classType,
+            nodeTitle: title,
+            inputName: k,
+            defaultValue: v,
+            currentValue: v
+          });
+        }
+      }
+    }
+    if (/Audio/i.test(classType)) {
+      for (const [k, v] of Object.entries(inputs)) {
+        if (!["format", "quality", "format.quality"].includes(k) || typeof v !== "string" || Array.isArray(v)) continue;
+        params.push({
+          key: claimKey(k === "format" ? "audio_format" : "audio_quality", nodeId, k),
+          label: `Audio ${k}`,
+          labelZh: k === "format" ? "\u97F3\u9891\u683C\u5F0F" : "\u97F3\u9891\u97F3\u8D28",
+          kind: "string",
+          valueType: "string",
+          nodeId,
+          nodeType: classType,
+          nodeTitle: title,
+          inputName: k,
+          defaultValue: v,
+          currentValue: v
+        });
+      }
     }
     if (typeof inputs.filename_prefix === "string" && /Save/i.test(classType)) {
       params.push({
@@ -55468,11 +55812,30 @@ function resolveChoicesFromObjectInfoSpec(spec) {
   }
   return void 0;
 }
+function lookupInputSpec(nodeDef, inputName, currentParams, nodeId) {
+  const direct = nodeDef?.input?.required?.[inputName] || nodeDef?.input?.optional?.[inputName];
+  if (direct) return direct;
+  if (!inputName.includes(".")) return void 0;
+  const parts = inputName.split(".");
+  let rootSpec = nodeDef?.input?.required?.[parts[0]] || nodeDef?.input?.optional?.[parts[0]];
+  for (let i = 1; i < parts.length; i++) {
+    if (!Array.isArray(rootSpec) || String(rootSpec[0] || "").toUpperCase() !== "COMFY_DYNAMICCOMBO_V3") return void 0;
+    const options = rootSpec[1]?.options;
+    if (!Array.isArray(options)) return void 0;
+    const prefix = parts.slice(0, i).join(".");
+    const parentVal = currentParams?.find((p) => p.nodeId === nodeId && p.inputName === prefix)?.currentValue;
+    const branch = options.find((opt2) => opt2?.key === parentVal);
+    if (!branch) return void 0;
+    const childName = parts[i];
+    rootSpec = branch.inputs?.required?.[childName] || branch.inputs?.optional?.[childName];
+  }
+  return rootSpec;
+}
 function enrichWorkflowParamsLive(params, objectInfo) {
   if (!objectInfo) return params;
   return params.map((param) => {
     const nodeDef = Object.hasOwn(objectInfo, param.nodeType) ? objectInfo[param.nodeType] : void 0;
-    const spec = nodeDef?.input?.required?.[param.inputName] || nodeDef?.input?.optional?.[param.inputName];
+    const spec = lookupInputSpec(nodeDef, param.inputName, params, param.nodeId);
     if (!Array.isArray(spec)) return param;
     const choices = resolveChoicesFromObjectInfoSpec(spec);
     const enriched = { ...param };
@@ -55487,8 +55850,15 @@ function enrichWorkflowParamsLive(params, objectInfo) {
     return enriched;
   });
 }
-function extractWorkflowTopology(apiPrompt) {
-  return Object.entries(apiPrompt || {}).filter(([, n]) => n && typeof n === "object").slice(0, 200).map(([id2, node2]) => {
+function extractWorkflowTopology(apiPrompt, options = {}) {
+  const offset = typeof options.offset === "number" && Number.isFinite(options.offset) && options.offset > 0 ? Math.floor(options.offset) : 0;
+  const limit = typeof options.limit === "number" && Number.isFinite(options.limit) && options.limit > 0 ? Math.min(200, Math.floor(options.limit)) : 200;
+  const filter = options.classFilter?.trim().toLowerCase();
+  return Object.entries(apiPrompt || {}).filter(([, n]) => {
+    if (!n || typeof n !== "object") return false;
+    if (filter && !String(n.class_type || "").toLowerCase().includes(filter)) return false;
+    return true;
+  }).slice(offset, offset + limit).map(([id2, node2]) => {
     const inputs = {};
     for (const [k, v] of Object.entries(node2.inputs || {})) {
       if (Array.isArray(v) && v.length >= 2) {
@@ -55533,11 +55903,18 @@ function applyWorkflowParams(baseApiPrompt, paramSpecs, overrides2 = {}, options
     const dotMatch = /^([^.]+)\.(.+)$/.exec(rawKey);
     if (dotMatch && Object.hasOwn(prompt, dotMatch[1]) && prompt[dotMatch[1]]?.inputs) {
       const [, nId, inName] = dotMatch;
-      const value = isSeedInput(inName) ? resolveSeed(rawVal, () => rollSeed(nId, inName)) : rawVal;
+      const matchingSpecs = paramSpecs.filter((s) => s.nodeId === nId && s.inputName === inName);
+      let value;
+      if (isSeedInput(inName)) {
+        value = resolveSeed(rawVal, () => rollSeed(nId, inName));
+      } else if (matchingSpecs.some((s) => s.valueType === "integer") && typeof rawVal === "number" && Number.isFinite(rawVal)) {
+        value = Math.round(rawVal);
+      } else {
+        value = rawVal;
+      }
       prompt[nId].inputs[inName] = value;
       resolvedParams[rawKey] = value;
-      for (const s of paramSpecs)
-        if (s.nodeId === nId && s.inputName === inName) resolvedParams[s.key] = value;
+      for (const s of matchingSpecs) resolvedParams[s.key] = value;
       continue;
     }
     const exact = specByKey.get(rawKey) ?? (rawKey === "prompt" ? specByKey.get("positive_prompt") : void 0);
@@ -55579,18 +55956,39 @@ var MODEL_INPUT_TO_FOLDER = {
   clip_name1: ["text_encoders", "clip"],
   clip_name2: ["text_encoders", "clip"],
   clip_name3: ["text_encoders", "clip"],
+  clip_name4: ["text_encoders", "clip"],
+  audio_encoder_name: ["audio_encoders"],
   control_net_name: ["controlnet"],
-  model_name: ["upscale_models", "sams", "facerestore_models"],
+  model_name: ["upscale_models", "latent_upscale_models", "sams", "facerestore_models", "model_patches"],
   style_model_name: ["style_models"],
-  gligen_name: ["gligen"]
+  gligen_name: ["gligen"],
+  hypernetwork_name: ["hypernetworks"],
+  photomaker_model_name: ["photomaker"],
+  ipadapter_file: ["ipadapter"]
 };
 var CLASS_INPUT_TO_FOLDER = {
+  CheckpointLoader: { ckpt_name: ["checkpoints"] },
+  unCLIPCheckpointLoader: { ckpt_name: ["checkpoints"] },
+  UNETLoader: { unet_name: ["diffusion_models", "unet"] },
+  VAELoader: { vae_name: ["vae"] },
+  CLIPLoader: { clip_name: ["text_encoders", "clip"] },
+  DualCLIPLoader: { clip_name1: ["text_encoders", "clip"], clip_name2: ["text_encoders", "clip"] },
+  TripleCLIPLoader: { clip_name1: ["text_encoders", "clip"], clip_name2: ["text_encoders", "clip"], clip_name3: ["text_encoders", "clip"] },
+  QuadrupleCLIPLoader: { clip_name1: ["text_encoders", "clip"], clip_name2: ["text_encoders", "clip"], clip_name3: ["text_encoders", "clip"], clip_name4: ["text_encoders", "clip"] },
   CLIPVisionLoader: { clip_name: ["clip_vision"] },
+  AudioEncoderLoader: { audio_encoder_name: ["audio_encoders"] },
+  LoraLoader: { lora_name: ["loras"] },
+  LoraLoaderModelOnly: { lora_name: ["loras"] },
   UpscaleModelLoader: { model_name: ["upscale_models"] },
+  LatentUpscaleModelLoader: { model_name: ["latent_upscale_models", "upscale_models"] },
+  ModelPatchLoader: { model_name: ["model_patches"] },
+  QwenImageDiffsynthControlnet: { model_name: ["model_patches"] },
   ControlNetLoader: { control_net_name: ["controlnet"] },
   DiffControlNetLoader: { control_net_name: ["controlnet"] },
   StyleModelLoader: { style_model_name: ["style_models"] },
-  GLIGENLoader: { gligen_name: ["gligen"] }
+  GLIGENLoader: { gligen_name: ["gligen"] },
+  HypernetworkLoader: { hypernetwork_name: ["hypernetworks"] },
+  PhotoMakerLoader: { photomaker_model_name: ["photomaker"] }
 };
 var DEFAULT_MODEL_FOLDERS = [
   "checkpoints",
@@ -55601,10 +55999,13 @@ var DEFAULT_MODEL_FOLDERS = [
   "text_encoders",
   "clip",
   "clip_vision",
+  "audio_encoders",
   "controlnet",
   "upscale_models",
+  "latent_upscale_models",
   "style_models",
-  "gligen"
+  "gligen",
+  "model_patches"
 ];
 function getModelFoldersForInput(classType, inputName) {
   return CLASS_INPUT_TO_FOLDER[classType]?.[inputName] || MODEL_INPUT_TO_FOLDER[inputName];
@@ -55615,12 +56016,57 @@ function declaredModelChoices(def, input2) {
   const choices = Array.isArray(spec[0]) ? spec[0] : spec[0] === "COMBO" ? spec[1]?.options : void 0;
   return Array.isArray(choices) && choices.every((v) => typeof v === "string") ? choices : void 0;
 }
-async function gatherAnalyzeContext(client, neededFolders) {
+function neededModelFoldersForGraph(apiPrompt, objectInfo) {
+  const folders = /* @__PURE__ */ new Set();
+  for (const node2 of Object.values(apiPrompt || {})) {
+    if (!node2 || typeof node2 !== "object") continue;
+    const classType = String(node2.class_type || "");
+    if (!classType) continue;
+    const def = objectInfo && Object.hasOwn(objectInfo, classType) ? objectInfo[classType] : void 0;
+    const inputs = node2.inputs || {};
+    for (const [inputName, value] of Object.entries(inputs)) {
+      if (typeof value !== "string") continue;
+      const mappedFolders = getModelFoldersForInput(classType, inputName);
+      if (!mappedFolders || mappedFolders.length === 0) continue;
+      const declared = def ? declaredModelChoices(def, inputName) : void 0;
+      if (!declared || declared.length === 0) {
+        for (const f of mappedFolders) folders.add(f);
+      }
+    }
+  }
+  return Array.from(folders);
+}
+async function gatherAnalyzeContextForWorkflow(client, rawWorkflow) {
+  if (!client) return {};
+  if (!rawWorkflow) return gatherAnalyzeContext(client);
+  let objectInfo;
+  try {
+    objectInfo = await client.getObjectInfo();
+  } catch {
+    return gatherAnalyzeContext(client);
+  }
+  let neededFolders;
+  try {
+    const converted = convertWorkflowToApi(rawWorkflow, objectInfo);
+    neededFolders = neededModelFoldersForGraph(converted.apiPrompt, objectInfo);
+  } catch {
+    neededFolders = void 0;
+  }
+  if (neededFolders && neededFolders.length === 0) {
+    return { objectInfo, modelsByFolder: {} };
+  }
+  return gatherAnalyzeContext(client, neededFolders, objectInfo);
+}
+async function gatherAnalyzeContext(client, neededFolders, preloadedObjectInfo) {
   if (!client) return {};
   const ctx = {};
-  try {
-    ctx.objectInfo = await client.getObjectInfo();
-  } catch {
+  if (preloadedObjectInfo) {
+    ctx.objectInfo = preloadedObjectInfo;
+  } else {
+    try {
+      ctx.objectInfo = await client.getObjectInfo();
+    } catch {
+    }
   }
   let targetFolders = neededFolders;
   if (!targetFolders) {
@@ -55637,14 +56083,16 @@ async function gatherAnalyzeContext(client, neededFolders) {
     }
   }
   const modelsByFolder = {};
-  await Promise.all(
-    targetFolders.map(async (folder) => {
-      try {
-        modelsByFolder[folder] = await client.getModels(folder);
-      } catch {
-      }
-    })
-  );
+  if (targetFolders.length > 0) {
+    await Promise.all(
+      targetFolders.map(async (folder) => {
+        try {
+          modelsByFolder[folder] = await client.getModels(folder);
+        } catch {
+        }
+      })
+    );
+  }
   ctx.modelsByFolder = modelsByFolder;
   return ctx;
 }
@@ -56230,7 +56678,22 @@ function parameterChoices(param, catalog) {
   return Array.isArray(param?.choices) ? { source: "saved", values: param.choices } : { source: catalog ? "unavailable" : void 0 };
 }
 function workflowParameterPage(params, options = {}, catalog) {
-  return projectParameterPage(params, options, catalog, WORKFLOW_PARAMETER_PAGE_LIMITS.limit, (_param, row) => row);
+  return projectParameterPage(params, options, catalog, WORKFLOW_PARAMETER_PAGE_LIMITS.limit, (param, row) => {
+    const enriched = { ...row };
+    if (boundedLiteral(param.loadAreaSlot, WORKFLOW_PARAMETER_PAGE_LIMITS.identifierBytes)) {
+      enriched.loadAreaSlot = param.loadAreaSlot;
+    }
+    const spec = parameterInputSpec(param, catalog)?.spec;
+    const metadata = Array.isArray(spec) ? spec[1] : void 0;
+    for (const bound of ["min", "max", "step"]) {
+      const live = ownValue(metadata, bound);
+      const n = live === void 0 ? param[bound] : live;
+      if (typeof n === "number" && Number.isFinite(n) && (!(param.kind === "seed" || Number.isInteger(n)) || Number.isSafeInteger(n))) {
+        enriched[bound] = n;
+      }
+    }
+    return enriched;
+  });
 }
 function projectParameterPage(params, options, catalog, maxRows, decorate) {
   const { identifierBytes, choiceBytes, searchLength } = WORKFLOW_PARAMETER_PAGE_LIMITS;
@@ -56956,6 +57419,7 @@ var REQUIRED_RUNTIME_FILES = [
 ];
 var MANAGED_SYNC_ENTRIES = [
   "plugin.json",
+  ".antigravity-plugin",
   "mcp_config.json",
   "hooks.json",
   "dist",
@@ -56975,6 +57439,7 @@ var MANAGED_SYNC_ENTRIES = [
   "NOTICES.md",
   "licenses",
   "README.md",
+  "REVIEW.zh-CN.md",
   "CHANGELOG.md",
   "ARCHITECTURE.md",
   "RESEARCH.md",
@@ -57145,7 +57610,7 @@ function detectInstallInfo(pluginRootInput, dataDir) {
     let receiptSidecar = false;
     try {
       const receipt = JSON.parse(fs22.readFileSync(receiptFile, "utf8"));
-      receiptSidecar = Boolean(receipt.sidecarDefinition);
+      receiptSidecar = typeof receipt.sidecarDefinition === "boolean" ? receipt.sidecarDefinition : fs22.existsSync(path24.join(pluginRoot, "sidecars"));
     } catch {
     }
     return {
@@ -57230,7 +57695,7 @@ function buildManualCommands(info) {
   }
   return [
     `\u4E0B\u8F7D\u5E76\u89E3\u538B ${UPDATE_REPO_URL}/archive/refs/heads/${UPDATE_BRANCH}.zip`,
-    info.installMode === "managed" ? `\u5728\u539F\u76EE\u5F55\u8FD0\u884C .\\Uninstall.ps1 \u540E\uFF0C\u5728\u65B0\u76EE\u5F55\u8FD0\u884C .\\Install.ps1${info.receiptSidecar ? " -WithSidecar" : ""}\uFF0C\u7136\u540E\u91CD\u8F7D Antigravity` : `\u5C06\u65B0\u7248\u672C\u76EE\u5F55\u8986\u76D6\u63D2\u4EF6\u76EE\u5F55\u540E\u91CD\u8F7D Antigravity`
+    info.installMode === "managed" ? `\u5148\u9000\u51FA Antigravity \u5E76\u4ECE\u5176\u4ED6\u76EE\u5F55\u6267\u884C node "${path24.join(info.pluginRoot, "scripts", "windows", "manage.mjs")}" uninstall\uFF0C\u518D\u5728\u65B0\u89E3\u538B\u76EE\u5F55\u8FD0\u884C .\\Install.ps1${info.receiptSidecar ? " -WithSidecar" : ""}\uFF0C\u968F\u540E\u91CD\u8F7D Antigravity` : `\u5C06\u65B0\u7248\u672C\u76EE\u5F55\u8986\u76D6\u63D2\u4EF6\u76EE\u5F55\u540E\u91CD\u8F7D Antigravity`
   ];
 }
 async function checkPluginUpdate(options = {}) {
@@ -57374,24 +57839,56 @@ function validateExtractedPluginDir(dir) {
   }
   return meta3.version.trim();
 }
+function isExecutableFile(candidatePath) {
+  try {
+    const st = fs22.statSync(candidatePath);
+    if (!st.isFile()) return false;
+    if (process.platform !== "win32") {
+      fs22.accessSync(candidatePath, fs22.constants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 function findOfficialAgyCli(explicitPath) {
-  if (explicitPath) {
-    try {
-      if (fs22.existsSync(explicitPath)) return explicitPath;
-    } catch {
-      return null;
+  const leaf = process.platform === "win32" ? "agy.exe" : "agy";
+  for (const direct of [explicitPath, process.env.AGY_CLI]) {
+    const cleaned = direct?.trim();
+    if (cleaned && path24.isAbsolute(cleaned) && isExecutableFile(cleaned)) {
+      return cleaned;
     }
   }
-  const leaf = process.platform === "win32" ? "agy.exe" : "agy";
+  const searchDirs = [];
   for (let dir of (process.env.PATH || "").split(path24.delimiter)) {
     dir = dir.replace(/^"(.*)"$/, "$1");
-    if (!dir || !path24.isAbsolute(dir)) continue;
-    const p = path24.join(dir, leaf);
-    try {
-      const st = fs22.lstatSync(p);
-      if (st.isFile() || st.isSymbolicLink()) return p;
-    } catch {
-    }
+    if (dir && path24.isAbsolute(dir)) searchDirs.push(dir);
+  }
+  const home = os4.homedir();
+  if (process.platform === "win32") {
+    const localAppData = process.env.LOCALAPPDATA?.trim() || path24.join(home, "AppData", "Local");
+    searchDirs.push(
+      path24.join(localAppData, "Programs", "antigravity", "bin"),
+      path24.join(localAppData, "Antigravity", "bin"),
+      path24.join(localAppData, "Programs", "Antigravity"),
+      path24.join(home, ".gemini", "bin")
+    );
+  } else {
+    searchDirs.push(
+      path24.join(home, ".gemini", "bin"),
+      path24.join(home, ".local", "bin"),
+      "/opt/antigravity/bin",
+      "/usr/local/bin",
+      ...process.platform === "darwin" ? ["/Applications/Antigravity.app/Contents/Resources/app/bin"] : []
+    );
+  }
+  const seen = /* @__PURE__ */ new Set();
+  for (const dir of searchDirs) {
+    const resolvedDir = path24.resolve(dir);
+    if (seen.has(resolvedDir)) continue;
+    seen.add(resolvedDir);
+    const p = path24.join(resolvedDir, leaf);
+    if (isExecutableFile(p)) return p;
   }
   return null;
 }
@@ -57536,7 +58033,36 @@ async function applyCheckedUpdate(options) {
       const oldManage = path24.join(info.pluginRoot, "scripts", "windows", "manage.mjs");
       const newManage = path24.join(stageDir, "scripts", "windows", "manage.mjs");
       const sidecarFlag = info.receiptSidecar ? ["--with-sidecar"] : [];
-      if (agyCli && fs22.existsSync(oldManage) && fs22.existsSync(newManage)) {
+      const stageManualResult = (message) => {
+        const updatesRoot = options.dataDir ? path24.join(options.dataDir, "updates") : path24.join(os4.tmpdir(), "agy-comfyui-updates");
+        fs22.mkdirSync(updatesRoot, { recursive: true });
+        const stagedPersistent = fs22.mkdtempSync(path24.join(updatesRoot, `main-${stagedVersion}-`));
+        fs22.cpSync(stageDir, stagedPersistent, { recursive: true });
+        keepStage = false;
+        return {
+          ok: true,
+          updated: false,
+          stagedForManualInstall: true,
+          stagedDir: stagedPersistent,
+          method: "staged_manual",
+          requiresReload: false,
+          repository: check2.repository,
+          branch: check2.branch,
+          pluginRoot: info.pluginRoot,
+          installMode: info.installMode,
+          previousVersion: info.currentVersion,
+          newVersion: stagedVersion,
+          previousSha: info.localCommitSha,
+          newSha: check2.remoteCommitSha,
+          message,
+          manualCommands: [
+            `node "${path24.join(info.pluginRoot, "scripts", "windows", "manage.mjs")}" uninstall`,
+            `node "${path24.join(stagedPersistent, "scripts", "windows", "manage.mjs")}" install${info.receiptSidecar ? " --with-sidecar" : ""}`
+          ]
+        };
+      };
+      const winProcessLocksRoot = process.platform === "win32" && isWithinDir(info.pluginRoot, process.cwd());
+      if (agyCli && !winProcessLocksRoot && fs22.existsSync(oldManage) && fs22.existsSync(newManage)) {
         const extraEnv = {
           ...process.env,
           PATH: `${path24.dirname(agyCli)}${path24.delimiter}${process.env.PATH || ""}`
@@ -57549,32 +58075,34 @@ async function applyCheckedUpdate(options) {
           windowsHide: true
         });
         const checked = JSON.parse(execFileSync(process.execPath, [oldManage, "inspect"], {
-          cwd: info.pluginRoot,
+          cwd: stageDir,
           env: extraEnv,
           encoding: "utf8",
           timeout: 45e3,
           windowsHide: true
         }));
-        if (checked.installed !== true || checked.version !== info.currentVersion || checked.integrity !== "verified")
+        if (checked.installed !== true || checked.version !== info.currentVersion || checked.integrity !== "verified") {
           throw Error("\u65E0\u6CD5\u6838\u9A8C\u5F53\u524D\u53D7\u7BA1\u7248\u672C\uFF0C\u672A\u5378\u8F7D\u3002");
-        const updatesRoot2 = path24.join(options.dataDir || path24.join(os4.homedir(), ".gemini", "agy-comfyui"), "updates");
-        const backup = snapshotManagedInstall(info.pluginRoot, updatesRoot2);
+        }
+        const updatesRoot = path24.join(options.dataDir || path24.join(os4.homedir(), ".gemini", "agy-comfyui"), "updates");
+        const backup = snapshotManagedInstall(info.pluginRoot, updatesRoot);
         const common = { env: extraEnv, encoding: "utf8", timeout: 12e4, windowsHide: true };
         managedHandoff(backup, () => {
-          execFileSync(process.execPath, [oldManage, "uninstall"], { ...common, cwd: info.pluginRoot });
+          execFileSync(process.execPath, [oldManage, "uninstall"], { ...common, cwd: stageDir });
           execFileSync(process.execPath, [newManage, "install", ...sidecarFlag], { ...common, cwd: stageDir });
         }, () => {
-          const rows = JSON.parse(execFileSync(agyCli, ["plugin", "list", "--json"], common));
+          const rows = JSON.parse(execFileSync(agyCli, ["plugin", "list", "--json"], { ...common, cwd: stageDir }));
           return Array.isArray(rows) && !rows.some((row) => String(row?.name).toLowerCase() === UPDATE_REPO_NAME) && !fs22.lstatSync(info.pluginRoot, { throwIfNoEntry: false });
         }, () => {
-          execFileSync(agyCli, ["plugin", "install", backup], common);
+          execFileSync(agyCli, ["plugin", "install", backup], { ...common, cwd: stageDir });
           const restored = JSON.parse(execFileSync(
             process.execPath,
             [path24.join(backup, "scripts", "windows", "manage.mjs"), "inspect"],
-            { ...common, cwd: backup }
+            { ...common, cwd: stageDir }
           ));
-          if (restored.version !== info.currentVersion || restored.installed !== true || restored.integrity !== "verified")
+          if (restored.version !== info.currentVersion || restored.installed !== true || restored.integrity !== "verified") {
             throw Error("\u6CA1\u6709\u539F\u7248\u6062\u590D\u6210\u529F\u7684\u6536\u636E\u3002");
+          }
         });
         const now2 = (/* @__PURE__ */ new Date()).toISOString();
         writeUpdateState(options.dataDir, {
@@ -57600,32 +58128,9 @@ async function applyCheckedUpdate(options) {
           message: `\u5DF2\u901A\u8FC7 agy \u53D7\u7BA1\u6D41\u7A0B\u4ECE main \u5206\u652F\u5347\u7EA7\u5230 ${stagedVersion}\uFF0C\u8BF7\u91CD\u8F7D Antigravity\u3002`
         };
       }
-      const updatesRoot = options.dataDir ? path24.join(options.dataDir, "updates") : path24.join(os4.tmpdir(), "agy-comfyui-updates");
-      fs22.mkdirSync(updatesRoot, { recursive: true });
-      const stagedPersistent = fs22.mkdtempSync(path24.join(updatesRoot, `main-${stagedVersion}-`));
-      fs22.cpSync(stageDir, stagedPersistent, { recursive: true });
-      keepStage = false;
-      return {
-        ok: true,
-        updated: false,
-        stagedForManualInstall: true,
-        stagedDir: stagedPersistent,
-        method: "staged_manual",
-        requiresReload: false,
-        repository: check2.repository,
-        branch: check2.branch,
-        pluginRoot: info.pluginRoot,
-        installMode: info.installMode,
-        previousVersion: info.currentVersion,
-        newVersion: stagedVersion,
-        previousSha: info.localCommitSha,
-        newSha: check2.remoteCommitSha,
-        message: `\u5F53\u524D\u4E3A\u53D7\u7BA1\u5B89\u88C5\u76EE\u5F55\uFF0C\u4E14 MCP \u8FD0\u884C\u73AF\u5883\u672A\u68C0\u6D4B\u5230 agy CLI\uFF1B\u5DF2\u4E0B\u8F7D\u5E76\u6821\u9A8C\u66F4\u65B0\u5305\u81F3 ${stagedPersistent}\uFF0C\u8BF7\u5728\u7EC8\u7AEF\u6267\u884C\u6307\u5F15\u547D\u4EE4\u5B8C\u6210\u5347\u7EA7\u3002`,
-        manualCommands: [
-          `cd "${info.pluginRoot}" && node scripts/windows/manage.mjs uninstall`,
-          `cd "${stagedPersistent}" && node scripts/windows/manage.mjs install${info.receiptSidecar ? " --with-sidecar" : ""}`
-        ]
-      };
+      return stageManualResult(
+        winProcessLocksRoot ? "\u5F53\u524D MCP \u670D\u52A1\u8FD0\u884C\u76EE\u5F55\u4F4D\u4E8E\u63D2\u4EF6\u5B89\u88C5\u76EE\u5F55\u5185\uFF08Windows \u65E0\u6CD5\u5378\u8F7D\u81EA\u8EAB\u5DE5\u4F5C\u76EE\u5F55\uFF09\uFF1B\u5DF2\u4E0B\u8F7D\u5E76\u6821\u9A8C\u66F4\u65B0\u5305\uFF0C\u8BF7\u5728\u5173\u95ED Antigravity \u540E\u8FD0\u884C\u4EE5\u4E0B\u5347\u7EA7\u547D\u4EE4\u3002" : "\u5F53\u524D\u4E3A\u53D7\u7BA1\u5B89\u88C5\u76EE\u5F55\uFF0C\u4E14 MCP \u8FD0\u884C\u73AF\u5883\u672A\u68C0\u6D4B\u5230 agy CLI\uFF1B\u5DF2\u4E0B\u8F7D\u5E76\u6821\u9A8C\u66F4\u65B0\u5305\uFF0C\u8BF7\u5728\u5173\u95ED Antigravity \u540E\u5728\u7EC8\u7AEF\u8FD0\u884C\u4EE5\u4E0B\u5347\u7EA7\u547D\u4EE4\u3002"
+      );
     }
     const entriesToSync = [...MANAGED_SYNC_ENTRIES];
     if (fs22.existsSync(path24.join(info.pluginRoot, "sidecars"))) {
@@ -57738,6 +58243,12 @@ var editorViewSchema = external_exports.discriminatedUnion("kind", [
   external_exports.strictObject({ kind: external_exports.literal("outputs"), offset: editorOffsetSchema, limit: external_exports.number().int().min(1).max(48).optional(), revision: editorCursorSchema })
 ]);
 var WorkflowRevisionError = class extends Error {
+  constructor(detail) {
+    super(detail.error);
+    this.detail = detail;
+  }
+};
+var WorkflowPreflightError = class extends Error {
   constructor(detail) {
     super(detail.error);
     this.detail = detail;
@@ -57902,6 +58413,11 @@ function summarizeJobForModel(job2, includePreview = false) {
     })),
     ...job2.textOutputs?.length ? { textOutputs: job2.textOutputs } : {},
     error: job2.error,
+    ...job2.status === "failed" && job2.error?.message ? {
+      failureHint: /out of memory|allocation on device|cuda.*oom/i.test(
+        `${job2.error.exceptionType || ""} ${job2.error.message}`
+      ) ? "GPU \u663E\u5B58\u4E0D\u8DB3\uFF1A\u5EFA\u8BAE\u964D\u4F4E\u5206\u8FA8\u7387/batch_size/\u5E27\u6570\uFF0C\u542F\u7528 VAEDecodeTiled\uFF0C\u6216\u5148\u8C03\u7528 comfyui_control({ action: 'free_vram' }) \u91CA\u653E\u663E\u5B58\u3002" : /not in list|value not in|no such file|not found/i.test(job2.error.message) ? "\u8F93\u5165\u9009\u9879\u6216\u6587\u4EF6\u8DEF\u5F84\u672A\u5339\u914D\uFF1A\u8BF7\u7528 comfyui_list_models \u6216 comfyui_get_workflow({ parameterView: { includeChoices: true } }) \u6838\u5BF9\u8BBE\u5907\u771F\u5B9E\u6587\u4EF6\u540D\u3002" : /size of tensor|shape|mat1 and mat2|dimension|expected.*got/i.test(job2.error.message) ? "\u5F20\u91CF\u7EF4\u5EA6\u6216\u67B6\u6784\u4E0D\u5339\u914D\uFF1A\u8BF7\u68C0\u67E5\u5E95\u6A21\u3001CLIP\u3001ControlNet\u3001LoRA \u662F\u5426\u540C\u67B6\u6784\u914D\u5957\uFF0C\u6216\u7528 comfyui_get_workflow({ connectionView }) \u6838\u5BF9\u8282\u70B9\u8FDE\u7EBF\u3002" : "\u53EF\u8C03\u7528 comfyui_system_info({ includeLogs: true }) \u67E5\u770B\u670D\u52A1\u7AEF\u5806\u6808\u65E5\u5FD7\uFF0C\u5E76\u68C0\u67E5\u62A5\u9519\u8282\u70B9\u53C2\u6570\u4E0E\u8FDE\u7EBF\u3002"
+    } : {},
     origin: job2.origin,
     submissionStatus: job2.origin === "external" ? "attached" : job2.submissionStatus ?? (job2.pendingPromptAck ? "unconfirmed" : "accepted"),
     submissionIssues: job2.submissionIssues,
@@ -58472,7 +58988,7 @@ function registerComfyTools(server, ctx) {
       return { valid: false, staticValid: false, liveValidated: false, issues: [variantIssue("INVALID_WORKFLOW", error62)] };
     }
     const note = { url: ctx.client.getBaseUrl(), serial: epoch.value, info: {} };
-    if (checkRemoteServer) note.info = await gatherAnalyzeContext(ctx.client);
+    if (checkRemoteServer) note.info = await gatherAnalyzeContextForWorkflow(ctx.client, raw);
     signal.throwIfAborted();
     if (note.serial !== epoch.value || note.url !== ctx.client.getBaseUrl()) throw Error("\u6838\u5BF9\u5DE5\u4F5C\u6D41\u671F\u95F4\u8FDE\u63A5\u5DF2\u5207\u6362\uFF1B\u8BF7\u91CD\u65B0\u6821\u9A8C\u5F53\u524D\u8BBE\u5907\u3002");
     const catalog = catalogFrom(note.info);
@@ -58920,16 +59436,17 @@ function registerComfyTools(server, ctx) {
     "comfyui_list_nodes",
     {
       title: "Search Installed ComfyUI Nodes",
-      description: "Search installed ComfyUI node types and custom nodes with bounded results. Use nextOffset to continue or nodeType for the exact schema of one node.",
+      description: "Search installed ComfyUI node types and custom nodes with bounded results. Use nextOffset to continue or nodeType for the exact schema of one node (long enum lists capped via maxChoices).",
       inputSchema: external_exports.strictObject({
         search: external_exports.string().optional().describe("Substring match against node type, display name, or category"),
         category: external_exports.string().optional().describe("Exact or prefix category filter"),
         nodeType: external_exports.string().optional().describe("If provided, fetch full schema of this exact single node type"),
+        maxChoices: external_exports.number().int().min(0).max(500).optional().describe("When querying nodeType, cap each input enum/combo list to at most N items (default 50; pass 0 for type-only schema, or use comfyui_list_models for paginated filenames)."),
         offset: external_exports.number().int().min(0).max(1e6).optional().default(0),
         limit: external_exports.number().int().min(1).max(150).optional().default(40)
       })
     },
-    async ({ search, category, nodeType, offset, limit }) => {
+    async ({ search, category, nodeType, maxChoices, offset, limit }) => {
       const serial = epoch.value;
       const checkCatalogEndpoint = () => {
         if (serial !== epoch.value) throw Error("\u8BFB\u53D6\u8282\u70B9\u671F\u95F4\u8FDE\u63A5\u5DF2\u5207\u6362\uFF1B\u8BF7\u91CD\u8BD5\u67E5\u770B\u5F53\u524D\u8BBE\u5907\u7684\u8282\u70B9\u3002");
@@ -58945,7 +59462,32 @@ function registerComfyTools(server, ctx) {
           nodeType,
           error: "This exact node type is not installed on the current ComfyUI endpoint. Search for its classType or display name using search."
         }, [], true);
-        return jsonTextResult(info);
+        const cap = maxChoices ?? 50;
+        const rawDef = info[nodeType];
+        const choicesTruncated = {};
+        let outDef = rawDef;
+        if (rawDef && typeof rawDef === "object" && rawDef.input && typeof rawDef.input === "object") {
+          const cloned = structuredClone(rawDef);
+          for (const section of ["required", "optional"]) {
+            const fields = cloned.input?.[section];
+            if (!fields || typeof fields !== "object") continue;
+            for (const [fname, fspec] of Object.entries(fields)) {
+              if (!Array.isArray(fspec)) continue;
+              if (Array.isArray(fspec[0]) && fspec[0].length > cap) {
+                choicesTruncated[fname] = fspec[0].length;
+                fspec[0] = fspec[0].slice(0, cap);
+              } else if ((fspec[0] === "COMBO" || fspec[0] === "COMFY_DYNAMICCOMBO_V3") && fspec[1] && typeof fspec[1] === "object" && Array.isArray(fspec[1].options) && fspec[1].options.length > cap) {
+                choicesTruncated[fname] = fspec[1].options.length;
+                fspec[1].options = fspec[1].options.slice(0, cap);
+              }
+            }
+          }
+          outDef = cloned;
+        }
+        return jsonTextResult({
+          [nodeType]: outDef,
+          ...Object.keys(choicesTruncated).length > 0 ? { choicesTruncated } : {}
+        });
       }
       const all = await ctx.client.getObjectInfo();
       checkCatalogEndpoint();
@@ -59049,11 +59591,16 @@ function registerComfyTools(server, ctx) {
         includePromptGraph: external_exports.boolean().optional().default(false),
         includeOutputNodes: external_exports.boolean().optional(),
         includeTopology: external_exports.boolean().optional().default(false),
+        topologyOffset: external_exports.number().int().min(0).max(1e6).optional(),
+        topologyLimit: external_exports.number().int().min(1).max(200).optional(),
+        topologyClassFilter: external_exports.string().max(160).optional(),
         liveChoices: external_exports.boolean().optional().default(true),
         expectedWorkflowUpdatedAt: workflowRevisionSchema,
         connectionView: workflowConnectionSchema.optional().describe("Native exact saved-workflow ID only; not combinable with parameterView, full graph, topology or output-node listing."),
         parameterView: external_exports.strictObject({
           search: external_exports.string().max(WORKFLOW_PARAMETER_PAGE_LIMITS.searchLength).optional(),
+          kind: external_exports.enum(["positive_prompt", "negative_prompt", "seed", "steps", "cfg", "sampler", "scheduler", "denoise", "width", "height", "batch_size", "frames", "fps", "model", "vae", "lora", "image", "video", "audio", "number", "string", "boolean"]).optional(),
+          exactKeys: external_exports.array(external_exports.string().min(1).max(256)).max(32).optional(),
           offset: external_exports.number().int().min(0).max(1e6).optional(),
           limit: external_exports.number().int().min(1).max(WORKFLOW_PARAMETER_PAGE_LIMITS.limit).optional(),
           includeChoices: external_exports.boolean().optional(),
@@ -59062,12 +59609,12 @@ function registerComfyTools(server, ctx) {
         }).optional().describe("Compact native parameter lookup; not combinable with a full graph, topology or output-node response.")
       })
     },
-    async ({ workflowId, includePromptGraph, includeOutputNodes, includeTopology, liveChoices, parameterView, connectionView, expectedWorkflowUpdatedAt }, extra) => {
+    async ({ workflowId, includePromptGraph, includeOutputNodes, includeTopology, topologyOffset, topologyLimit, topologyClassFilter, liveChoices, parameterView, connectionView, expectedWorkflowUpdatedAt }, extra) => {
       ctx.store.syncIfModifiedExternally();
       if (connectionView !== void 0 || expectedWorkflowUpdatedAt !== void 0) {
         const proposedSource = connectionView?.proposedSource;
         const fail2 = (code, error62, details = {}) => jsonTextResult({ code, error: error62, ...details, ...proposedSource ? edgePreviewFlags : {} }, [], true);
-        if (!connectionView || parameterView || includePromptGraph || includeTopology || includeOutputNodes)
+        if (!connectionView || parameterView || includePromptGraph || includeTopology || includeOutputNodes || topologyOffset !== void 0 || topologyLimit !== void 0 || topologyClassFilter !== void 0)
           return fail2("WORKFLOW_CONNECTION_OPTION_CONFLICT", "\u7248\u672C\u6761\u4EF6\u5FC5\u987B\u4E0E connectionView \u4E00\u8D77\u4F7F\u7528\uFF1B\u8FDE\u7EBF\u89C6\u56FE\u4E0D\u80FD\u4E0E\u53C2\u6570\u9875\u3001\u5B8C\u6574\u56FE\u3001\u62D3\u6251\u6216\u8F93\u51FA\u6E05\u5355\u6DF7\u7528\u3002");
         if (proposedSource) {
           if (!connectionView.inputName || connectionView.offset !== void 0 || connectionView.limit !== void 0)
@@ -59219,7 +59766,7 @@ function registerComfyTools(server, ctx) {
         return jsonTextResult({ error: `Workflow "${workflowId}" not found.` }, [], true);
       }
       if (parameterView) {
-        if (includePromptGraph || includeTopology || includeOutputNodes)
+        if (includePromptGraph || includeTopology || includeOutputNodes || topologyOffset !== void 0 || topologyLimit !== void 0 || topologyClassFilter !== void 0)
           return jsonTextResult({ error: "parameterView \u53EA\u8FD4\u56DE\u53C2\u6570\u9875\uFF1B\u5B8C\u6574\u56FE\u3001\u62D3\u6251\u6216\u8F93\u51FA\u6E05\u5355\u5E94\u53E6\u884C\u8BFB\u53D6\u3002" }, [], true);
         const wantCatalog = liveChoices && parameterView.includeChoices === true;
         const serial2 = epoch.value;
@@ -59243,6 +59790,12 @@ function registerComfyTools(server, ctx) {
       if (serial !== epoch.value) throw Error("\u8BFB\u53D6\u5DE5\u4F5C\u6D41\u671F\u95F4\u8FDE\u63A5\u5DF2\u5207\u6362\uFF1B\u8BF7\u91CD\u8BD5\u67E5\u770B\u5F53\u524D\u8BBE\u5907\u7684\u53C2\u6570\u3002");
       const liveCatalogAvailable = !!objectInfo && typeof objectInfo === "object" && !Array.isArray(objectInfo) && Object.keys(objectInfo).length > 0;
       const params = liveChoices && liveCatalogAvailable ? enrichWorkflowParamsLive(wf.params, objectInfo) : wf.params;
+      const wantTopology = Boolean(includeTopology || topologyOffset !== void 0 || topologyLimit !== void 0 || topologyClassFilter !== void 0);
+      const topologyFilter = topologyClassFilter?.trim().toLowerCase();
+      const matchingTopologyTotal = wantTopology ? Object.values(wf.apiPrompt || {}).filter((n) => n && typeof n === "object" && (!topologyFilter || String(n.class_type || "").toLowerCase().includes(topologyFilter))).length : 0;
+      const topologyPage = wantTopology ? extractWorkflowTopology(wf.apiPrompt, { offset: topologyOffset, limit: topologyLimit, classFilter: topologyClassFilter }) : void 0;
+      const effectiveTopoOffset = topologyOffset ?? 0;
+      const topologyTruncated = wantTopology && topologyPage !== void 0 && effectiveTopoOffset + topologyPage.length < matchingTopologyTotal;
       return jsonTextResult({
         id: wf.id,
         name: wf.name,
@@ -59258,7 +59811,15 @@ function registerComfyTools(server, ctx) {
         loadArea: wf.loadArea,
         componentsCount: components.length,
         ...includeOutputNodes ? { outputNodes: listOutputNodes(wf.apiPrompt, liveCatalogAvailable ? objectInfo : {}) } : {},
-        ...includeTopology ? { topology: extractWorkflowTopology(wf.apiPrompt) } : {},
+        ...wantTopology && topologyPage ? {
+          topology: topologyPage,
+          ...topologyTruncated || topologyOffset !== void 0 || topologyLimit !== void 0 || topologyClassFilter !== void 0 ? {
+            topologyTotal: matchingTopologyTotal,
+            topologyOffset: effectiveTopoOffset,
+            topologyTruncated,
+            ...topologyTruncated ? { topologyNextOffset: effectiveTopoOffset + topologyPage.length } : {}
+          } : {}
+        } : {},
         skillFiles,
         ...includePromptGraph ? { apiPrompt: wf.apiPrompt } : {}
       });
@@ -59268,9 +59829,10 @@ function registerComfyTools(server, ctx) {
     "comfyui_update_workflow",
     {
       title: "Update Saved ComfyUI Workflow",
-      description: "Update metadata (name, category, tags, description, notes) or default scalar parameters on an existing saved native workflow.",
+      description: "Update metadata (name, category, tags, description, notes) or default scalar parameters on an existing saved native workflow. Pass expectedWorkflowUpdatedAt to guard against concurrent edits.",
       inputSchema: external_exports.strictObject({
         workflowId: external_exports.string().describe("Workflow ID or exact name"),
+        expectedWorkflowUpdatedAt: workflowRevisionSchema,
         name: external_exports.string().trim().min(1).max(160).optional(),
         category: external_exports.string().max(100).optional(),
         tags: external_exports.array(external_exports.string().max(64)).max(24).optional(),
@@ -59279,10 +59841,22 @@ function registerComfyTools(server, ctx) {
         params: external_exports.record(external_exports.string(), external_exports.unknown()).optional()
       })
     },
-    async ({ workflowId, name, category, tags, description, notes, params }) => {
+    async ({ workflowId, expectedWorkflowUpdatedAt, name, category, tags, description, notes, params }) => {
       validateSkillReferenceImports(notes, void 0);
       ctx.store.syncIfModifiedExternally();
-      const wf = ctx.store.getWorkflow(workflowId, true);
+      let wf;
+      if (expectedWorkflowUpdatedAt !== void 0) {
+        try {
+          wf = pinnedWorkflow(ctx.store, expectedWorkflowUpdatedAt, workflowId, false, true);
+        } catch (error62) {
+          if (error62 instanceof WorkflowRevisionError) {
+            return jsonTextResult(error62.detail, [], true);
+          }
+          throw error62;
+        }
+      } else {
+        wf = ctx.store.getWorkflow(workflowId, true);
+      }
       if (!wf) {
         return jsonTextResult({ error: `Workflow "${workflowId}" not found.` }, [], true);
       }
@@ -59293,6 +59867,11 @@ function registerComfyTools(server, ctx) {
         wf.params = wf.params.map(
           (p) => p.key in resolvedParams ? { ...p, currentValue: resolvedParams[p.key] } : p
         );
+        wf.loadArea = wf.loadArea.map((slot) => {
+          const liveVal = wf.apiPrompt[slot.nodeId]?.inputs?.[slot.inputName];
+          return typeof liveVal === "string" ? { ...slot, filename: liveVal } : slot;
+        });
+        wf.verified = false;
       }
       if (name !== void 0) wf.name = name;
       if (category !== void 0) wf.category = category;
@@ -59300,7 +59879,22 @@ function registerComfyTools(server, ctx) {
       if (description !== void 0) wf.description = description;
       if (notes !== void 0) wf.notes = notes;
       wf.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-      const saved = ctx.store.upsertWorkflow(wf, { overwrite: true, expectedUpdatedAt });
+      let saved;
+      try {
+        saved = ctx.store.upsertWorkflow(wf, { overwrite: true, expectedUpdatedAt });
+      } catch (error62) {
+        if (expectedWorkflowUpdatedAt !== void 0 && error62 instanceof WorkflowVariantStoreError) {
+          try {
+            assertWorkflowRevision(ctx.store, expectedWorkflowUpdatedAt, wf.id);
+          } catch (revErr) {
+            if (revErr instanceof WorkflowRevisionError) {
+              return jsonTextResult(revErr.detail, [], true);
+            }
+          }
+        }
+        throw error62;
+      }
+      ensureWorkflowSkillPack(ctx.store.paths.skillsDir, saved);
       if (notes !== void 0) {
         writeWorkflowReferenceImports(ctx.store.paths.skillsDir, saved.id, notes, void 0);
       }
@@ -59411,7 +60005,7 @@ function registerComfyTools(server, ctx) {
         );
       }
       checkCurrent(serial);
-      const analyzeCtx = await gatherAnalyzeContext(ctx.client, autoValidate ? void 0 : []);
+      const analyzeCtx = autoValidate ? await gatherAnalyzeContextForWorkflow(ctx.client, raw) : await gatherAnalyzeContext(ctx.client, []);
       const validation = autoValidate ? await verifiedGraph(raw, true, { serial, url: url2, info: analyzeCtx }) : void 0;
       checkCurrent(serial);
       const saved = importWorkflowJson(
@@ -59648,12 +60242,19 @@ function registerComfyTools(server, ctx) {
         };
         const uploadPlan = planLoadArea(ctx, loadArea);
         const simulateLoad = Object.fromEntries(uploadPlan.map((p) => [p.slot, p.value]));
-        const info = await gatherAnalyzeContext(ctx.client);
+        const info = await gatherAnalyzeContextForWorkflow(ctx.client, wf?.apiPrompt ?? raw);
         checkBeforeFirstPrompt();
         const basePrompt = wf?.apiPrompt ?? validateWorkflow2(raw, info).apiPrompt;
         const paramSpecs = wf?.params ?? extractWorkflowParams(basePrompt).params;
         const catalog = catalogFrom(info);
-        if (outputNodes && !catalog) throw Error("\u4E0D\u80FD\u4ECE\u5F53\u524D\u8BBE\u5907\u83B7\u53D6\u8282\u70B9\u76EE\u5F55\uFF0C\u672A\u6838\u5BF9\u6307\u5B9A\u8F93\u51FA\uFF1B\u672A\u63D0\u4EA4\u3002");
+        if (outputNodes && !catalog) {
+          throw new WorkflowPreflightError({
+            submitted: false,
+            code: "CATALOG_UNAVAILABLE",
+            error: "\u4E0D\u80FD\u4ECE\u5F53\u524D\u8BBE\u5907\u83B7\u53D6\u8282\u70B9\u76EE\u5F55\uFF0C\u672A\u6838\u5BF9\u6307\u5B9A\u8F93\u51FA\uFF1B\u672A\u63D0\u4EA4\u3002",
+            nextStep: "\u8BF7\u786E\u8BA4 ComfyUI \u5DF2\u8FDE\u63A5\u5E76\u53EF\u901A\u8FC7 /object_info \u83B7\u53D6\u8282\u70B9\u76EE\u5F55\uFF0C\u6216\u79FB\u9664 outputNodes \u540E\u91CD\u9A8C\u3002"
+          });
+        }
         const prepared = prepareWorkflowVariants(basePrompt, paramSpecs, input2, catalog, simulateLoad);
         const ensureAdmitted = async (rows, mediaInputs) => {
           const checked = await checkVariants(rows, { url: pinnedUrl, serial: requestEpoch, info, mediaInputs }, true, extra.signal);
@@ -59662,10 +60263,33 @@ function registerComfyTools(server, ctx) {
           if (failed) {
             const errors = failed.issue ? [failed.issue] : failed.validation?.issues.filter((i) => i.severity === "error") ?? [];
             const where = count > 1 ? `\u7B2C ${failed.index + 1} / ${count} \u9879` : "\u5DE5\u4F5C\u6D41";
-            throw Error(`${where}\u672A\u901A\u8FC7\u672C\u673A\u6267\u884C\u68C0\u67E5\uFF1B\u672A\u63D0\u4EA4\uFF1A` + errors.slice(0, 6).map((i) => i.message).join("\uFF1B"));
+            const errorMsg = `${where}\u672A\u901A\u8FC7\u672C\u673A\u6267\u884C\u68C0\u67E5\uFF1B\u672A\u63D0\u4EA4\uFF1A` + errors.slice(0, 6).map((i) => i.message).join("\uFF1B");
+            const v = failed.validation;
+            const nextStep = v?.untrustedNodes?.length ? "\u68C0\u6D4B\u5230\u672A\u6388\u6743\u7684\u672C\u5730\u81EA\u5B9A\u4E49\u8282\u70B9\uFF1A\u8BF7\u7528\u6237\u5728\u672C\u673A\u7EC8\u7AEF\u4F7F\u7528 configure --trust-device-node \u6388\u6743\u540E\u91CD\u8BD5\uFF08AI \u4E0D\u53EF\u81EA\u884C\u4FE1\u4EFB\uFF09\u3002" : v?.missingModels?.length ? "\u8BF7\u8C03\u7528 comfyui_list_models \u67E5\u627E\u5F53\u524D\u8BBE\u5907\u53EF\u7528\u6A21\u578B\uFF0C\u5E76\u901A\u8FC7 params \u8986\u76D6\u5BF9\u5E94\u6A21\u578B\u6587\u4EF6\u540D\u3002" : v?.missingNodes?.length ? "\u8BF7\u8C03\u7528 comfyui_validate_workflow({ includeNodeCandidates: true }) \u6392\u67E5\u7F3A\u5931\u8282\u70B9\u6216\u6539\u7528\u5DF2\u5B89\u88C5\u8282\u70B9\u3002" : "\u8BF7\u8C03\u7528 comfyui_validate_workflow({ includePlan: true }) \u67E5\u770B\u8BE6\u7EC6\u95EE\u9898\u5E76\u4FEE\u6B63\u53C2\u6570\u540E\u91CD\u8BD5\u3002";
+            throw new WorkflowPreflightError({
+              submitted: false,
+              code: failed.issue?.code || (v?.untrustedNodes?.length ? "UNTRUSTED_NODE" : v?.missingNodes?.length ? "MISSING_NODE" : v?.missingModels?.length ? "MISSING_MODEL" : "WORKFLOW_VALIDATION_FAILED"),
+              error: errorMsg,
+              ...count > 1 ? { failedBatchIndex: failed.index } : {},
+              issues: errors.slice(0, 12),
+              ...v ? {
+                missingNodes: v.missingNodes,
+                missingModels: v.missingModels,
+                ...v.untrustedNodes?.length ? { untrustedNodes: v.untrustedNodes } : {}
+              } : {},
+              nextStep
+            });
           }
         };
-        if (prepared.batchIssue) throw Error("\u6279\u6B21 Seed \u7B56\u7565\u672A\u901A\u8FC7\u672C\u673A\u6267\u884C\u68C0\u67E5\uFF1B\u672A\u63D0\u4EA4\uFF1A" + prepared.batchIssue.message);
+        if (prepared.batchIssue) {
+          throw new WorkflowPreflightError({
+            submitted: false,
+            code: prepared.batchIssue.code,
+            error: "\u6279\u6B21 Seed \u7B56\u7565\u672A\u901A\u8FC7\u672C\u673A\u6267\u884C\u68C0\u67E5\uFF1B\u672A\u63D0\u4EA4\uFF1A" + prepared.batchIssue.message,
+            issues: [prepared.batchIssue],
+            nextStep: "\u8BF7\u8C03\u6574 seedStrategy / seedKey / batchCount \u6216\u6539\u7528 fixed \u7B56\u7565\u540E\u91CD\u8BD5\u3002"
+          });
+        }
         await ensureAdmitted(prepared.rows, uploadPlan.flatMap((p) => p.media ? [p.media] : []));
         checkBeforeFirstPrompt();
         if (managed && !ctx.batches) throw Error("\u672C\u673A\u6279\u6B21\u7BA1\u7406\u5668\u4E0D\u53EF\u7528\u3002");
@@ -59787,6 +60411,13 @@ function registerComfyTools(server, ctx) {
           });
         }
       } catch (error62) {
+        if (error62 instanceof WorkflowPreflightError) {
+          return jsonTextResult({
+            ...error62.detail,
+            ...reservedJobIds ? { reservationRetained: true, jobIds: reservedJobIds } : {},
+            ...mediaUploadAttempted ? { mediaUploadAttempted: true } : {}
+          }, [], true);
+        }
         if (!(error62 instanceof WorkflowRevisionError)) throw error62;
         return jsonTextResult({
           ...error62.detail,

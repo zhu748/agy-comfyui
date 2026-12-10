@@ -26,7 +26,11 @@ function InlineJobCard() {
   const [confirmOpen, setConfirmOpen] = useState(false);
 
   useEffect(() => {
-    const app = createStudioApp("agy-comfyui-inline-card");
+    const app = createStudioApp("agy-comfyui-inline-card", undefined, {
+      surface: "inline",
+      maxWidth: 460,
+      maxHeight: 620,
+    });
     appRef.current = app;
     let ready = false;
     let closed = false;

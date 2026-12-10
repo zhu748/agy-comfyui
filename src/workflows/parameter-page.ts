@@ -13,6 +13,8 @@ export interface WorkflowParameterPageOptions {
   search?: string;
   offset?: number;
   limit?: number;
+  kind?: ParamKind;
+  exactKeys?: readonly string[];
   includeChoices?: boolean;
   choiceOffset?: number;
   choiceLimit?: number;
@@ -36,6 +38,10 @@ export interface WorkflowParameterPageItem extends Partial<Record<Identifier, st
   kind: ParamKind | "unknown";
   semanticLabel: string;
   semanticLabelZh: string;
+  min?: number;
+  max?: number;
+  step?: number;
+  loadAreaSlot?: string;
   omittedIdentifiers?: Identifier[];
   /** Source of the input declaration or fallback catalog. */
   choiceSource?: "live" | "saved" | "unavailable";
@@ -150,7 +156,22 @@ export function workflowParameterPage(
   options: WorkflowParameterPageOptions = {},
   catalog?: Record<string, unknown>,
 ): WorkflowParameterPage {
-  return projectParameterPage(params, options, catalog, WORKFLOW_PARAMETER_PAGE_LIMITS.limit, (_param, row) => row);
+  return projectParameterPage(params, options, catalog, WORKFLOW_PARAMETER_PAGE_LIMITS.limit, (param, row) => {
+    const enriched: WorkflowParameterPageItem = { ...row };
+    if (boundedLiteral(param.loadAreaSlot, WORKFLOW_PARAMETER_PAGE_LIMITS.identifierBytes)) {
+      enriched.loadAreaSlot = param.loadAreaSlot;
+    }
+    const spec = parameterInputSpec(param, catalog)?.spec;
+    const metadata: unknown = Array.isArray(spec) ? spec[1] : undefined;
+    for (const bound of ["min", "max", "step"] as const) {
+      const live = ownValue(metadata, bound);
+      const n = live === undefined ? param[bound] : live;
+      if (typeof n === "number" && Number.isFinite(n) && (!(param.kind === "seed" || Number.isInteger(n)) || Number.isSafeInteger(n))) {
+        enriched[bound] = n;
+      }
+    }
+    return enriched;
+  });
 }
 
 function projectParameterPage<T>(

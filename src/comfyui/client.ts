@@ -314,13 +314,15 @@ export class ComfyClient {
   }
 
   async getObjectInfo(nodeType?: string): Promise<Record<string, any>> {
-    const route = nodeType
-      ? `/object_info/${encodeURIComponent(nodeType)}`
-      : "/object_info";
-    const revision = this.endpointRevision,
-      info = await this.requestJson<Record<string, any>>(route, {}, 30000, parseObjectInfoJson);
-    if (!nodeType && revision === this.endpointRevision)
+    if (nodeType) {
+      const route = `/object_info/${encodeURIComponent(nodeType)}`;
+      return this.requestJson<Record<string, any>>(route, {}, 30000, parseObjectInfoJson);
+    }
+    const revision = this.endpointRevision;
+    const info = await this.requestJson<Record<string, any>>("/object_info", {}, 30000, parseObjectInfoJson);
+    if (revision === this.endpointRevision) {
       this.catalog = { endpoint: this.baseUrl, at: Date.now(), info };
+    }
     return info;
   }
 

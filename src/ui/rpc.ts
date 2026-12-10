@@ -86,15 +86,89 @@ export function studioTransport(view: Window, parent = view.parent): AppTranspor
   return transport;
 }
 
+export interface StudioAppOptions {
+  /** 'panel' for Studio (aux_pane / global), 'inline' for compact chat cards. */
+  surface?: "panel" | "inline";
+  maxWidth?: number;
+  maxHeight?: number;
+}
+
+const appOptions = new WeakMap<App, StudioAppOptions>();
+const appSizeCleanup = new WeakMap<App, () => void>();
+
+function containerWidthFromContext(ctx?: McpUiHostContext): number | undefined {
+  const dims = ctx?.containerDimensions;
+  if (!dims) return undefined;
+  if ("width" in dims && typeof dims.width === "number" && Number.isFinite(dims.width)) return dims.width;
+  if ("maxWidth" in dims && typeof dims.maxWidth === "number" && Number.isFinite(dims.maxWidth)) return dims.maxWidth;
+  return undefined;
+}
+
+function updateSurfaceAttribute(ctx?: McpUiHostContext, opts?: StudioAppOptions) {
+  const width = containerWidthFromContext(ctx) ?? (typeof window !== "undefined" ? window.innerWidth : undefined);
+  const compact =
+    opts?.surface === "inline" ||
+    (ctx?.displayMode !== "fullscreen" && (width === undefined || width <= 760));
+  document.documentElement.dataset.surface = compact ? "compact" : "wide";
+}
+
+function startBoundedSizeObserver(app: App, opts: StudioAppOptions): () => void {
+  const maxW = opts.maxWidth ?? (opts.surface === "inline" ? 460 : 620);
+  const maxH = opts.maxHeight ?? (opts.surface === "inline" ? 680 : 680);
+  let scheduled = false;
+  let lastW = 0;
+  let lastH = 0;
+
+  const measureAndNotify = () => {
+    if (scheduled) return;
+    scheduled = true;
+    requestAnimationFrame(() => {
+      scheduled = false;
+      const ctx = app.getHostContext() as McpUiHostContext | undefined;
+      updateSurfaceAttribute(ctx, opts);
+      // Panels in aux_pane / fullscreen are sized by the host splitter; avoid requesting
+      // wider dimensions from inside the iframe so chat & input keep comfortable width.
+      const isInline = opts.surface === "inline" || ctx?.displayMode === "inline";
+      if (!isInline) return;
+      const rootEl = opts.surface === "inline" ? document.body.firstElementChild ?? document.documentElement : document.documentElement;
+      const prevHeight = document.documentElement.style.height;
+      document.documentElement.style.height = "max-content";
+      const rawH = Math.ceil((rootEl as HTMLElement).getBoundingClientRect().height);
+      document.documentElement.style.height = prevHeight;
+      const rawW = Math.ceil(window.innerWidth || maxW);
+      const boundedW = Math.min(Math.max(240, rawW), maxW);
+      const boundedH = Math.min(Math.max(150, rawH), maxH);
+      if (boundedW !== lastW || boundedH !== lastH) {
+        lastW = boundedW;
+        lastH = boundedH;
+        void app.sendSizeChanged({ width: boundedW, height: boundedH }).catch(() => {});
+      }
+    });
+  };
+
+  measureAndNotify();
+  if (typeof ResizeObserver === "undefined") return () => {};
+  const ro = new ResizeObserver(measureAndNotify);
+  ro.observe(document.documentElement);
+  ro.observe(document.body);
+  window.addEventListener("resize", measureAndNotify);
+  return () => {
+    ro.disconnect();
+    window.removeEventListener("resize", measureAndNotify);
+  };
+}
+
 export function createStudioApp(
   name: string,
   onHostContext?: (ctx: McpUiHostContext) => void,
+  options: StudioAppOptions = {},
 ): App {
   const app = new App(
     { name, version },
     {},
-    { autoResize: true },
+    { autoResize: false },
   );
+  appOptions.set(app, options);
 
   const applyThemeFromContext = (ctx?: McpUiHostContext) => {
     if (!ctx) return;
@@ -108,11 +182,19 @@ export function createStudioApp(
     if (ctx.styles?.css?.fonts) {
       applyHostFonts(ctx.styles.css.fonts);
     }
+    updateSurfaceAttribute(ctx, options);
     onHostContext?.(ctx);
   };
 
   app.onhostcontextchanged = (ctx) => {
     applyThemeFromContext(ctx as McpUiHostContext);
+  };
+
+  const origClose = app.close.bind(app);
+  app.close = async () => {
+    appSizeCleanup.get(app)?.();
+    appSizeCleanup.delete(app);
+    return origClose();
   };
 
   return app;
@@ -122,6 +204,7 @@ export async function connectStudioApp(
   app: App,
   onHostContext?: (ctx: McpUiHostContext) => void,
 ): Promise<void> {
+  const opts = appOptions.get(app) ?? {};
   let pending=appConnections.get(app);
   if(!pending){pending=app.connect(studioTransport(window));appConnections.set(app,pending);}
   await pending;
@@ -139,6 +222,9 @@ export async function connectStudioApp(
     }
     onHostContext?.(ctx);
   }
+  updateSurfaceAttribute(ctx, opts);
+  appSizeCleanup.get(app)?.();
+  appSizeCleanup.set(app, startBoundedSizeObserver(app, opts));
 }
 
 export class ServerToolError extends Error {

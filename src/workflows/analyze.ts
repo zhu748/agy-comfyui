@@ -26,19 +26,40 @@ const MODEL_INPUT_TO_FOLDER: Record<string, string[]> = {
   clip_name1: ["text_encoders", "clip"],
   clip_name2: ["text_encoders", "clip"],
   clip_name3: ["text_encoders", "clip"],
+  clip_name4: ["text_encoders", "clip"],
+  audio_encoder_name: ["audio_encoders"],
   control_net_name: ["controlnet"],
-  model_name: ["upscale_models", "sams", "facerestore_models"],
+  model_name: ["upscale_models", "latent_upscale_models", "sams", "facerestore_models", "model_patches"],
   style_model_name: ["style_models"],
   gligen_name: ["gligen"],
+  hypernetwork_name: ["hypernetworks"],
+  photomaker_model_name: ["photomaker"],
+  ipadapter_file: ["ipadapter"],
 };
 
 const CLASS_INPUT_TO_FOLDER: Record<string, Record<string, string[]>> = {
+  CheckpointLoader: { ckpt_name: ["checkpoints"] },
+  unCLIPCheckpointLoader: { ckpt_name: ["checkpoints"] },
+  UNETLoader: { unet_name: ["diffusion_models", "unet"] },
+  VAELoader: { vae_name: ["vae"] },
+  CLIPLoader: { clip_name: ["text_encoders", "clip"] },
+  DualCLIPLoader: { clip_name1: ["text_encoders", "clip"], clip_name2: ["text_encoders", "clip"] },
+  TripleCLIPLoader: { clip_name1: ["text_encoders", "clip"], clip_name2: ["text_encoders", "clip"], clip_name3: ["text_encoders", "clip"] },
+  QuadrupleCLIPLoader: { clip_name1: ["text_encoders", "clip"], clip_name2: ["text_encoders", "clip"], clip_name3: ["text_encoders", "clip"], clip_name4: ["text_encoders", "clip"] },
   CLIPVisionLoader: { clip_name: ["clip_vision"] },
+  AudioEncoderLoader: { audio_encoder_name: ["audio_encoders"] },
+  LoraLoader: { lora_name: ["loras"] },
+  LoraLoaderModelOnly: { lora_name: ["loras"] },
   UpscaleModelLoader: { model_name: ["upscale_models"] },
+  LatentUpscaleModelLoader: { model_name: ["latent_upscale_models", "upscale_models"] },
+  ModelPatchLoader: { model_name: ["model_patches"] },
+  QwenImageDiffsynthControlnet: { model_name: ["model_patches"] },
   ControlNetLoader: { control_net_name: ["controlnet"] },
   DiffControlNetLoader: { control_net_name: ["controlnet"] },
   StyleModelLoader: { style_model_name: ["style_models"] },
   GLIGENLoader: { gligen_name: ["gligen"] },
+  HypernetworkLoader: { hypernetwork_name: ["hypernetworks"] },
+  PhotoMakerLoader: { photomaker_model_name: ["photomaker"] },
 };
 
 const DEFAULT_MODEL_FOLDERS = [
@@ -50,10 +71,13 @@ const DEFAULT_MODEL_FOLDERS = [
   "text_encoders",
   "clip",
   "clip_vision",
+  "audio_encoders",
   "controlnet",
   "upscale_models",
+  "latent_upscale_models",
   "style_models",
   "gligen",
+  "model_patches",
 ];
 
 function getModelFoldersForInput(classType: string, inputName: string): string[] | undefined {
@@ -72,16 +96,73 @@ export interface AnalyzeContext {
   modelsByFolder?: Record<string, string[]>;
 }
 
+/** Determine only the model folders needed to validate a specific API graph against objectInfo. */
+export function neededModelFoldersForGraph(
+  apiPrompt: Record<string, any>,
+  objectInfo?: Record<string, any>,
+): string[] {
+  const folders = new Set<string>();
+  for (const node of Object.values(apiPrompt || {})) {
+    if (!node || typeof node !== "object") continue;
+    const classType = String((node as any).class_type || "");
+    if (!classType) continue;
+    const def = objectInfo && Object.hasOwn(objectInfo, classType) ? objectInfo[classType] : undefined;
+    const inputs = (node as any).inputs || {};
+    for (const [inputName, value] of Object.entries(inputs)) {
+      if (typeof value !== "string") continue;
+      const mappedFolders = getModelFoldersForInput(classType, inputName);
+      if (!mappedFolders || mappedFolders.length === 0) continue;
+      const declared = def ? declaredModelChoices(def, inputName) : undefined;
+      // Only fetch /models/<folder> when /object_info does not already declare non-empty choices for this input.
+      if (!declared || declared.length === 0) {
+        for (const f of mappedFolders) folders.add(f);
+      }
+    }
+  }
+  return Array.from(folders);
+}
+
+export async function gatherAnalyzeContextForWorkflow(
+  client?: ComfyClient,
+  rawWorkflow?: Record<string, any>,
+): Promise<AnalyzeContext> {
+  if (!client) return {};
+  if (!rawWorkflow) return gatherAnalyzeContext(client);
+  let objectInfo: Record<string, any> | undefined;
+  try {
+    objectInfo = await client.getObjectInfo();
+  } catch {
+    return gatherAnalyzeContext(client);
+  }
+  let neededFolders: string[] | undefined;
+  try {
+    const converted = convertWorkflowToApi(rawWorkflow, objectInfo);
+    neededFolders = neededModelFoldersForGraph(converted.apiPrompt, objectInfo);
+  } catch {
+    // Fall back to full folder scan if graph cannot even be converted offline/pre-validation
+    neededFolders = undefined;
+  }
+  if (neededFolders && neededFolders.length === 0) {
+    return { objectInfo, modelsByFolder: {} };
+  }
+  return gatherAnalyzeContext(client, neededFolders, objectInfo);
+}
+
 export async function gatherAnalyzeContext(
   client?: ComfyClient,
   neededFolders?: string[],
+  preloadedObjectInfo?: Record<string, any>,
 ): Promise<AnalyzeContext> {
   if (!client) return {};
   const ctx: AnalyzeContext = {};
-  try {
-    ctx.objectInfo = await client.getObjectInfo();
-  } catch {
-    // offline or endpoint unavailable
+  if (preloadedObjectInfo) {
+    ctx.objectInfo = preloadedObjectInfo;
+  } else {
+    try {
+      ctx.objectInfo = await client.getObjectInfo();
+    } catch {
+      // offline or endpoint unavailable
+    }
   }
   let targetFolders = neededFolders;
   if (!targetFolders) {
@@ -99,15 +180,17 @@ export async function gatherAnalyzeContext(
     }
   }
   const modelsByFolder: Record<string, string[]> = {};
-  await Promise.all(
-    targetFolders.map(async (folder) => {
-      try {
-        modelsByFolder[folder] = await client.getModels(folder);
-      } catch {
-        // ignore missing folders
-      }
-    }),
-  );
+  if (targetFolders.length > 0) {
+    await Promise.all(
+      targetFolders.map(async (folder) => {
+        try {
+          modelsByFolder[folder] = await client.getModels(folder);
+        } catch {
+          // ignore missing folders
+        }
+      }),
+    );
+  }
   ctx.modelsByFolder = modelsByFolder;
   return ctx;
 }

@@ -523,3 +523,42 @@ test('inline card resumes the original meter after AGY not-ready, renders interm
   assert.ok(calls.some(c=>c.arguments.jobId==='next'&&!c.arguments.inlineWatch));
   assert.deepEqual(errors,[]);
 });
+
+test('compact Antigravity aux_pane sizing prevents horizontal overflow, bounds inline card width, and surfaces pending reload in Settings', opts, async t => {
+  const {page,frame:f,errors}=await fixture(t,'studio.html',async name=>{
+    assert.equal(name,'comfyui_ui_state');
+    const wf={name:'Compact Workflow',id:'wf-compact',params:[
+      {key:'steps',nodeId:'1',inputName:'steps',kind:'steps',valueType:'integer',label:'Steps',currentValue:20},
+      {key:'prompt',nodeId:'2',inputName:'text',kind:'positive_prompt',valueType:'string',label:'Prompt',currentValue:'a scenic mountain'}
+    ],tags:['txt2img'],loadArea:[],skillFiles:[],sourceFormat:'api',nodeCount:2,category:'txt2img'};
+    return {
+      ws:{connected:true,queueRemaining:0},
+      pluginInfo:{version:'9.9.9',isTestBuild:false,channel:'main',installMode:'bundle'},
+      settings:{language:'zh-CN',comfyUrl:'http://127.0.0.1:8188'},
+      jobs:[sharedJob('compact-job','completed')],
+      assets:[],logs:[],workflows:[wf],
+    };
+  });
+  await page.setViewportSize({width:460,height:720});
+  await f.getByText('TARGET compact-job').waitFor();
+  const frameEl = await page.frameLocator('iframe').locator('html');
+  assert.equal(await frameEl.getAttribute('data-surface'), 'compact');
+  for (const tabLabel of [/任务队列/, /工作流管理/, /设置/]) {
+    await f.getByRole('button', {name: tabLabel}).click();
+    const overflow = await frameEl.evaluate(el => ({ scrollWidth: el.scrollWidth, clientWidth: el.clientWidth }));
+    assert.ok(overflow.scrollWidth <= overflow.clientWidth + 1, `Horizontal overflow at 460px: ${JSON.stringify(overflow)}`);
+  }
+  await f.getByText(/待重载生效/).waitFor();
+  assert.deepEqual(errors, []);
+
+  // Inline card remains compact (<= 460px) even inside a wide chat viewport
+  const inline = await fixture(t, 'inline-card.html', async () => ({
+    ws: { connected: true },
+    job: sharedJob('inline-compact', 'completed'),
+  }), () => ({ content: [{ type: 'text', text: JSON.stringify({ job: sharedJob('inline-compact', 'completed') }) }] }));
+  await inline.page.setViewportSize({ width: 1000, height: 800 });
+  await inline.frame.getByText('TARGET inline-compact').waitFor();
+  const box = await inline.frame.locator('.inline-wrap').boundingBox();
+  assert.ok(box && box.width <= 460, `Expected compact inline card <= 460px, got ${box?.width}`);
+  assert.deepEqual(inline.errors, []);
+});

@@ -16,6 +16,7 @@ import {
   checkPluginUpdate,
   compareSemver,
   detectInstallInfo,
+  findOfficialAgyCli,
   isTestVersion,
   parseSemver,
 } from "../.test-dist/config/updater.js";
@@ -394,6 +395,150 @@ describe("GitHub main-branch update detection & self-updater", () => {
     } finally {
       await client.close().catch(() => {});
       await mockSrv.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("findOfficialAgyCli and managed-mode upgrades respect executable checks, AGY_CLI, non-locking CWD, and PS 5.1 commands", { skip: process.platform === "win32" && "POSIX executable shim fixture" }, async () => {
+    const { createHash } = await import("node:crypto");
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "agy-upd-managed-"));
+    const prevPath = process.env.PATH;
+    const prevAgyCli = process.env.AGY_CLI;
+    const prevHome = process.env.HOME;
+
+    const brokenDir = path.join(tmp, "bin-broken");
+    const nonExecDir = path.join(tmp, "bin-nonexec");
+    const validDir = path.join(tmp, "bin-valid");
+    const overrideBin = path.join(tmp, "override-agy");
+    const pluginDir = path.join(tmp, "plugin");
+    const dataDir = path.join(tmp, "data");
+    const cwdLog = path.join(tmp, "cwds.log");
+    fs.mkdirSync(brokenDir, { recursive: true });
+    fs.mkdirSync(nonExecDir, { recursive: true });
+    fs.mkdirSync(validDir, { recursive: true });
+    fs.mkdirSync(dataDir, { recursive: true });
+
+    try {
+      // 1. findOfficialAgyCli ignores dangling symlinks & non-executable files, honors valid PATH & AGY_CLI
+      fs.symlinkSync(path.join(tmp, "missing-target"), path.join(brokenDir, "agy"));
+      fs.writeFileSync(path.join(nonExecDir, "agy"), "#!/bin/sh\necho bad\n", { mode: 0o644 });
+      const validBin = path.join(validDir, "agy");
+      fs.writeFileSync(validBin, '#!/bin/sh\nif [ "$1" = "plugin" ] && [ "$2" = "list" ]; then\n  if [ -e "' + pluginDir + '" ]; then printf "[{\\"name\\":\\"agy-comfyui\\",\\"version\\":\\"0.2.3-beta.1\\"}]" ; else printf "[]"; fi\nfi\n', { mode: 0o755 });
+      fs.writeFileSync(overrideBin, "#!/bin/sh\necho ok\n", { mode: 0o755 });
+
+      delete process.env.AGY_CLI;
+      process.env.PATH = [brokenDir, nonExecDir, validDir].join(path.delimiter);
+      assert.equal(findOfficialAgyCli(), validBin);
+
+      process.env.AGY_CLI = overrideBin;
+      assert.equal(findOfficialAgyCli(), overrideBin);
+
+      // 2. Managed install WITHOUT agy CLI -> staged_manual with lock-free PS 5.1 commands (no cd "${pluginDir}" / no &&)
+      writeMinimalPluginDir(pluginDir, "0.2.3-beta.1");
+      fs.mkdirSync(path.join(pluginDir, "sidecars/comfyui-watcher"), { recursive: true });
+      fs.writeFileSync(path.join(pluginDir, "sidecars/comfyui-watcher/sidecar.json"), '{"display_name":"w","description":"d","command":"node","args":["x"],"restart_policy":"on-failure"}');
+      const receipt = { marker: "agy-comfyui:official-cli-installer:v3", id: "agy-comfyui", version: "0.2.3-beta.1", sidecarDefinition: true, files: {} };
+      const walkHash = (dir, rel = "") => {
+        for (const ent of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+          const r = rel ? `${rel}/${ent.name}` : ent.name;
+          if (r === "agy-comfyui.install-receipt.json") continue;
+          const full = path.join(dir, ent.name);
+          if (ent.isDirectory()) {
+            receipt.files[`${r}/`] = "directory";
+            walkHash(full, r);
+          } else {
+            receipt.files[r] = createHash("sha256").update(fs.readFileSync(full)).digest("hex");
+          }
+        }
+      };
+
+      const oldManageScript = [
+        'import fs from "node:fs";',
+        'const [cmd] = process.argv.slice(2);',
+        `fs.appendFileSync(${JSON.stringify(cwdLog)}, cmd + ":" + process.cwd() + "\\n");`,
+        'if (cmd === "inspect") { console.log(JSON.stringify({ installed: true, version: "0.2.3-beta.1", integrity: "verified" })); }',
+        `else if (cmd === "uninstall") { fs.rmSync(${JSON.stringify(pluginDir)}, { recursive: true, force: true }); }`,
+      ].join("\n");
+      fs.mkdirSync(path.join(pluginDir, "scripts/windows"), { recursive: true });
+      fs.writeFileSync(path.join(pluginDir, "scripts/windows/manage.mjs"), oldManageScript);
+      walkHash(pluginDir);
+      fs.writeFileSync(path.join(pluginDir, "agy-comfyui.install-receipt.json"), JSON.stringify(receipt, null, 2));
+
+      assert.equal(detectInstallInfo(pluginDir, dataDir).receiptSidecar, true);
+
+      const newManageScript = [
+        'import fs from "node:fs";',
+        'import path from "node:path";',
+        'const [cmd] = process.argv.slice(2);',
+        'if (cmd === "validate") { process.exit(0); }',
+        'if (cmd === "install") {',
+        `  fs.mkdirSync(${JSON.stringify(pluginDir)}, { recursive: true });`,
+        `  fs.cpSync(path.resolve(import.meta.dirname, "../.."), ${JSON.stringify(pluginDir)}, { recursive: true });`,
+        '}',
+      ].join("\n");
+
+      const enc = (s) => new Uint8Array(Buffer.from(s, "utf8"));
+      const managedZip = Buffer.from(
+        zipSync({
+          "agy-comfyui-main/plugin.json": enc(JSON.stringify({ name: "agy-comfyui", version: "0.2.4" })),
+          "agy-comfyui-main/mcp_config.json": enc(JSON.stringify({ mcpServers: { comfyui: { command: "node", args: ["${PLUGIN_ROOT}/dist/mcp-server.mjs"] } } })),
+          "agy-comfyui-main/dist/mcp-server.mjs": enc("// managed-updated\n"),
+          "agy-comfyui-main/dist/ui/studio.html": enc("<!doctype html><html><body>Studio</body></html>"),
+          "agy-comfyui-main/dist/ui/inline-card.html": enc("<!doctype html><html><body>Card</body></html>"),
+          "agy-comfyui-main/dist/hook.mjs": enc("// hook\n"),
+          "agy-comfyui-main/dist/sidecar.mjs": enc("// sidecar\n"),
+          "agy-comfyui-main/dist/scoped/configure.mjs": enc("// configure\n"),
+          "agy-comfyui-main/dist/scoped/hook.mjs": enc("// scoped-hook\n"),
+          "agy-comfyui-main/skills/comfyui-studio/SKILL.md": enc("---\nname: comfyui-studio\ndescription: test\n---\n"),
+          "agy-comfyui-main/scripts/windows/manage.mjs": enc(newManageScript),
+        }),
+      );
+      const mockSrv = await startMockUpdateServer({
+        remoteVersion: "0.2.4",
+        remoteSha: "1111222233334444555566667777888899990000",
+        zipBuffer: managedZip,
+      });
+
+      try {
+        delete process.env.AGY_CLI;
+        process.env.HOME = tmp;
+        process.env.PATH = nonExecDir; // no agy CLI available
+        const staged = await applyPluginUpdate({ confirm: true, pluginRoot: pluginDir, dataDir, ...mockSrv });
+        assert.equal(staged.ok, true);
+        assert.equal(staged.stagedForManualInstall, true);
+        assert.equal(staged.method, "staged_manual");
+        assert.ok(staged.manualCommands && staged.manualCommands.length === 2);
+        assert.ok(!staged.manualCommands[0].includes("cd "), "manual uninstall command must not lock pluginDir via cd");
+        assert.ok(!staged.manualCommands.some((c) => c.includes("&&")), "manual commands must work in Windows PowerShell 5.1");
+        assert.match(staged.manualCommands[1], /--with-sidecar/);
+
+        // 3. Managed install WITH agy CLI invokes oldManage from stageDir (not pluginDir) and succeeds
+        const managedRes = await applyPluginUpdate({
+          confirm: true,
+          pluginRoot: pluginDir,
+          dataDir,
+          agyBin: validBin,
+          ...mockSrv,
+        });
+        assert.equal(managedRes.ok, true);
+        assert.equal(managedRes.updated, true);
+        assert.equal(managedRes.method, "agy_managed_reinstall");
+        const recordedCwds = fs.readFileSync(cwdLog, "utf8").trim().split("\n");
+        assert.equal(recordedCwds.length, 2);
+        for (const line of recordedCwds) {
+          assert.ok(!line.endsWith(":" + pluginDir), `Child manage.mjs must not lock pluginRoot as CWD: ${line}`);
+        }
+        assert.equal(JSON.parse(fs.readFileSync(path.join(pluginDir, "plugin.json"), "utf8")).version, "0.2.4");
+      } finally {
+        await mockSrv.close();
+      }
+    } finally {
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      if (prevAgyCli === undefined) delete process.env.AGY_CLI;
+      else process.env.AGY_CLI = prevAgyCli;
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });

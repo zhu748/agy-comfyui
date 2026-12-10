@@ -93,10 +93,13 @@ interface PluginInfoView {
 interface UpdateCheckView {
   repository: string;
   branch: string;
+  pluginRoot?: string;
   installMode: "git" | "managed" | "bundle";
   currentVersion: string;
   isTestBuild: boolean;
   localCommitSha?: string;
+  localBranch?: string;
+  dirty?: boolean;
   remoteVersion: string;
   remoteIsTestBuild: boolean;
   remoteCommitSha?: string;
@@ -2136,7 +2139,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         {tab === "workflows" && (
           <>
             <div class="command-bar">
-              <div style={{ display: "flex", gap: "6px", flex: "1 1 240px", minWidth: "200px" }}>
+              <div style={{ display: "flex", gap: "6px", flex: "1 1 170px", minWidth: 0 }}>
                 <input
                   class="input"
                   placeholder="搜索工作流或标签..."
@@ -2145,7 +2148,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                 />
                 <select
                   class="select"
-                  style={{ width: "126px", flexShrink: 0 }}
+                  style={{ width: "108px", flexShrink: 0 }}
                   value={wfCategory}
                   onChange={(e) => setWfCategory((e.target as HTMLSelectElement).value)}
                 >
@@ -2195,7 +2198,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                       onClick={() => setSelectedWfId(wf.id)}
                     >
                       <div class="row" style={{ alignItems: "flex-start" }}>
-                        <strong style={{ fontSize: "13px", lineHeight: 1.3 }}>{wf.name}</strong>
+                        <strong style={{ fontSize: "12.5px", lineHeight: 1.3 }}>{wf.name}</strong>
                         <span class="pill">{wf.sourceFormat.toUpperCase()}</span>
                       </div>
                       <div class="wf-item-meta">
@@ -2227,7 +2230,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                 {selectedWf && (
                   <section class="card wf-editor" inert={savingDefaults} aria-busy={savingDefaults}>
                     <div class="wf-editor-head">
-                      <div style={{ minWidth: 0, flex: "1 1 200px" }}>
+                      <div style={{ minWidth: 0, flex: "1 1 160px" }}>
                         <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
                           <span class="wf-editor-title">{selectedWf.name}</span>
                           <span class="pill">{selectedWf.category}</span>
@@ -3116,7 +3119,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                   </button>
                 ))}
               </div>
-              <div style={{ display: "flex", gap: "6px", flex: "1 1 240px", maxWidth: "400px" }}>
+              <div style={{ display: "flex", gap: "6px", flex: "1 1 160px", maxWidth: "320px", minWidth: 0 }}>
                 <input
                   class="input"
                   placeholder="搜索文件名、模型或工作流..."
@@ -3261,10 +3264,15 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
             <div class="card" style={{ gridColumn: "1 / -1" }}>
               <div class="row" style={{ marginBottom: "10px" }}>
                 <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-                  <strong style={{ fontSize: "14px" }}>{t(lang, "updateTitle")}</strong>
+                  <strong style={{ fontSize: "13.5px" }}>{t(lang, "updateTitle")}</strong>
                   <span class="endpoint-tag">
                     v{state?.pluginInfo?.version || version}
                   </span>
+                  {state?.pluginInfo?.version && state.pluginInfo.version !== version && (
+                    <span class="pill queued" title={`Running v${version} / Disk v${state.pluginInfo.version}`}>
+                      {lang === "en" ? `Reload pending (running v${version})` : `待重载生效 (运行中 v${version})`}
+                    </span>
+                  )}
                   {(state?.pluginInfo?.isTestBuild ?? version.includes("-")) && (
                     <span class="pill queued">{t(lang, "testBuildBadge")}</span>
                   )}
@@ -3352,12 +3360,28 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                       <span class="kv-val">{updateCheck.remoteCommitMessage}</span>
                     </>
                   )}
+                  {updateCheck.pluginRoot && (
+                    <>
+                      <span class="kv-key">插件目录 / 模式</span>
+                      <span class="kv-val">
+                        {updateCheck.installMode} · {updateCheck.pluginRoot}
+                      </span>
+                    </>
+                  )}
                   <span class="kv-key">检测时间</span>
                   <span class="kv-val">{updateCheck.checkedAt}</span>
                 </div>
               ) : (
                 <div class="muted" style={{ fontSize: "12px" }}>
                   以 GitHub <code class="mono">main</code> 分支为基准检测新版本与新提交。点击右侧「{t(lang, "checkUpdate")}」获取最新状态。
+                </div>
+              )}
+
+              {updateCheck?.installMode === "git" && (updateCheck.dirty || (updateCheck.localBranch && updateCheck.localBranch !== updateCheck.branch)) && (
+                <div class="panel-section" style={{ marginTop: "8px", borderColor: "var(--agy-warn)", fontSize: "11.5px" }}>
+                  {updateCheck.dirty
+                    ? "检测到 Git 工作区存在未提交修改，自动快进更新会被安全拦截；请先提交或暂存后再试。"
+                    : `当前处于 Git 分支 "${updateCheck.localBranch}"（非 ${updateCheck.branch}），自动更新会安全中止以避免覆盖本地分支。`}
                 </div>
               )}
 
@@ -3369,15 +3393,15 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
 
               {updateApplied && (
                 <div
-                  class={`panel-section ${updateApplied.requiresReload ? "" : ""}`}
+                  class="panel-section"
                   style={{
                     marginTop: "10px",
                     borderColor: updateApplied.updated ? "var(--agy-success)" : "var(--agy-warn)",
                   }}
                 >
-                  <div style={{ fontWeight: 600, fontSize: "12.5px" }}>{updateApplied.message}</div>
+                  <div style={{ fontWeight: 600, fontSize: "12px" }}>{updateApplied.message}</div>
                   {updateApplied.requiresReload && (
-                    <div class="muted" style={{ marginTop: "4px", fontSize: "12px" }}>
+                    <div class="muted" style={{ marginTop: "4px", fontSize: "11.5px" }}>
                       {t(lang, "reloadNotice")}
                     </div>
                   )}
@@ -3997,7 +4021,11 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
 function StudioHost() {
   // One MCP Apps connection for this iframe. Changing a recovery bearer drops
   // all old component state/caches and listeners, never reusing old records.
-  const [bridge]=useState(()=>createStudioApp("agy-comfyui-studio"));
+  const [bridge]=useState(()=>createStudioApp("agy-comfyui-studio", undefined, {
+    surface: "panel",
+    maxWidth: 620,
+    maxHeight: 680,
+  }));
   const [epoch,setEpoch]=useState(0);
   useEffect(()=>()=>{void bridge.close().catch(()=>{});},[bridge]);
   return <StudioApp key={epoch} bridge={bridge} onResume={()=>setEpoch(v=>v+1)}/>;
