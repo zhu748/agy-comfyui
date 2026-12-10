@@ -49,7 +49,7 @@ async function fixture(t,handler,{workflow=flow,assets=[],device=first}={}){
     calls.push({name,args});
     if(name==='comfyui_ui_state')return reply({ws:{connected:true},settings:{language:'en'},activeComfyUrl:device,
       jobs:[],assets,workflows:[workflow],logs:[]});
-    if(name==='comfyui_ui_job_media'&&!args.jobId)return reply({});
+    if(name==='comfyui_ui_job_media'&&args.assetId===output.id)return reply({});
     return handler(name,args);
   });
   await page.goto('http://127.0.0.1:'+server.address().port);
@@ -126,7 +126,8 @@ test('Studio uses one complete asset reply for a small linked output, never unpi
   await openAsset(f);
   await f.locator('.lightbox-stage img').evaluate(async el=>await el.decode());
   assert.equal(calls.filter(c=>c.name==='comfyui_get_media').length,0);
-  assert.equal(calls.filter(c=>c.name==='comfyui_ui_job_media'&&c.args.jobId===jobId).length,1);
+  assert.equal(calls.filter(c=>c.name==='comfyui_ui_job_media'&&c.args.jobId===jobId).length,2,
+    'gallery thumbnail and lightbox each request one whole asset for the exact job');
   assert.deepEqual(errors,[]);
 });
 

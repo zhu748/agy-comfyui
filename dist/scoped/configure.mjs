@@ -2076,7 +2076,18 @@ var ZERO_CONDITIONING = "ConditioningZeroOut", conditioningRoutes = new Map([
     "ConditioningStableAudioSeconds"
   ].map((name) => [name, [["positive"], ["negative"]]]),
   ["WanPhantomSubjectToVideo", [["positive"], ["negative"], ["negative"]]]
-]), textNodes = /* @__PURE__ */ new Set(["CLIPTextEncode", "CLIPTextEncodeSDXL", "CLIPTextEncodeSDXLRefiner", "CLIPTextEncodeFlux"]), primitiveTextNodes = /* @__PURE__ */ new Set(["PrimitiveString", "PrimitiveStringMultiline"]);
+]), textFieldsByNode = /* @__PURE__ */ new Map([
+  ["CLIPTextEncode", ["text"]],
+  ["CLIPTextEncodeSDXL", ["text_g", "text_l"]],
+  ["CLIPTextEncodeSDXLRefiner", ["text"]],
+  ["CLIPTextEncodeFlux", ["clip_l", "t5xxl"]],
+  ["CLIPTextEncodeSD3", ["clip_l", "clip_g", "t5xxl"]],
+  ["CLIPTextEncodeHiDream", ["clip_l", "clip_g", "t5xxl", "llama"]],
+  ["CLIPTextEncodeHunyuanDiT", ["bert", "mt5xl"]],
+  ["CLIPTextEncodeKandinsky5", ["clip_l", "qwen25_7b"]],
+  ["CLIPTextEncodeLumina2", ["user_prompt"]],
+  ["CLIPTextEncodePixArtAlpha", ["text"]]
+]), textNodes = new Set(textFieldsByNode.keys()), conditioningPromptInputNames = [...new Set([...textFieldsByNode.values()].flat())], primitiveTextNodes = /* @__PURE__ */ new Set(["PrimitiveString", "PrimitiveStringMultiline"]);
 var coreNonOutput = /* @__PURE__ */ new Set([
   ...textNodes,
   ...primitiveTextNodes,
@@ -2098,11 +2109,11 @@ var MAX_SEED = (1n << 64n) - 1n;
 
 // src/scoped/library/graph.ts
 var MAX_GRAPH_BYTES = 1024 * 1024;
-var record = (v) => v !== null && typeof v == "object" && !Array.isArray(v) && [Object.prototype, null].includes(Object.getPrototypeOf(v)), LOCAL_NODE_CLASSES = new Set(`
+var record = (v) => v !== null && typeof v == "object" && !Array.isArray(v) && [Object.prototype, null].includes(Object.getPrototypeOf(v)), LOCAL_NODE_CLASSES = /* @__PURE__ */ new Set([...textNodes, ...`
 CheckpointLoader CheckpointLoaderSimple unCLIPCheckpointLoader VAELoader UNETLoader CLIPLoader DualCLIPLoader TripleCLIPLoader QuadrupleCLIPLoader CLIPVisionLoader CLIPVisionEncode AudioEncoderLoader
 LoraLoader LoraLoaderModelOnly UpscaleModelLoader LatentUpscaleModelLoader ImageUpscaleWithModel HypernetworkLoader PhotoMakerLoader CLIPSetLastLayer
 PrimitiveInt PrimitiveFloat PrimitiveString PrimitiveStringMultiline PrimitiveBoolean
-CLIPTextEncode CLIPTextEncodeSDXL CLIPTextEncodeSDXLRefiner CLIPTextEncodeFlux FluxGuidance
+FluxGuidance
 ConditioningCombine ConditioningConcat ConditioningAverage ConditioningZeroOut ConditioningSetArea ConditioningSetAreaPercentage ConditioningSetMask ConditioningSetTimestepRange ConditioningSetProperties InstructPixToPixConditioning SD_4XUpscale_Conditioning LTXVConditioning
 KSampler KSamplerAdvanced EmptyLatentImage EmptySD3LatentImage EmptyFlux2LatentImage EmptyHunyuanLatentVideo EmptyHunyuanLatentVideo15 EmptyLTXVLatentVideo EmptyMochiLatentVideo EmptyWanLatentVideo
 ModelSamplingDiscrete ModelSamplingSD3 ModelSamplingFlux ModelSamplingAuraFlow ModelSamplingContinuousEDM ModelSamplingContinuousV
@@ -2118,7 +2129,7 @@ SplitSigmas SplitSigmasDenoise SamplingPercentToSigma FlipSigmas KarrasScheduler
 WanImageToVideo WanFirstLastFrameToVideo WanVaceToVideo Wan22ImageToVideoLatent WanCameraImageToVideo WanPhantomSubjectToVideo
 LoadVideo CreateVideo SaveVideo SaveWEBM GetVideoComponents LoadAudio PreviewAudio SaveAudio SaveAudioAdvanced SaveAudioMP3 SaveAudioOpus EmptyAudio
 VAEDecodeAudio VAEEncodeAudio EmptyLatentAudio ConditioningStableAudioSeconds
-`.trim().split(/\s+/));
+`.trim().split(/\s+/)]);
 var specs = {
   seed: [0, Number.MAX_SAFE_INTEGER, 1],
   noise_seed: [0, Number.MAX_SAFE_INTEGER, 1],
@@ -3658,8 +3669,10 @@ async function applyCheckedUpdate(options, root) {
           throw Error("\u65E0\u6CD5\u6838\u9A8C\u5F53\u524D\u53D7\u7BA1\u7248\u672C\uFF0C\u672A\u5378\u8F7D\u3002");
         if (checked.pluginEnabled !== !0)
           throw Error("\u5F53\u524D\u63D2\u4EF6\u5DF2\u505C\u7528\u6216\u65E0\u6CD5\u786E\u8BA4\u542F\u7528\u72B6\u6001\uFF1B\u91CD\u88C5\u53EF\u80FD\u81EA\u52A8\u542F\u7528\uFF0C\u672A\u5378\u8F7D\u6216\u66F4\u65B0\u3002\u8981\u4FDD\u6301\u505C\u7528\u8BF7\u4FDD\u7559\u73B0\u6709\u5B89\u88C5\u3002");
-        let uninstallFlags = checked.canRequireEnabledForUninstall === !0 ? ["--require-enabled"] : [], updatesRoot = path12.join(options.dataDir || path12.join(os3.homedir(), ".gemini", "agy-comfyui"), "updates"), backup = snapshotManagedInstall(info.pluginRoot, updatesRoot), common = { env: extraEnv, encoding: "utf8", timeout: 12e4, windowsHide: !0 }, cleanupWarning = managedHandoff(backup, () => {
-          execFileSync(process.execPath, [oldManage, "uninstall", ...uninstallFlags], { ...common, cwd: stageDir }), execFileSync(process.execPath, [newManage, "install", ...sidecarFlag], { ...common, cwd: stageDir });
+        if (checked.canRequireEnabledForUninstall !== !0)
+          throw Error("\u5F53\u524D\u7BA1\u7406\u811A\u672C\u4E0D\u80FD\u5728\u5378\u8F7D\u65F6\u590D\u6838\u63D2\u4EF6\u662F\u5426\u4ECD\u542F\u7528\uFF0C\u672A\u5378\u8F7D\u6216\u66F4\u65B0\u3002\u8BF7\u4FDD\u7559\u73B0\u6709\u5B89\u88C5\u3002");
+        let updatesRoot = path12.join(options.dataDir || path12.join(os3.homedir(), ".gemini", "agy-comfyui"), "updates"), backup = snapshotManagedInstall(info.pluginRoot, updatesRoot), common = { env: extraEnv, encoding: "utf8", timeout: 12e4, windowsHide: !0 }, cleanupWarning = managedHandoff(backup, () => {
+          execFileSync(process.execPath, [oldManage, "uninstall", "--require-enabled"], { ...common, cwd: stageDir }), execFileSync(process.execPath, [newManage, "install", ...sidecarFlag], { ...common, cwd: stageDir });
         }, () => {
           let rows = JSON.parse(execFileSync(agyCli, ["plugin", "list", "--json"], { ...common, cwd: stageDir }));
           return Array.isArray(rows) && !rows.some((row) => String(row?.name).toLowerCase() === UPDATE_REPO_NAME) && !fs12.lstatSync(info.pluginRoot, { throwIfNoEntry: !1 });

@@ -7,6 +7,7 @@ import { gatherPackageEntries, preparePackageEntry, gitPackagePaths } from './pa
 import { createHash } from 'node:crypto';
 import { releasePathRegistry } from './windows/release-paths.mjs';
 import { comfyHookBindingErrors, comfySidecarBindingErrors, comfySidecarManifest, comfySidecarRuntime, verifyRuntime } from './windows/verify-runtime.mjs';
+import { checkoutOrigin } from './verify/build-origin.mjs';
 import { execFileSync } from 'node:child_process';
 const root = fileURLToPath(new URL('..', import.meta.url)),
   args = process.argv.slice(2);
@@ -84,16 +85,8 @@ const originPath='dist/build-origin.json';
 // A rebuilt ZIP records the checkout it was built from. Repacking an extracted
 // source ZIP has no Git proof for its current contents.
 snapshot.delete(originPath);
-try {
-  const git = (...args) => execFileSync('git', ['-C', root, ...args], {encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
-  if (path.resolve(git('rev-parse','--show-toplevel')) === path.resolve(root)) {
-    const commit = git('rev-parse','HEAD');
-    const branch = git('rev-parse','--abbrev-ref','HEAD');
-    const dirty = !!git('status','--porcelain');
-    if (/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit))
-      snapshot.set(originPath,preparePackageEntry(Buffer.from(JSON.stringify({version:ver,commit,branch,dirty},null,2)+'\n')));
-  }
-} catch { /* Building from an extracted source package requires no Git. */ }
+const origin=await checkoutOrigin(root,ver);
+if(origin) snapshot.set(originPath,preparePackageEntry(Buffer.from(JSON.stringify(origin,null,2)+'\n')));
 const sources=new Map(snapshot);
 for (const p of sourceOnly) await gatherPackageEntries(root,p,sources,allowed);
 for (const entries of [snapshot, sources]) {

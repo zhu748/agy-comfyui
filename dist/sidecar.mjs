@@ -6022,6 +6022,8 @@ var ManagedBatches = class extends EventEmitter {
   running = false;
   refreshRequested = false;
   closed = false;
+  lifecycle = new AbortController();
+  pendingPreflight;
   // Cache only the read-side projection of unchanged files, never raw
   // prompts/catalogs or a previous view of live job state.
   projections = /* @__PURE__ */ new Map();
@@ -6066,11 +6068,13 @@ var ManagedBatches = class extends EventEmitter {
   }
   stop() {
     this.closed = true;
+    this.lifecycle.abort(new DispatchWithdrawn("\u6279\u6B21\u8C03\u5EA6\u5668\u5DF2\u505C\u6B62\uFF1B\u672A\u63D0\u4EA4\u6B64\u4EFB\u52A1\u3002"));
     this.watcher?.close();
     this.storeWatcher?.close();
     clearTimeout(this.timer);
     this.ws.off("open", this.wake);
     this.jobs.off("job_updated", this.wakeOnTerminal);
+    return this.pendingPreflight ?? Promise.resolve();
   }
   wake = () => this.kick(40);
   wakeOnTerminal = (job) => {
@@ -6387,7 +6391,21 @@ var ManagedBatches = class extends EventEmitter {
     }
   }
   async dispatchOne(snapshot) {
+    let preflightFinished;
+    this.pendingPreflight = new Promise((resolve2) => {
+      preflightFinished = resolve2;
+    });
+    try {
+      await this.claimAndSubmit(snapshot, preflightFinished);
+    } finally {
+      preflightFinished();
+      this.pendingPreflight = void 0;
+    }
+  }
+  async claimAndSubmit(snapshot, preflightFinished) {
     const { id, scope } = snapshot;
+    const endpoint = this.client.getEndpointSignal?.();
+    const signal = endpoint ? AbortSignal.any([this.lifecycle.signal, endpoint]) : this.lifecycle.signal;
     let claim;
     await this.change(scope, id, (batch) => {
       if (this.closed || batch.paused || batch.canceled || batch.endpoint !== this.client.getBaseUrl())
@@ -6402,15 +6420,20 @@ var ManagedBatches = class extends EventEmitter {
     });
     if (!claim) return;
     const picked = claim;
+    let crossedAdmissionFence = false;
     try {
+      signal.throwIfAborted();
       const job = await this.jobs.submitWorkflow({
         ...picked.plan,
         managedBatchId: id,
+        signal,
         beforeDispatch: () => {
           const live = this.get(scope, id);
           const item = live.entries.find((e) => e.jobId === picked.jobId);
           if (this.closed || live.paused || live.canceled || live.endpoint !== this.client.getBaseUrl() || item?.claimedAt !== picked.claimedAt || item?.skipped)
             throw new DispatchWithdrawn("\u6279\u6B21\u5DF2\u6682\u505C\u3001\u53D6\u6D88\u6216\u5207\u6362\u8BBE\u5907\uFF1B\u672A\u63D0\u4EA4\u6B64\u4EFB\u52A1\u3002");
+          crossedAdmissionFence = true;
+          preflightFinished();
         }
       });
       if (job.submissionStatus === "rejected") {
@@ -6425,7 +6448,8 @@ var ManagedBatches = class extends EventEmitter {
         if (!attempted || attempted.claimedAt !== picked.claimedAt) return false;
         this.store.syncIfModifiedExternally();
         const noDurableJob = !this.store.getJob(attempted.jobId) && !this.terminalEvidence(row, attempted);
-        if (error instanceof DispatchWithdrawn && noDurableJob) {
+        const withdrawn = error instanceof DispatchWithdrawn || signal.aborted || row.paused || row.canceled || row.endpoint !== this.client.getBaseUrl() || !this.ws.getStatus().connected;
+        if (!crossedAdmissionFence && withdrawn && noDurableJob) {
           delete attempted.claimedAt;
           delete attempted.problem;
           return true;
@@ -7226,8 +7250,8 @@ var ComfyClient = class {
       return res;
     }
   }
-  async requestJson(route, init = {}, timeoutMs = 15e3, parse = JSON.parse, onDispatch) {
-    const res = await this.requestRaw(route, init, timeoutMs, true, onDispatch);
+  async requestJson(route, init = {}, timeoutMs = 15e3, parse = JSON.parse, onDispatch, beforeDispatchSignal) {
+    const res = await this.requestRaw(route, init, timeoutMs, true, onDispatch, beforeDispatchSignal);
     return this.readJsonResponse(res, route, parse);
   }
   async readJsonResponse(res, route, parse = JSON.parse, allowEmpty = true) {
@@ -7395,7 +7419,7 @@ var ComfyClient = class {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload)
-    }, 15e3, JSON.parse, options.beforeDispatch);
+    }, 15e3, JSON.parse, options.beforeDispatch, options.beforeDispatchSignal);
     if (!res || typeof res.prompt_id !== "string" || !res.prompt_id.trim()) {
       throw new ComfyClientError(
         "ComfyUI did not acknowledge the prompt id; check job history before retrying."
@@ -8151,12 +8175,23 @@ var conditioningRoutes = new Map([
   ].map((name) => [name, [["positive"], ["negative"]]]),
   ["WanPhantomSubjectToVideo", [["positive"], ["negative"], ["negative"]]]
 ]);
-var textNodes = /* @__PURE__ */ new Set(["CLIPTextEncode", "CLIPTextEncodeSDXL", "CLIPTextEncodeSDXLRefiner", "CLIPTextEncodeFlux"]);
+var textFieldsByNode = /* @__PURE__ */ new Map([
+  ["CLIPTextEncode", ["text"]],
+  ["CLIPTextEncodeSDXL", ["text_g", "text_l"]],
+  ["CLIPTextEncodeSDXLRefiner", ["text"]],
+  ["CLIPTextEncodeFlux", ["clip_l", "t5xxl"]],
+  ["CLIPTextEncodeSD3", ["clip_l", "clip_g", "t5xxl"]],
+  ["CLIPTextEncodeHiDream", ["clip_l", "clip_g", "t5xxl", "llama"]],
+  ["CLIPTextEncodeHunyuanDiT", ["bert", "mt5xl"]],
+  ["CLIPTextEncodeKandinsky5", ["clip_l", "qwen25_7b"]],
+  ["CLIPTextEncodeLumina2", ["user_prompt"]],
+  ["CLIPTextEncodePixArtAlpha", ["text"]]
+]);
+var textNodes = new Set(textFieldsByNode.keys());
+var conditioningPromptInputNames = [...new Set([...textFieldsByNode.values()].flat())];
 var primitiveTextNodes = /* @__PURE__ */ new Set(["PrimitiveString", "PrimitiveStringMultiline"]);
 function conditioningTextFields(classType) {
-  if (classType === "CLIPTextEncodeFlux") return ["clip_l", "t5xxl"];
-  if (classType === "CLIPTextEncodeSDXL") return ["text_g", "text_l"];
-  return ["text"];
+  return textFieldsByNode.get(classType) ?? ["text"];
 }
 var coreNonOutput = /* @__PURE__ */ new Set([
   ...textNodes,
@@ -8259,11 +8294,11 @@ var danger = /* @__PURE__ */ new Set(["prototype", "__proto__", "constructor"]);
 var idRe = /^[a-zA-Z0-9_:-]{1,96}$/;
 var own2 = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 var record2 = (v) => v !== null && typeof v === "object" && !Array.isArray(v) && [Object.prototype, null].includes(Object.getPrototypeOf(v));
-var LOCAL_NODE_CLASSES = new Set(`
+var LOCAL_NODE_CLASSES = /* @__PURE__ */ new Set([...textNodes, ...`
 CheckpointLoader CheckpointLoaderSimple unCLIPCheckpointLoader VAELoader UNETLoader CLIPLoader DualCLIPLoader TripleCLIPLoader QuadrupleCLIPLoader CLIPVisionLoader CLIPVisionEncode AudioEncoderLoader
 LoraLoader LoraLoaderModelOnly UpscaleModelLoader LatentUpscaleModelLoader ImageUpscaleWithModel HypernetworkLoader PhotoMakerLoader CLIPSetLastLayer
 PrimitiveInt PrimitiveFloat PrimitiveString PrimitiveStringMultiline PrimitiveBoolean
-CLIPTextEncode CLIPTextEncodeSDXL CLIPTextEncodeSDXLRefiner CLIPTextEncodeFlux FluxGuidance
+FluxGuidance
 ConditioningCombine ConditioningConcat ConditioningAverage ConditioningZeroOut ConditioningSetArea ConditioningSetAreaPercentage ConditioningSetMask ConditioningSetTimestepRange ConditioningSetProperties InstructPixToPixConditioning SD_4XUpscale_Conditioning LTXVConditioning
 KSampler KSamplerAdvanced EmptyLatentImage EmptySD3LatentImage EmptyFlux2LatentImage EmptyHunyuanLatentVideo EmptyHunyuanLatentVideo15 EmptyLTXVLatentVideo EmptyMochiLatentVideo EmptyWanLatentVideo
 ModelSamplingDiscrete ModelSamplingSD3 ModelSamplingFlux ModelSamplingAuraFlow ModelSamplingContinuousEDM ModelSamplingContinuousV
@@ -8279,7 +8314,7 @@ SplitSigmas SplitSigmasDenoise SamplingPercentToSigma FlipSigmas KarrasScheduler
 WanImageToVideo WanFirstLastFrameToVideo WanVaceToVideo Wan22ImageToVideoLatent WanCameraImageToVideo WanPhantomSubjectToVideo
 LoadVideo CreateVideo SaveVideo SaveWEBM GetVideoComponents LoadAudio PreviewAudio SaveAudio SaveAudioAdvanced SaveAudioMP3 SaveAudioOpus EmptyAudio
 VAEDecodeAudio VAEEncodeAudio EmptyLatentAudio ConditioningStableAudioSeconds
-`.trim().split(/\s+/));
+`.trim().split(/\s+/)]);
 var pathClasses = {
   CheckpointLoader: { ckpt_name: "model" },
   CheckpointLoaderSimple: { ckpt_name: "model" },
@@ -8518,7 +8553,7 @@ var numericNodeKeys = {
   PrimitiveFloat: ["value"]
 };
 function classify(cls, k, val, role) {
-  if (typeof val === "string" && (textNodes.has(cls) && ["text", "text_l", "text_g", "clip_l", "t5xxl"].includes(k) || primitiveTextNodes.has(cls) && k === "value"))
+  if (typeof val === "string" && (textNodes.has(cls) && conditioningTextFields(cls).includes(k) || primitiveTextNodes.has(cls) && k === "value"))
     return role?.size === 1 && role.has("positive") ? "positive" : role?.size === 1 && role.has("negative") ? "negative" : "prompt";
   const pc = own2(pathClasses, cls) ? pathClasses[cls] : void 0;
   if (pc && own2(pc, k) && typeof val === "string")
@@ -9539,14 +9574,15 @@ var JobManager = class _JobManager extends EventEmitter2 {
     this.matching.set(j.id, task);
     return task;
   }
-  async matchAck(j) {
+  async matchAck(j, request) {
     const matches = (row, pid) => provesNativePrompt(j, row, pid);
     const epoch = this.identityEpoch;
     const selection = this.client.getEndpointSignal?.();
-    const sameTarget = () => !selection?.aborted && epoch === this.identityEpoch && this.current(j);
+    const signal = request && selection ? AbortSignal.any([request, selection]) : request ?? selection;
+    const sameTarget = () => !signal?.aborted && epoch === this.identityEpoch && this.current(j);
     const candidates = /* @__PURE__ */ new Set();
     try {
-      const q = await this.client.getQueue();
+      const q = await this.client.getQueue(signal);
       if (!sameTarget()) return;
       const seen = /* @__PURE__ */ new Set(), duplicates = /* @__PURE__ */ new Set();
       for (const rows of [q.queue_running, q.queue_pending]) for (const row of rows ?? []) {
@@ -9566,7 +9602,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       await Promise.all(
         ids.map(async ([pid]) => {
           try {
-            const h2 = (await this.client.getHistory(pid))?.[pid];
+            const h2 = (await this.client.getHistory(pid, void 0, signal))?.[pid];
             if (matches(h2?.prompt, pid)) candidates.add(pid);
           } catch {
           }
@@ -9857,6 +9893,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       for (const t of this.ackTimers.values()) clearTimeout(t);
       this.ackTimers.clear();
       this.matching.clear();
+      for (const read of this.terminalReads.values()) read.controller.abort();
       this.terminalReads.clear();
       this.unresolvedCursor = 0;
       this.early.clear();
@@ -10216,6 +10253,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
         outputNodes: opts.outputNodes,
         front: opts.front,
         catalog,
+        beforeDispatchSignal: signal,
         beforeDispatch: () => {
           assertReadyToDispatch();
           opts.beforeDispatch?.();
@@ -10794,42 +10832,60 @@ var JobManager = class _JobManager extends EventEmitter2 {
       await task;
     }
   }
-  async reconcileSingleJob(jobId, ackAlreadyChecked = false, queueReadback = "external") {
+  async reconcileSingleJob(jobId, ackAlreadyChecked = false, queueReadback = "external", request) {
+    request?.throwIfAborted();
     this.store.syncIfModifiedExternally();
     const before = this.store.getJob(jobId);
-    const epoch = this.identityEpoch;
-    const endpoint = this.client.getEndpointSignal?.();
-    if (!ackAlreadyChecked && before?.pendingPromptAck && !isTerminal(before.status))
-      await this.verifyAck(before);
-    if (endpoint?.aborted || epoch !== this.identityEpoch) return;
+    const epoch = this.identityEpoch, endpoint = this.client.getBaseUrl();
+    const selection = this.client.getEndpointSignal?.();
+    const signal = request && selection ? AbortSignal.any([request, selection]) : request ?? selection;
+    const sameTarget = () => !selection?.aborted && epoch === this.identityEpoch && this.client.getBaseUrl() === endpoint;
+    const changed = { status: "unavailable", reason: "endpoint_changed", endpoint };
+    const missing = { status: "not_checked", reason: "job_not_found", endpoint };
+    if (!before) return missing;
+    if (!this.current(before)) return { status: "not_checked", reason: "original_device_not_selected", endpoint };
+    if (!ackAlreadyChecked && before.pendingPromptAck && !isTerminal(before.status)) {
+      await (request ? this.matchAck(before, request) : this.verifyAck(before));
+    }
+    request?.throwIfAborted();
+    if (!sameTarget()) return changed;
     const job = this.store.getJob(jobId);
-    if (!job) return;
+    if (!job) return missing;
     if (isTerminal(job.status)) {
       this.resolveWaiters(job);
-      return;
+      return { status: "not_checked", reason: "archived_terminal", endpoint };
     }
-    if (!this.current(job)) return;
+    if (!this.current(job)) return { status: "not_checked", reason: "original_device_not_selected", endpoint };
     try {
-      const history = await this.client.getHistory(job.promptId);
-      if (endpoint?.aborted || epoch !== this.identityEpoch || !this.current(job)) return;
+      const history = await this.client.getHistory(job.promptId, void 0, signal);
+      request?.throwIfAborted();
+      if (!sameTarget()) return changed;
       const entry = history && Object.hasOwn(history, job.promptId) ? history[job.promptId] : void 0;
       if (!entry) {
         if ((queueReadback === "all" || queueReadback === "external" && job.origin === "external") && !job.pendingPromptAck && !job.historySignalAt) {
           const observed = observation(job);
-          const queue = await this.client.getQueue();
-          if (endpoint?.aborted || epoch !== this.identityEpoch || !this.current(job)) return;
+          const queue = await this.client.getQueue(signal);
+          request?.throwIfAborted();
+          if (!sameTarget()) return changed;
           const running = queue.queue_running.filter((row) => row[1] === job.promptId);
           const pending = pendingQueueOrder(queue.queue_pending);
           const rank = pending.rows.findIndex((row) => row[1] === job.promptId);
           const pos = pending.exact && rank >= 0 ? rank + 1 : void 0;
           const matches = running.length + pending.rows.filter((row) => row[1] === job.promptId).length;
-          if (matches !== 1 || !matchesBoundPrompt(job, running[0] ?? pending.rows[rank])) return;
-          this.recordQueueReadback(job, running.length ? "running" : "queued", running.length ? 0 : pos, observed);
+          if (matches === 1 && matchesBoundPrompt(job, running[0] ?? pending.rows[rank])) {
+            this.recordQueueReadback(job, running.length ? "running" : "queued", running.length ? 0 : pos, observed);
+            return { status: "observed", source: "device_queue", endpoint, observedStatus: running.length ? "running" : "queued" };
+          }
         }
-        return;
+        return { status: "inconclusive", reason: "prompt_not_observed", endpoint };
       }
-      await this.reconcileHistoryEntry(job, entry);
+      const evidence = await this.reconcileHistoryEntry(job, entry);
+      request?.throwIfAborted();
+      if (!sameTarget()) return changed;
+      return evidence?.status ? { status: "observed", source: "device_history", endpoint, observedStatus: evidence.status } : { status: "inconclusive", reason: evidence ? "history_outcome_unverified" : "history_not_bound", endpoint };
     } catch {
+      request?.throwIfAborted();
+      return sameTarget() ? { status: "unavailable", reason: "device_read_failed", endpoint } : changed;
     }
   }
   /** Queue snapshots can confirm a stage and rank, never terminal outcome or
@@ -10863,27 +10919,58 @@ var JobManager = class _JobManager extends EventEmitter2 {
   }
   /** Explicitly requested by a caller that has already checked ownership.
    * Ordinary waiters, Studio snapshots and sidecars never poll terminal jobs. */
-  async reconcileJobReadback(jobId) {
+  async reconcileJobReadback(jobId, request) {
+    request?.throwIfAborted();
     this.store.syncIfModifiedExternally();
-    const job = this.store.getJob(jobId);
-    if (!job || !isTerminal(job.status)) return this.reconcileSingleJob(jobId, false, "all");
-    if (!job.pendingTerminalOutputs || !canRecoverTerminalOutputs(job) || !this.current(job)) return;
+    const job = this.store.getJob(jobId), endpoint = this.client.getBaseUrl();
+    if (!job || !isTerminal(job.status)) return this.reconcileSingleJob(jobId, false, "all", request);
+    if (!job.pendingTerminalOutputs || !canRecoverTerminalOutputs(job))
+      return { status: "not_checked", reason: "archived_terminal", endpoint };
+    if (!this.current(job)) return { status: "not_checked", reason: "original_device_not_selected", endpoint };
     const selection = this.client.getEndpointSignal?.(), epoch = this.identityEpoch;
     const existing = this.terminalReads.get(jobId);
-    if (existing && existing.selection === selection && existing.epoch === epoch) return existing.run;
-    const isCurrent = () => !selection?.aborted && epoch === this.identityEpoch && this.current(job);
+    if (existing && !existing.controller.signal.aborted && existing.selection === selection && existing.epoch === epoch)
+      return this.followTerminalRead(existing, request);
+    const controller = new AbortController();
+    const signal = selection ? AbortSignal.any([selection, controller.signal]) : controller.signal;
+    const isCurrent = () => !signal.aborted && epoch === this.identityEpoch && this.current(job);
+    const changed = { status: "unavailable", reason: "endpoint_changed", endpoint };
     const run = (async () => {
       try {
-        const history = await this.client.getHistory(job.promptId, void 0, selection);
-        if (!isCurrent() || !Object.hasOwn(history, job.promptId)) return;
-        this.recoverTerminalOutputs(job, history[job.promptId], isCurrent);
+        const history = await this.client.getHistory(job.promptId, void 0, signal);
+        if (!isCurrent()) return changed;
+        if (!Object.hasOwn(history, job.promptId)) return { status: "inconclusive", reason: "prompt_not_observed", endpoint };
+        const entry = history[job.promptId];
+        if (!provesNativePrompt(job, entry.prompt, job.promptId))
+          return { status: "inconclusive", reason: "history_not_bound", endpoint };
+        return this.recoverTerminalOutputs(job, entry, isCurrent) ? { status: "observed", source: "device_history", endpoint, observedStatus: job.status } : { status: "inconclusive", reason: "terminal_outputs_not_verified", endpoint };
       } catch {
+        return isCurrent() ? { status: "unavailable", reason: "device_read_failed", endpoint } : changed;
       }
     })().finally(() => {
       if (this.terminalReads.get(jobId)?.run === run) this.terminalReads.delete(jobId);
     });
-    this.terminalReads.set(jobId, { selection, epoch, run });
-    return run;
+    const slot = { selection, epoch, run, controller, readers: 0 };
+    this.terminalReads.set(jobId, slot);
+    return this.followTerminalRead(slot, request);
+  }
+  async followTerminalRead(slot, request) {
+    slot.readers++;
+    let onAbort;
+    try {
+      request?.throwIfAborted();
+      if (!request) return await slot.run;
+      const withdrawn = new Promise((_, reject) => {
+        onAbort = () => reject(request.reason);
+        request.addEventListener("abort", onAbort, { once: true });
+      });
+      const answer = await Promise.race([slot.run, withdrawn]);
+      request.throwIfAborted();
+      return answer;
+    } finally {
+      if (onAbort) request.removeEventListener("abort", onAbort);
+      if (--slot.readers === 0 && request?.aborted) slot.controller.abort();
+    }
   }
   recoverTerminalOutputs(job, entry, isCurrent) {
     if (!job.pendingTerminalOutputs || !canRecoverTerminalOutputs(job) || !provesNativePrompt(job, entry?.prompt, job.promptId)) return;
@@ -10906,6 +10993,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       (live) => isCurrent() && canRecoverTerminalOutputs(live) && coversObservedMedia(live, refs)
     );
     if (result) this.emit("job_updated", result);
+    return !!result;
   }
   async reconcileHistoryEntry(job, entry) {
     this.store.syncIfModifiedExternally();
@@ -10918,7 +11006,8 @@ var JobManager = class _JobManager extends EventEmitter2 {
     if (job.pendingPromptAck) {
       if (!provesNativePrompt(job, entry.prompt, job.promptId)) return;
       const verified = this.store.acknowledgePrompt(job, job.promptId);
-      if (!verified || isTerminal(verified.status)) return;
+      if (!verified) return;
+      if (isTerminal(verified.status)) return { status: history.status };
       job = verified;
     }
     if (history.status === "canceled" || history.status === "failed") {
@@ -10947,15 +11036,16 @@ var JobManager = class _JobManager extends EventEmitter2 {
       }
       const current = this.store.getJob(job.id);
       if (current?.status === history.status) this.recoverTerminalOutputs(current, entry, isCurrent);
-      return;
+      return { status: history.status };
     }
-    if (history.status !== "completed") return;
+    if (history.status !== "completed") return { status: void 0 };
     const refs = history.outputMap ? extractMediaRefsFromOutputMap(history.outputMap) : [];
     if (!history.outputMap || !coversObservedMedia(job, refs)) {
       this.recoverEnd(job);
-      return;
+      return { status: history.status };
     }
     await this.handlePromptSuccess(job, history.outputMap, refs);
+    return { status: history.status };
   }
   async handlePromptSuccess(job, outputs2, refs) {
     const prior = this.completing.get(job.id);
@@ -14787,8 +14877,10 @@ var Runtime = class {
         }, signal, (classes, start) => dispatchWithOperatorTrust(s.dir, classes, start));
         return { job: this.job(s, job) };
       }
-      case "get_outputs":
-        return { outputs: this.job(s, await s.engine.refreshOutputs(s.key, a.jobId, signal)).outputs };
+      case "get_outputs": {
+        const job = a.internalVisibleOnly === true ? s.engine.get(s.key, a.jobId) : await s.engine.refreshOutputs(s.key, a.jobId, signal);
+        return { outputs: this.job(s, job).outputs };
+      }
       case "get_preview":
       case "get_media": {
         const checkVisible = () => {
@@ -17089,10 +17181,12 @@ var ComfySidecarDaemon = class {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
-    this.batches.stop();
+    const batchShutdown = this.batches.stop();
     this.ws.stop();
     this.writeHeartbeat(false);
-    logger.info("sidecar", "agy-comfyui Sidecar stopped gracefully");
+    return batchShutdown.then(() => {
+      logger.info("sidecar", "agy-comfyui Sidecar stopped gracefully");
+    });
   }
   async handleTerminalJob(job) {
     const signal = this.stopSignal.signal;
@@ -17185,17 +17279,21 @@ var ComfySidecarDaemon = class {
 if (isMainModule(import.meta)) {
   const daemon = new ComfySidecarDaemon();
   const exit = new AbortController();
+  let stopped;
   const handleExit = () => {
+    stopped ??= daemon.stop();
     exit.abort();
-    daemon.stop();
+    return stopped;
   };
   process.once("SIGINT", handleExit);
   process.once("SIGTERM", handleExit);
-  void Promise.all([daemon.start(), runScopedWatcher(exit.signal)]).then(() => {
-    if (exit.signal.aborted) process.exit(0);
-  }).catch((err) => {
+  void Promise.all([daemon.start(), runScopedWatcher(exit.signal)]).then(async () => {
+    if (!exit.signal.aborted) return;
+    await stopped;
+    process.exit(0);
+  }).catch(async (err) => {
     logger.error("sidecar", `Combined watcher failed: ${err?.name || "error"}`);
-    handleExit();
+    await handleExit();
     process.exit(1);
   });
 }

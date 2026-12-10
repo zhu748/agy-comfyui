@@ -204,6 +204,20 @@ export interface QueueMutationReceipt {
   diagnostic?: { phase: "preflight" | "write" | "verify"; message: string; httpStatus?: number };
 }
 
+export type JobReadbackReceipt =
+  | { status: "observed"; source: "device_history" | "device_queue"; endpoint: string; observedStatus: ComfyJob["status"] }
+  | { status: "inconclusive"; reason: "prompt_not_observed" | "history_not_bound" | "history_outcome_unverified" | "terminal_outputs_not_verified"; endpoint: string }
+  | { status: "not_checked"; reason: "job_not_found" | "original_device_not_selected" | "archived_terminal"; endpoint: string }
+  | { status: "unavailable"; reason: "endpoint_changed" | "device_read_failed"; endpoint: string };
+
+type TerminalRead = {
+  selection?: AbortSignal;
+  epoch: number;
+  run: Promise<JobReadbackReceipt>;
+  controller: AbortController;
+  readers: number;
+};
+
 type MutationTarget = Pick<QueueMutationReceipt, "endpoint" | "jobId" | "promptId">;
 type InterruptResult = {
   interruptedJobId?: string;
@@ -297,7 +311,7 @@ export class JobManager extends EventEmitter {
   private unresolvedCursor = 0;
   private boundHandlers = false;
   private completing = new Map<string, Promise<void>>();
-  private terminalReads = new Map<string, { selection?: AbortSignal; epoch: number; run: Promise<void> }>();
+  private terminalReads = new Map<string, TerminalRead>();
   private archiving = new Map<string, AbortController>();
   private recoveries = new Map<
     string,
@@ -518,16 +532,17 @@ export class JobManager extends EventEmitter {
     this.matching.set(j.id, task);
     return task;
   }
-  private async matchAck(j: ComfyJob) {
+  private async matchAck(j: ComfyJob, request?: AbortSignal) {
     // Only use device rows that name BOTH the original local reservation and client.
     // A neighboring job's time, position, name, or identical graph is not proof.
     const matches = (row: unknown, pid: string) => provesNativePrompt(j, row, pid);
     const epoch = this.identityEpoch;
     const selection = this.client.getEndpointSignal?.();
-    const sameTarget = () => !selection?.aborted && epoch === this.identityEpoch && this.current(j);
+    const signal = request && selection ? AbortSignal.any([request,selection]) : request ?? selection;
+    const sameTarget = () => !signal?.aborted && epoch === this.identityEpoch && this.current(j);
     const candidates = new Set<string>();
     try {
-      const q = await this.client.getQueue();
+      const q = await this.client.getQueue(signal);
       if (!sameTarget()) return;
       const seen = new Set<string>(), duplicates = new Set<string>();
       for (const rows of [q.queue_running, q.queue_pending]) for (const row of rows ?? []) {
@@ -552,7 +567,7 @@ export class JobManager extends EventEmitter {
       await Promise.all(
         ids.map(async ([pid]) => {
           try {
-            const h = (await this.client.getHistory(pid))?.[pid];
+            const h = (await this.client.getHistory(pid, undefined, signal))?.[pid];
             if (matches(h?.prompt, pid)) candidates.add(pid);
           } catch {
             /* no proof */
@@ -886,6 +901,7 @@ export class JobManager extends EventEmitter {
       for (const t of this.ackTimers.values()) clearTimeout(t);
       this.ackTimers.clear();
       this.matching.clear();
+      for (const read of this.terminalReads.values()) read.controller.abort();
       this.terminalReads.clear();
       this.unresolvedCursor = 0;
       this.early.clear();
@@ -1315,6 +1331,7 @@ export class JobManager extends EventEmitter {
         outputNodes: opts.outputNodes,
         front: opts.front,
         catalog,
+        beforeDispatchSignal: signal,
         beforeDispatch: () => {
           // Route negotiation can await HTTP. Recheck admission at the actual
           // send boundary and persist the job before execution events can arrive.
@@ -1993,49 +2010,66 @@ export class JobManager extends EventEmitter {
     jobId: string,
     ackAlreadyChecked = false,
     queueReadback: "external" | "all" | false = "external",
-  ): Promise<void> {
+    request?: AbortSignal,
+  ): Promise<JobReadbackReceipt> {
+    request?.throwIfAborted();
     this.store.syncIfModifiedExternally();
     const before = this.store.getJob(jobId);
-    const epoch = this.identityEpoch;
-    const endpoint = this.client.getEndpointSignal?.();
-    if (
-      !ackAlreadyChecked &&
-      before?.pendingPromptAck &&
-      !isTerminal(before.status)
-    )
-      await this.verifyAck(before);
-    if (endpoint?.aborted || epoch !== this.identityEpoch) return;
+    const epoch = this.identityEpoch, endpoint = this.client.getBaseUrl();
+    const selection = this.client.getEndpointSignal?.();
+    const signal = request && selection ? AbortSignal.any([request, selection]) : request ?? selection;
+    const sameTarget = () => !selection?.aborted && epoch === this.identityEpoch && this.client.getBaseUrl() === endpoint;
+    const changed = {status:"unavailable", reason:"endpoint_changed", endpoint} as const;
+    const missing = {status:"not_checked", reason:"job_not_found", endpoint} as const;
+    if (!before) return missing;
+    if (!this.current(before)) return {status:"not_checked", reason:"original_device_not_selected", endpoint};
+    if (!ackAlreadyChecked && before.pendingPromptAck && !isTerminal(before.status)) {
+      // The explicit read owns its caller-cancellable probes; a normal
+      // waiter still shares the existing background acknowledgement check.
+      await (request ? this.matchAck(before, request) : this.verifyAck(before));
+    }
+    request?.throwIfAborted();
+    if (!sameTarget()) return changed;
     const job = this.store.getJob(jobId);
-    if (!job) return;
+    if (!job) return missing;
     if (isTerminal(job.status)) {
       this.resolveWaiters(job);
-      return;
+      return {status:"not_checked", reason:"archived_terminal", endpoint};
     }
-    if (!this.current(job)) return;
+    if (!this.current(job)) return {status:"not_checked", reason:"original_device_not_selected", endpoint};
 
     try {
-      const history = await this.client.getHistory(job.promptId);
-      if (endpoint?.aborted || epoch !== this.identityEpoch || !this.current(job)) return;
+      const history = await this.client.getHistory(job.promptId, undefined, signal);
+      request?.throwIfAborted();
+      if (!sameTarget()) return changed;
       const entry = history && Object.hasOwn(history, job.promptId) ? history[job.promptId] : undefined;
       if (!entry) {
         if ((queueReadback === "all" || queueReadback === "external" && job.origin === "external") &&
             !job.pendingPromptAck && !job.historySignalAt) {
           const observed = observation(job);
-          const queue = await this.client.getQueue();
-          if (endpoint?.aborted || epoch !== this.identityEpoch || !this.current(job)) return;
+          const queue = await this.client.getQueue(signal);
+          request?.throwIfAborted();
+          if (!sameTarget()) return changed;
           const running = queue.queue_running.filter(row => row[1] === job.promptId);
           const pending = pendingQueueOrder(queue.queue_pending);
           const rank = pending.rows.findIndex(row => row[1] === job.promptId);
           const pos = pending.exact && rank >= 0 ? rank + 1 : undefined;
           const matches = running.length + pending.rows.filter(row => row[1] === job.promptId).length;
-          if (matches !== 1 || !matchesBoundPrompt(job, running[0] ?? pending.rows[rank])) return;
-          this.recordQueueReadback(job, running.length ? "running" : "queued", running.length ? 0 : pos, observed);
+          if (matches === 1 && matchesBoundPrompt(job, running[0] ?? pending.rows[rank])) {
+            this.recordQueueReadback(job, running.length ? "running" : "queued", running.length ? 0 : pos, observed);
+            return {status:"observed", source:"device_queue", endpoint, observedStatus:running.length ? "running" : "queued"};
+          }
         }
-        return;
+        return {status:"inconclusive", reason:"prompt_not_observed", endpoint};
       }
-      await this.reconcileHistoryEntry(job, entry);
+      const evidence = await this.reconcileHistoryEntry(job, entry);
+      request?.throwIfAborted();
+      if (!sameTarget()) return changed;
+      return evidence?.status ? {status:"observed",source:"device_history",endpoint,observedStatus:evidence.status}
+        : {status:"inconclusive",reason:evidence ? "history_outcome_unverified" : "history_not_bound",endpoint};
     } catch {
-      // ignore if ComfyUI unreachable during reconcile
+      request?.throwIfAborted();
+      return sameTarget() ? {status:"unavailable",reason:"device_read_failed",endpoint} : changed;
     }
   }
 
@@ -2065,29 +2099,64 @@ export class JobManager extends EventEmitter {
 
   /** Explicitly requested by a caller that has already checked ownership.
    * Ordinary waiters, Studio snapshots and sidecars never poll terminal jobs. */
-  async reconcileJobReadback(jobId: string): Promise<void> {
+  async reconcileJobReadback(jobId: string, request?: AbortSignal): Promise<JobReadbackReceipt> {
+    request?.throwIfAborted();
     this.store.syncIfModifiedExternally();
-    const job = this.store.getJob(jobId);
-    if (!job || !isTerminal(job.status)) return this.reconcileSingleJob(jobId, false, "all");
-    if (!job.pendingTerminalOutputs || !canRecoverTerminalOutputs(job) || !this.current(job)) return;
+    const job = this.store.getJob(jobId), endpoint = this.client.getBaseUrl();
+    if (!job || !isTerminal(job.status)) return this.reconcileSingleJob(jobId, false, "all", request);
+    if (!job.pendingTerminalOutputs || !canRecoverTerminalOutputs(job))
+      return {status:"not_checked",reason:"archived_terminal",endpoint};
+    if (!this.current(job)) return {status:"not_checked",reason:"original_device_not_selected",endpoint};
     const selection = this.client.getEndpointSignal?.(), epoch = this.identityEpoch;
     const existing = this.terminalReads.get(jobId);
-    if (existing && existing.selection === selection && existing.epoch === epoch) return existing.run;
-    const isCurrent = () => !selection?.aborted && epoch === this.identityEpoch && this.current(job);
-    const run = (async () => {
+    if (existing && !existing.controller.signal.aborted && existing.selection === selection && existing.epoch === epoch)
+      return this.followTerminalRead(existing, request);
+    const controller = new AbortController();
+    const signal = selection ? AbortSignal.any([selection, controller.signal]) : controller.signal;
+    const isCurrent = () => !signal.aborted && epoch === this.identityEpoch && this.current(job);
+    const changed = {status:"unavailable",reason:"endpoint_changed",endpoint} as const;
+    const run = (async (): Promise<JobReadbackReceipt> => {
       try {
-        const history = await this.client.getHistory(job.promptId, undefined, selection);
-        if (!isCurrent() || !Object.hasOwn(history, job.promptId)) return;
-        this.recoverTerminalOutputs(job, history[job.promptId], isCurrent);
+        const history = await this.client.getHistory(job.promptId, undefined, signal);
+        if (!isCurrent()) return changed;
+        if (!Object.hasOwn(history, job.promptId)) return {status:"inconclusive",reason:"prompt_not_observed",endpoint};
+        const entry = history[job.promptId];
+        if (!provesNativePrompt(job, entry.prompt, job.promptId))
+          return {status:"inconclusive",reason:"history_not_bound",endpoint};
+        return this.recoverTerminalOutputs(job, entry, isCurrent)
+          ? {status:"observed",source:"device_history",endpoint,observedStatus:job.status}
+          : {status:"inconclusive",reason:"terminal_outputs_not_verified",endpoint};
       } catch {
-        // A read failure does not change the recorded terminal result or
-        // establish absence of earlier outputs. Explicit recheck remains possible.
+        // A failed read does not establish absence of prior outputs.
+        return isCurrent() ? {status:"unavailable",reason:"device_read_failed",endpoint} : changed;
       }
     })().finally(() => {
       if (this.terminalReads.get(jobId)?.run === run) this.terminalReads.delete(jobId);
     });
-    this.terminalReads.set(jobId, { selection, epoch, run });
-    return run;
+    const slot = { selection, epoch, run, controller, readers: 0 };
+    this.terminalReads.set(jobId, slot);
+    return this.followTerminalRead(slot, request);
+  }
+
+  private async followTerminalRead(slot: TerminalRead, request?: AbortSignal) {
+    slot.readers++;
+    let onAbort: (() => void) | undefined;
+    try {
+      request?.throwIfAborted();
+      if (!request) return await slot.run;
+      const withdrawn = new Promise<never>((_, reject) => {
+        onAbort = () => reject(request.reason);
+        request.addEventListener("abort", onAbort, { once: true });
+      });
+      const answer = await Promise.race([slot.run, withdrawn]);
+      request.throwIfAborted();
+      return answer;
+    } finally {
+      if (onAbort) request!.removeEventListener("abort", onAbort);
+      // Abandon only when the last live reader leaves. A reader on another
+      // request still owns the HTTP evidence and must receive its own result.
+      if (--slot.readers === 0 && request?.aborted) slot.controller.abort();
+    }
   }
 
   private recoverTerminalOutputs(job: ComfyJob, entry: any, isCurrent: () => boolean) {
@@ -2107,6 +2176,7 @@ export class JobManager extends EventEmitter {
     const result = this.store.enrichTerminalJob(job, outputs, row => mergeHistoryText(row, history.outputMap),
       live => isCurrent() && canRecoverTerminalOutputs(live) && coversObservedMedia(live, refs));
     if (result) this.emit("job_updated", result);
+    return !!result;
   }
 
   private async reconcileHistoryEntry(job: ComfyJob, entry: any) {
@@ -2125,7 +2195,8 @@ export class JobManager extends EventEmitter {
       // and request marker, then make the recovered acceptance durable.
       if (!provesNativePrompt(job, entry.prompt, job.promptId)) return;
       const verified = this.store.acknowledgePrompt(job, job.promptId);
-      if (!verified || isTerminal(verified.status)) return;
+      if (!verified) return;
+      if (isTerminal(verified.status)) return { status: history.status };
       job = verified;
     }
 
@@ -2159,19 +2230,20 @@ export class JobManager extends EventEmitter {
       // otherwise leave a durable hint for an explicit read after publication.
       const current = this.store.getJob(job.id);
       if (current?.status === history.status) this.recoverTerminalOutputs(current, entry, isCurrent);
-      return;
+      return { status: history.status };
     }
 
-    if (history.status !== "completed") return;
+    if (history.status !== "completed") return { status: undefined };
 
     // A terminal status can appear before the output map is available. Keep
     // the job recoverable, including any media evidence already seen over WS.
     const refs = history.outputMap ? extractMediaRefsFromOutputMap(history.outputMap) : [];
     if (!history.outputMap || !coversObservedMedia(job, refs)) {
       this.recoverEnd(job);
-      return;
+      return { status: history.status };
     }
     await this.handlePromptSuccess(job, history.outputMap, refs);
+    return { status: history.status };
   }
 
   private async handlePromptSuccess(

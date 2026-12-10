@@ -29,6 +29,7 @@ import { JobTextPreviews } from "./job-text-output.js";
 import { DeviceQueueDrawer, isQueueAttachReceipt, useDeviceQueuePeek, type QueueAttachSelection } from "./device-queue.js";
 import { NodeCandidateReview } from "./node-candidate-review.js";
 import { inlineMediaDataUrl, LiveFrame, readBlob, readLinkedAsset } from "./media.js";
+import { useArchiveThumbnails } from "./archive-thumbnails.js";
 import { completedLinkedJob,JobDetails,RetryJob,type RetryLedger } from "./job-tools.js";
 import {
   IconStudio,
@@ -164,12 +165,18 @@ const studioEndpoint = (snapshot?: StudioStatePayload | null) =>
 type TabKey = "queue" | "workflows" | "assets" | "settings";
 const MAX_CHAT_IMAGE = 650*1024;
 type QueueImageApproval = {
-  jobId: string; outputId: string; displayId: string; filename: string; page: number; scope: number;
+  job: QueueJobTarget; outputId: string; displayId: string; filename: string;
 };
+
+type UiOutput = ComfyJob["outputs"][number] & {outputId?: string};
+const outputIdOf = (output: UiOutput) => output.outputId ?? output.id;
+const outputIdentity = (output?: UiOutput) => output && JSON.stringify([
+  output.id, outputIdOf(output), output.filename, output.kind, output.subfolder, output.type, output.localPath,
+]);
 
 function queueImageTarget(output: ComfyJob["outputs"][number] | undefined) {
   if (!output) return;
-  const outputId = (output as typeof output & {outputId?: string}).outputId ?? output.id;
+  const outputId = outputIdOf(output);
   if (output.kind !== "image" || typeof outputId !== "string" || !outputId ||
     typeof output.id !== "string" || !output.id || typeof output.filename !== "string" || !output.filename) return;
   return {outputId, displayId: output.id, filename: output.filename};
@@ -376,7 +383,6 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   // Assets gallery & lightbox
   const [assetFilter, setAssetFilter] = useState<"all" | "image" | "video" | "audio">("all");
   const [assetSearch, setAssetSearch] = useState("");
-  const [thumbUrls, setThumbUrls] = useState<Record<string, string>>({});
   const [lightboxAsset, setLightboxAsset] = useState<AssetRecord | null>(null);
   const lightboxArchive = useRef<ArchiveTarget | null>(null);
   const [lightboxDataUrl, setLightboxDataUrl] = useState<string | null>(null);
@@ -592,7 +598,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       setAvailableOutputs([]);setLiveChoicesState(null);
     }
     if(telemetry.current?.linkedLegacy && !next.linkedLegacy){
-      scopeEpoch.current++;lightboxVisit.current++;lightboxIdentity.current='';setConfirmDelete(null);rerunLedger.current.clear(); setDetailJob(null);setAssetAttach(false);setCopyFallback('');applyAssetParams.current=null;retryIntent.current.clear();setLightboxAsset(null);setLightboxDataUrl(null);setThumbUrls({});setFlowDetail(null);
+      scopeEpoch.current++;lightboxVisit.current++;lightboxIdentity.current='';setConfirmDelete(null);rerunLedger.current.clear(); setDetailJob(null);setAssetAttach(false);setCopyFallback('');applyAssetParams.current=null;retryIntent.current.clear();setLightboxAsset(null);setLightboxDataUrl(null);setFlowDetail(null);
       setSelectedWfId(null);setParamDraft({});attempt.current.clear();setTemplateReview(new Map());
       showImportDialog(false);setImportJsonText("");setImportName("");setImportCategory("");setImportTags("");setImportNotes("");
       setJobPage(firstPage);setAssetPage(firstPage);
@@ -857,29 +863,6 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     return()=>abort.abort();
   },[editor.identity,!!editor.page,formIdentity,draftIdentity,tab,staleTemplate]);
 
-  const thumbSeen=useRef(new Map<string,number>()), thumbBusy=useRef(new Set<string>());
-  // Bounded lazy image fetches; a missing or oversized thumbnail is not polled at each progress update.
-  useEffect(() => {
-    if (tab !== "assets" || !assetPageReady || !state?.assets || !appRef.current) return;
-    for (const asset of state.assets.slice(0, 12)) {
-      if (asset.kind !== "image" || thumbUrls[asset.id] || thumbBusy.current.has(asset.id) || Date.now()-(thumbSeen.current.get(asset.id)||0)<60000) continue;
-      if(thumbBusy.current.size>=2)break;thumbBusy.current.add(asset.id);thumbSeen.current.set(asset.id,Date.now());
-      if(thumbSeen.current.size>100)thumbSeen.current.delete(thumbSeen.current.keys().next().value!);
-      const scope=scopeEpoch.current;
-      void callServerJson<{ dataUrl?: string }>(appRef.current, "comfyui_ui_job_media", {
-        assetId: asset.id,
-        mode: "asset",
-      })
-        .then((res) => {
-          const dataUrl=inlineMediaDataUrl(res.dataUrl,"image");
-          if (dataUrl && scope===scopeEpoch.current) {
-            setThumbUrls((prev) => Object.fromEntries([...Object.entries(prev).slice(-11),[asset.id,dataUrl]]));
-          }
-        })
-        .catch(() => {}).finally(()=>thumbBusy.current.delete(asset.id));
-    }
-  }, [tab,assetPageReady,state?.assets,thumbUrls]);
-
   const filteredJobs = useMemo(() => {
     const jobs = state?.jobs || [];
     if (jobFilter === "all") return jobs;
@@ -915,6 +898,13 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     }
     return list;
   }, [state?.assets, assetFilter, assetSearch]);
+
+  const thumbnailVisit = tab === "assets" && assetPageReady ? String(pageVisit.current.stamp) : "";
+  const thumbnailFor = useArchiveThumbnails(appRef.current,thumbnailVisit,scopeEpoch.current,
+    thumbnailVisit ? filteredAssets.filter(asset=>asset.kind==="image").map(asset=>({
+      id:asset.id,jobId:asset.jobId,identity:archiveIdentity(asset),
+    })) : [],
+  );
 
   const runJobAction = async (
     action:
@@ -1020,9 +1010,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   };
 
   const queueImageCurrent = (approval: QueueImageApproval) => {
-    if (visibleTab.current.tab !== "queue" || pageVisit.current.stamp !== approval.page ||
-      scopeEpoch.current !== approval.scope || acceptedQuery.current !== wantedQuery.current) return false;
-    const job = telemetry.current?.jobs.find(item => item.id === approval.jobId);
+    if (!queueJobCurrent(approval.job)) return false;
+    const job = telemetry.current?.jobs.find(item => item.id === approval.job.id);
     if (job?.status !== "completed" || !Array.isArray(job.outputs)) return false;
     let found = false;
     for (const row of job.outputs) {
@@ -1042,12 +1031,14 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const handleSendJobToAgent = async (
     job: Pick<ComfyJob,'id'> & Partial<Pick<ComfyJob,'status'>>,
     image?: {selectedOutput: string} | {queue: QueueImageApproval},
+    target?: QueueJobTarget,
   ) => {
     if (!appRef.current) return;
     if(!/^[a-zA-Z0-9._:-]{1,128}$/.test(job.id))return;
     const queue = image && "queue" in image ? image.queue : undefined;
     const selectedOutput = image && "selectedOutput" in image ? image.selectedOutput : undefined;
-    if (queue && (queue.jobId !== job.id || !queueImageCurrent(queue))) return;
+    if (queue && (queue.job.id !== job.id || !queueImageCurrent(queue))) return;
+    if (target && (target.id !== job.id || !queueJobCurrent(target))) return;
     // Approval in the lightbox is for the bytes that were shown, not a
     // newly read file which might now contain different image content.
     const selected = selectedOutput ? currentBlob.current : null;
@@ -1059,7 +1050,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     const controller = queue ? new AbortController() : undefined;
     if (queue && controller) queueAttachmentFlight.current = {approval:queue, abort:controller};
     const permitted=()=>appRef.current===app && scopeEpoch.current===scope &&
-      navigation===visibleTab.current.revision && (!queue || !controller?.signal.aborted && queueImageCurrent(queue)) &&
+      navigation===visibleTab.current.revision && (!target || queueJobCurrent(target)) && (!queue || !controller?.signal.aborted && queueImageCurrent(queue)) &&
       (!selectedOutput || lightboxIdentity.current===selectedOutput && lightboxVisit.current===visit && currentBlob.current===selected);
     const useNew = !supportsCurrentChatMessage;
     try {
@@ -1070,7 +1061,9 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         job.status==='canceled'?' 已取消；附件是已取得的部分输出。':' 附带了一项输出；请核对任务状态。');
       let text=subject+'请在原 Studio 中查看结果，不要重复生成。';
       try {
-        const r=await callServerJson<{receipt?:string}>(app,'comfyui_create_receipt',{jobId:job.id},controller?.signal);
+        const r=await callServerJson<{receipt?:string}>(app,'comfyui_create_receipt',{jobId:job.id},controller?.signal,()=>{
+          if(!permitted())throw Error("The selected job is no longer displayed.");
+        });
         if(/^[a-f0-9]{48}$/.test(r.receipt||''))text=subject+'可用 comfyui_read_completion 查看这个任务的只读回执：'+r.receipt+'。不要重复生成。';
       }catch{/* Older host: send the informational ID only, not filesystem paths or a write capability. */}
       if(!permitted())return;
@@ -1100,15 +1093,14 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     }
   };
 
-  const handleOpenFileInAntigravity = async (jobId: string, outputId: string, selectedAssetId?: string) => {
+  const handleOpenFileInAntigravity = async (jobId: string, outputId: string, targetCurrent:()=>boolean) => {
     const app=appRef.current, scope=scopeEpoch.current, navigation=visibleTab.current.revision;
-    const view=lightboxVisit.current;
-    const permitted=()=>appRef.current===app && scopeEpoch.current===scope && navigation===visibleTab.current.revision &&
-      (!selectedAssetId || lightboxIdentity.current===selectedAssetId && lightboxVisit.current===view);
+    const permitted=()=>appRef.current===app && scopeEpoch.current===scope && navigation===visibleTab.current.revision && targetCurrent();
     if (!app || !permitted()) return;
     try {
       // The cached path is display metadata, not authorization to open it.
-      const {path}=await callServerJson<{path?:string}>(app,"comfyui_output_path",{jobId,outputId,openDirectory:false});
+      const {path}=await callServerJson<{path?:string}>(app,"comfyui_output_path",{jobId,outputId,openDirectory:false},
+        undefined,()=>{if(!permitted())throw Error("The selected output is no longer displayed.");});
       if(!permitted())return;
       const uri=typeof path==="string" ? toFileUri(path) : undefined;
       if(!uri)throw Error(lang==="en"?"No authorized output path was returned.":"服务未返回已授权的输出路径。");
@@ -1358,6 +1350,11 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     const target = lightboxArchive.current;
     if (lightboxIdentity.current && target && !archiveTargetCurrent(target)) closeLightbox();
   });
+  const lightboxTargetCurrent = (asset: AssetRecord) => {
+    const visit = lightboxVisit.current, target = lightboxArchive.current;
+    const navigation=visibleTab.current.revision, scope=scopeEpoch.current;
+    return () => navigation===visibleTab.current.revision && scope===scopeEpoch.current && lightboxVisit.current===visit && lightboxIdentity.current===asset.id && (!target || archiveTargetCurrent(target));
+  };
   const forgetLightboxIndex = async (asset: AssetRecord) => {
     const app = appRef.current, visit = lightboxVisit.current, scope = scopeEpoch.current;
     const navigation = visibleTab.current.revision, target = lightboxArchive.current;
@@ -1399,11 +1396,13 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     }
   };
   const copyAssetPath=async(asset:AssetRecord)=>{
-    const app=appRef.current,visit=lightboxVisit.current;
-    const fresh=()=>appRef.current===app && lightboxIdentity.current===asset.id && lightboxVisit.current===visit;
+    const app=appRef.current, targetCurrent=lightboxTargetCurrent(asset);
+    const fresh=()=>appRef.current===app && targetCurrent();
     if(!app || !fresh())return;
     try{
-      const r=await callServerJson<{path?:string}>(app,'comfyui_output_path',{jobId:asset.jobId,outputId:(asset as AssetRecord&{outputId?:string}).outputId??asset.id,openDirectory:false});
+      const r=await callServerJson<{path?:string}>(app,'comfyui_output_path',{jobId:asset.jobId,outputId:(asset as AssetRecord&{outputId?:string}).outputId??asset.id,openDirectory:false},undefined,()=>{
+        if(!fresh())throw Error("The selected output is no longer displayed.");
+      });
       if(!fresh())return;
       if(!r.path)throw Error('服务未返回已授权的本地路径。');
       try{await navigator.clipboard.writeText(r.path);if(fresh())setStatusBanner('已复制本地路径。');}
@@ -2710,9 +2709,14 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                   const jobTarget: QueueJobTarget = {id:job.id, identity:queueJobIdentity(job), page:pageVisit.current.stamp,
                     scope:scopeEpoch.current, device:deviceVisit.current};
                   const confirmCancel = job.origin === "external" && externalCancel?.id === job.id && queueJobCurrent(externalCancel);
+                  const firstOutput=job.outputs?.[0];
+                  const fileTargetCurrent=()=>{
+                    const live=telemetry.current?.jobs.find(row=>row.id===job.id)?.outputs?.[0];
+                    return !!firstOutput && queueJobCurrent(jobTarget) && outputIdentity(live)===outputIdentity(firstOutput);
+                  };
                   const imageTarget = job.status === "completed" && Array.isArray(job.outputs)
                     ? queueImageTarget(job.outputs.find(output=>!!queueImageTarget(output))) : undefined;
-                  const imageApproval = attachJob?.jobId === job.id && queueImageCurrent(attachJob) ? attachJob : null;
+                  const imageApproval = attachJob?.job.id === job.id && queueImageCurrent(attachJob) ? attachJob : null;
                   return (
                   <article class="card job-card" key={job.id}>
                     <div class="job-card-head">
@@ -2841,11 +2845,11 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                             }}
                           />
                         )}
-                      {job.status === "completed" && job.outputs?.[0]?.localPath && (
+                      {job.status === "completed" && firstOutput?.localPath && (
                         <button
                           class="btn sm"
                           onClick={() =>
-                            void handleOpenFileInAntigravity(job.id, (job.outputs[0] as ComfyJob["outputs"][number]&{outputId?:string}).outputId ?? job.outputs[0].id)
+                            void handleOpenFileInAntigravity(job.id, outputIdOf(firstOutput), fileTargetCurrent)
                           }
                         >
                           {t(lang, "openInSidePane")}
@@ -2876,14 +2880,14 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                           </div>
                         ) : (
                           <button class="btn sm" onClick={() => {
-                            const approval = {...imageTarget, jobId:job.id, page:pageVisit.current.stamp, scope:scopeEpoch.current};
+                            const approval = {...imageTarget, job:jobTarget};
                             if (queueImageCurrent(approval)) setAttachJob(approval);
                           }}>
                             将图片附到当前对话…
                           </button>
                         ))}
                       {job.status === "completed" && job.outputs.length > 0 && (
-                        <button class="btn primary sm" onClick={() => void handleSendJobToAgent(job)}>
+                        <button class="btn primary sm" onClick={() => void handleSendJobToAgent(job, undefined, jobTarget)}>
                           <IconSend size={11} />
                           {supportsCurrentChatMessage ? t(lang, "sendToChat") : t(lang, "startNewChat")}
                         </button>
@@ -3838,17 +3842,18 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
               </div>
             ) : (
               <div class="assets-grid">
-                {filteredAssets.map((a) => (
-                  <div class="card asset-card" key={a.id}>
+                {filteredAssets.map((a) => {
+                  const thumbnail=thumbnailFor(archiveIdentity(a));
+                  return <div class="card asset-card" key={a.id}>
                     <button
                       type="button"
                       class="thumb-box"
                       aria-label={a.filename}
                       onClick={() => handleOpenLightbox(a,true)}
                     >
-                      {a.kind === "image" && thumbUrls[a.id] ? (
+                      {a.kind === "image" && thumbnail ? (
                         <>
-                          <img src={thumbUrls[a.id]} alt={a.filename} />
+                          <img src={thumbnail} alt={a.filename} />
                           <span class="thumb-kind-badge">{a.kind.toUpperCase()}</span>
                         </>
                       ) : (
@@ -3908,8 +3913,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                         </button>
                       )}
                     </div>
-                  </div>
-                ))}
+                  </div>;
+                })}
               </div>
             )}
           </>
@@ -4668,7 +4673,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                   class="btn sm"
                   onClick={() =>
                     void handleOpenFileInAntigravity(lightboxAsset.jobId,
-                      (lightboxAsset as AssetRecord&{outputId?:string}).outputId ?? lightboxAsset.id,lightboxAsset.id)
+                      (lightboxAsset as AssetRecord&{outputId?:string}).outputId ?? lightboxAsset.id,lightboxTargetCurrent(lightboxAsset))
                   }
                 >
                   {t(lang, "openInSidePane")}
@@ -4685,7 +4690,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
               )}
               <button
                 class="btn primary sm"
-                onClick={() => void runJobAction("open_dir", { assetId: lightboxAsset.id })}
+                onClick={() => void runJobAction("open_dir", { assetId: lightboxAsset.id },lightboxTargetCurrent(lightboxAsset))}
               >
                 <IconFolder size={12} />
                 {t(lang, "openFolder")}

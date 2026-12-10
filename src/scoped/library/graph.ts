@@ -1,4 +1,4 @@
-import { primitiveTextNodes, promptRoles, textNodes } from "../../workflows/conditioning.js";
+import { conditioningTextFields, primitiveTextNodes, promptRoles, textNodes } from "../../workflows/conditioning.js";
 import { findApiWorkflowCycle, identifyWorkflowSource, isApiLink } from "../../workflows/graph.js";
 import { DYNAMIC_COMBO_V3, displacedDynamicWidgets, dynamicComboChoiceSlots, dynamicComboOptions, selectedDynamicComboInputs } from "../../workflows/input-schema.js";
 import { isSeedInput, isTextSamplingSeed, parseWorkflowJson, seedInteger, validateSeedForInputSpec } from "../../workflows/seed.js";
@@ -50,11 +50,11 @@ export const record = (v: unknown): v is Record<string, unknown> => v !== null &
 /** Standard reviewed local-generation classes. This is deliberately not "all installed nodes".
  * Third-party Python implementations with a matching class, and pickled model files, must
  * already be trusted by the owner of the running ComfyUI instance. */
-export const LOCAL_NODE_CLASSES = new Set(`
+export const LOCAL_NODE_CLASSES = new Set([...textNodes, ...`
 CheckpointLoader CheckpointLoaderSimple unCLIPCheckpointLoader VAELoader UNETLoader CLIPLoader DualCLIPLoader TripleCLIPLoader QuadrupleCLIPLoader CLIPVisionLoader CLIPVisionEncode AudioEncoderLoader
 LoraLoader LoraLoaderModelOnly UpscaleModelLoader LatentUpscaleModelLoader ImageUpscaleWithModel HypernetworkLoader PhotoMakerLoader CLIPSetLastLayer
 PrimitiveInt PrimitiveFloat PrimitiveString PrimitiveStringMultiline PrimitiveBoolean
-CLIPTextEncode CLIPTextEncodeSDXL CLIPTextEncodeSDXLRefiner CLIPTextEncodeFlux FluxGuidance
+FluxGuidance
 ConditioningCombine ConditioningConcat ConditioningAverage ConditioningZeroOut ConditioningSetArea ConditioningSetAreaPercentage ConditioningSetMask ConditioningSetTimestepRange ConditioningSetProperties InstructPixToPixConditioning SD_4XUpscale_Conditioning LTXVConditioning
 KSampler KSamplerAdvanced EmptyLatentImage EmptySD3LatentImage EmptyFlux2LatentImage EmptyHunyuanLatentVideo EmptyHunyuanLatentVideo15 EmptyLTXVLatentVideo EmptyMochiLatentVideo EmptyWanLatentVideo
 ModelSamplingDiscrete ModelSamplingSD3 ModelSamplingFlux ModelSamplingAuraFlow ModelSamplingContinuousEDM ModelSamplingContinuousV
@@ -70,7 +70,7 @@ SplitSigmas SplitSigmasDenoise SamplingPercentToSigma FlipSigmas KarrasScheduler
 WanImageToVideo WanFirstLastFrameToVideo WanVaceToVideo Wan22ImageToVideoLatent WanCameraImageToVideo WanPhantomSubjectToVideo
 LoadVideo CreateVideo SaveVideo SaveWEBM GetVideoComponents LoadAudio PreviewAudio SaveAudio SaveAudioAdvanced SaveAudioMP3 SaveAudioOpus EmptyAudio
 VAEDecodeAudio VAEEncodeAudio EmptyLatentAudio ConditioningStableAudioSeconds
-`.trim().split(/\s+/));
+`.trim().split(/\s+/)]);
 const pathClasses: Record<string, Record<string, ParamKind>> = {
     CheckpointLoader: { ckpt_name: 'model' }, CheckpointLoaderSimple: { ckpt_name: 'model' }, unCLIPCheckpointLoader: { ckpt_name: 'model' },
     VAELoader: { vae_name: 'model' }, UNETLoader: { unet_name: 'model' }, CLIPLoader: { clip_name: 'model' },
@@ -252,7 +252,7 @@ const numericNodeKeys: Readonly<Record<string, readonly string[]>> = {
     ConditioningStableAudioSeconds: ['seconds_start', 'seconds_total'], PrimitiveInt: ['value'], PrimitiveFloat: ['value']
 };
 function classify(cls: string, k: string, val: Primitive, role: Set<string> | undefined): ParamKind | undefined {
-    if (typeof val === 'string' && (textNodes.has(cls) && ['text', 'text_l', 'text_g', 'clip_l', 't5xxl'].includes(k) ||
+    if (typeof val === 'string' && (textNodes.has(cls) && conditioningTextFields(cls).includes(k) ||
         primitiveTextNodes.has(cls) && k === 'value'))
         return role?.size === 1 && role.has('positive') ? 'positive' : role?.size === 1 && role.has('negative') ? 'negative' : 'prompt';
     const pc = own(pathClasses, cls) ? pathClasses[cls] : undefined;

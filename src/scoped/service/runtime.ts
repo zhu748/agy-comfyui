@@ -1045,8 +1045,11 @@ export class Runtime {
         }, signal, (classes, start) => dispatchWithOperatorTrust(s.dir, classes, start));
         return { job: this.job(s, job) };
       }
-      case 'get_outputs':
-        return { outputs: this.job(s, await s.engine.refreshOutputs(s.key, a.jobId, signal)).outputs };
+      case 'get_outputs': {
+        const job = a.internalVisibleOnly === true ? s.engine.get(s.key, a.jobId) :
+          await s.engine.refreshOutputs(s.key, a.jobId, signal);
+        return { outputs: this.job(s, job).outputs };
+      }
       case 'get_preview':
       case 'get_media': {
         const checkVisible = () => {

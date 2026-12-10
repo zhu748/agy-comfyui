@@ -145,7 +145,7 @@ export async function mock(opts = {}) {
       }
       if (route.startsWith('/history/')) {
         const pid = decodeURIComponent(route.slice(9));
-        if (opts.onHistory) await opts.onHistory(pid);
+        if (opts.onHistory) await opts.onHistory(pid, req, res);
         if (opts.holdHistoryMs) await snooze(opts.holdHistoryMs);
         if (res.destroyed) return;
         const h = state.history.get(pid);

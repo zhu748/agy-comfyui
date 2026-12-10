@@ -1,0 +1,30 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {execFileSync} from 'node:child_process';
+import {verifyBuildOrigin} from '../scripts/verify/build-origin.mjs';
+
+test('release stamps must match the checkout, including an empty commit, branch and dirty state', async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'agy-origin-check-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const git=(...a)=>execFileSync('git',['-c','user.name=test','-c','user.email=test@example.invalid',...a],{cwd:root,encoding:'utf8'}).trim();
+  const version='1.2.3', key='dist/build-origin.json';
+  git('init','-q','-b','main');git('commit','--allow-empty','-qm','one');
+  const stamp={version,branch:'main',commit:git('rev-parse','HEAD'),dirty:false};
+  const entries=v=>({[key]:Buffer.from(JSON.stringify(v))});
+  const check=(a,b=a)=>verifyBuildOrigin(root,version,[a,b]);
+  await check(entries(stamp));
+  await assert.rejects(check(entries(stamp),{}),/presence/);
+  git('switch','-qc','candidate');await assert.rejects(check(entries(stamp)),/provenance/);
+  git('switch','-q','main');
+  await fs.writeFile(path.join(root,'pending'),'local');await assert.rejects(check(entries(stamp)),/provenance/);
+  await check(entries({...stamp,dirty:true}));
+  git('add','pending');git('commit','-qm','two');
+  stamp.commit=git('rev-parse','HEAD');await check(entries(stamp));
+  git('commit','--allow-empty','-qm','three');await assert.rejects(check(entries(stamp)),/provenance/);
+  const extracted=path.join(root,'source');await fs.mkdir(extracted);
+  await verifyBuildOrigin(extracted,version,[{},{}]);
+  await assert.rejects(verifyBuildOrigin(extracted,version,[entries(stamp),entries(stamp)]),/presence/);
+});

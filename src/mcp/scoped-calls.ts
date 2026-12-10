@@ -128,23 +128,30 @@ export async function callScoped(broker: Broker, k: ToolName, raw: Obj, extra: S
     if (k === 'get_outputs' && a.includeImage) {
       const im = out.outputs?.find((i: Obj) => i.kind === 'image');
       if (im) {
+        let inline: {type:'image'; data:string; mimeType:string} | undefined;
         try {
           const media = await broker.call(
             'get_media',
             { sessionKey: a.sessionKey, jobId: a.jobId, outputId: im.id, limit: 320 * 1024 },
             extra.signal,
           );
-          extra.signal.throwIfAborted();
           const checked = wholeLegacyMedia(media, 320 * 1024);
           if (checked.kind === 'complete' && checked.media.mime.startsWith('image/'))
-            images.push({ type: 'image', data: checked.media.data, mimeType: checked.media.mime });
-          else out = {...out, inlineImageUnavailable:true};
+            inline = { type: 'image', data: checked.media.data, mimeType: checked.media.mime };
         } catch {
           // Archived metadata stays useful even when an optional inline image
           // is gone or the original ComfyUI media endpoint is unavailable.
           extra.signal.throwIfAborted();
-          out = {...out, inlineImageUnavailable:true};
         }
+        // The optional device read may have overlapped a confirmed hide.
+        // Resolve final visibility for both descriptors and image bytes. A
+        // failed readback must not fall back to the stale prior inventory.
+        const current = await broker.call('get_outputs',
+          { sessionKey: a.sessionKey, jobId: a.jobId, internalVisibleOnly: true }, extra.signal);
+        extra.signal.throwIfAborted();
+        out = { ...out, outputs: current.outputs };
+        if (inline && current.outputs.some((o: Obj) => o.id === im.id)) images.push(inline);
+        else if (current.outputs.some((o: Obj) => o.kind === 'image')) out.inlineImageUnavailable = true;
       }
     }
     const answer = result(out);

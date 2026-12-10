@@ -520,8 +520,8 @@ describe("GitHub main-branch update detection & self-updater", () => {
         'import fs from "node:fs";',
         'const [cmd] = process.argv.slice(2);',
         `fs.appendFileSync(${JSON.stringify(cwdLog)}, cmd + ":" + process.cwd() + "\\n");`,
-        'if (cmd === "inspect") { console.log(JSON.stringify({ installed: true, version: "0.2.3-beta.1", integrity: "verified", pluginEnabled: true })); }',
-        `else if (cmd === "uninstall") { fs.rmSync(${JSON.stringify(pluginDir)}, { recursive: true, force: true }); }`,
+        'if (cmd === "inspect") { console.log(JSON.stringify({ installed: true, version: "0.2.3-beta.1", integrity: "verified", pluginEnabled: true, canRequireEnabledForUninstall: true })); }',
+        `else if (cmd === "uninstall") { if (!process.argv.includes("--require-enabled")) process.exit(42); fs.rmSync(${JSON.stringify(pluginDir)}, { recursive: true, force: true }); }`,
       ].join("\n");
       fs.mkdirSync(path.join(pluginDir, "scripts/windows"), { recursive: true });
       fs.writeFileSync(path.join(pluginDir, "scripts/windows/manage.mjs"), oldManageScript);

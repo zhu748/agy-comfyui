@@ -38,11 +38,11 @@ test("a disabled managed plugin stays disabled and byte-identical on an explicit
   assert.deepEqual(await jsonResult(agy("list", "--json")), []);
 });
 
-test("an older receipt manager that cannot report enablement is never asked to uninstall", async t => {
+for (const positiveInspect of [false, true]) test("an older manager that cannot guard uninstall is never asked to uninstall (positive inspect: " + positiveInspect + ")", async t => {
   const { root, env, opts, plugin, bin } = await fixture(t);
   const log = path.join(root, "actions");
   const managerBytes = Buffer.from(`import fs from "node:fs";const cmd=process.argv[2];
-    fs.appendFileSync(${JSON.stringify(log)},cmd+"\\n"); if(cmd==="inspect") console.log(JSON.stringify({installed:true,version:${JSON.stringify(JSON.parse(manifest).version)},integrity:"verified"}));`);
+    fs.appendFileSync(${JSON.stringify(log)},cmd+"\\n"); if(cmd==="inspect") console.log(JSON.stringify({installed:true,version:${JSON.stringify(JSON.parse(manifest).version)},integrity:"verified",pluginEnabled:${positiveInspect ? "true" : "undefined"}}));`);
   await write(plugin, manager, managerBytes);
   await write(plugin, "plugin.json", manifest);
   const hash = bytes => createHash("sha256").update(bytes).digest("hex");
@@ -56,7 +56,7 @@ test("an older receipt manager that cannot report enablement is never asked to u
   await fs.writeFile(selected, "not invoked", {mode:0o700});
   Object.assign(env, {AGY_CLI:selected, AGY_COMFYUI_PLUGIN_ROOT:plugin, AGY_COMFYUI_DATA_DIR:path.join(root,"data")});
   await serveArchive(t, zipSync(bytes), env);
-  await assert.rejects(update(opts), e => e.code === 1 && /无法确认启用状态.*未卸载/.test(e.stderr));
+  await assert.rejects(update(opts), e => e.code === 1 && (positiveInspect ? /不能在卸载时复核/ : /无法确认启用状态.*未卸载/).test(e.stderr));
   assert.deepEqual((await fs.readFile(log,"utf8")).trim().split("\n"), ["validate", "inspect"]);
   assert.deepEqual(await fs.readFile(path.join(plugin,receipt),"utf8"), original);
 });

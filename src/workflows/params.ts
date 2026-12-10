@@ -1,4 +1,4 @@
-import { conditioningTextFields, primitiveTextNodes, promptRoleEvidence, textNodes } from "./conditioning.js";
+import { conditioningPromptInputNames, conditioningTextFields, primitiveTextNodes, promptRoleEvidence, textNodes } from "./conditioning.js";
 import { DYNAMIC_COMBO_V3, displacedDynamicWidgets, dynamicComboChoiceSlots, parameterInputLookup } from "./input-schema.js";
 import { isApiLink } from "./graph.js";
 import { isSeedInput, isTextSamplingSeed, seedInteger, seedValue, type SeedTarget } from "./seed.js";
@@ -66,7 +66,7 @@ function promptKey(negative: boolean, field: string): string {
 }
 
 const friendlyPromptKeys = new Set(["prompt", "positive_prompt", "negative_prompt",
-  ...["text_l", "text_g", "clip_l", "t5xxl"].flatMap(field => [promptKey(false, field), promptKey(true, field)])]);
+  ...conditioningPromptInputNames.flatMap(field => [promptKey(false, field), promptKey(true, field)])]);
 export const isWorkflowPromptAlias = (key: string) => friendlyPromptKeys.has(key);
 
 function activePromptBindings(graph: Record<string, any>, roles: ReturnType<typeof promptRoleEvidence>["roles"]) {

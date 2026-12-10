@@ -103,6 +103,8 @@ export class ManagedBatches extends EventEmitter {
   private running = false;
   private refreshRequested = false;
   private closed = false;
+  private readonly lifecycle = new AbortController();
+  private pendingPreflight?: Promise<void>;
   // Cache only the read-side projection of unchanged files, never raw
   // prompts/catalogs or a previous view of live job state.
   private projections = new Map<string, { stamp: string; value: BatchProjection; bytes: number }>();
@@ -152,11 +154,15 @@ export class ManagedBatches extends EventEmitter {
 
   stop() {
     this.closed = true;
+    this.lifecycle.abort(new DispatchWithdrawn("批次调度器已停止；未提交此任务。"));
     this.watcher?.close();
     this.storeWatcher?.close();
     clearTimeout(this.timer);
     this.ws.off("open", this.wake);
     this.jobs.off("job_updated", this.wakeOnTerminal);
+    // Do not let a graceful process exit interrupt release of a proven
+    // unposted claim. A sent prompt already has a durable reservation.
+    return this.pendingPreflight ?? Promise.resolve();
   }
 
   private wake = () => this.kick(40);
@@ -500,7 +506,20 @@ export class ManagedBatches extends EventEmitter {
   }
 
   private async dispatchOne(snapshot: BatchIdentity) {
+    let preflightFinished!: () => void;
+    this.pendingPreflight = new Promise<void>(resolve => { preflightFinished = resolve; });
+    try {
+      await this.claimAndSubmit(snapshot, preflightFinished);
+    } finally {
+      preflightFinished();
+      this.pendingPreflight = undefined;
+    }
+  }
+
+  private async claimAndSubmit(snapshot: BatchIdentity, preflightFinished: () => void) {
     const { id, scope } = snapshot;
+    const endpoint = this.client.getEndpointSignal?.();
+    const signal = endpoint ? AbortSignal.any([this.lifecycle.signal, endpoint]) : this.lifecycle.signal;
     let claim: Entry | undefined;
     await this.change(scope, id, batch => {
       if (this.closed || batch.paused || batch.canceled || batch.endpoint !== this.client.getBaseUrl())
@@ -515,10 +534,13 @@ export class ManagedBatches extends EventEmitter {
     });
     if (!claim) return;
     const picked = claim;
+    let crossedAdmissionFence = false;
     try {
+      signal.throwIfAborted();
       const job = await this.jobs.submitWorkflow({
         ...picked.plan,
         managedBatchId: id,
+        signal,
         beforeDispatch: () => {
           // Preflight can await the catalog/connection for seconds. Re-read
           // this admission at the last safe point before the durable write.
@@ -528,6 +550,8 @@ export class ManagedBatches extends EventEmitter {
               live.endpoint !== this.client.getBaseUrl() ||
               item?.claimedAt !== picked.claimedAt || item?.skipped)
             throw new DispatchWithdrawn("批次已暂停、取消或切换设备；未提交此任务。");
+          crossedAdmissionFence = true;
+          preflightFinished();
         },
       });
       if (job.submissionStatus === "rejected") {
@@ -544,9 +568,13 @@ export class ManagedBatches extends EventEmitter {
         // Even an inconsistent store row occupying the reservation is not
         // permission to mark it safe to retry.
         const noDurableJob = !this.store.getJob(attempted.jobId) && !this.terminalEvidence(row, attempted);
-        if (error instanceof DispatchWithdrawn && noDurableJob) {
-          // This worker proved that no request was sent. A resumed batch may
-          // claim this exact reservation again; never do this after a crash.
+        const withdrawn = error instanceof DispatchWithdrawn || signal.aborted || row.paused ||
+          row.canceled || row.endpoint !== this.client.getBaseUrl() || !this.ws.getStatus().connected;
+        if (!crossedAdmissionFence && withdrawn && noDurableJob) {
+          // The worker never reached the synchronous send boundary, even if
+          // catalog/route/WS preflight failed before its admission callback.
+          // Only this live worker can release its claim; never infer this
+          // from a missing job after a process crash or an ambiguous POST.
           delete attempted.claimedAt;
           delete attempted.problem;
           return true;

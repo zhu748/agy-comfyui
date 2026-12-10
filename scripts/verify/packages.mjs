@@ -7,6 +7,7 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {unzipSync} from 'fflate';
+import {verifyBuildOrigin} from './build-origin.mjs';
 import {verifyPayloadSnapshot} from './payload-snapshot.mjs';
 import {verifyRuntime} from '../windows/verify-runtime.mjs';
 import {releasePathRegistry} from '../windows/release-paths.mjs';
@@ -34,6 +35,7 @@ async function checked(file){
 }
 const install=await checked(base+'.zip'),source=await checked(base+'-source.zip');
 await verifyPayloadSnapshot(root,install,source);
+await verifyBuildOrigin(root,version,[install,source]);
 for(const [name,bytes] of Object.entries(install)){
   if(name==='SHA256SUMS.txt')continue;
   assert.ok(Object.hasOwn(source,name),name);

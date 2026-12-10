@@ -334,8 +334,9 @@ export class ComfyClient {
     timeoutMs = 15000,
     parse: (text: string) => unknown = JSON.parse,
     onDispatch?: () => void,
+    beforeDispatchSignal?: AbortSignal,
   ): Promise<T> {
-    const res = await this.requestRaw(route, init, timeoutMs, true, onDispatch);
+    const res = await this.requestRaw(route, init, timeoutMs, true, onDispatch, beforeDispatchSignal);
     return this.readJsonResponse<T>(res, route, parse);
   }
 
@@ -523,6 +524,7 @@ export class ComfyClient {
       catalog?: Record<string, unknown>;
       front?: boolean;
       beforeDispatch?: () => void;
+      beforeDispatchSignal?: AbortSignal;
     },
   ): Promise<ComfyPromptResponse> {
     const promptId = options.promptId || randomUUID();
@@ -541,7 +543,7 @@ export class ComfyClient {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
-    }, 15000, JSON.parse, options.beforeDispatch);
+    }, 15000, JSON.parse, options.beforeDispatch, options.beforeDispatchSignal);
 
     if (!res || typeof res.prompt_id !== "string" || !res.prompt_id.trim()) {
       throw new ComfyClientError(

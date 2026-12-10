@@ -241,7 +241,7 @@ export class ComfySidecarDaemon {
     });
   }
 
-  stop(): void {
+  stop(): Promise<void> {
     this.stopped = true;
     this.started = false;
     this.watcher?.close();
@@ -253,10 +253,12 @@ export class ComfySidecarDaemon {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
-    this.batches.stop();
+    const batchShutdown = this.batches.stop();
     this.ws.stop();
     this.writeHeartbeat(false);
-    logger.info("sidecar", "agy-comfyui Sidecar stopped gracefully");
+    return batchShutdown.then(() => {
+      logger.info("sidecar", "agy-comfyui Sidecar stopped gracefully");
+    });
   }
 
   async handleTerminalJob(
@@ -373,20 +375,24 @@ export class ComfySidecarDaemon {
 if (isMainModule(import.meta)) {
   const daemon = new ComfySidecarDaemon();
   const exit = new AbortController();
+  let stopped: Promise<void> | undefined;
   const handleExit = () => {
+    stopped ??= daemon.stop();
     exit.abort();
-    daemon.stop();
+    return stopped;
   };
   process.once("SIGINT", handleExit);
   process.once("SIGTERM", handleExit);
   // Both monitors run within this one host-owned process. No detached process or OS service.
   void Promise.all([daemon.start(), runScopedWatcher(exit.signal)])
-    .then(() => {
-      if (exit.signal.aborted) process.exit(0);
+    .then(async () => {
+      if (!exit.signal.aborted) return;
+      await stopped;
+      process.exit(0);
     })
-    .catch((err) => {
+    .catch(async (err) => {
       logger.error("sidecar", `Combined watcher failed: ${err?.name || "error"}`);
-      handleExit();
+      await handleExit();
       process.exit(1);
     });
 }

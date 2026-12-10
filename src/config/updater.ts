@@ -1055,12 +1055,16 @@ async function applyCheckedUpdate(options: UpdateOptions, root: string): Promise
         // does not authorize changing the operator's enablement preference.
         if (checked.pluginEnabled !== true)
           throw Error("当前插件已停用或无法确认启用状态；重装可能自动启用，未卸载或更新。要保持停用请保留现有安装。");
-        const uninstallFlags = checked.canRequireEnabledForUninstall === true ? ["--require-enabled"] : [];
+        // A positive inspect is a snapshot, not a condition on the later uninstall.
+        // Do not fall back to an unconditional uninstall when an older manager
+        // cannot recheck this preference inside its own operation.
+        if (checked.canRequireEnabledForUninstall !== true)
+          throw Error("当前管理脚本不能在卸载时复核插件是否仍启用，未卸载或更新。请保留现有安装。");
         const updatesRoot = path.join(options.dataDir || path.join(os.homedir(), ".gemini", "agy-comfyui"), "updates");
         const backup = snapshotManagedInstall(info.pluginRoot, updatesRoot);
         const common = { env: extraEnv, encoding: "utf8" as const, timeout: 120000, windowsHide: true };
         const cleanupWarning = managedHandoff(backup, () => {
-          execFileSync(process.execPath, [oldManage, "uninstall", ...uninstallFlags], { ...common, cwd: stageDir });
+          execFileSync(process.execPath, [oldManage, "uninstall", "--require-enabled"], { ...common, cwd: stageDir });
           execFileSync(process.execPath, [newManage, "install", ...sidecarFlag], { ...common, cwd: stageDir });
         }, () => {
           const rows = JSON.parse(execFileSync(agyCli, ["plugin", "list", "--json"], { ...common, cwd: stageDir }));

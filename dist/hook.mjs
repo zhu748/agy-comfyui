@@ -164,13 +164,13 @@ function evaluateHookPayload(input, dataDir = resolveDataDir()) {
   if (active.length)
     parts.push(`\u672C\u4F1A\u8BDD\u6709 ${active.length} \u4E2A\u4EFB\u52A1\u6B63\u5728\u8FD0\u884C\u6216\u6392\u961F\uFF1A${active.slice(0, 5).map((j) => j.id).join(", ")}\u3002\u53EF\u7528 comfyui_wait_job \u7B49\u5F85\u3002`);
   if (unresolved.length)
-    parts.push(`\u672C\u4F1A\u8BDD\u6709 ${unresolved.length} \u4E2A\u4EFB\u52A1\u7ED3\u679C\u5F85\u6838\u5B9E\uFF1A${unresolved.slice(0, 5).map((j) => j.id).join(", ")}\u3002\u8BF7\u5BF9\u9009\u5B9A\u7684\u539F\u4EFB\u52A1\u8C03\u7528 comfyui_get_job\uFF08jobId \u4E3A\u539F\u4EFB\u52A1 ID\uFF0Creconcile: true\uFF09\u6838\u5BF9\u8BBE\u5907\u7ED3\u679C\uFF0C\u4E0D\u8981\u91CD\u65B0\u63D0\u4EA4\u3002`);
+    parts.push(`\u672C\u4F1A\u8BDD\u6709 ${unresolved.length} \u4E2A\u4EFB\u52A1\u7ED3\u679C\u5F85\u6838\u5B9E\uFF1A${unresolved.slice(0, 5).map((j) => j.id).join(", ")}\u3002\u8BF7\u5BF9\u9009\u5B9A\u7684\u539F\u4EFB\u52A1\u8C03\u7528 comfyui_get_job\uFF08jobId \u4E3A\u539F\u4EFB\u52A1 ID\uFF0Creconcile: true\uFF09\u6838\u5BF9\u8BBE\u5907\u7ED3\u679C\u3002readback \u8BC1\u636E\u4E0E\u5DF2\u5B58\u72B6\u6001\u5206\u5F00\uFF1B\u672A\u6838\u5B9E\u4E0D\u4EE3\u8868\u6CA1\u6709\u8FD0\u884C\uFF0C\u4E0D\u8981\u91CD\u65B0\u63D0\u4EA4\u3002`);
   const message = "[ComfyUI Studio] " + parts.join(" ");
   const receipt = path3.join(files.dataDir, "hook-receipts", sha(input.conversationId) + ".json"), hash = sha(JSON.stringify([
     matching.map((w) => [w.jobId, w.status]).sort(),
     [...active, ...unresolved].map((j) => [j.id, j.status]).sort(),
     // Reissue the corrected cue once after an upgrade from the local-read hint.
-    ...unresolved.length ? ["device-reconcile-v1"] : []
+    ...unresolved.length ? ["device-reconcile-v2"] : []
   ]));
   try {
     if (JSON.parse(fs2.readFileSync(receipt, "utf8")).hash === hash) return {};

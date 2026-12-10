@@ -28,13 +28,27 @@ const conditioningRoutes = new Map<string, readonly (readonly string[])[]>([
         'ConditioningStableAudio', 'ConditioningStableAudioSeconds'].map(name => [name, [['positive'], ['negative']]] as const),
     ['WanPhantomSubjectToVideo', [['positive'], ['negative'], ['negative']]],
 ]);
-export const textNodes = new Set(['CLIPTextEncode', 'CLIPTextEncodeSDXL', 'CLIPTextEncodeSDXLRefiner', 'CLIPTextEncodeFlux']);
+// Exact stock contracts only. Each of these encoders returns its prompt
+// conditioning at slot 0. Keep multi-encoder sockets distinct: an alias for
+// one text encoder must not rewrite its siblings or guess from widget titles.
+const textFieldsByNode: ReadonlyMap<string, readonly string[]> = new Map([
+    ['CLIPTextEncode', ['text']],
+    ['CLIPTextEncodeSDXL', ['text_g', 'text_l']],
+    ['CLIPTextEncodeSDXLRefiner', ['text']],
+    ['CLIPTextEncodeFlux', ['clip_l', 't5xxl']],
+    ['CLIPTextEncodeSD3', ['clip_l', 'clip_g', 't5xxl']],
+    ['CLIPTextEncodeHiDream', ['clip_l', 'clip_g', 't5xxl', 'llama']],
+    ['CLIPTextEncodeHunyuanDiT', ['bert', 'mt5xl']],
+    ['CLIPTextEncodeKandinsky5', ['clip_l', 'qwen25_7b']],
+    ['CLIPTextEncodeLumina2', ['user_prompt']],
+    ['CLIPTextEncodePixArtAlpha', ['text']],
+]);
+export const textNodes = new Set(textFieldsByNode.keys());
+export const conditioningPromptInputNames = [...new Set([...textFieldsByNode.values()].flat())];
 export const primitiveTextNodes = new Set(['PrimitiveString', 'PrimitiveStringMultiline']);
 
 export function conditioningTextFields(classType: string): readonly string[] {
-    if (classType === 'CLIPTextEncodeFlux') return ['clip_l', 't5xxl'];
-    if (classType === 'CLIPTextEncodeSDXL') return ['text_g', 'text_l'];
-    return ['text'];
+    return textFieldsByNode.get(classType) ?? ['text'];
 }
 // ComfyUI executes from output nodes, not every sampler included in an export.
 // Known core inputs suffice for offline imports; an explicit live flag wins.

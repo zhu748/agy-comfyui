@@ -106,8 +106,9 @@ export function createComfyMcpRuntime(options: { dataDir?: string } = {}): Comfy
 
   const shutdown = async () => {
     stopping = true;
-    batches.stop();
+    const batchShutdown = batches.stop();
     ws.stop();
+    await batchShutdown;
     await broker.close().catch(() => {});
     await server.close().catch(() => {});
   };

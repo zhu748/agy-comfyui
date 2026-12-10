@@ -32,9 +32,14 @@ async function fixture(t,{handler,initial={},file='studio.html'}){
       (records.sizes??=[]).push(params);
       return;
     }
+    if(method==='com.google.antigravity/toggle-aux-pane'){
+      (records.files??=[]).push(params);
+      emit({id,result:{}});
+      return;
+    }
     if (method === 'ui/message') {`)
     .replace('emit({ id, result });',`emit({ id, result });
-    if(params.name==='comfyui_create_receipt')emit({method:'ui/notifications/host-context-changed',params:{theme:'dark'}});`);
+    if(['comfyui_create_receipt','comfyui_output_path'].includes(params.name))emit({method:'ui/notifications/host-context-changed',params:{theme:'dark'}});`);
   const server=createServer((req,res)=>{
     res.setHeader('content-type',req.url==='/bridge'?'text/javascript':'text/html;charset=utf-8');
     res.end(req.url==='/bridge'?bridge:req.url==='/studio'?html:
@@ -166,5 +171,115 @@ test('a failed requested list stays distinct from an empty page and retries its 
   await f.getByRole('button',{name:'new-output.png',exact:true}).waitFor();
   assert.equal(await f.getByText('Could not read this search.',{exact:false}).count(),0);
   assert.ok(calls.filter(x=>x.args.assetSearch==='new' && (x.args.assetOffset??0)===0).length>=2);
+  assert.deepEqual(errors,[]);
+});
+
+test('gallery previews drain after missing images and never reuse a same-ID row from another job',opts,async t=>{
+  const replacement=Promise.withResolvers(), unchanged=Promise.withResolvers();
+  t.after(()=>{replacement.resolve();unchanged.resolve();});
+  let changed=false;
+  const initial=[
+    {...asset('gone'),jobId:'first'},
+    {...asset('oversized'),jobId:'second'},
+    {...asset('kept'),jobId:'third'},
+  ];
+  const fresh={...initial[2],filename:'replacement.png',jobId:'new-owner'};
+  const dataUrl='data:image/png;base64,'+image;
+  const {f,page,calls,errors}=await fixture(t,{handler:async(name,args)=>{
+    if(name==='comfyui_ui_state'){
+      if(args.watchMs && !changed)await unchanged.promise;
+      return reply(scene({revision:changed?'changed':'initial',assets:changed?[fresh]:initial}));
+    }
+    assert.equal(name,'comfyui_ui_job_media');
+    if(args.assetId==='gone')return reply({error:'not available'},true);
+    if(args.assetId==='oversized')return reply({tooLargeForInline:true});
+    if(changed)await replacement.promise;
+    return reply({dataUrl});
+  }});
+  await f.getByRole('button',{name:/Assets/}).click();
+  const thumb=f.getByRole('button',{name:'kept.png',exact:true});
+  await thumb.locator('img').waitFor({timeout:2800});
+  const mediaCalls=()=>calls.filter(c=>c.name==='comfyui_ui_job_media').map(c=>c.args);
+  changed=true;
+  await page.evaluate(()=>document.querySelector('iframe').contentWindow.postMessage({
+    jsonrpc:'2.0',method:'ui/notifications/tool-result',params:{structuredContent:{}},
+  },'*'));
+  const next=f.getByRole('button',{name:'replacement.png',exact:true});
+  await next.waitFor();
+  assert.equal(await next.locator('img').count(),0,'avoid displaying the earlier job’s bytes under the replacement row');
+  await t.waitFor(()=>assert.ok(mediaCalls().some(c=>c.jobId==='new-owner')));
+  assert.deepEqual(mediaCalls(),[...initial,fresh].map(row=>({assetId:row.id,jobId:row.jobId,mode:'asset'})));
+  replacement.resolve();
+  await next.locator('img').evaluate(el=>el.decode());
+  assert.deepEqual(errors,[]);
+});
+
+test('text handoff to the agent follows the displayed queue page, not just the tab',opts,async t=>{
+  const entered=Promise.withResolvers(), release=Promise.withResolvers();
+  t.after(release.resolve);
+  const output={id:'sample',kind:'image',filename:'sample.png'};
+  const jobs=[{...job('old'),outputs:[output]},{...job('new'),outputs:[output]}];
+  const {f,page,calls,errors}=await fixture(t,{handler:async(name,args)=>{
+    if(name==='comfyui_ui_state'){
+      const offset=args.jobOffset||0;
+      return reply(scene({jobs:[jobs[offset?1:0]],jobOffset:offset,jobTotal:41,jobNextOffset:offset?null:40}));
+    }
+    assert.equal(name,'comfyui_create_receipt');
+    if(args.jobId==='old'){
+      entered.resolve();
+      await release.promise;
+    }
+    return reply({receipt:'1'.repeat(48)});
+  }});
+  const send=f.getByRole('button',{name:'Send to Chat',exact:true});
+  const messages=()=>page.evaluate(()=>window.records.messages);
+  await send.click();
+  await entered.promise;
+  await f.getByRole('button',{name:'下一页任务'}).click();
+  await f.getByText('Workflow new',{exact:true}).waitFor();
+  release.resolve();
+  // The host deliberately changes the theme after relaying the pending
+  // receipt; wait for the response to cross the iframe boundary.
+  await t.waitFor(async()=>assert.equal(await f.locator('html').getAttribute('data-theme'),'dark'));
+  assert.deepEqual(await messages(),[]);
+  await send.click();
+  await t.waitFor(async()=>assert.equal((await messages()).length,1));
+  assert.match((await messages())[0].content[0].text,/ComfyUI 任务 new/);
+  assert.deepEqual(calls.filter(c=>c.name==='comfyui_create_receipt').map(c=>c.args.jobId),['old','new']);
+  assert.deepEqual(errors,[]);
+});
+
+test('an exact file lookup cannot open an earlier first output after the row has changed',opts,async t=>{
+  const entered=Promise.withResolvers(), release=Promise.withResolvers();
+  t.after(release.resolve);
+  let replaced=false;
+  const output=name=>({id:name,kind:'image',filename:name+'.png',localPath:'/authorized/'+name+'.png'});
+  const {f,page,calls,errors}=await fixture(t,{handler:async(name,args)=>{
+    if(name==='comfyui_ui_state'){
+      const selected=replaced?'replacement':'previous';
+      return reply(scene({jobs:[{...job('same-job'),workflowName:selected,outputs:[output(selected)]}]}));
+    }
+    assert.equal(name,'comfyui_output_path');
+    if(args.outputId==='previous'){
+      entered.resolve();await release.promise;
+    }
+    return reply({path:output(args.outputId).localPath});
+  }});
+  const files=()=>page.evaluate(()=>window.records.files??[]);
+  const open=f.getByRole('button',{name:'Open File in Antigravity',exact:true});
+  await open.click();
+  await entered.promise;
+  replaced=true;
+  await page.evaluate(()=>document.querySelector('iframe').contentWindow.postMessage({
+    jsonrpc:'2.0',method:'ui/notifications/tool-result',params:{structuredContent:{}},
+  },'*'));
+  await f.getByText('replacement',{exact:true}).waitFor();
+  release.resolve();
+  await t.waitFor(async()=>assert.equal(await f.locator('html').getAttribute('data-theme'),'dark'));
+  assert.deepEqual(await files(),[]);
+  await open.click();
+  await t.waitFor(async()=>assert.deepEqual(await files(),[{tabType:'fileView',uri:'file:///authorized/replacement.png'}]));
+  assert.deepEqual(calls.filter(c=>c.name==='comfyui_output_path').map(c=>c.args),['previous','replacement'].map(
+    outputId=>({jobId:'same-job',outputId,openDirectory:false})));
   assert.deepEqual(errors,[]);
 });
