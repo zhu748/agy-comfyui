@@ -1756,7 +1756,7 @@ var PluginStore = class {
           if (job.pendingPromptAck && job.status === "unresolved" && !job.historySignalAt && current.status !== "unresolved") return !1;
           delete job.pendingPromptAck, delete job.pendingAckSearchStoppedAt, job.submissionStatus = current.submissionStatus, job.submissionIssues = current.submissionIssues;
         }
-        if (job.textOutputs = current.textOutputs, job.textRetention = current.textRetention, job.observedMediaNodes = current.observedMediaNodes, current.historySignalAt && (job.historySignalAt = current.historySignalAt), current.status === "unresolved" && (current.historySignalAt || current.pendingAckSearchStoppedAt))
+        if (job.textOutputs = current.textOutputs, job.textRetention = current.textRetention, job.observedMediaNodes = current.observedMediaNodes, job.observedMediaKeys = current.observedMediaKeys, current.historySignalAt && (job.historySignalAt = current.historySignalAt), current.status === "unresolved" && (current.historySignalAt || current.pendingAckSearchStoppedAt))
           return !1;
       }
       return current && !current.pendingPromptAck && job.pendingPromptAck && (delete job.pendingPromptAck, job.promptId = current.promptId), job.revision = (current?.revision ?? 0) + 1, current?.notifiedAgent && (job.notifiedAgent = !0), this.state.jobs[job.id] = job, this.save(), !0;
@@ -1773,13 +1773,22 @@ var PluginStore = class {
     });
   }
   /** Evidence can arrive concurrently with other progress and history writes. */
-  recordActiveJobMedia(observed, nodeId) {
+  recordActiveJobMedia(observed, nodeId, mediaKeys = []) {
     return this.change(() => {
       let live = this.state.jobs[observed.id];
       if (!live || live.promptId !== observed.promptId || live.comfyUrl !== observed.comfyUrl || live.studioScope !== observed.studioScope || live.status === "completed" || live.status === "failed" || live.status === "canceled") return;
-      let previous = live.observedMediaNodes ?? [];
-      if (previous.length >= 32 || previous.includes(nodeId)) return;
-      let job = { ...live, observedMediaNodes: [...previous, nodeId], revision: (live.revision ?? 0) + 1 };
+      let previous = live.observedMediaNodes ?? [], nodes = previous.length >= 32 || previous.includes(nodeId) ? previous : [...previous, nodeId], keys = live.observedMediaKeys ?? [], retained = new Set(keys);
+      for (let key of mediaKeys) {
+        if (retained.size >= 32) break;
+        retained.add(key);
+      }
+      if (nodes === previous && retained.size === keys.length) return;
+      let job = {
+        ...live,
+        observedMediaNodes: nodes,
+        revision: (live.revision ?? 0) + 1,
+        ...retained.size ? { observedMediaKeys: [...retained] } : {}
+      };
       return this.state.jobs[job.id] = job, this.save(), job;
     });
   }
@@ -1887,7 +1896,7 @@ var PluginStore = class {
       if (!prev || ["completed", "failed", "canceled"].includes(prev.status))
         return prev || job;
       if (prev.promptId !== job.promptId || job.comfyUrl !== void 0 && prev.comfyUrl !== job.comfyUrl || prev.studioScope !== job.studioScope || observed && ((prev.revision ?? 0) !== observed.revision || prev.promptId !== observed.promptId || prev.comfyUrl !== observed.comfyUrl) || mayCommit && !mayCommit(prev)) return prev;
-      (mergeText || (prev.revision ?? 0) !== (job.revision ?? 0)) && (job.textOutputs = prev.textOutputs, job.textRetention = prev.textRetention), prev.submissionStatus === "accepted" && (job.submissionStatus = prev.submissionStatus, job.submissionIssues = prev.submissionIssues), job.pendingTerminalOutputs && (job.observedMediaNodes = prev.observedMediaNodes), mergeText?.(job), job.revision = (prev.revision ?? 0) + 1, job.notifiedAgent ||= prev.notifiedAgent, this.state.jobs[job.id] = job;
+      (mergeText || (prev.revision ?? 0) !== (job.revision ?? 0)) && (job.textOutputs = prev.textOutputs, job.textRetention = prev.textRetention), prev.submissionStatus === "accepted" && (job.submissionStatus = prev.submissionStatus, job.submissionIssues = prev.submissionIssues), job.pendingTerminalOutputs && (job.observedMediaNodes = prev.observedMediaNodes, job.observedMediaKeys = prev.observedMediaKeys), mergeText?.(job), job.revision = (prev.revision ?? 0) + 1, job.notifiedAgent ||= prev.notifiedAgent, this.state.jobs[job.id] = job;
       for (let asset of assets) this.state.assets[asset.id] = asset;
       return (job.status !== "canceled" || job.noticePlan) && !job.notifiedAgent && !this.state.pendingWakeups.some((w) => w.jobId === job.id) && this.state.pendingWakeups.push({
         jobId: job.id,
@@ -1907,7 +1916,7 @@ var PluginStore = class {
       let live = this.state.jobs[observed.id];
       if (!live?.pendingTerminalOutputs || live.archiveIndexOnly || live.status !== "failed" && live.status !== "canceled" || live.status !== observed.status || live.promptId !== observed.promptId || live.comfyUrl !== observed.comfyUrl || live.studioScope !== observed.studioScope || live.conversationId !== observed.conversationId || live.clientId !== observed.clientId || live.createdAt !== observed.createdAt || live.completedAt !== observed.completedAt || live.origin !== observed.origin || !mayCommit(live) || outputs.some((output) => Object.hasOwn(this.state.assets, output.id)) || live.outputs.length) return;
       let job = { ...live, outputs, revision: (live.revision ?? 0) + 1 };
-      mergeText(job), delete job.pendingTerminalOutputs, delete job.observedMediaNodes, this.state.jobs[job.id] = job;
+      mergeText(job), delete job.pendingTerminalOutputs, delete job.observedMediaNodes, delete job.observedMediaKeys, this.state.jobs[job.id] = job;
       for (let output of outputs) this.state.assets[output.id] = {
         ...output,
         jobId: job.id,
@@ -3260,12 +3269,8 @@ function isExecutableFile(candidatePath) {
   }
 }
 function findOfficialAgyCli(explicitPath) {
-  let leaf = process.platform === "win32" ? "agy.exe" : "agy";
-  for (let direct of [explicitPath, process.env.AGY_CLI]) {
-    let cleaned = direct?.trim();
-    if (cleaned && path12.isAbsolute(cleaned) && isExecutableFile(cleaned))
-      return cleaned;
-  }
+  let leaf = process.platform === "win32" ? "agy.exe" : "agy", direct = explicitPath?.trim() || process.env.AGY_CLI?.trim();
+  if (direct) return path12.isAbsolute(direct) && (process.platform !== "win32" || path12.extname(direct).toLowerCase() === ".exe") && isExecutableFile(direct) ? direct : null;
   let searchDirs = [];
   for (let dir of (process.env.PATH || "").split(path12.delimiter))
     dir = dir.replace(/^"(.*)"$/, "$1"), dir && path12.isAbsolute(dir) && searchDirs.push(dir);
@@ -3476,8 +3481,28 @@ async function applyCheckedUpdate(options, root) {
       if (agyCli && !winProcessLocksRoot && fs12.existsSync(oldManage) && fs12.existsSync(newManage)) {
         let extraEnv = {
           ...process.env,
+          AGY_CLI: agyCli,
           PATH: `${path12.dirname(agyCli)}${path12.delimiter}${process.env.PATH || ""}`
-        };
+        }, leaf = process.platform === "win32" ? "agy.exe" : "agy";
+        if (path12.relative(agyCli, path12.join(path12.dirname(agyCli), leaf)) !== "") {
+          let supportsPinnedCli = (manager) => {
+            try {
+              let reported = JSON.parse(execFileSync(process.execPath, [manager, "cli-path"], {
+                cwd: stageDir,
+                env: extraEnv,
+                encoding: "utf8",
+                timeout: 1e4,
+                windowsHide: !0,
+                stdio: ["ignore", "pipe", "pipe"]
+              }));
+              return typeof reported?.path == "string" && path12.isAbsolute(reported.path) && path12.relative(agyCli, reported.path) === "";
+            } catch {
+              return !1;
+            }
+          };
+          if (!supportsPinnedCli(oldManage) || !supportsPinnedCli(newManage))
+            return stageManualResult("\u5F53\u524D\u6216\u76EE\u6807\u7248\u672C\u7684\u7BA1\u7406\u811A\u672C\u4E0D\u80FD\u786E\u8BA4 AGY_CLI \u6307\u5B9A\u7684\u975E\u6807\u51C6\u540D\u79F0\uFF1B\u672A\u5378\u8F7D\u3002\u8BF7\u5148\u786E\u4FDD\u7EC8\u7AEF PATH \u9009\u62E9\u7684\u662F\u540C\u4E00\u5B98\u65B9 CLI\uFF08agy \u6216 agy.exe\uFF09\uFF0C\u518D\u624B\u52A8\u5347\u7EA7\u3002");
+        }
         execFileSync(process.execPath, [newManage, "validate", ...sidecarFlag], {
           cwd: stageDir,
           env: extraEnv,
@@ -3533,7 +3558,7 @@ async function applyCheckedUpdate(options, root) {
         };
       }
       return stageManualResult(
-        winProcessLocksRoot ? "\u5F53\u524D MCP \u670D\u52A1\u8FD0\u884C\u76EE\u5F55\u4F4D\u4E8E\u63D2\u4EF6\u5B89\u88C5\u76EE\u5F55\u5185\uFF08Windows \u65E0\u6CD5\u5378\u8F7D\u81EA\u8EAB\u5DE5\u4F5C\u76EE\u5F55\uFF09\uFF1B\u5DF2\u4E0B\u8F7D\u5E76\u6821\u9A8C\u66F4\u65B0\u5305\uFF0C\u8BF7\u5728\u5173\u95ED Antigravity \u540E\u8FD0\u884C\u4EE5\u4E0B\u5347\u7EA7\u547D\u4EE4\u3002" : "\u5F53\u524D\u4E3A\u53D7\u7BA1\u5B89\u88C5\u76EE\u5F55\uFF0C\u4E14 MCP \u8FD0\u884C\u73AF\u5883\u672A\u68C0\u6D4B\u5230 agy CLI\uFF1B\u5DF2\u4E0B\u8F7D\u5E76\u6821\u9A8C\u66F4\u65B0\u5305\uFF0C\u8BF7\u5728\u5173\u95ED Antigravity \u540E\u5728\u7EC8\u7AEF\u8FD0\u884C\u4EE5\u4E0B\u5347\u7EA7\u547D\u4EE4\u3002"
+        winProcessLocksRoot ? "\u5F53\u524D MCP \u670D\u52A1\u8FD0\u884C\u76EE\u5F55\u4F4D\u4E8E\u63D2\u4EF6\u5B89\u88C5\u76EE\u5F55\u5185\uFF08Windows \u65E0\u6CD5\u5378\u8F7D\u81EA\u8EAB\u5DE5\u4F5C\u76EE\u5F55\uFF09\uFF1B\u5DF2\u4E0B\u8F7D\u5E76\u6821\u9A8C\u66F4\u65B0\u5305\uFF0C\u8BF7\u5728\u5173\u95ED Antigravity \u540E\u8FD0\u884C\u4EE5\u4E0B\u5347\u7EA7\u547D\u4EE4\u3002" : !agyCli && (options.agyBin?.trim() || process.env.AGY_CLI?.trim()) ? "\u6307\u5B9A\u7684 AGY_CLI \u4E0D\u53EF\u7528\uFF0C\u672A\u56DE\u9000\u5230\u53E6\u4E00 CLI \u6216\u5378\u8F7D\uFF1B\u8BF7\u4FEE\u6B63\u8BE5\u8BBE\u7F6E\u540E\u518D\u5347\u7EA7\u3002" : "\u5F53\u524D\u4E3A\u53D7\u7BA1\u5B89\u88C5\u76EE\u5F55\uFF0C\u4E14 MCP \u8FD0\u884C\u73AF\u5883\u672A\u68C0\u6D4B\u5230 agy CLI\uFF1B\u5DF2\u4E0B\u8F7D\u5E76\u6821\u9A8C\u66F4\u65B0\u5305\uFF0C\u8BF7\u5728\u5173\u95ED Antigravity \u540E\u5728\u7EC8\u7AEF\u8FD0\u884C\u4EE5\u4E0B\u5347\u7EA7\u547D\u4EE4\u3002"
       );
     }
     let entriesToSync = [...MANAGED_SYNC_ENTRIES];

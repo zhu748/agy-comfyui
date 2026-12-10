@@ -691,6 +691,7 @@ export class PluginStore {
         job.textOutputs = current.textOutputs;
         job.textRetention = current.textRetention;
         job.observedMediaNodes = current.observedMediaNodes;
+        job.observedMediaKeys = current.observedMediaKeys;
         // The first end hint starts a bounded recovery window. A late progress
         // write cannot erase it or restart the deadline after a peer saw it.
         if (current.historySignalAt) job.historySignalAt = current.historySignalAt;
@@ -729,15 +730,25 @@ export class PluginStore {
   }
 
   /** Evidence can arrive concurrently with other progress and history writes. */
-  recordActiveJobMedia(observed: ComfyJob, nodeId: string): ComfyJob | undefined {
+  recordActiveJobMedia(observed: ComfyJob, nodeId: string, mediaKeys: readonly string[] = []): ComfyJob | undefined {
     return this.change(() => {
       const live = this.state.jobs[observed.id];
       if (!live || live.promptId !== observed.promptId || live.comfyUrl !== observed.comfyUrl ||
           live.studioScope !== observed.studioScope || live.status === "completed" ||
           live.status === "failed" || live.status === "canceled") return;
       const previous = live.observedMediaNodes ?? [];
-      if (previous.length >= 32 || previous.includes(nodeId)) return;
-      const job = { ...live, observedMediaNodes: [...previous, nodeId], revision: (live.revision ?? 0) + 1 };
+      const nodes = previous.length >= 32 || previous.includes(nodeId) ? previous : [...previous, nodeId];
+      const keys = live.observedMediaKeys ?? [];
+      const retained = new Set(keys);
+      for (const key of mediaKeys) {
+        if (retained.size >= 32) break;
+        retained.add(key);
+      }
+      if (nodes === previous && retained.size === keys.length) return;
+      const job = {
+        ...live, observedMediaNodes: nodes, revision: (live.revision ?? 0) + 1,
+        ...(retained.size ? { observedMediaKeys: [...retained] } : {}),
+      };
       this.state.jobs[job.id] = job;
       this.save();
       return job;
@@ -950,7 +961,10 @@ export class PluginStore {
         job.submissionStatus = prev.submissionStatus;
         job.submissionIssues = prev.submissionIssues;
       }
-      if (job.pendingTerminalOutputs) job.observedMediaNodes = prev.observedMediaNodes;
+      if (job.pendingTerminalOutputs) {
+        job.observedMediaNodes = prev.observedMediaNodes;
+        job.observedMediaKeys = prev.observedMediaKeys;
+      }
       mergeText?.(job);
       job.revision = (prev.revision ?? 0) + 1;
       job.notifiedAgent ||= prev.notifiedAgent;
@@ -1001,6 +1015,7 @@ export class PluginStore {
       mergeText(job);
       delete job.pendingTerminalOutputs;
       delete job.observedMediaNodes;
+      delete job.observedMediaKeys;
       this.state.jobs[job.id] = job;
       for (const output of outputs) this.state.assets[output.id] = {
         ...output, jobId: job.id, promptId: job.promptId, studioScope: job.studioScope,

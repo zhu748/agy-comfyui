@@ -7,7 +7,7 @@ import { constants } from "node:fs";
 import { access, stat as fileStat, lstat, mkdir, mkdtemp, readFile, readdir, cp, rm, writeFile, rmdir } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
-import { join, dirname, resolve, relative, isAbsolute, delimiter } from "node:path";
+import { join, dirname, resolve, relative, isAbsolute, delimiter, extname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { comfyHookBindingErrors, comfySidecarBindingErrors, comfySidecarManifest, comfySidecarRuntime, verifyRuntime } from "./verify-runtime.mjs";
@@ -84,9 +84,25 @@ const diagnostic = (s, limit) => s
   .trim().slice(0, limit);
 const canon = (p) => (process.platform === "win32" ? resolve(p).toLowerCase() : resolve(p));
 let cli;
-// Require the native executable on PATH (not a shell/batch shim); do not search the working directory.
+// Prefer the explicitly selected executable; otherwise look for the native
+// name on PATH. Never ask a shell to resolve aliases or search the working directory.
 async function nativeCli() {
   if (cli) return cli;
+  const explicit = process.env.AGY_CLI?.trim();
+  if (explicit) {
+    if (!isAbsolute(explicit) || (process.platform === "win32" && extname(explicit).toLowerCase() !== ".exe"))
+      fail("AGY_CLI must be the absolute path to the native Antigravity CLI executable.");
+    try {
+      if ((await fileStat(explicit)).isFile()) {
+        if (process.platform !== "win32") await access(explicit, constants.X_OK);
+        cli = explicit;
+        return cli;
+      }
+    } catch (e) {
+      if (!["ENOENT", "ENOTDIR", "EACCES", "EPERM", "ELOOP"].includes(e.code)) throw e;
+    }
+    fail("AGY_CLI does not refer to an executable file. Correct it or unset it to use PATH.");
+  }
   const leaf = process.platform === "win32" ? "agy.exe" : "agy";
   for (let dir of (process.env.PATH || "").split(delimiter)) {
     dir = dir.replace(/^"(.*)"$/, "$1");
@@ -505,6 +521,7 @@ try {
     install: ["--with-sidecar", "--check-only"],
     validate: ["--with-sidecar"],
     inspect: [],
+    "cli-path": [],
     uninstall: ["--check-only"],
   };
   if (
@@ -513,11 +530,12 @@ try {
     args.some((x) => !allowed[action].includes(x))
   )
     fail(
-      "Usage: manage.mjs inspect | validate [--with-sidecar] | install [--with-sidecar] [--check-only] | uninstall [--check-only]",
+      "Usage: manage.mjs inspect | cli-path | validate [--with-sidecar] | install [--with-sidecar] [--check-only] | uninstall [--check-only]",
     );
   const checkOnly = args.includes("--check-only"),
     sidecar = args.includes("--with-sidecar");
-  if (action === "inspect") await inspect();
+  if (action === "cli-path") console.log(JSON.stringify({ path: await nativeCli() }));
+  else if (action === "inspect") await inspect();
   else if (action === "validate") await install({ sidecar, validateOnly: true });
   else {
     const operation = () => (action === "install" ? install({ sidecar, checkOnly }) : uninstall(checkOnly));

@@ -6,7 +6,7 @@ import { callServerJson, connectStudioApp, createStudioApp, retireStudioApp, Ser
 import { inlineMediaDataUrl } from "./media.js";
 import { controlReadback, controlReceipt } from "./operator-readback.js";
 import { JobTextPreviews } from "./job-text-output.js";
-import { partialTerminal, RetryJob, type RetryLedger } from "./job-tools.js";
+import { completedLinkedJob, partialTerminal, RetryJob, type RetryLedger } from "./job-tools.js";
 import { IconStudio, IconStop, IconSend } from "./icons.js";
 import "./styles.css";
 
@@ -35,7 +35,7 @@ function InlineJobCard() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [actionMessage,setActionMessage] = useState<string|null>(null);
   const appRef = useRef<ReturnType<typeof createStudioApp> | null>(null);
-  const selectRef = useRef<(id: string, data?: ComfyJob, watchProof?: string, initialProgressOnly?:boolean) => void>(() => {});
+  const selectRef = useRef<(id: string, data?: ComfyJob, watchProof?: string, initialProgressOnly?:boolean, localRerun?:boolean) => void>(() => {});
   const targetRef = useRef("");
   const targetVisit = useRef(0);
   // A result from an action started before a restricted watch response may
@@ -64,6 +64,7 @@ function InlineJobCard() {
     let revision: number | undefined;
     let failures = 0;
     let explicitHostTarget: string | undefined;
+    let followingLocalRerun = false;
     let observedByWatch = false;
     const setWatchAccess = (limited: boolean) => {
       if (limited !== access.current.progressOnly) {
@@ -166,10 +167,11 @@ function InlineJobCard() {
       };
       void watch(true);
     };
-    const select = (id: string, data?: ComfyJob, watchProof?: string, initialProgressOnly=false) => {
+    const select = (id: string, data?: ComfyJob, watchProof?: string, initialProgressOnly=false, localRerun=false) => {
       if (closed || !jobIdOk(id) || (data && (!isJobSnapshot(data) || data.id !== id))) {
         return;
       }
+      if (localRerun) followingLocalRerun = true;
       if (data) current = data;
       else if (targetRef.current !== id) current = undefined;
       if (targetRef.current !== id) {
@@ -198,6 +200,7 @@ function InlineJobCard() {
     app.ontoolinput = ({ arguments: args }) => {
       if (!closed && jobIdOk(args?.jobId)) {
         explicitHostTarget = args.jobId;
+        followingLocalRerun = false;
         select(args.jobId);
       }
     };
@@ -207,8 +210,11 @@ function InlineJobCard() {
         const data = params.structuredContent || JSON.parse(text || "{}");
         const watchProof = params._meta?.["agy-comfyui/inline-watch"];
         if (!isJobSnapshot(data?.job)) return;
-        // Tool-input provides an exact job for wait/watch. A separately delivered
-        // tool result must not retarget that invocation or a local rerun.
+        // Submission cards can launch from a result alone, without jobId input.
+        // After an explicit local rerun only our watch or a newer exact host
+        // tool input can update the target, not a late original launch result.
+        if (followingLocalRerun) return;
+        // Tool-input provides an exact job for wait/watch.
         if (explicitHostTarget && (data.job.id !== explicitHostTarget || data.job.id !== targetRef.current)) return;
         const nextProof = typeof watchProof === "string" && /^[1-9][0-9]{12}\.[a-f0-9]{64}$/.test(watchProof)
           ? watchProof : undefined;
@@ -448,7 +454,10 @@ function InlineJobCard() {
                 取消任务
               </button>
             )}
-            {!progressOnly && (job.status === "failed" ||
+            {!progressOnly && completedLinkedJob(job) && (
+              <small class="muted">旧版已完成任务不能原样重跑。请在 Studio 核对工作流、参数与设备后另行提交。</small>
+            )}
+            {!progressOnly && !completedLinkedJob(job) && (job.status === "failed" ||
               job.status === "canceled" ||
               job.status === "completed") && (
               <RetryJob
@@ -459,7 +468,7 @@ function InlineJobCard() {
                 currentTarget={() => appRef.current === actionApp && targetRef.current === job.id &&
                   targetVisit.current === actionVisit && access.current.epoch === actionEpoch && !access.current.progressOnly}
                 onRecorded={(next) => {
-                  if (targetRef.current === job.id) selectRef.current(next.id);
+                  if (targetRef.current === job.id) selectRef.current(next.id, undefined, undefined, false, true);
                 }}
               />
             )}

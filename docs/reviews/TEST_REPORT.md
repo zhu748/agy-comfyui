@@ -1,3 +1,22 @@
+# 第三十一轮：从原始回执到两张实际归档的图
+
+本系列第 17 轮，项目历史第 31 轮，基线 `4497cba39cfda11601a8ef9be77f8f017bcb8044`。从干净 Git 索引盘点 **382 项**：100 个 `src/` 文件、20 个 `scripts/` 文件、204 个 `tests/` 文件、7 个构建产物、19 个 `docs/` 文件和 32 个其余入口/配置/样例。下表按可观察行为划分，分别审阅、修改和复查；通过套件本身不是每个分支都上过真机的证明。
+
+| 分区、路径和入口 | 正常、失败与并发证据 | 仍不能据此确认 |
+| --- | --- | --- |
+| MCP / AI 控制：`src/mcp/` 18 项（server、tools、scoped-registry/calls、call-scope、UI 桥、目录分页、版本和回执），`src/merged/` 10 项（context、submissions、workflow-identity、receipts、projection、guarded-ui、媒体/权限/事件）。入口为已构建的 stdio `listTools` 和 `callTool` | `fresh17-mcp-lookup-and-legacy-retry` 经有归属的真实 SDK 调用：单作业、两项批次、已关联旧库不可读时保留原生 ID；没有原生记录时给“不确定”；恢复可读后再核对。两个同时到达的已完成旧任务重试都不产生 POST；失败任务的明确重试可按原键找回。另跑显式 sessionKey、两库键冲突、关联媒体及批次停止。基线在旧库故障时丢掉本可返回的原生回执。 | 不能从本地预留证明设备收到任务。两个独立命名空间之间没有跨库提交事务；旧库不可读时不能排除重复。 |
+| 工作流：`src/workflows/` 15 项（convert、graph、conditioning、params、analyze、outputs、input-schema、seed、parameter-page、connection-view、edge-draft、node-dependencies、transfer、skillpack、reference-name），`src/scoped/library/` | `fresh17-workflow-set-scope` 经真实 stdio 导入、读取和验证。基线中重用两次的子图被判为“三个活动 setter”；仅子图有同名 setter 时，根图会误用宽度 24。复测子图间隔离、祖先、同层歧义、最近源断开/禁用、不同扩展的同名键及 API 格式优先。相关测试覆盖有环图、分支和精确 64 位 Seed、分页期间编辑、设备切换、边草稿和预设往返。 | 参考 [KJNodes 实现](https://github.com/kijai/ComfyUI-KJNodes/blob/main/web/js/setgetnodes.js)与 [Easy Use 前端](https://github.com/yolain/ComfyUI-Easy-Use-Frontend)。未运行扩展本身；不了解的虚拟节点和未导出的私有前端状态不作推断。 |
+| 原生 HTTP / WS / 作业：`src/comfyui/{client,discovery,queue-readback,system-stats,ws-monitor}`、`src/jobs/{job-manager,managed-batches,batch-terminal,text-retention}`、`src/store/store`、`src/shared/`。入口：run/get/wait、显式历史核对、媒体下载、批次恢复 | `fresh17-runtime-exact-media`：同名错目录、旧设备在 ACK 前更换 prompt ID、失败作业的迟到输出、下载第一张期间才看到第二张。对照版本的三种 stdio 反例都过早确认；修复后旧快照不封存，后续完整历史恢复两个目标，不重复 POST。另测陈旧进度合并和证据数量上限；原回归检验队列名次、WS 重连/无归属帧、HTTP 挂载点、任务取消与批次重启。 | 指纹核对有限的已观察条目，不证明未知或超过上限的文件齐全。部分历史和延迟时机由受控设备制造；真实设备仅验证正常多文件输出。 |
+| 旧工作室及 Sidecar：`src/scoped/{contracts,engine,service,configure,hook}`、`src/sidecar/main`、`src/hooks/main`、`hooks.json` 及 watcher 定义。入口：经 broker 的 get_outputs、read_completion、恢复和领通知 | `fresh17-scoped-history-readers`：旧版已撤回的读者仍等冻结的历史 HTTP，四个不同任务发出四个并行请求。现版完成回执继续读，离开的输出列表及时结束；归档预算只发两个，不向设备查询已放弃的排队读取，新的读取可重新获得该作业。另测同键重放、设备切换、精确定向取消、关闭中落盘、通知关停/重绑和一次性交付状态。 | 限额按引擎；不是所有到设备的 HTTP 都限两个。真实宿主未启动通知服务；AgentAPI 测试使用替身，不声称消息投递到真实对话。 |
+| Studio / 内联卡：`src/ui/` 17 项（studio、inline-card、job-tools、rpc、设备/批次、编辑/回读、媒体/文字、图标/样式等），两份生成 HTML，MCP Apps 宿主入口 | `fresh17-ui-action-evidence` 用 Chromium 加载已构建的 iframe。基线上，从提交结果打开的卡在重跑后会被迟到结果抢回；占满三个调用槽、关掉预览，仍能看到稍后发出的移除请求。现版查实际派发及回执；覆盖同 ID 换产物、模糊/矛盾的删除回执、显式新目标、原生完成和旧任务失败的重试按钮。另测关闭视图、设置授权变动、分帧图片与队列回读。 | 浏览器父页受控；未测真实宿主的剪贴板、对话附件交付或 Windows 桌面窗口。 |
+| 配置/安装/发行：`src/config/` 五项，`scripts/{build,test,validate-plugin,package,package-snapshot,verify/*,windows/*}`，根/内层 PowerShell 与 CMD、清单、CI、锁文件、规则/技能、示例/许可证/说明、dist | `fresh17-platform-cli-selection` 等通过含空格的非标准绝对路径使用正式 AGY：配置更新前的校验、默认及可选定义、安装识别、受控安装失败后恢复原收据与来源字节。无效覆盖不走 PATH；旧管理器不支持该名称则停在暂存，不先卸载。复查分支/提交锁、校验表、解包成员、备份/回滚、独立 MCP 握手和归档共用字节。Windows CI 增加便携测试。 | 更名路径与回滚实际在 Linux 运行，安装失败由夹具注入。未执行 Windows AGY、PS 5.1、Explorer、原生目录锁、GPU、模型或真实历史安装包升级。 |
+
+**独立真机。** 从安装 ZIP 安装到隔离配置后，用 SDK 启动**已安装的** MCP，与[官方 ComfyUI 0.48.0](https://github.com/Comfy-Org/ComfyUI/tree/96489a738aa2b10cf8505d63348543d5d9e0595a)（仅 CPU、无模型、禁用第三方节点）通信。根及两个重复实例的三个输出逐像素为黑色，尺寸分别是 **64×12、24×12、48×12**；试用不可见的兄弟变量时，队列和历史都没变。另一项作业以 `batch_size=2` 经**一个** SaveImage 输出两个 32×40 PNG：分别核对设备文件名、每张 1,280 个 RGB 像素，停机后从 MCP 归档取回的两份完整字节与设备一致。还复验选定输出、嵌套反相、深层重路由、同名二次上传、失败前的部分产物、离线 PNG/FLAC 和 H.264 分块。可复跑：`AGY_BUNDLE_DIR=<安装路径> node tests/real/selected-outputs.mjs COMFY_DIR PYTHON`。
+
+**正式宿主。** Linux x64，按[官方 AGY 发布入口](https://antigravity.google/download)取得 CLI 1.5.28 并对照其发布清单核验 SHA-512。对解开的发行 ZIP 执行安装、`agy plugin list --json`、`inspect` 和卸载：安装列表恰有一项启用的 agy-comfyui，唯一 MCP 为 comfyui，规则 AGENTS.md、Hook comfyui-events、技能 comfyui-studio 均由宿主识别；收据验证通过，默认不安装可选 Sidecar，卸载后不再登记。没有登录、没有通过 AGY 发起模型或工具回合。
+
+**发行回归。** Linux 上分别用 Node **22.15.0** 和 **24.22.3**、Chromium **158.0.8127.0**、正式 AGY 严格校验与隔离 CPU 后端运行 `npm run verify`。两轮均为 **878 项：870 通过、0 失败、8 条件跳过**，类型检查、构建、两种 ZIP 的逐文件 SHA、共同运行文件一致性及各自独立解出的 MCP 握手通过。8 项需要未提供的原版历史包（0.1.0/0.1.1/0.2.0）；没有用重建包冒充旧版。单独解开本轮源码 ZIP、外接锁定依赖后运行 `node --import tsx --test tests/fresh17-*.test.mjs`，**21/21 通过**。公开工具 45 个、UI 资源 2 项。本轮未发布版本。
+
 # 第三十轮：从设备目录到公开校验与安装收据
 
 本次连续审查第 16 轮；接续项目历史编号 29，不覆盖较早的第 16 轮。基线 `8030784feacca1b654a5eede5adff9f65828a878`。从 Git 索引盘点 **377 项**：100 个 `src/`、20 个 `scripts/`、199 个 `tests/`、7 个已构建文件、19 个 `docs/`，其余 32 项包括四种宿主配置、规则/技能、样例、PS 入口和 CI。按入口分为五条独立代码与测试分区，再在同一提交候选上串行验收。列为“审阅”不是声称每条分支都用真机执行过。

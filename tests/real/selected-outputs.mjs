@@ -6,6 +6,8 @@ import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import net from 'node:net';
 import { nestedInvertCanvas, assertNestedGraph } from './nested-invert-fixture.mjs';
+import { multiOutputCpu } from './fresh17-multi-output.mjs';
+import { assertScopedCanvasWidths } from './fresh17-virtual-scope.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -591,6 +593,7 @@ try {
     assert.deepEqual(pixels,Buffer.alloc(32*32*3,Buffer.from([0x28,0x47,0x6a])));
     console.log('PASS deep canvas: 4,929 reroutes, exactly two executed stock nodes, one history entry, all 1,024 RGB pixels match.');
   }
+  await assertScopedCanvasWidths({ call, read, endpoint, imageScript });
   // Exercise the installed compatibility adapter against real stored output
   // representations, not synthetic chunks. Use a separate disposable scope.
   const linked=new Client({name:'linked-asset-acceptance',version:'1'});
@@ -656,6 +659,7 @@ try {
     }
     console.log('PASS real linked Studio and canonical MCP: full small PNG ('+sizes[0]+' B) equals /view; large PNG ('+sizes[1]+' B) and short/unpinned ranges return no partial data.');
   } finally { await linked.close(); }
+  const checkMultiOutputArchive = await multiOutputCpu({ call, read, endpoint, imageScript });
   await stopDevice(); // Range reads must now come from the archive, not an online device.
   const {outputs:clips}=await call('get_outputs',{jobId:clip.id,includeImageBlocks:false});
   assert.equal(clips.length,1); assert.equal(clips[0].kind,'video'); assert.equal(clips[0].jobId,clip.id);
@@ -673,6 +677,7 @@ try {
     assert.deepEqual(Buffer.concat(chunks),expectedBytes);
     return chunks.length;
   }
+  await checkMultiOutputArchive(assertArchived);
   const {outputs:patternFiles}=await call('get_outputs',{jobId:mediaJob.id,includeImageBlocks:false});
   assert.equal(patternFiles.length,1); assert.equal(patternFiles[0].kind,'image'); assert.equal(patternFiles[0].jobId,mediaJob.id);
   await assertArchived(patternFiles[0],fromMedia);

@@ -1,6 +1,6 @@
 import { captureNativeNoticePlan } from "../scoped/service/classic-route.js";
 import { assertNativeNodePolicy } from "../merged/node-policy.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
@@ -477,11 +477,11 @@ export class JobManager extends EventEmitter {
       }]);
     } else if (type === "executed" || type === "text_output") {
       if (!isTextOutputNodeId(ev.nodeId)) return;
-      if (type === "executed" && extractMediaRefsFromOutputMap({ [ev.nodeId]: ev.output }).length)
-        slot.events.push(["observed_media", { promptId: pid, nodeId: ev.nodeId }]);
+      const mediaKeys = type === "executed" ? observedMediaKeys(ev.nodeId, ev.output) : [];
       const captured = captureTextOutput(type === "executed" ? ev.output?.text : ev.text,
         { sourceTruncated: ev.sourceTruncated });
-      if (captured) slot.events.push(["captured_text", { promptId: pid, nodeId: ev.nodeId, captured }]);
+      if (captured || mediaKeys.length)
+        slot.events.push(["captured_output", { promptId: pid, nodeId: ev.nodeId, captured, mediaKeys }]);
     }
     if (slot.events.length > 12) slot.events.shift();
     this.early.set(pid, slot);
@@ -494,9 +494,10 @@ export class JobManager extends EventEmitter {
       return;
     this.early.delete(j.promptId);
     for (const [type, ev] of slot.events) {
-      if (type === "captured_text") this.recordLiveText(ev.promptId, ev.nodeId, ev.captured);
-      else if (type === "observed_media") this.recordObservedMedia(ev.promptId, ev.nodeId);
-      else this.ws.emit(type, ev);
+      if (type === "captured_output") {
+        if (ev.mediaKeys.length) this.recordObservedMedia(ev.promptId, ev.nodeId, ev.mediaKeys);
+        if (ev.captured) this.recordLiveText(ev.promptId, ev.nodeId, ev.captured);
+      } else this.ws.emit(type, ev);
     }
     if (this.externalExecution?.promptId === j.promptId)
       this.externalExecution = null;
@@ -1135,8 +1136,10 @@ export class JobManager extends EventEmitter {
     this.ws.on("executed", ({ promptId, nodeId, output }) => {
       const job = this.find(promptId);
       if (!job || isTerminal(job.status)) return;
-      const refs = extractMediaRefsFromOutputMap({ [nodeId]: output });
-      if (refs.length > 0) this.recordObservedMedia(promptId, nodeId);
+      if (isTextOutputNodeId(nodeId)) {
+        const keys = observedMediaKeys(nodeId, output);
+        if (keys.length) this.recordObservedMedia(promptId, nodeId, keys);
+      }
       const captured = captureTextOutput(output?.text);
       if (captured) this.recordLiveText(promptId, nodeId, captured);
     });
@@ -2382,14 +2385,16 @@ export class JobManager extends EventEmitter {
     return archived;
   }
 
-  private recordObservedMedia(promptId: string, nodeId: string): void {
+  private recordObservedMedia(promptId: string, nodeId: string, keys: readonly string[]): void {
     if (!isTextOutputNodeId(nodeId)) return;
     const job = this.find(promptId);
     if (!job || isTerminal(job.status)) return;
     const current = job.observedMediaNodes ?? [];
-    if (current.length >= 32 || current.includes(nodeId)) return;
+    const known = job.observedMediaKeys ?? [];
+    if ((current.length >= 32 || current.includes(nodeId)) &&
+        (known.length >= 32 || keys.every(key => known.includes(key)))) return;
     try {
-      const updated = this.store.recordActiveJobMedia(job, nodeId);
+      const updated = this.store.recordActiveJobMedia(job, nodeId, keys);
       if (updated) this.emit("job_updated", updated);
     } catch {
       logger.warn("job-manager", "ComfyUI media evidence could not be retained.");
@@ -2450,7 +2455,10 @@ export class JobManager extends EventEmitter {
   ): boolean {
     delete job.pendingPromptAck;
     delete job.pendingAckSearchStoppedAt;
-    if (!job.pendingTerminalOutputs) delete job.observedMediaNodes;
+    if (!job.pendingTerminalOutputs) {
+      delete job.observedMediaNodes;
+      delete job.observedMediaKeys;
+    }
     const actual = this.store.finishJob(job, assets, observed,
       historyOutputs === undefined ? undefined : row => mergeHistoryText(row, historyOutputs), mayCommit);
     const committed = actual === job && this.store.getJob(job.id) === actual;
@@ -2517,10 +2525,30 @@ function matchesBoundPrompt(job: ComfyJob, row: unknown): boolean {
   return job.comfyEndpointInferred ? provesNativePrompt(job, row, job.promptId) : matchesNativePrompt(job, row);
 }
 
+function mediaEvidenceKey(nodeId: string, ref: ComfyMediaRef): string {
+  return createHash("sha256")
+    .update(JSON.stringify([nodeId, ref.type, ref.subfolder, ref.filename]))
+    .digest("hex");
+}
+
+function observedMediaKeys(nodeId: string, output: unknown): string[] {
+  return extractMediaRefsFromOutputMap({ [nodeId]: output }, 32).map(ref => mediaEvidenceKey(nodeId, ref));
+}
+
 function coversObservedMedia(job: ComfyJob, refs: ComfyMediaRef[]): boolean {
-  if (!job.observedMediaNodes?.length) return true;
-  const matched = new Set(refs.flatMap(ref => ref.nodeIds ?? [ref.nodeId]));
-  return job.observedMediaNodes.every(nodeId => matched.has(nodeId));
+  const nodes = new Set(job.observedMediaNodes);
+  const keys = new Set(job.observedMediaKeys);
+  if (!nodes.size && !keys.size) return true;
+  const observedNodes = new Set(nodes);
+  for (const ref of refs) for (const nodeId of ref.nodeIds ?? [ref.nodeId]) {
+    if (nodeId === undefined) continue;
+    nodes.delete(nodeId);
+    // In new records exact evidence is sampled only on recorded nodes.
+    if (keys.size && (observedNodes.size >= 32 || observedNodes.has(nodeId)))
+      keys.delete(mediaEvidenceKey(nodeId, ref));
+    if (!nodes.size && !keys.size) return true;
+  }
+  return false;
 }
 
 function promptIssues(value: unknown): ComfyJob["submissionIssues"] {

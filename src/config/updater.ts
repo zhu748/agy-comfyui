@@ -715,12 +715,11 @@ function isExecutableFile(candidatePath: string): boolean {
 
 export function findOfficialAgyCli(explicitPath?: string): string | null {
   const leaf = process.platform === "win32" ? "agy.exe" : "agy";
-  for (const direct of [explicitPath, process.env.AGY_CLI]) {
-    const cleaned = direct?.trim();
-    if (cleaned && path.isAbsolute(cleaned) && isExecutableFile(cleaned)) {
-      return cleaned;
-    }
-  }
+  const direct = explicitPath?.trim() || process.env.AGY_CLI?.trim();
+  // An explicit but unavailable selection is not permission to switch CLIs.
+  if (direct) return path.isAbsolute(direct) &&
+    (process.platform !== "win32" || path.extname(direct).toLowerCase() === ".exe") &&
+    isExecutableFile(direct) ? direct : null;
   const searchDirs: string[] = [];
   for (let dir of (process.env.PATH || "").split(path.delimiter)) {
     dir = dir.replace(/^"(.*)"$/, "$1");
@@ -1012,8 +1011,26 @@ async function applyCheckedUpdate(options: UpdateOptions, root: string): Promise
       if (agyCli && !winProcessLocksRoot && fs.existsSync(oldManage) && fs.existsSync(newManage)) {
         const extraEnv = {
           ...process.env,
+          AGY_CLI: agyCli,
           PATH: `${path.dirname(agyCli)}${path.delimiter}${process.env.PATH || ""}`,
         };
+        const leaf = process.platform === "win32" ? "agy.exe" : "agy";
+        if (path.relative(agyCli, path.join(path.dirname(agyCli), leaf)) !== "") {
+          // Older installers only look for the canonical basename on PATH.
+          // Never let them use a different CLI than rollback would use.
+          const supportsPinnedCli = (manager: string) => {
+            try {
+              const reported = JSON.parse(execFileSync(process.execPath, [manager, "cli-path"], {
+                cwd: stageDir, env: extraEnv, encoding: "utf8", timeout: 10000, windowsHide: true,
+                stdio: ["ignore", "pipe", "pipe"],
+              }));
+              return typeof reported?.path === "string" && path.isAbsolute(reported.path) &&
+                path.relative(agyCli, reported.path) === "";
+            } catch { return false; }
+          };
+          if (!supportsPinnedCli(oldManage) || !supportsPinnedCli(newManage))
+            return stageManualResult("当前或目标版本的管理脚本不能确认 AGY_CLI 指定的非标准名称；未卸载。请先确保终端 PATH 选择的是同一官方 CLI（agy 或 agy.exe），再手动升级。");
+        }
         execFileSync(process.execPath, [newManage, "validate", ...sidecarFlag], {
           cwd: stageDir,
           env: extraEnv,
@@ -1080,6 +1097,8 @@ async function applyCheckedUpdate(options: UpdateOptions, root: string): Promise
       return stageManualResult(
         winProcessLocksRoot
           ? "当前 MCP 服务运行目录位于插件安装目录内（Windows 无法卸载自身工作目录）；已下载并校验更新包，请在关闭 Antigravity 后运行以下升级命令。"
+          : !agyCli && (options.agyBin?.trim() || process.env.AGY_CLI?.trim())
+            ? "指定的 AGY_CLI 不可用，未回退到另一 CLI 或卸载；请修正该设置后再升级。"
           : "当前为受管安装目录，且 MCP 运行环境未检测到 agy CLI；已下载并校验更新包，请在关闭 Antigravity 后在终端运行以下升级命令。",
       );
     }

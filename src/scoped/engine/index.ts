@@ -165,7 +165,7 @@ export class JobEngine extends EventEmitter {
   private dirty = new Map<string, NodeJS.Timeout>();
   private saves = new Map<string, Promise<void>>();
   private terminalChecks = new Map<string, { hint: boolean; selection: AbortSignal; promise: Promise<void> }>();
-  private outputRefreshes = new WeakMap<IndexedStoredJob, { selection: AbortSignal; promise: Promise<void> }>();
+  private outputRefreshes = new WeakMap<IndexedStoredJob, { selection: AbortSignal; stop: AbortController; readers: number; promise: Promise<void> }>();
   private checks = new Map<string, { promise: Promise<void>; signal: AbortSignal }>();
   private recoveryAbort = new AbortController();
   private reconnectRecoveryAbort = new AbortController();
@@ -1322,9 +1322,17 @@ export class JobEngine extends EventEmitter {
       start();
     }
   }
-  private recoveryHistory<T>(archive: boolean, work: () => Promise<T>): Promise<T> {
+  private recoveryHistory<T>(archive: boolean, work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     return new Promise((resolve, reject) => {
-      (archive ? this.recoveryArchive : this.recoveryUrgent).push(() => {
+      signal?.throwIfAborted();
+      const queue = archive ? this.recoveryArchive : this.recoveryUrgent;
+      const cancel = () => {
+        const i = queue.indexOf(start);
+        if (i >= 0) queue.splice(i, 1);
+        reject(signal?.reason);
+      };
+      const start = () => {
+        signal?.removeEventListener('abort', cancel);
         this.historyRunning++;
         if (archive) this.archiveRunning++;
         void Promise.resolve().then(work).then(resolve, reject).finally(() => {
@@ -1332,7 +1340,9 @@ export class JobEngine extends EventEmitter {
           if (archive) this.archiveRunning--;
           this.drainRecoveryHistory();
         });
-      });
+      };
+      queue.push(start);
+      signal?.addEventListener('abort', cancel, { once: true });
       this.drainRecoveryHistory();
     });
   }
@@ -1522,7 +1532,8 @@ export class JobEngine extends EventEmitter {
     }
   }
   /** An explicit asset request can recover media if /history was published only after WS completion. */
-  async refreshOutputs(scope: string, id: string): Promise<Job> {
+  async refreshOutputs(scope: string, id: string, signal?: AbortSignal): Promise<Job> {
+    signal?.throwIfAborted();
     const s = this.owned(scope, id);
     // Only failures observed during device execution can have earlier outputs.
     // A local admission failure, a rejected POST or a queue-only cancellation
@@ -1533,16 +1544,27 @@ export class JobEngine extends EventEmitter {
       // remain readable metadata even when the source server is now offline.
       const selection = this.recoveryAbort.signal;
       let pending = this.outputRefreshes.get(s);
-      if (pending?.selection !== selection) {
-        const promise = this.history(s, true, this.httpMs, selection)
+      if (pending?.selection !== selection || pending.stop.signal.aborted) {
+        const stop = new AbortController();
+        const observation = AbortSignal.any([selection, stop.signal]);
+        // Explicit output/receipt reads share the bounded archive slots, leaving
+        // capacity for live queue recovery. An abandoned queued read never goes out.
+        const promise = this.recoveryHistory(true, () => this.history(s, true, this.httpMs, observation), observation)
           .then(() => {}, () => {})
           .finally(() => {
             if (this.outputRefreshes.get(s)?.promise === promise) this.outputRefreshes.delete(s);
           });
-        pending = { selection, promise };
+        pending = { selection, stop, readers: 0, promise };
         this.outputRefreshes.set(s, pending);
       }
-      await pending.promise;
+      pending.readers++;
+      try {
+        await waitForCaller(pending.promise, signal);
+        signal?.throwIfAborted();
+      } finally {
+        // Other callers (including a completion receipt) still own their read.
+        if (--pending.readers === 0 && this.outputRefreshes.get(s) === pending) pending.stop.abort();
+      }
     }
     return clone(s.job);
   }

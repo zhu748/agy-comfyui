@@ -147,6 +147,8 @@ export function RetryJob({
 
 type JobResponse = { job: ComfyJob; notificationDelivery?: string };
 export const partialTerminal = (job?: ComfyJob | null) => job?.status === "failed" || job?.status === "canceled";
+export const completedLinkedJob = (job?: (ComfyJob & {guarded?:boolean}) | null) =>
+  job?.guarded === true && job.status === "completed";
 const settled = (job: ComfyJob) => job.status === "completed" || partialTerminal(job);
 function displayedJob(summary: ComfyJob | undefined, exact: ComfyJob | undefined) {
   if (!summary || !exact) return exact ?? summary;

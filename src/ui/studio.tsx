@@ -28,7 +28,7 @@ import { JobTextPreviews } from "./job-text-output.js";
 import { DeviceQueueDrawer, isQueueAttachReceipt, useDeviceQueuePeek, type QueueAttachSelection } from "./device-queue.js";
 import { NodeCandidateReview } from "./node-candidate-review.js";
 import { inlineMediaDataUrl, LiveFrame, readBlob, readLinkedAsset } from "./media.js";
-import { JobDetails,RetryJob,type RetryLedger } from "./job-tools.js";
+import { completedLinkedJob,JobDetails,RetryJob,type RetryLedger } from "./job-tools.js";
 import {
   IconStudio,
   IconQueue,
@@ -174,14 +174,15 @@ function queueImageTarget(output: ComfyJob["outputs"][number] | undefined) {
   return {outputId, displayId: output.id, filename: output.filename};
 }
 
-function queueJobIdentity(job: ComfyJob) {
-  return JSON.stringify([job.id, job.origin, job.promptId, job.comfyUrl, job.createdAt, job.workflowId,
+function queueJobIdentity(job: ComfyJob & {guarded?:boolean}) {
+  return JSON.stringify([job.id, job.origin, job.promptId, job.comfyUrl, job.createdAt, job.workflowId, job.guarded,
     ["queued","running"].includes(job.status) ? "active" : job.status]);
 }
 type QueueJobTarget = { id: string; identity: string; page: number; scope: number; device: number };
 function archiveIdentity(asset: AssetRecord) {
-  return JSON.stringify([asset.id, asset.jobId, (asset as AssetRecord & {outputId?:string}).outputId,
-    asset.filename, asset.type, asset.subfolder, asset.localPath, asset.createdAt]);
+  const projected = asset as AssetRecord & {outputId?:string;guarded?:boolean};
+  return JSON.stringify([asset.id, asset.jobId, projected.outputId, projected.guarded,
+    asset.filename, asset.kind, asset.type, asset.subfolder, asset.localPath, asset.createdAt]);
 }
 type ArchiveTarget = { id: string; identity: string; visit: number; scope: number };
 
@@ -358,6 +359,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [assetSearch, setAssetSearch] = useState("");
   const [thumbUrls, setThumbUrls] = useState<Record<string, string>>({});
   const [lightboxAsset, setLightboxAsset] = useState<AssetRecord | null>(null);
+  const lightboxArchive = useRef<ArchiveTarget | null>(null);
   const [lightboxDataUrl, setLightboxDataUrl] = useState<string | null>(null);
   const [lightboxOversized, setLightboxOversized] = useState(false);
   type DeviceAction = 'clear_pending_queue' | 'interrupt_current' | 'clear_history';
@@ -389,6 +391,9 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     else if (!deviceAction && dialog.open) dialog.close();
   }, [deviceRequest, state]);
   const [forgetId,setForgetId]=useState('');
+  const [forgetError,setForgetError]=useState('');
+  const forgetting = useRef(false);
+  const [forgetPending,setForgetPending] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<ArchiveTarget|null>(null);
 
   // Settings draft
@@ -1278,11 +1283,58 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   };
 
   const clearLightboxMedia=()=>{mediaRead.current?.abort();currentBlob.current=null;setLightboxDataUrl(null);setLightboxOversized(false);};
-  const handleOpenLightbox = async (asset: AssetRecord) => {
+  const handleOpenLightbox = (asset: AssetRecord, fromArchive = false) => {
     if(lightboxIdentity.current!==asset.id)clearLightboxMedia();
-    lightboxVisit.current++;lightboxIdentity.current=asset.id;setLightboxAsset(asset);setCopyFallback('');setAssetAttach(false);setForgetId('');
+    lightboxArchive.current = fromArchive
+      ? {id:asset.id, identity:archiveIdentity(asset), visit:pageVisit.current.stamp, scope:scopeEpoch.current}
+      : null;
+    lightboxVisit.current++;lightboxIdentity.current=asset.id;setLightboxAsset(asset);setCopyFallback('');setAssetAttach(false);setForgetId('');setForgetError('');
   };
-  const closeLightbox=()=>{lightboxVisit.current++;lightboxIdentity.current='';clearLightboxMedia();setLightboxAsset(null);setAssetAttach(false);setCopyFallback('');};
+  const closeLightbox=()=>{lightboxVisit.current++;lightboxIdentity.current='';lightboxArchive.current=null;clearLightboxMedia();setLightboxAsset(null);setAssetAttach(false);setCopyFallback('');setForgetId('');setForgetError('');};
+  useLayoutEffect(() => {
+    const target = lightboxArchive.current;
+    if (lightboxIdentity.current && target && !archiveTargetCurrent(target)) closeLightbox();
+  });
+  const forgetLightboxIndex = async (asset: AssetRecord) => {
+    const app = appRef.current, visit = lightboxVisit.current, scope = scopeEpoch.current;
+    const navigation = visibleTab.current.revision, target = lightboxArchive.current;
+    const current = () => appRef.current === app && lightboxVisit.current === visit &&
+      scopeEpoch.current === scope && visibleTab.current.revision === navigation &&
+      lightboxIdentity.current === asset.id && (!target || archiveTargetCurrent(target));
+    if (!app || forgetting.current || forgetId !== asset.id || !current()) return;
+    forgetting.current = true;
+    setForgetPending(true);
+    setForgetId("");
+    setForgetError("");
+    try {
+      const res = await callServerJson<{forgotten?:boolean;deletedFile?:boolean;upstreamFileDeleted?:boolean}>(
+        app, "comfyui_forget_asset", {
+          jobId: asset.jobId,
+          outputId: (asset as AssetRecord & {outputId?:string}).outputId ?? asset.id,
+          confirm: true,
+        }, undefined, () => {
+          if (!current()) throw Error("原资产已不在当前视图；未发送移除请求。");
+        },
+      );
+      // Native and linked indexes use different receipt keys. HTTP/RPC
+      // success alone doesn't prove either the index change or file retention.
+      if (res.forgotten !== true || res.deletedFile === true || res.upstreamFileDeleted === true ||
+        (res.deletedFile !== false && res.upstreamFileDeleted !== false))
+        throw Error(lang === "en"
+          ? "The service did not confirm index removal and file preservation. Refresh the asset library before trying again."
+          : "未核实索引已移除且原文件保留；请先刷新资产库再决定是否重试。");
+      if (current()) {
+        closeLightbox();
+        setStatusBanner(lang === "en" ? "Index removed; original file preserved." : "已移除索引；本机文件保留。");
+      }
+      if (appRef.current === app && scopeEpoch.current === scope) await loadSnapshot();
+    } catch (error) {
+      if (current()) setForgetError(error instanceof Error ? error.message : String(error));
+    } finally {
+      forgetting.current = false;
+      setForgetPending(false);
+    }
+  };
   const copyAssetPath=async(asset:AssetRecord)=>{
     const app=appRef.current,visit=lightboxVisit.current;
     const fresh=()=>appRef.current===app && lightboxIdentity.current===asset.id && lightboxVisit.current===visit;
@@ -2647,7 +2699,10 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                             : t(lang, "cancel")}
                         </button>
                       )}
-                      {job.origin !== "external" &&
+                      {completedLinkedJob(job) && <small class="muted">{lang==="en"
+                        ? "An exact rerun is unavailable for completed linked jobs. Review the workflow, inputs and device before submitting a new run."
+                        : "旧版已完成任务不能原样重跑。请核对工作流、参数与设备后另行提交。"}</small>}
+                      {job.origin !== "external" && !completedLinkedJob(job) &&
                         (job.status === "failed" ||
                           job.status === "canceled" ||
                           job.status === "completed") && (
@@ -3729,7 +3784,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                       type="button"
                       class="thumb-box"
                       aria-label={a.filename}
-                      onClick={() => void handleOpenLightbox(a)}
+                      onClick={() => handleOpenLightbox(a,true)}
                     >
                       {a.kind === "image" && thumbUrls[a.id] ? (
                         <>
@@ -4396,7 +4451,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
           lang={lang}
           summary={state?.jobs.find((j) => j.id === detailJob)}
           onClose={() => setDetailJob(null)}
-          onAsset={(a) => void handleOpenLightbox(a)}
+          onAsset={(a) => handleOpenLightbox(a)}
         />
       )}
 
@@ -4473,6 +4528,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
               )}
             </div>
 
+            {forgetError && <p role="alert" class="error-callout">{forgetError}</p>}
             <div class="modal-footer">
               {forgetId === lightboxAsset.id ? (
                 <span
@@ -4485,32 +4541,14 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                   </button>
                   <button
                     class="btn danger sm"
-                    onClick={async () => {
-                      const a = lightboxAsset, app=appRef.current, visit=lightboxVisit.current;
-                      if(!app || lightboxIdentity.current!==a.id)return;
-                      const current=()=>appRef.current===app && lightboxVisit.current===visit;
-                      setForgetId("");
-                      try {
-                        await callServerJson(app, "comfyui_forget_asset", {
-                          jobId: a.jobId,
-                          outputId: (a as AssetRecord & { outputId?: string }).outputId ?? a.id,
-                          confirm: true,
-                        });
-                        if(current()){
-                          closeLightbox();
-                          setStatusBanner("已移除索引；本机文件保留。");
-                        }
-                        if(appRef.current===app)await loadSnapshot();
-                      } catch (e) {
-                        if(current())setStatusBanner(String(e));
-                      }
-                    }}
+                    disabled={forgetPending}
+                    onClick={() => void forgetLightboxIndex(lightboxAsset)}
                   >
                     确认仅移除索引
                   </button>
                 </span>
               ) : (
-                <button class="btn sm" onClick={() => setForgetId(lightboxAsset.id)}>
+                <button class="btn sm" disabled={forgetPending} onClick={() => setForgetId(lightboxAsset.id)}>
                   仅从资产库移除…
                 </button>
               )}

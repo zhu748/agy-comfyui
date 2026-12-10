@@ -542,7 +542,7 @@ export class Runtime {
     );
     if (!r || r.expiresAt < Date.now()) fail('回执无效或已过期。');
     const s = await this.open(r.key),
-      j = this.job(s, await s.engine.refreshOutputs(s.key, r.id));
+      j = this.job(s, await s.engine.refreshOutputs(s.key, r.id, signal));
     const result: Obj = {
       expiresAt: r.expiresAt,
       job: {
@@ -1008,7 +1008,7 @@ export class Runtime {
         return { job: this.job(s, job) };
       }
       case 'get_outputs':
-        return { outputs: this.job(s, await s.engine.refreshOutputs(s.key, a.jobId)).outputs };
+        return { outputs: this.job(s, await s.engine.refreshOutputs(s.key, a.jobId, signal)).outputs };
       case 'get_preview':
       case 'get_media': {
         const checkVisible = () => {

@@ -50,11 +50,14 @@ export async function guardedUiAction(k:string,a:Obj,sessionKey:string,broker:Br
   if(q==='ui_job_action' && (asset||typeof jobId==='string' && uuid.test(jobId))){
     if(a.action==='cancel') return result({ok:true,job:projectJob((await call('cancel_job',{jobId})).job)});
     if(a.action==='retry'){
-      const key=a.idempotencyKey||randomUUID();
       const original=(await call('get_job',{jobId})).job;
-      const j=original.status==='succeeded'
-        ? await call('run_workflow',{workflowId:original.workflowId,overrides:original.params||{},mode:'async',idempotencyKey:key})
-        : await call('retry_job',{jobId,idempotencyKey:key});
+      // The compatibility engine only supports exact-parent retry for failed
+      // or canceled jobs. Never translate a completed job retry into an
+      // ordinary run lacking the retry-parent identity.
+      if(original.status==='succeeded')return {...result({ok:false,code:'LEGACY_COMPLETED_RETRY_UNSUPPORTED',
+        jobId,submitted:false,pendingConfirmation:false,
+        error:'旧工作区不能精确重跑已成功的任务；未提交。请重新选择并核对工作流和目标设备，再明确发起新的运行。'}),isError:true};
+      const j=await call('retry_job',{jobId,idempotencyKey:a.idempotencyKey||randomUUID()});
       return result({ok:true,job:projectJob(j.job)});
     }
     if(!asset)throw Error('此操作需要精确的输出标识。');

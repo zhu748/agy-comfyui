@@ -296,13 +296,54 @@ export function checkSubgraphPortLinks(def: UiSubgraphDefinition, links: Map<num
   }
 }
 
+export interface UiCanvasScope {
+  parent?: UiCanvasScope;
+}
+
+const specificSetter = (type: string) => type === "GetNode" ? "SetNode"
+  : type === "easy getNode" ? "easy setNode"
+  : undefined;
+
+function virtualVariableName(node: UiNode): string {
+  return Array.isArray(node.widgets_values) ? String(node.widgets_values[0] || "") : String(node.title || "");
+}
+
 /** Resolve one canvas version's virtual paths iteratively. Cache by exact
  * cable, not by producer slot: bypass routing also uses the target type. */
 export function createUiInputResolver(
   nodeMap: Map<string, UiNode>,
   linkMap: Map<number, UiGraphLink>,
-  setNodeMap: Map<string, UiNode[]>,
+  rootScope: UiCanvasScope,
+  scopes: WeakMap<UiNode, UiCanvasScope>,
 ) {
+  type Setters = { active: number; firstActive?: UiNode };
+  const settersByScope = new Map<UiCanvasScope, Map<string, Setters>>();
+  const keyFor = (type: string, name: string) => type + ":" + name;
+  for (const node of nodeMap.values()) {
+    if (node.type !== "SetNode" && node.type !== "easy setNode") continue;
+    const name = virtualVariableName(node);
+    if (!name) continue;
+    const scope = scopes.get(node) ?? rootScope;
+    const setters = settersByScope.get(scope) ?? new Map<string, Setters>();
+    const key = keyFor(node.type, name);
+    const sameName = setters.get(key) ?? { active: 0 };
+    if (node.mode !== 2 && node.mode !== 4) {
+      sameName.active++;
+      sameName.firstActive ??= node;
+    }
+    setters.set(key, sameName);
+    settersByScope.set(scope, setters);
+  }
+  // Match the extension's graph/ancestor visibility, but keep the converter's
+  // requirement for an unambiguous active value within the matching graph.
+  const findSetters = (node: UiNode, type: string, name: string) => {
+    const key = keyFor(type, name);
+    let scope: UiCanvasScope | undefined = scopes.get(node) ?? rootScope;
+    for (; scope; scope = scope.parent) {
+      const match = settersByScope.get(scope)?.get(key);
+      if (match) return match;
+    }
+  };
   const resolved = new Map<number, ResolvedOrigin | null>();
   return (node: UiNode, inputSlot: number): ResolvedOrigin | null => {
     let link = canvasLinkForInput(node, inputSlot, linkMap);
@@ -361,14 +402,16 @@ export function createUiInputResolver(
         continue;
       }
 
-      if (originNode.type === "GetNode" || originNode.type === "easy getNode") {
-        const varName = Array.isArray(originNode.widgets_values)
-          ? String(originNode.widgets_values[0] || "")
-          : String(originNode.title || "");
-        const setters = setNodeMap.get(varName) ?? [];
-        if (setters.length !== 1)
-          throw Error(`Workflow node ${originNode.id} (${originNode.type}): "${varName}" has ${setters.length} active setters. Export Workflow (API) from ComfyUI to resolve virtual links.`);
-        link = canvasLinkForInput(setters[0], 0, linkMap);
+      const setterType = specificSetter(originNode.type);
+      if (setterType) {
+        const varName = virtualVariableName(originNode);
+        const setters = findSetters(originNode, setterType, varName);
+        if (setters?.active === 0)
+          throw Error(`Workflow node ${originNode.id} (${originNode.type}): nearest setter "${varName}" is inactive. Check the source in ComfyUI and export Workflow (API).`);
+        if (setters?.active !== 1 || !setters.firstActive)
+          throw Error(`Workflow node ${originNode.id} (${originNode.type}): "${varName}" has ${setters?.active ?? 0} active setters in the nearest visible scope. Export Workflow (API) from ComfyUI to resolve virtual links.`);
+        const setter = setters.firstActive;
+        link = canvasLinkForInput(setter, 0, linkMap);
         if (!link)
           throw Error(`Workflow node ${originNode.id} (${originNode.type}): setter "${varName}" has no linked value. Check the source in ComfyUI and export Workflow (API).`);
         continue;

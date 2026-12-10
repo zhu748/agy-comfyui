@@ -7,6 +7,7 @@ import {
   isNonExecutableUiNodeType,
   createUiInputResolver,
   normalizeUiLink,
+  type UiCanvasScope,
   type UiLinkTuple,
   type UiNode,
   type UiSubgraphDefinition,
@@ -323,6 +324,8 @@ function collectCanvasSubgraphs(canvas: UiWorkflowGraph): Map<string, UiSubgraph
 function flattenUiSubgraphs(
   rootGraph: UiWorkflowGraph,
   subgraphsById: Map<string, UiSubgraphDefinition>,
+  scopes: WeakMap<UiNode, UiCanvasScope>,
+  scope: UiCanvasScope,
   counters = { nextNode: 10000, nextLink: 10000, nodes: 0, links: 0, usedNodes: new Set<string>(), usedLinks: new Set<number>() },
   ancestry = new Set<string>(),
   boundary?: UiSubgraphDefinition,
@@ -388,6 +391,7 @@ function flattenUiSubgraphs(
     const sgDef = subgraphsById.get(String(node.type));
     // Leave muted/bypassed subgraph nodes unexpanded so mode===2 / mode===4 routing still applies cleanly
     if (!sgDef || node.mode === 2 || node.mode === 4) {
+      scopes.set(node, scope);
       expandedNodes.push(node);
       continue;
     }
@@ -404,6 +408,8 @@ function flattenUiSubgraphs(
         definitions: rootGraph.definitions,
       },
       subgraphsById,
+      scopes,
+      { parent: scope },
       counters,
       new Set([...ancestry, node.type]),
       sgDef,
@@ -420,6 +426,10 @@ function flattenUiSubgraphs(
         inputs: inner.inputs ? inner.inputs.map((i) => ({ ...i, link: null })) : undefined,
         outputs: inner.outputs ? inner.outputs.map((o) => ({ ...o, links: o.links ? [...o.links] : o.links })) : undefined,
       };
+      // Cloning a definition produces a new instance, but cloning its
+      // flattened nodes again must retain each descendant's exact ancestry.
+      const originalScope = scopes.get(inner);
+      if (originalScope) scopes.set(clone, originalScope);
       clonedInners.set(freshId, clone);
       expandedNodes.push(clone);
     }
@@ -556,25 +566,13 @@ export function convertWorkflowToApi(
   }
 
   const canvas = unwrapped as UiWorkflowGraph;
-  const graph = flattenUiSubgraphs(canvas, collectCanvasSubgraphs(canvas));
+  const rootScope: UiCanvasScope = {};
+  const scopes = new WeakMap<UiNode, UiCanvasScope>();
+  const graph = flattenUiSubgraphs(canvas, collectCanvasSubgraphs(canvas), scopes, rootScope);
   const nodeMap = indexUiNodes(graph.nodes || []);
-  const setNodeMap = new Map<string, UiNode[]>();
-
-  for (const node of graph.nodes || []) {
-    if ((node.type === "SetNode" || node.type === "easy setNode") && node.mode !== 2 && node.mode !== 4) {
-      const varName = Array.isArray(node.widgets_values)
-        ? String(node.widgets_values[0] || "")
-        : String(node.title || "");
-      if (varName) {
-        const setters = setNodeMap.get(varName) ?? [];
-        setters.push(node);
-        setNodeMap.set(varName, setters);
-      }
-    }
-  }
 
   const linkMap = indexUiLinks(graph);
-  const resolveUiInputOrigin = createUiInputResolver(nodeMap, linkMap, setNodeMap);
+  const resolveUiInputOrigin = createUiInputResolver(nodeMap, linkMap, rootScope, scopes);
   const apiPrompt: Record<string, any> = {};
 
   for (const node of graph.nodes || []) {

@@ -261,6 +261,70 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     if(scope.ownerAvailable===false && actionNeedsOwner)throw Error('宿主没有提供可恢复的所属会话；未提交或修改任务。请在本对话打开 Studio，或用本机配置程序生成并保管视图恢复码，每次调用在 _meta 中传 agy-comfyui/view-capability。');
     return callScopes.run({...scope,conversationId:contexts.trustedConversationId(e)},async()=>{
       const key=scope.sessionKey;
+      if(k==='find_submission'){
+        const r=await findSubmission(ctx.store.paths.dataDir,scope.contextId,raw.idempotencyKey);
+        let old:Obj|undefined,legacyUnavailable=false;
+        if(key)try{
+          const read=await broker.call('find_submission',{sessionKey:key,idempotencyKey:raw.idempotencyKey},e.signal);
+          if(typeof read?.found!=='boolean'||(read.found&&!legacyJob(read.job?.id)))
+            throw Error('Invalid legacy submission lookup');
+          old=read;
+        }catch{
+          e.signal.throwIfAborted();
+          legacyUnavailable=true;
+        }
+        e.signal.throwIfAborted();
+        // A linked archive outage is neither a full miss nor permission to
+        // resubmit. Preserve independently recovered native IDs and indicate
+        // that the old namespace's potential duplicate could not be checked.
+        const partial=legacyUnavailable?{legacyLookup:'unavailable',
+          nextStep:'未能核对已关联的旧工作区；可能还有同键记录。请保留原键，不要再次提交。'}:{};
+        if(r&&old?.found)return text({found:true,ambiguous:true,jobIds:[...r.jobIds,old.job.id],message:'两份已授权的历史记录曾使用同一键。请按具体任务 ID 查看，不会自动选择或再次生成。'});
+        if(r&&ctx.batches)try{
+          const batch=ctx.batches.details(scope.contextId,"batch_"+r.jobIds[0].slice(4));
+          if(batch.entries.length===r.jobIds.length&&batch.entries.every((entry,index)=>entry.jobId===r.jobIds[index]))
+            return text({found:true,batch,jobIds:r.jobIds,...partial});
+        }catch{/* not a managed batch */}
+        if(r){
+          ctx.store.syncIfModifiedExternally();
+          const evidence=r.jobIds.map(id=>{const j=ctx.store.getJob(id);return j?.id===id&&visibleJob(j)?j:undefined;});
+          const jobs=evidence.filter((j):j is ComfyJob=>!!j);
+          const job=jobs[0]?summarizeJobForModel(jobs[0]):undefined;
+          // Only the referenced historical-looking ID needs disambiguation.
+          // If collision evidence is unavailable, an exact native handle
+          // still describes the provenance of this recovered record.
+          const workflowId=job?.workflowId;
+          if(key&&job&&historicId(workflowId)){
+            let qualify=legacyUnavailable;
+            if(!qualify)try{
+              const overlap=await intersectWorkflowIds([workflowId],async offset=>{
+                const page=await broker.call('list_workflows',{sessionKey:key,offset,limit:250},e.signal);
+                return {workflows:page.workflows,total:page.total};
+              });
+              qualify=overlap.has(workflowId);
+            }catch{e.signal.throwIfAborted();qualify=true;}
+            e.signal.throwIfAborted();
+            if(qualify)job.workflowId='native:'+workflowId;
+          }
+          return text({found:true,jobIds:r.jobIds,job,...submissionState(jobs,r.jobIds.length),
+            ...(r.jobIds.length>1?{entries:r.jobIds.map((id,index)=>reservationEntry(id,index,evidence[index])),
+              entryEvidence:'local_records_only',
+              nextStep:'仅为本地保留记录，不是实时队列。reservation_only 或 unconfirmed 不能证明未提交；请保留原键和任务 ID，不要自动重跑。'}:{}),
+            ...partial});
+        }
+        if(legacyUnavailable)return text({code:'SUBMISSION_LOOKUP_INCOMPLETE',...partial,
+          error:'原生索引没有此键，但无法核对已关联的旧工作区；未确认是否有原提交。'},true);
+        if(old?.found){
+          const job=projectJob(old.job);
+          if(historicId(job.workflowId)){
+            ctx.store.syncIfModifiedExternally();
+            if(ctx.store.getWorkflow(job.workflowId)?.id===job.workflowId)job.workflowId='legacy:'+job.workflowId;
+          }
+          return text({found:true,jobIds:[job.id],job,
+            ...(old.job.status==='submitting'||old.job.status==='unknown'?{pendingConfirmation:true}:{})});
+        }
+        return text({found:false,jobIds:[]});
+      }
       if(edgeVariantImport){
         const variant=raw.edgeVariant as Obj;
         const source=variant.sourceWorkflowId;
@@ -399,28 +463,6 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
         return text(p);
       }
       if(k==='forget_asset'&&!targetPrivate)return text(await native.forgetNativeAsset(ctx.store,raw.jobId,owner,raw as any));
-      if(k==='find_submission'){
-        const r=await findSubmission(ctx.store.paths.dataDir,scope.contextId,raw.idempotencyKey);
-        const old=key?await broker.call('find_submission',{sessionKey:key,idempotencyKey:raw.idempotencyKey},e.signal):undefined;
-        if(r&&old?.found)return text({found:true,ambiguous:true,jobIds:[...r.jobIds,old.job.id],message:'两份已授权的历史记录曾使用同一键。请按具体任务 ID 查看，不会自动选择或再次生成。'});
-        if(r && ctx.batches){try {
-          const batch=ctx.batches.details(scope.contextId,"batch_"+r.jobIds[0].slice(4));
-          if(batch.entries.length===r.jobIds.length && batch.entries.every((entry,index)=>entry.jobId===r.jobIds[index]))
-            return text({found:true,batch,jobIds:r.jobIds});
-        }catch{/* not a managed batch */}}
-        if(r){
-          ctx.store.syncIfModifiedExternally(); // reservation read and legacy lookups can yield to other processes
-          const evidence=r.jobIds.map(id=>{const j=ctx.store.getJob(id);return j?.id===id&&visibleJob(j)?j:undefined;});
-          const jobs=evidence.filter((j):j is ComfyJob=>!!j);
-          return text({found:true,jobIds:r.jobIds,job:jobs[0]?summarizeJobForModel(jobs[0]):undefined,...submissionState(jobs,r.jobIds.length),
-            ...(r.jobIds.length>1?{entries:r.jobIds.map((id,index)=>reservationEntry(id,index,evidence[index])),
-              entryEvidence:'local_records_only',
-              nextStep:'仅为本地保留记录，不是实时队列。reservation_only 或 unconfirmed 不能证明未提交；请保留原键和任务 ID，不要自动重跑。'}:{})});
-        }
-        return old?.found?text({found:true,jobIds:[old.job.id],job:projectJob(old.job),
-          ...(old.job.status==='submitting'||old.job.status==='unknown'?{pendingConfirmation:true}:{})})
-          :text({found:false,jobIds:[]});
-      }
       if(retryNative){
         const jobId=z.string().trim().min(1).max(128).parse(raw.jobId), key=raw.idempotencyKey;
         const request={operation:'retry',sourceJobId:jobId},root=ctx.store.paths.dataDir;
@@ -793,9 +835,9 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       let pub = snapshot??(shape.shape.sessionKey?shape.omit({sessionKey:true}):shape);
       if(k==='update_settings')pub=z.strictObject({baseUrl:z.string().max(180).optional(),waitTimeoutMs:z.number().int().min(1000).max(110000).optional(),notificationMode:z.literal('off').optional()});
       const purpose = k==='update_settings'?'更新可修改的地址/等待时长，或关闭通知。目录和通知路由由本机操作人单独授权。':
-        k==='find_submission'?'按当前 Studio 的原幂等键查找原始提交。原生多项提交按预留顺序返回逐项本地记录，不核对实时队列。找不到也不要自动重新生成。':
+        k==='find_submission'?'按当前 Studio 的原幂等键查找原始提交。原生多项提交按预留顺序返回逐项本地记录，不核对实时队列。legacyLookup:unavailable 表示旧工作区未能核对；找不到或核对不全时不要重新生成。':
         k==='get_media'?'按任务和输出 ID 读取媒体。原生后续片段必须携带首块的 mediaRevision。已关联旧工作区不能验证归档媒体版本，仅返回从偏移量 0 一次读完的小文件。':
-        k==='retry_job'?'重跑已结束的任务。原生任务可带 expectedComfyUrl 锁定设备；使用原幂等键查询已产生的任务，不要在结果不明时盲目重试。':
+        k==='retry_job'?'重跑已结束的原生任务，可带 expectedComfyUrl 锁定设备。已恢复的旧工作区只支持重试失败或取消的任务。使用原幂等键查询已产生的任务，不要在结果不明时盲目重试。':
         k==='debug_log'?'读取当前上下文最近的任务时间、状态和 ID；没有提示词、路径或其他上下文。':desc.replace(/本工作室/g,'当前上下文');
       publish(k,{description:purpose,inputSchema:opt,annotations:{readOnlyHint,openWorldHint:false}},(a,e)=>route(k,a,e),k==='open_session',pub);
     }

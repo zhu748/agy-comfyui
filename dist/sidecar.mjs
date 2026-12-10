@@ -3874,7 +3874,7 @@ var require_websocket = __commonJS({
     var net = __require("net");
     var querystring = __require("querystring");
     var tls = __require("tls");
-    var { randomBytes: randomBytes6, createHash: createHash10 } = __require("crypto");
+    var { randomBytes: randomBytes6, createHash: createHash11 } = __require("crypto");
     var { Duplex, Readable } = __require("stream");
     var { URL: URL2 } = __require("url");
     var PerMessageDeflate2 = require_permessage_deflate();
@@ -4571,7 +4571,7 @@ var require_websocket = __commonJS({
           abortHandshake(websocket, socket, "Invalid Upgrade header");
           return;
         }
-        const digest2 = createHash10("sha1").update(key + GUID).digest("base64");
+        const digest2 = createHash11("sha1").update(key + GUID).digest("base64");
         if (res.headers["sec-websocket-accept"] !== digest2) {
           abortHandshake(websocket, socket, "Invalid Sec-WebSocket-Accept header");
           return;
@@ -4956,7 +4956,7 @@ var require_websocket_server = __commonJS({
     var EventEmitter6 = __require("events");
     var http2 = __require("http");
     var { Duplex } = __require("stream");
-    var { createHash: createHash10 } = __require("crypto");
+    var { createHash: createHash11 } = __require("crypto");
     var extension2 = require_extension();
     var PerMessageDeflate2 = require_permessage_deflate();
     var subprotocol2 = require_subprotocol();
@@ -5266,7 +5266,7 @@ var require_websocket_server = __commonJS({
           );
         }
         if (this._state > RUNNING) return abortHandshake(socket, 503);
-        const digest2 = createHash10("sha1").update(key + GUID).digest("base64");
+        const digest2 = createHash11("sha1").update(key + GUID).digest("base64");
         const headers = [
           "HTTP/1.1 101 Switching Protocols",
           "Upgrade: websocket",
@@ -8860,7 +8860,7 @@ async function assertNativeNodePolicy(graph, objectInfo, endpoint, options = {})
 
 // src/jobs/job-manager.ts
 var import_proper_lockfile6 = __toESM(require_proper_lockfile(), 1);
-import { randomUUID as randomUUID2 } from "node:crypto";
+import { createHash as createHash5, randomUUID as randomUUID2 } from "node:crypto";
 import { EventEmitter as EventEmitter2 } from "node:events";
 import fs10 from "node:fs";
 import path10 from "node:path";
@@ -9443,13 +9443,13 @@ var JobManager = class _JobManager extends EventEmitter2 {
       }]);
     } else if (type === "executed" || type === "text_output") {
       if (!isTextOutputNodeId(ev.nodeId)) return;
-      if (type === "executed" && extractMediaRefsFromOutputMap({ [ev.nodeId]: ev.output }).length)
-        slot.events.push(["observed_media", { promptId: pid, nodeId: ev.nodeId }]);
+      const mediaKeys = type === "executed" ? observedMediaKeys(ev.nodeId, ev.output) : [];
       const captured = captureTextOutput(
         type === "executed" ? ev.output?.text : ev.text,
         { sourceTruncated: ev.sourceTruncated }
       );
-      if (captured) slot.events.push(["captured_text", { promptId: pid, nodeId: ev.nodeId, captured }]);
+      if (captured || mediaKeys.length)
+        slot.events.push(["captured_output", { promptId: pid, nodeId: ev.nodeId, captured, mediaKeys }]);
     }
     if (slot.events.length > 12) slot.events.shift();
     this.early.set(pid, slot);
@@ -9462,9 +9462,10 @@ var JobManager = class _JobManager extends EventEmitter2 {
       return;
     this.early.delete(j.promptId);
     for (const [type, ev] of slot.events) {
-      if (type === "captured_text") this.recordLiveText(ev.promptId, ev.nodeId, ev.captured);
-      else if (type === "observed_media") this.recordObservedMedia(ev.promptId, ev.nodeId);
-      else this.ws.emit(type, ev);
+      if (type === "captured_output") {
+        if (ev.mediaKeys.length) this.recordObservedMedia(ev.promptId, ev.nodeId, ev.mediaKeys);
+        if (ev.captured) this.recordLiveText(ev.promptId, ev.nodeId, ev.captured);
+      } else this.ws.emit(type, ev);
     }
     if (this.externalExecution?.promptId === j.promptId)
       this.externalExecution = null;
@@ -10006,8 +10007,10 @@ var JobManager = class _JobManager extends EventEmitter2 {
     this.ws.on("executed", ({ promptId, nodeId, output }) => {
       const job = this.find(promptId);
       if (!job || isTerminal(job.status)) return;
-      const refs = extractMediaRefsFromOutputMap({ [nodeId]: output });
-      if (refs.length > 0) this.recordObservedMedia(promptId, nodeId);
+      if (isTextOutputNodeId(nodeId)) {
+        const keys = observedMediaKeys(nodeId, output);
+        if (keys.length) this.recordObservedMedia(promptId, nodeId, keys);
+      }
       const captured = captureTextOutput(output?.text);
       if (captured) this.recordLiveText(promptId, nodeId, captured);
     });
@@ -11101,14 +11104,15 @@ var JobManager = class _JobManager extends EventEmitter2 {
     }));
     return archived;
   }
-  recordObservedMedia(promptId, nodeId) {
+  recordObservedMedia(promptId, nodeId, keys) {
     if (!isTextOutputNodeId(nodeId)) return;
     const job = this.find(promptId);
     if (!job || isTerminal(job.status)) return;
     const current = job.observedMediaNodes ?? [];
-    if (current.length >= 32 || current.includes(nodeId)) return;
+    const known = job.observedMediaKeys ?? [];
+    if ((current.length >= 32 || current.includes(nodeId)) && (known.length >= 32 || keys.every((key) => known.includes(key)))) return;
     try {
-      const updated = this.store.recordActiveJobMedia(job, nodeId);
+      const updated = this.store.recordActiveJobMedia(job, nodeId, keys);
       if (updated) this.emit("job_updated", updated);
     } catch {
       logger.warn("job-manager", "ComfyUI media evidence could not be retained.");
@@ -11154,7 +11158,10 @@ var JobManager = class _JobManager extends EventEmitter2 {
   commitTerminal(job, event, assets = [], onCommitted, observed, historyOutputs, mayCommit) {
     delete job.pendingPromptAck;
     delete job.pendingAckSearchStoppedAt;
-    if (!job.pendingTerminalOutputs) delete job.observedMediaNodes;
+    if (!job.pendingTerminalOutputs) {
+      delete job.observedMediaNodes;
+      delete job.observedMediaKeys;
+    }
     const actual = this.store.finishJob(
       job,
       assets,
@@ -11207,10 +11214,25 @@ function provesNativePrompt(job, row, pid) {
 function matchesBoundPrompt(job, row) {
   return job.comfyEndpointInferred ? provesNativePrompt(job, row, job.promptId) : matchesNativePrompt(job, row);
 }
+function mediaEvidenceKey(nodeId, ref) {
+  return createHash5("sha256").update(JSON.stringify([nodeId, ref.type, ref.subfolder, ref.filename])).digest("hex");
+}
+function observedMediaKeys(nodeId, output) {
+  return extractMediaRefsFromOutputMap({ [nodeId]: output }, 32).map((ref) => mediaEvidenceKey(nodeId, ref));
+}
 function coversObservedMedia(job, refs) {
-  if (!job.observedMediaNodes?.length) return true;
-  const matched = new Set(refs.flatMap((ref) => ref.nodeIds ?? [ref.nodeId]));
-  return job.observedMediaNodes.every((nodeId) => matched.has(nodeId));
+  const nodes = new Set(job.observedMediaNodes);
+  const keys = new Set(job.observedMediaKeys);
+  if (!nodes.size && !keys.size) return true;
+  const observedNodes = new Set(nodes);
+  for (const ref of refs) for (const nodeId of ref.nodeIds ?? [ref.nodeId]) {
+    if (nodeId === void 0) continue;
+    nodes.delete(nodeId);
+    if (keys.size && (observedNodes.size >= 32 || observedNodes.has(nodeId)))
+      keys.delete(mediaEvidenceKey(nodeId, ref));
+    if (!nodes.size && !keys.size) return true;
+  }
+  return false;
 }
 function promptIssues(value) {
   if (!value || typeof value !== "object") return;
@@ -11303,13 +11325,13 @@ function inferModelSummary(promptGraph) {
 }
 
 // src/merged/receipts.ts
-import { createHash as createHash5, randomBytes as randomBytes3 } from "node:crypto";
+import { createHash as createHash6, randomBytes as randomBytes3 } from "node:crypto";
 import { constants, promises as fs11 } from "node:fs";
 import path11 from "node:path";
 var MAX_CHUNK = 384 * 1024;
 var INLINE = 320 * 1024;
 var LIFETIME = 48 * 3600 * 1e3;
-var hex = (v) => createHash5("sha256").update(v).digest("hex");
+var hex = (v) => createHash6("sha256").update(v).digest("hex");
 var idOK = (id) => typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(id);
 var terminal2 = (j) => ["completed", "failed", "canceled"].includes(j.status);
 var denied = () => {
@@ -11631,12 +11653,12 @@ var EndpointGate = class {
 // src/scoped/service/runtime.ts
 import { EventEmitter as EventEmitter4 } from "node:events";
 import { spawn } from "node:child_process";
-import { createHash as createHash9, randomBytes as randomBytes4, createHmac } from "node:crypto";
+import { createHash as createHash10, randomBytes as randomBytes4, createHmac } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
 // src/scoped/engine/index.ts
 import { EventEmitter as EventEmitter3 } from "node:events";
-import { createHash as createHash7, randomUUID as randomUUID4 } from "node:crypto";
+import { createHash as createHash8, randomUUID as randomUUID4 } from "node:crypto";
 import { setTimeout as pause } from "node:timers/promises";
 
 // node_modules/ws/wrapper.mjs
@@ -11653,7 +11675,7 @@ var wrapper_default = import_websocket.default;
 // src/scoped/engine/store.ts
 import { mkdir, readFile, readdir, rename, open, unlink, lstat } from "node:fs/promises";
 import { resolve, join } from "node:path";
-import { randomUUID as randomUUID3, createHash as createHash6 } from "node:crypto";
+import { randomUUID as randomUUID3, createHash as createHash7 } from "node:crypto";
 
 // src/scoped/engine/types.ts
 var validNotificationTag = (v) => typeof v === "string" && /^[A-Za-z0-9_.:-]{1,145}$/.test(v);
@@ -11763,7 +11785,7 @@ var Store = class _Store {
   static async open(root, projectId) {
     const dir = join(
       resolve(root),
-      "engine-" + createHash6("sha256").update(projectId).digest("hex").slice(0, 24)
+      "engine-" + createHash7("sha256").update(projectId).digest("hex").slice(0, 24)
     );
     await mkdir(dir, { recursive: true, mode: 448 });
     if (!(await lstat(dir)).isDirectory()) throw Error("Invalid engine data directory.");
@@ -11935,7 +11957,7 @@ function fingerprint(s) {
       );
     return v;
   };
-  return createHash7("sha256").update(JSON.stringify(sorted(s))).digest("hex");
+  return createHash8("sha256").update(JSON.stringify(sorted(s))).digest("hex");
 }
 function checkGraph(graph) {
   if (!isObj(graph) || Array.isArray(graph.nodes) || !Object.keys(graph).length || Object.keys(graph).length > 2500)
@@ -12972,9 +12994,17 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
       start();
     }
   }
-  recoveryHistory(archive, work) {
+  recoveryHistory(archive, work, signal) {
     return new Promise((resolve2, reject) => {
-      (archive ? this.recoveryArchive : this.recoveryUrgent).push(() => {
+      signal?.throwIfAborted();
+      const queue = archive ? this.recoveryArchive : this.recoveryUrgent;
+      const cancel = () => {
+        const i = queue.indexOf(start);
+        if (i >= 0) queue.splice(i, 1);
+        reject(signal?.reason);
+      };
+      const start = () => {
+        signal?.removeEventListener("abort", cancel);
         this.historyRunning++;
         if (archive) this.archiveRunning++;
         void Promise.resolve().then(work).then(resolve2, reject).finally(() => {
@@ -12982,7 +13012,9 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
           if (archive) this.archiveRunning--;
           this.drainRecoveryHistory();
         });
-      });
+      };
+      queue.push(start);
+      signal?.addEventListener("abort", cancel, { once: true });
       this.drainRecoveryHistory();
     });
   }
@@ -13128,21 +13160,30 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     }
   }
   /** An explicit asset request can recover media if /history was published only after WS completion. */
-  async refreshOutputs(scope, id) {
+  async refreshOutputs(scope, id, signal) {
+    signal?.throwIfAborted();
     const s = this.owned(scope, id);
     if (!this.closed && (s.job.status === "succeeded" || s.pendingTerminalOutputs === true) && !s.historyComplete && s.server === this.base) {
       const selection = this.recoveryAbort.signal;
       let pending = this.outputRefreshes.get(s);
-      if (pending?.selection !== selection) {
-        const promise = this.history(s, true, this.httpMs, selection).then(() => {
+      if (pending?.selection !== selection || pending.stop.signal.aborted) {
+        const stop = new AbortController();
+        const observation2 = AbortSignal.any([selection, stop.signal]);
+        const promise = this.recoveryHistory(true, () => this.history(s, true, this.httpMs, observation2), observation2).then(() => {
         }, () => {
         }).finally(() => {
           if (this.outputRefreshes.get(s)?.promise === promise) this.outputRefreshes.delete(s);
         });
-        pending = { selection, promise };
+        pending = { selection, stop, readers: 0, promise };
         this.outputRefreshes.set(s, pending);
       }
-      await pending.promise;
+      pending.readers++;
+      try {
+        await waitForCaller(pending.promise, signal);
+        signal?.throwIfAborted();
+      } finally {
+        if (--pending.readers === 0 && this.outputRefreshes.get(s) === pending) pending.stop.abort();
+      }
     }
     return clone(s.job);
   }
@@ -13466,7 +13507,7 @@ function validReferenceName(name) {
 }
 
 // src/scoped/library/index.ts
-import { createHash as createHash8, randomUUID as randomUUID5 } from "node:crypto";
+import { createHash as createHash9, randomUUID as randomUUID5 } from "node:crypto";
 import { constants as constants2, closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync, readdirSync } from "node:fs";
 import { mkdir as mkdir2, readdir as readdir2, writeFile, lstat as lstat2, realpath } from "node:fs/promises";
 import { isAbsolute, join as join2, relative, sep } from "node:path";
@@ -13652,7 +13693,7 @@ var WorkflowLibrary = class _WorkflowLibrary {
       }
       const graph = normalizeWorkflow(input.graph), ps = normalizedParameters(graph);
       const serialized = JSON.stringify(graph);
-      const s = { id: "wf_" + randomUUID5(), name, category, tags, createdAt: Date.now(), description, format: "api", nodeCount: Object.keys(graph).length, sha256: createHash8("sha256").update(serialized).digest("hex") };
+      const s = { id: "wf_" + randomUUID5(), name, category, tags, createdAt: Date.now(), description, format: "api", nodeCount: Object.keys(graph).length, sha256: createHash9("sha256").update(serialized).digest("hex") };
       const dir = join2(this.root, s.id);
       if (realpathSync(this.root) !== this.root)
         throw Error("\u5DE5\u4F5C\u6D41\u5E93\u8DEF\u5F84\u5DF2\u66F4\u6539\u3002");
@@ -13676,7 +13717,7 @@ var WorkflowLibrary = class _WorkflowLibrary {
   }
   source(id) {
     const s = this.meta(id), bytes = readText(this.root, [id, "workflow.json"], MAX_GRAPH_BYTES * 5);
-    if (createHash8("sha256").update(bytes).digest("hex") !== s.sha256)
+    if (createHash9("sha256").update(bytes).digest("hex") !== s.sha256)
       throw Error("\u5DE5\u4F5C\u6D41\u6587\u4EF6\u4E0E\u5BFC\u5165\u5FEB\u7167\u4E0D\u4E00\u81F4\uFF1B\u8BF7\u4ECE\u6E90\u7801\u91CD\u65B0\u5BFC\u5165\u65B0\u526F\u672C\u3002");
     return { summary: s, graph: normalizeWorkflow(JSON.parse(bytes)) };
   }
@@ -13756,7 +13797,7 @@ function uriSafeRelative(sub, name) {
   return path12.join(sub, name);
 }
 var policyFor = readOperator;
-var h = (s) => createHash9("sha256").update(s).digest("hex");
+var h = (s) => createHash10("sha256").update(s).digest("hex");
 var Runtime = class {
   constructor(base) {
     this.base = base;
@@ -14139,7 +14180,7 @@ var Runtime = class {
       null
     );
     if (!r || r.expiresAt < Date.now()) fail("\u56DE\u6267\u65E0\u6548\u6216\u5DF2\u8FC7\u671F\u3002");
-    const s = await this.open(r.key), j = this.job(s, await s.engine.refreshOutputs(s.key, r.id));
+    const s = await this.open(r.key), j = this.job(s, await s.engine.refreshOutputs(s.key, r.id, signal));
     const result = {
       expiresAt: r.expiresAt,
       job: {
@@ -14577,7 +14618,7 @@ var Runtime = class {
         return { job: this.job(s, job) };
       }
       case "get_outputs":
-        return { outputs: this.job(s, await s.engine.refreshOutputs(s.key, a.jobId)).outputs };
+        return { outputs: this.job(s, await s.engine.refreshOutputs(s.key, a.jobId, signal)).outputs };
       case "get_preview":
       case "get_media": {
         const checkVisible = () => {
@@ -14596,7 +14637,7 @@ var Runtime = class {
             media = stored;
           } else {
             media = await s.engine.readPreview(s.key, a.jobId);
-            frameId = createHash9("sha256").update(media.bytes).digest("hex");
+            frameId = createHash10("sha256").update(media.bytes).digest("hex");
             if (media.bytes.length > limit) {
               const k = ck + ":" + frameId;
               this.frames.delete(k);
@@ -16299,6 +16340,7 @@ var PluginStore = class {
         job.textOutputs = current.textOutputs;
         job.textRetention = current.textRetention;
         job.observedMediaNodes = current.observedMediaNodes;
+        job.observedMediaKeys = current.observedMediaKeys;
         if (current.historySignalAt) job.historySignalAt = current.historySignalAt;
         if (current.status === "unresolved" && (current.historySignalAt || current.pendingAckSearchStoppedAt)) {
           return false;
@@ -16329,13 +16371,25 @@ var PluginStore = class {
     });
   }
   /** Evidence can arrive concurrently with other progress and history writes. */
-  recordActiveJobMedia(observed, nodeId) {
+  recordActiveJobMedia(observed, nodeId, mediaKeys = []) {
     return this.change(() => {
       const live = this.state.jobs[observed.id];
       if (!live || live.promptId !== observed.promptId || live.comfyUrl !== observed.comfyUrl || live.studioScope !== observed.studioScope || live.status === "completed" || live.status === "failed" || live.status === "canceled") return;
       const previous = live.observedMediaNodes ?? [];
-      if (previous.length >= 32 || previous.includes(nodeId)) return;
-      const job = { ...live, observedMediaNodes: [...previous, nodeId], revision: (live.revision ?? 0) + 1 };
+      const nodes = previous.length >= 32 || previous.includes(nodeId) ? previous : [...previous, nodeId];
+      const keys = live.observedMediaKeys ?? [];
+      const retained = new Set(keys);
+      for (const key of mediaKeys) {
+        if (retained.size >= 32) break;
+        retained.add(key);
+      }
+      if (nodes === previous && retained.size === keys.length) return;
+      const job = {
+        ...live,
+        observedMediaNodes: nodes,
+        revision: (live.revision ?? 0) + 1,
+        ...retained.size ? { observedMediaKeys: [...retained] } : {}
+      };
       this.state.jobs[job.id] = job;
       this.save();
       return job;
@@ -16501,7 +16555,10 @@ var PluginStore = class {
         job.submissionStatus = prev.submissionStatus;
         job.submissionIssues = prev.submissionIssues;
       }
-      if (job.pendingTerminalOutputs) job.observedMediaNodes = prev.observedMediaNodes;
+      if (job.pendingTerminalOutputs) {
+        job.observedMediaNodes = prev.observedMediaNodes;
+        job.observedMediaKeys = prev.observedMediaKeys;
+      }
       mergeText?.(job);
       job.revision = (prev.revision ?? 0) + 1;
       job.notifiedAgent ||= prev.notifiedAgent;
@@ -16532,6 +16589,7 @@ var PluginStore = class {
       mergeText(job);
       delete job.pendingTerminalOutputs;
       delete job.observedMediaNodes;
+      delete job.observedMediaKeys;
       this.state.jobs[job.id] = job;
       for (const output of outputs2) this.state.assets[output.id] = {
         ...output,
