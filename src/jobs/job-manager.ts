@@ -436,10 +436,11 @@ export class JobManager extends EventEmitter {
       }]);
     } else if (type === "executed" || type === "text_output") {
       if (!isTextOutputNodeId(ev.nodeId)) return;
+      if (type === "executed" && extractMediaRefsFromOutputMap({ [ev.nodeId]: ev.output }).length)
+        slot.events.push(["observed_media", { promptId: pid, nodeId: ev.nodeId }]);
       const captured = captureTextOutput(type === "executed" ? ev.output?.text : ev.text,
         { sourceTruncated: ev.sourceTruncated });
-      if (!captured) return;
-      slot.events.push(["captured_text", { promptId: pid, nodeId: ev.nodeId, captured }]);
+      if (captured) slot.events.push(["captured_text", { promptId: pid, nodeId: ev.nodeId, captured }]);
     }
     if (slot.events.length > 12) slot.events.shift();
     this.early.set(pid, slot);
@@ -453,6 +454,7 @@ export class JobManager extends EventEmitter {
     this.early.delete(j.promptId);
     for (const [type, ev] of slot.events) {
       if (type === "captured_text") this.recordLiveText(ev.promptId, ev.nodeId, ev.captured);
+      else if (type === "observed_media") this.recordObservedMedia(ev.promptId, ev.nodeId);
       else this.ws.emit(type, ev);
     }
     if (this.externalExecution?.promptId === j.promptId)
@@ -1052,14 +1054,9 @@ export class JobManager extends EventEmitter {
       const job = this.find(promptId);
       if (!job || isTerminal(job.status)) return;
       const refs = extractMediaRefsFromOutputMap({ [nodeId]: output });
-      if (refs.length > 0) {
-        logger.debug(
-          "job-manager",
-          `Incremental executed output on job ${job.id}: ${refs.length} files`,
-        );
-      }
+      if (refs.length > 0) this.recordObservedMedia(promptId, nodeId);
       const captured = captureTextOutput(output?.text);
-      if (captured) this.recordLiveText(promptId, nodeId, captured, job);
+      if (captured) this.recordLiveText(promptId, nodeId, captured);
     });
 
     this.ws.on("text_output", ({ promptId, nodeId, text, sourceTruncated }) => {
@@ -1891,10 +1888,8 @@ export class JobManager extends EventEmitter {
       this.finalizeCanceled(job, "ComfyUI execution interrupted (history)", undefined, entry.outputs);
       return;
     }
-    if (statusStr === "error") {
-      const errTuple = messages.find(
-        (m: any) => Array.isArray(m) && m[0] === "execution_error",
-      );
+    const errTuple = messages.find((m: any) => Array.isArray(m) && m[0] === "execution_error");
+    if (statusStr === "error" || errTuple) {
       const errPayload = (errTuple?.[1] || {}) as Record<string, any>;
       const rawTraceback = Array.isArray(errPayload.traceback)
         ? errPayload.traceback
@@ -1918,22 +1913,31 @@ export class JobManager extends EventEmitter {
       return;
     }
 
-    if (
-      entry?.status?.completed ||
-      statusStr === "success" ||
-      (!entry.status && entry.outputs)
-    ) {
-      await this.handlePromptSuccess(job, entry);
+    const outputs = entry.outputs;
+    const outputMap = outputs && typeof outputs === "object" && !Array.isArray(outputs) &&
+      Object.values(outputs).every(value => value && typeof value === "object" && !Array.isArray(value));
+    const success = entry?.status?.completed === true || statusStr === "success" ||
+      (!entry.status && outputMap);
+    if (!success) return;
+
+    // A terminal status can appear before the output map is available. Keep
+    // the job recoverable, including any media evidence already seen over WS.
+    const refs = outputMap ? extractMediaRefsFromOutputMap(outputs) : [];
+    if (!outputMap || !coversObservedMedia(job, refs)) {
+      this.recoverEnd(job);
+      return;
     }
+    await this.handlePromptSuccess(job, outputs, refs);
   }
 
   private async handlePromptSuccess(
     job: ComfyJob,
-    history?: any,
+    outputs: Record<string, unknown>,
+    refs: ComfyMediaRef[],
   ): Promise<void> {
     const prior = this.completing.get(job.id);
     if (prior) return prior;
-    const pending = this.complete(job, history).finally(() =>
+    const pending = this.complete(job, outputs, refs).finally(() =>
       this.completing.delete(job.id),
     );
     this.completing.set(job.id, pending);
@@ -1941,14 +1945,11 @@ export class JobManager extends EventEmitter {
   }
   private async complete(
     job: ComfyJob,
-    preloadedHistoryEntry?: any,
+    historyOutputs: Record<string, unknown>,
+    refs: ComfyMediaRef[],
   ): Promise<void> {
-    const entry = preloadedHistoryEntry;
     const epoch = this.identityEpoch;
-    if (
-      !entry || !this.current(job) ||
-      (entry.status && !entry.status.completed && entry.status.status_str !== "success")
-    ) return;
+    if (!this.current(job)) return;
     const abort = new AbortController();
     const endpoint = this.client.getEndpointSignal?.();
     const signal = endpoint ? AbortSignal.any([abort.signal, endpoint]) : abort.signal;
@@ -1969,9 +1970,6 @@ export class JobManager extends EventEmitter {
       }
       return live;
     };
-    const refs = entry.outputs
-      ? extractMediaRefsFromOutputMap(entry.outputs)
-      : [];
     let stage: ArchiveStage | undefined;
     let unlock: (() => Promise<void>) | undefined;
     let committed = false;
@@ -2025,6 +2023,10 @@ export class JobManager extends EventEmitter {
 
       // Preserve progress/text from newer WebSocket events during the transfer.
       job = { ...assertActive(true)! };
+      if (!coversObservedMedia(job, refs)) {
+        this.recoverEnd(job);
+        return;
+      }
       const modelSummary = inferModelSummary(job.promptGraph);
       const now = new Date().toISOString();
       const savedOutputs = refs.map((ref, idx): JobOutputMedia => {
@@ -2063,7 +2065,7 @@ export class JobManager extends EventEmitter {
         queuePosition: 0,
         label: `已完成 · 耗时 ${(durationMs / 1000).toFixed(1)} 秒`,
       };
-      this.commitTerminal(job, "job_completed", assets, () => { committed = true; }, undefined, entry.outputs);
+      this.commitTerminal(job, "job_completed", assets, () => { committed = true; }, undefined, historyOutputs);
       if (committed) this.store.pruneOldJobs(120);
     } finally {
       stage?.dispose(committed);
@@ -2147,6 +2149,15 @@ export class JobManager extends EventEmitter {
     return archived;
   }
 
+  private recordObservedMedia(promptId: string, nodeId: string): void {
+    if (!isTextOutputNodeId(nodeId)) return;
+    const job = this.find(promptId);
+    if (!job || isTerminal(job.status)) return;
+    const previous = job.observedMediaNodes ?? [];
+    if (previous.length < 32 && !previous.includes(nodeId))
+      this.persistAndNotify({ ...job, observedMediaNodes: [...previous, nodeId] });
+  }
+
   private recordLiveText(promptId: string, nodeId: string, captured: CapturedTextOutput, found?: ComfyJob): void {
     const job = found ?? this.find(promptId);
     if (!job || isTerminal(job.status)) return;
@@ -2199,6 +2210,7 @@ export class JobManager extends EventEmitter {
   ): boolean {
     delete job.pendingPromptAck;
     delete job.pendingAckSearchStoppedAt;
+    delete job.observedMediaNodes;
     const actual = this.store.finishJob(job, assets, observed,
       historyOutputs === undefined ? undefined : row => mergeHistoryText(row, historyOutputs));
     const committed = actual === job && this.store.getJob(job.id) === actual;
@@ -2242,6 +2254,12 @@ export class JobManager extends EventEmitter {
       }
     }
   }
+}
+
+function coversObservedMedia(job: ComfyJob, refs: ComfyMediaRef[]): boolean {
+  if (!job.observedMediaNodes?.length) return true;
+  const matched = new Set(refs.flatMap(ref => ref.nodeIds ?? [ref.nodeId]));
+  return job.observedMediaNodes.every(nodeId => matched.has(nodeId));
 }
 
 function promptIssues(value: unknown): ComfyJob["submissionIssues"] {

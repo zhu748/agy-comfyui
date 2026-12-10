@@ -54,7 +54,7 @@ test('MCP execution plan reports selected branch and redacted scalar effects mat
   assert.equal(planned.staticValidationScope, 'selected_graph');
   assert.equal(planned.outputSelectionValidated, true);
   assert.deepEqual(planned.executionPlan, {
-    validationOnly: true, revalidationRequired: true, workflowUpdatedAt: workflow.updatedAt, catalogState: 'available',
+    validationOnly: true, revalidationRequired: true, comfyUrl: m.base, workflowUpdatedAt: workflow.updatedAt, catalogState: 'available',
     outputSelection: { mode: 'explicit', status: 'verified', outputCount: 1, outputIds: ['2'] },
     nodeCountBeforeSelection: 4, nodeCountAfterSelection: 2,
     parameterEffects: { changedInputCount: 3, changedNodeCount: 3, changedNodeIds: ['1', '2', '3'], retainedChangedInputCount: 2, excludedChangedInputCount: 1 },
@@ -64,7 +64,8 @@ test('MCP execution plan reports selected branch and redacted scalar effects mat
   assert.equal(m.posts.length, 0);
   assert.equal(m.uploads.length, 0);
   assert.equal((await call('list_jobs', {})).total, 0);
-  await call('run_workflow', { ...request, mode: 'async', idempotencyKey: 'verified-plan-to-real-prompt' });
+  await call('run_workflow', { ...request, expectedComfyUrl: planned.executionPlan.comfyUrl,
+    expectedWorkflowUpdatedAt: planned.executionPlan.workflowUpdatedAt, mode: 'async', idempotencyKey: 'verified-plan-to-real-prompt' });
   assert.equal(m.posts.length, 1);
   const posted = m.posts[0];
   assert.deepEqual(Object.keys(posted.prompt), ['1', '2']);
@@ -83,6 +84,7 @@ test('MCP static validation does not claim an output branch; live selection fail
   assert.equal(offline.staticValidationScope, 'full_graph_only');
   assert.equal(offline.outputSelectionValidated, false);
   assert.equal(offline.executionPlan.catalogState, 'not_requested');
+  assert.equal(offline.executionPlan.comfyUrl, undefined);
   assert.deepEqual(offline.executionPlan.outputSelection, { mode: 'explicit', status: 'unverified' });
   assert.equal(offline.executionPlan.nodeCountAfterSelection, undefined);
   assert.equal(offline.executionPlan.parameterEffects.retainedChangedInputCount, undefined);

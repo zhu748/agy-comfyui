@@ -14,6 +14,15 @@ const MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024;
 // A UTF-16 unit needs at most three UTF-8 bytes; leave room to detect a
 // complete boundary and disclose that any undisclosed bytes existed.
 const MAX_BINARY_TEXT_READ_BYTES = TEXT_OUTPUT_LIMITS.maxUnits * 3 + 4;
+const promptIdPattern = /^[A-Za-z0-9_-]{1,128}$/;
+
+function readBinaryId(frame: Buffer, offset: number, limit: number) {
+  if (frame.length - offset < 4) return;
+  const length = frame.readUInt32BE(offset);
+  const end = offset + 4 + length;
+  if (!length || length > limit || end > frame.length) return;
+  return { value: frame.toString("utf8", offset + 4, end), end };
+}
 
 export interface ComfyWsEventMap {
   open: [];
@@ -89,6 +98,7 @@ export class ComfyWsMonitor extends EventEmitter {
   private readonly clientId: string;
   private httpUrl: string;
   private allowRemote: boolean;
+  private apiWs = false;
   private ws: WebSocket | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
@@ -225,7 +235,8 @@ export class ComfyWsMonitor extends EventEmitter {
     const proto = parsed.protocol === "https:" ? "wss:" : "ws:";
     const basePath =
       parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "");
-    return `${proto}//${parsed.host}${basePath}/ws?clientId=${encodeURIComponent(this.clientId)}`;
+    const route = this.apiWs ? "/api/ws" : "/ws";
+    return `${proto}//${parsed.host}${basePath}${route}?clientId=${encodeURIComponent(this.clientId)}`;
   }
 
   start(): void {
@@ -239,6 +250,7 @@ export class ComfyWsMonitor extends EventEmitter {
     this.clearReconnectTimer();
     this.teardownSocket();
     this.reconnectAttempt = 0;
+    this.apiWs = false;
     this.openSocket();
   }
 
@@ -333,6 +345,7 @@ export class ComfyWsMonitor extends EventEmitter {
     let sock: WebSocket;
     try {
       sock = new WebSocket(wsUrl, {
+        followRedirects: false,
         handshakeTimeout: this.handshakeTimeoutMs,
         maxPayload: MAX_WS_MESSAGE_BYTES,
       });
@@ -344,6 +357,25 @@ export class ComfyWsMonitor extends EventEmitter {
     }
 
     this.ws = sock;
+    let rejectedStatus: number | undefined;
+
+    sock.on("unexpected-response", (_request, response) => {
+      rejectedStatus = response.statusCode;
+      if (this.ws !== sock) {
+        response.destroy();
+        return;
+      }
+      if (!this.apiWs && !new URL(this.httpUrl).pathname.endsWith("/api") &&
+          (rejectedStatus === 404 || rejectedStatus === 405)) {
+        // Some reverse proxies expose only the official /api/* aliases.
+        // Never follow redirects or retry authorization failures at another route.
+        this.apiWs = true;
+        this.openSocket();
+      } else {
+        sock.terminate();
+      }
+      response.destroy();
+    });
 
     sock.on("open", () => {
       if (this.ws !== sock) return;
@@ -364,6 +396,7 @@ export class ComfyWsMonitor extends EventEmitter {
             type: "feature_flags",
             data: {
               supports_preview_metadata: true,
+              supports_progress_text_metadata: true,
               max_upload_size: 100 * 1024 * 1024,
             },
           }),
@@ -429,7 +462,9 @@ export class ComfyWsMonitor extends EventEmitter {
 
     sock.on("error", (err) => {
       if (this.ws !== sock) return;
-      this.lastError = err?.message || `WebSocket error connecting to ${wsUrl}`;
+      this.lastError = rejectedStatus === undefined
+        ? err?.message || `WebSocket error connecting to ${wsUrl}`
+        : `Unexpected server response: ${rejectedStatus}`;
       logger.warn("ws-monitor", this.lastError);
     });
 
@@ -486,8 +521,10 @@ export class ComfyWsMonitor extends EventEmitter {
 
     switch (type) {
       case "feature_flags":
-        this.serverFeatures = data;
-        this.emit("feature_flags", data);
+        if (data && typeof data === "object" && !Array.isArray(data)) {
+          this.serverFeatures = data;
+          this.emit("feature_flags", data);
+        }
         break;
 
       case "status": {
@@ -677,19 +714,29 @@ export class ComfyWsMonitor extends EventEmitter {
     }
 
     if (eventType === BINARY_TEXT) {
-      const nodeIdLen = buf.readUInt32BE(4);
-      // This legacy packet has no prompt ID. Never guess which simultaneous
-      // execution produced private generated text.
-      const promptId = this.unambiguous();
-      if (!promptId || nodeIdLen > 240 || buf.length < 8 + nodeIdLen) return;
-      const nodeId = buf.subarray(8, 8 + nodeIdLen).toString("utf8");
-      if (!isTextOutputNodeId(nodeId)) return;
-      const start = 8 + nodeIdLen;
+      let promptId: string | undefined;
+      let nodeOffset = 4;
+      if (this.serverFeatures?.supports_progress_text_metadata === true) {
+        const prompt = readBinaryId(buf, nodeOffset, 128);
+        if (!prompt || !promptIdPattern.test(prompt.value)) return;
+        promptId = prompt.value;
+        nodeOffset = prompt.end;
+      } else {
+        // Old packets only contain the node ID and cannot disambiguate jobs.
+        promptId = this.unambiguous();
+      }
+      if (!promptId) return;
+      const node = readBinaryId(buf, nodeOffset, 240);
+      if (!node || !isTextOutputNodeId(node.value)) return;
+      // A queued new-format packet can arrive before the feature reply.
+      // Its second length and ID distinguish it from ordinary legacy text.
+      if (nodeOffset === 4 && readBinaryId(buf, node.end, 240)) return;
+      const start = node.end;
       const end = Math.min(buf.length, start + MAX_BINARY_TEXT_READ_BYTES);
       const sourceTruncated = end < buf.length;
       const text = new TextDecoder("utf8", { ignoreBOM: true }).decode(buf.subarray(start, end), { stream: sourceTruncated });
       this.emit("text_output", {
-        promptId, nodeId, text, sourceTruncated,
+        promptId, nodeId: node.value, text, sourceTruncated,
       });
       return;
     }

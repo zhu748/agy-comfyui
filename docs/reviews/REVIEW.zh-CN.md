@@ -1,5 +1,21 @@
 # agy-comfyui：AI 操作 ComfyUI 审查与修复报告
 
+## 本轮审查 · 基线 `6a970cb`
+
+本轮沿实际调用链核对了宿主注册、模型可见工具、Studio、工作流预检、HTTP 与 WebSocket、批次提交、历史确认、媒体回读和 ComfyUI 的 userdata 同步。用官方 AGY CLI 和 ComfyUI 0.48.0 对照运行，逐项回归保存在现有测试目录。
+
+| 优先级 | 原问题 | 修复与可核验证据 |
+| --- | --- | --- |
+| P1 | AGY 在设备 A 校验后，Studio 切到 B。同一模板版本仍可在 B 上运行，设备确认也能跨到 B。 | 预检计划返回 `comfyUrl`。运行和设备控制可带 `expectedComfyUrl`，条件失败时在上传、预留或设备写入前拒绝。Studio 在点击确认时保留原地址。用两台真实 ComfyUI 实例查验 B 的历史与队列。 |
+| P1 | 一条批次请求的回执丢失后，余下条目仍会进入设备队列。 | 停止后续派发，返回中断索引、未尝试数量和原任务证据。同键重放仍查原记录。回归使第二条请求丢失响应，并核对四条计划只有两次 POST。 |
+| P1 | 历史已有成功状态但输出尚未落盘时，原生任务会封存空结果。 | 成功历史必须带合法的输出表，并覆盖该任务上已观察到的媒体节点。使用原任务 ID 与现有退避窗口继续核对；已知无输出的任务仍可完成。 |
+| P2 | 输入错误或暂不可达的新地址会先覆盖当前选择，并使已有 WebSocket 断开。 | 先用临时客户端核对 HTTP；通过后才保存并切换，同时复用已验证的 API 路由。失败返回尝试地址及保留地址。 |
+| P2 | 仅提供 `/api/*` 的代理可返回系统信息，但是旧实现只连 `/ws`。新版带 prompt ID 的进度文字也未被利用。 | 直接升级返回 404/405 时，尝试同一设备的 `/api/ws`。协商新版文字帧后按其 prompt ID 定位任务，兼容旧版无标识文字。真实 ComfyUI 的 `GetImageSize` 节点返回了按任务归属的尺寸文字。 |
+| P2 | userdata 写入只看 HTTP 成功状态，代理空回复或错路径也会被显示为已保存。 | 检查官方 JSON 回执是否等于目标路径，并支持 Windows 分隔符和大写 `.JSON`。不确定状态包含原地址和目标相对路径，便于 AGY 回读。 |
+| P2 | Studio 使用共享设置中的地址绑定操作和显示遥测，其他进程更新偏好时可能与实际连接错位。 | Studio 和媒体回读以当前 MCP 进程的活动连接为准。系统统计按连接保存；旧设备的统计不会被复用到新地址。 |
+
+代理应沿用已验证的设备地址、模板版本和原幂等键。工具说明、宿主默认加载项及本机冒烟脚本已更新。详细验收见 [TEST_REPORT.md](TEST_REPORT.md)。
+
 基线：`zhu748/agy-comfyui` / `main` / `0fdc3a87a9e2fb63d8acf9d7f8e6b579b9f478d3`。以下结论针对这份代码及本次本地修改，不代表上游已发布新版。
 
 ## 1. 仓库用途与结论
@@ -79,7 +95,7 @@ Node 24 的十项跳过分别依赖真实旧版安装包/旧 broker、用于对�
 | HTTP / WS、队列、存储与恢复 | 当普通扫描已经运行，随后重连要求检查 `unresolved` 时，保留更强的核对请求，等前一次完成后合并查一次历史。不会因为首次快照为空而重投。另识别托管批次的“缺少记录”和“旧终态被裁剪”两种待区分情况，留给下一轮。 |
 | 旧工作室与投递界限 | 序列化派发期间，慢速节点预检可能吞掉客户端中止。现在在写预留和提交前检查中止；如已预留但能证明尚未发送，返回原可查询 ID 对应的未发送终态；已发送则不因等待者离开而中断 GPU。不更改投递授权。 |
 | Studio、任务卡、Sidecar | 手动验证携带当前草稿、节点覆盖和选中分支；模板缺失不自动改跑列表第一项，延迟返回的旧验证不能覆盖新选择。浏览器夹具和原有卡片/Sidecar 的权限、恢复和通知用例一同检查；非真实宿主投递。 |
-| 安装、发布与文档 | 三轮原始记录保留；从此累计更新 `docs/AUDIT.md` 的索引、本报告的技术结论和 `TEST_REPORT.md` 的逐轮验收。README 可导航，运行/源码 ZIP 都携带上述记录，版本标记不冒充新的上游发布。 |
+| 安装、发布与文档 | 三轮原始记录保留；从此累计更新 `AUDIT.md` 的索引、本报告的技术结论和 `TEST_REPORT.md` 的逐轮验收。README 可导航，运行/源码 ZIP 都携带上述记录，版本标记不冒充新的上游发布。 |
 
 **上游对照。** [ComfyUI 路由说明](https://docs.comfy.org/development/comfyui-server/comms_routes) 区分读取节点目录和向 `/prompt` 提交，故只读计划不以试跑证明有效；[Comfy-Org/comfy-mcp](https://github.com/Comfy-Org/comfy-mcp#workflow-building) 区分不可检查、验证不通过、通过，[artokun/comfyui-mcp](https://github.com/artokun/comfyui-mcp#workflow-composition) 也区分工作流检查和实际排队。我们采用这一界限，未移植其程序、安装自定义节点或开放全局控制。条件插槽按 [核心节点](https://github.com/Comfy-Org/ComfyUI/blob/master/nodes.py) 和 [编辑模型节点](https://github.com/Comfy-Org/ComfyUI/blob/master/comfy_extras/nodes_edit_model.py) 核对。
 
@@ -172,7 +188,7 @@ Node 24 的十项跳过分别依赖真实旧版安装包/旧 broker、用于对�
 | Studio（中） | 有限队列/历史显示为整台设备空闲；读回时已关闭或已切到另一设备，仍会打开旧快照。 | 清楚显示时间、总数与展示窗口、历史不可读与空结果；主动刷新、导航/关闭后丢弃迟到答复。缺少端点证据时只展示，不从当页接管。此阶段为 UI 快照约束，不把它当作服务器端原子条件。 |
 | 安装与测试（验收差距） | 旧验包脚本检查了两个 ZIP 的各项 SHA 及共用运行文件一致性，但实际只从安装包解开并启动。 | 现在 `npm run verify` 还将在两个独立目录分别解开所有内容、各起一台 stdio 进程，验证工具/界面资源清单。此前出现的“两种包独立握手”应按当时实际的“一次安装包握手+源码包内容相等”理解。 |
 
-**上游对照。** [Comfy-Org/comfy-mcp 的 workflow_deps](https://github.com/Comfy-Org/comfy-mcp) 通过 Manager 对类归属做诊断；[Manager 节点数据库](https://github.com/Comfy-Org/ComfyUI-Manager/blob/main/node_db/README.md)、[Manager HTTP 实现](https://github.com/Comfy-Org/ComfyUI-Manager/blob/main/glob/manager_server.py) 区分映射、运行时节点与安装操作。本项目只消费有界的本地映射副本，拒绝命令、路径参数和裸仓库 URL，不启动上游 CLI，也不调用任何 Manager HTTP 路由。配置示例见 [README](README.md#查缺失节点来自哪个包可选只读)。即使快照精确命中，也没有“当前已安装/禁用/导入失败”的独立证据。
+**上游对照。** [Comfy-Org/comfy-mcp 的 workflow_deps](https://github.com/Comfy-Org/comfy-mcp) 通过 Manager 对类归属做诊断；[Manager 节点数据库](https://github.com/Comfy-Org/ComfyUI-Manager/blob/main/node_db/README.md)、[Manager HTTP 实现](https://github.com/Comfy-Org/ComfyUI-Manager/blob/main/glob/manager_server.py) 区分映射、运行时节点与安装操作。本项目只消费有界的本地映射副本，拒绝命令、路径参数和裸仓库 URL，不启动上游 CLI，也不调用任何 Manager HTTP 路由。配置示例见 [README](../../README.md#查缺失节点来自哪个包可选只读)。即使快照精确命中，也没有“当前已安装/禁用/导入失败”的独立证据。
 
 ## 第十一轮：按实际接线回答，并把接管绑定到看过的那台设备
 

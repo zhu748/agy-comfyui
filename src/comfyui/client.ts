@@ -83,6 +83,13 @@ export class ComfyQueueMutationError extends ComfyClientError {
   }
 }
 
+export class UserDataSaveUnconfirmedError extends ComfyClientError {
+  constructor(public readonly targetPath: string, status?: number) {
+    super("ComfyUI 未确认目标工作流已保存。请先在原设备核对目标文件。", status);
+    this.name = "UserDataSaveUnconfirmedError";
+  }
+}
+
 interface StoredUploadReceipt {
   relativePath: string;
   mime: string;
@@ -202,18 +209,25 @@ export class ComfyClient {
 
   setEndpoint(baseUrl: string, allowRemote = this.allowRemote): void {
     const next = assertAllowedComfyUrl(baseUrl, allowRemote);
-    if (next !== this.baseUrl) {
-      this.endpointRevision++;
-      const previousEndpoint = this.endpointAbort;
-      this.endpointAbort = new AbortController();
-      previousEndpoint.abort(new Error("ComfyUI endpoint changed."));
-    }
     this.allowRemote = allowRemote;
+    if (next === this.baseUrl) return;
+    this.endpointRevision++;
+    const previousEndpoint = this.endpointAbort;
+    this.endpointAbort = new AbortController();
     this.baseUrl = next;
     this.catalogReads = new WeakSet();
     this.latestCatalog = undefined;
     this.apiPrefix = "";
     this.routeKnown = false;
+    previousEndpoint.abort(new Error("ComfyUI endpoint changed."));
+  }
+
+  /** Transfer the route discovered by a successful, read-only connection probe. */
+  useVerifiedEndpoint(probe: ComfyClient): void {
+    if (!probe.routeKnown) throw Error("ComfyUI endpoint has not been verified.");
+    this.setEndpoint(probe.baseUrl, probe.allowRemote);
+    this.apiPrefix = probe.apiPrefix;
+    this.routeKnown = true;
   }
 
   private buildUrl(route: string): string {
@@ -947,7 +961,7 @@ export class ComfyClient {
         }
         if (typeof name !== "string") continue;
         const rel = name.replace(/\\/g, "/").replace(/^workflows\//i, "");
-        if (rel.endsWith(".json") && safeSub(rel)) collected.add(rel);
+        if (/\.json$/i.test(rel) && safeSub(rel)) collected.add(rel);
         if (collected.size >= MAX_USERDATA_WORKFLOWS) break;
       }
       return [...collected];
@@ -996,33 +1010,52 @@ export class ComfyClient {
       throw new Error("Invalid userdata workflow filename.");
     }
     const base = path.posix.basename(cleanSub);
-    const finalBase = base.endsWith(".json") ? base : `${base}.json`;
+    const finalBase = /\.json$/i.test(base) ? base : `${base}.json`;
     if (!safePart(finalBase)) {
       throw new Error("Invalid userdata workflow filename.");
     }
     const dir = path.posix.dirname(cleanSub);
     const normalizedRel = dir === "." ? `workflows/${finalBase}` : `workflows/${dir}/${finalBase}`;
-    const res = await this.requestRaw(
-      `/api/userdata/${encodeURIComponent(normalizedRel)}${options.overwrite === false ? "?overwrite=false" : ""}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: content,
-        signal: options.signal,
-      },
-      10000,
-      false,
-      options.beforeDispatch,
-    );
-    await res.body?.cancel().catch(() => {});
+    const selection = this.getEndpointSignal();
+    let dispatched = false;
+    let res: Response;
+    try {
+      res = await this.requestRaw(
+        `/api/userdata/${encodeURIComponent(normalizedRel)}${options.overwrite === false ? "?overwrite=false" : ""}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: content,
+          signal: options.signal,
+        },
+        10000,
+        false,
+        () => {
+          options.beforeDispatch?.();
+          dispatched = true;
+        },
+      );
+    } catch (error) {
+      if (dispatched) throw new UserDataSaveUnconfirmedError(normalizedRel);
+      throw error;
+    }
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      if (res.status >= 500 || res.status === 408)
+        throw new UserDataSaveUnconfirmedError(normalizedRel, res.status);
       throw new ComfyClientError(
         `Failed to save userdata ${normalizedRel}: HTTP ${res.status}`,
         res.status,
       );
     }
-    if (res.headers.get("content-type")?.toLowerCase().includes("text/html"))
-      throw Error("ComfyUI 未返回可识别的工作流保存回执。请先在原设备核对文件。");
-    return normalizedRel;
+    try {
+      const receipt: unknown = JSON.parse((await readBounded(res, 8192)).toString("utf8"));
+      selection.throwIfAborted();
+      options.signal?.throwIfAborted();
+      if (typeof receipt === "string" && receipt.replace(/\\/g, "/") === normalizedRel) return normalizedRel;
+    } catch {
+      // The device may have written the file even when the response was lost.
+    }
+    throw new UserDataSaveUnconfirmedError(normalizedRel, res.status);
   }
 }

@@ -22,6 +22,7 @@
 - **按节点读生成文字**：对 OCR、字幕或描述节点，先用 `comfyui_get_job({jobId,textView:{kind:"catalog"}})` 查已留存节点，再按版本分片读取。不会因此重跑，且会区分留存完整、截断和旧记录未知。
 - **大型模板按需编辑**：Studio 先显示一页参数；需要时再查看某个键的当前值、实时选项或输出分支，不因打开模板就发送生成请求。
 - **按审核版本运行**：原生模板可用 `get_workflow.parameterView` 分页找参数和候选值；运行时回传模板的 `expectedWorkflowUpdatedAt`，模板已改就先重新审核，不会静默改用新图。
+- **固定已核对的设备**：将 `executionPlan.comfyUrl` 原样传为 `expectedComfyUrl`，使运行只使用本次校验的地址。设备控制也接受同一约束。新地址连接失败时，`comfyui_connect` 会返回 `attemptedUrl`，并在 `url` 保留当前设备。
 - **整批只读预演**：把实际的 `params`、`loadArea`、`paramOverrides`、`batchCount`、Seed 策略和 `outputNodes` 与 `includePlan:true` 一起传给 `comfyui_validate_workflow`。计划显示媒体覆盖数和需要上传的文件数。文件上传和 GPU 执行都发生在实际运行时。
 - **托管批次与扫参**：单次或批量运行支持固定、递增、随机 Seed 与多组参数覆盖（`paramOverrides`）；支持优先插队（`front: true`）、接管 ComfyUI 外部已有任务（`comfyui_attach_job`）、暂停待提交队列、跳过单条待执行项、恢复运行与单独/整批重跑失败项。
 - **显存与队列管理**：提供设备级显存释放（`free_memory_only` / `free_vram` / `unload_models`）、历史清理、队列清空、中断当前任务与重连 WebSocket（破坏性操作需 `confirm: true`）。
@@ -193,7 +194,7 @@ node dist/scoped/configure.mjs --disable-notifications
 
 ### 恢复中途中断的批次
 
-`BATCH_DISPATCH_INTERRUPTED` 会返回已记录的 `jobs`、中断位置 `failedBatchIndex`（从 0 开始）和其后未尝试的条数 `remainingUnattempted`。带幂等键的运行还会返回全部预留 `jobIds`，其中可能有尚未发出的条目。用原键调用 `comfyui_find_submission` 核对，再单独决定是否运行剩余项。
+`BATCH_DISPATCH_INTERRUPTED` 会返回已记录的 `jobs`、中断位置 `failedBatchIndex`（从 0 开始）和其后未尝试的条数 `remainingUnattempted`。批次收到一条不确定的提交回执时会停止余下派发。带幂等键的运行还会返回全部预留 `jobIds`。用原键调用 `comfyui_find_submission` 核对，再单独决定是否运行剩余项。
 
 重试成功创建的任务可用 `requeuedFromJobId` 追溯原任务。收到 `RETRY_DISPATCH_INTERRUPTED` 时，保留原幂等键和返回的任务 ID，先用 `comfyui_find_submission` 查证。
 
@@ -205,7 +206,7 @@ node dist/scoped/configure.mjs --disable-notifications
 
 ### 把保存后的参数同步到 ComfyUI
 
-调用 `comfyui_control` 的 `save_userdata_workflow`，传入 `workflowId`、`expectedWorkflowUpdatedAt`、`format:"api"` 和 `confirm:true`，可将含当前默认参数的执行图保存为 `*-api.json`。覆盖同名 API 文件需传 `overwrite:true`。默认的 `format:"original"` 导出导入时的原始 JSON，保留画布布局与原始参数。`sync_userdata_workflows` 在回执中列出已导入文件、因同名跳过的文件、失败文件和设备是否在同步期间切换。
+调用 `comfyui_control` 的 `save_userdata_workflow`，传入 `workflowId`、`expectedComfyUrl`、`expectedWorkflowUpdatedAt`、`format:"api"` 和 `confirm:true`，可将含当前默认参数的执行图保存为 `*-api.json`。覆盖同名 API 文件需传 `overwrite:true`。默认的 `format:"original"` 导出导入时的原始 JSON，保留画布布局与原始参数。如果返回 `USERDATA_SAVE_UNCONFIRMED`，先按回执中的设备和 `targetPath` 核对文件。`sync_userdata_workflows` 会列出已导入、因同名跳过以及读取失败的文件。
 
 ---
 
@@ -244,7 +245,7 @@ npm run verify       # 类型检查、测试、打包；分别解开安装包与
 
 ## 相关文档与协议
 
-- [历次优化索引](docs/AUDIT.md) · [后续技术审查与已知边界](REVIEW.zh-CN.md) · [逐轮验收记录](TEST_REPORT.md)
+- [审查、验收与调研报告索引](docs/reviews/README.md)
 
 - [Windows 安装、授权与验收说明](docs/host/WINDOWS.md) · [Studio 面板与交互说明](docs/MERGED-UI.md) · [示例工作流指南](examples/README.zh-CN.md)
 - [MCP 工具与入口清单](docs/MCP-INVENTORY.json) · [变更记录](CHANGELOG.md)

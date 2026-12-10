@@ -24,7 +24,7 @@ import { readLocalNodeCandidates } from "./node-catalog-snapshot.js";
 import { callScope,visibleAsset,visibleJob } from "./call-scope.js";
 import { checkNativeNodePolicy } from "../merged/node-policy.js";
 import { findSubmission, replaySubmission, reserveSubmission } from "../merged/submissions.js";
-import { ComfyResponseTooLargeError, type ComfyClient } from "../comfyui/client.js";
+import { ComfyClient, ComfyResponseTooLargeError, UserDataSaveUnconfirmedError } from "../comfyui/client.js";
 import { assertAllowedComfyUrl, selectBestComfyEndpoint } from "../comfyui/discovery.js";
 import type { ComfyWsMonitor } from "../comfyui/ws-monitor.js";
 import { assertPathAuthorized, guessMimeType } from "../config/paths.js";
@@ -90,6 +90,20 @@ const variantCountSchema = z.number().int().min(1).max(8).optional();
 const variantOverridesSchema = z.array(z.record(z.string(), z.unknown())).min(1).max(8).optional();
 const workflowRevisionSchema = z.iso.datetime({ precision: 3 }).optional()
   .describe("Native saved workflows only: exact canonical workflowId and its updatedAt value from get_workflow or executionPlan. A mismatch never starts new generation.");
+const expectedComfyUrlSchema = z.string().min(1).max(2048).optional()
+  .describe("Exact ComfyUI URL returned by connect, get_queue, or executionPlan.comfyUrl. Refuse the action if the selected device has changed.");
+
+function endpointMismatch(expected: string | undefined, actual: string) {
+  if (expected === undefined || expected === actual) return;
+  return {
+    code: "COMFY_ENDPOINT_MISMATCH",
+    submitted: false,
+    expectedComfyUrl: expected,
+    currentComfyUrl: actual,
+    error: "当前 ComfyUI 与已核对的设备不一致，未执行本次操作。",
+    nextStep: "请核对当前端点，切回原设备或在新设备重新校验后再执行。",
+  } as const;
+}
 
 const workflowConnectionSchema=z.strictObject({
   targetNodeId:z.string().refine(isConnectionNodeId).describe("Exact target node ID in the saved API graph."),
@@ -775,7 +789,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     for (const file of files) {
       signal.throwIfAborted();
       if (deviceChanged()) break;
-      const name = path.posix.basename(file, ".json");
+      const name = path.posix.basename(file).slice(0, -5);
       if (existing.has(name.toLowerCase())) {
         skipped.push(file);
         continue;
@@ -801,9 +815,13 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
   }
 
   async function saveUserDataWorkflow(workflowId: string, options: {
-    filename?: string; format?: "original" | "api"; overwrite?: boolean; expectedWorkflowUpdatedAt?: string;
+    filename?: string; format?: "original" | "api"; overwrite?: boolean;
+    expectedWorkflowUpdatedAt?: string; expectedComfyUrl?: string;
   }, signal: AbortSignal) {
     const { filename, format = "original", overwrite, expectedWorkflowUpdatedAt } = options;
+    const comfyUrl = ctx.client.getBaseUrl();
+    const mismatch = endpointMismatch(options.expectedComfyUrl, comfyUrl);
+    if (mismatch) return mismatch;
     ctx.store.syncIfModifiedExternally();
     const wf = expectedWorkflowUpdatedAt === undefined ? ctx.store.getWorkflow(workflowId)
       : pinnedWorkflow(ctx.store, expectedWorkflowUpdatedAt, workflowId, false, false);
@@ -811,12 +829,17 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     const defaultName = wf.name.replace(/[^\w.\-\u4e00-\u9fa5]+/g, "_");
     const target = filename || `${defaultName}${format === "api" ? "-api" : ""}.json`;
     const content = JSON.stringify(format === "api" ? wf.apiPrompt : wf.rawWorkflow, null, 2);
-    const savedPath = await ctx.client.saveUserDataFile(target, content, {
-      signal, overwrite: overwrite ?? format === "original",
-      beforeDispatch: expectedWorkflowUpdatedAt === undefined ? undefined :
-        () => assertWorkflowRevision(ctx.store, expectedWorkflowUpdatedAt, wf.id),
-    });
-    return { ok: true, savedPath, format, workflowUpdatedAt: wf.updatedAt };
+    try {
+      const savedPath = await ctx.client.saveUserDataFile(target, content, {
+        signal, overwrite: overwrite ?? format === "original",
+        beforeDispatch: expectedWorkflowUpdatedAt === undefined ? undefined :
+          () => assertWorkflowRevision(ctx.store, expectedWorkflowUpdatedAt, wf.id),
+      });
+      return { ok: true, comfyUrl, savedPath, format, workflowUpdatedAt: wf.updatedAt };
+    } catch (error) {
+      if (!(error instanceof UserDataSaveUnconfirmedError)) throw error;
+      return { ok: false, code: "USERDATA_SAVE_UNCONFIRMED", comfyUrl, targetPath: error.targetPath, error: error.message };
+    }
   }
   async function readWorkflowEditor(workflowId:string|undefined,expected:string|undefined,view:EditorView|undefined,signal:AbortSignal) {
     const fail=(code:string,error:string)=>jsonTextResult({ok:false,code,error},[],true);
@@ -1001,8 +1024,14 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     }
     return checked;
   }
-  async function validateNativeWorkflow(args: VariantInput & {workflowId?:string;workflowJson?:string|Record<string,unknown>;loadArea?:Record<string,string>;checkRemoteServer?:boolean;includePlan?:boolean;expectedWorkflowUpdatedAt?:string;includeNodeCandidates?:boolean}, signal:AbortSignal) {
+  async function validateNativeWorkflow(args: VariantInput & {workflowId?:string;workflowJson?:string|Record<string,unknown>;loadArea?:Record<string,string>;checkRemoteServer?:boolean;includePlan?:boolean;expectedWorkflowUpdatedAt?:string;expectedComfyUrl?:string;includeNodeCandidates?:boolean}, signal:AbortSignal) {
     const {workflowId,workflowJson,outputNodes,checkRemoteServer=true,includePlan,expectedWorkflowUpdatedAt,includeNodeCandidates}=args;
+    const endpoint = ctx.client.getBaseUrl();
+    const mismatch = endpointMismatch(args.expectedComfyUrl, endpoint);
+    if (mismatch) return {
+      ...mismatch, valid: false, staticValid: false, liveValidated: false,
+      issues: [variantIssue(mismatch.code, mismatch.error)],
+    };
     ctx.store.syncIfModifiedExternally();
     let saved:WorkflowRecord|undefined;
     if(expectedWorkflowUpdatedAt!==undefined) {
@@ -1021,7 +1050,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     try { mediaPlan = planLoadArea(ctx,args.loadArea); }
     catch(error) { return{valid:false,staticValid:false,liveValidated:false,issues:[variantIssue('INVALID_LOAD_AREA',error)]}; }
     const mediaInputs=mediaPlan.flatMap(item=>item.media?[item.media]:[]);
-    const note:LiveNote={url:ctx.client.getBaseUrl(),serial:epoch.value,info:{},mediaInputs};
+    const note:LiveNote={url:endpoint,serial:epoch.value,info:{},mediaInputs};
     if(checkRemoteServer)note.info=await gatherAnalyzeContextForWorkflow(ctx.client, raw, signal);
     signal.throwIfAborted();
     if (note.serial !== epoch.value || note.url !== ctx.client.getBaseUrl())throw Error("核对工作流期间连接已切换；请重新校验当前设备。");
@@ -1076,6 +1105,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     const revision=saved?.updatedAt;
     const plan=includePlan?{executionPlan:{
       validationOnly:true,revalidationRequired:true,
+      ...(catalog ? { comfyUrl: note.url } : {}),
       ...(args.loadArea!==undefined?{loadArea:{overrideCount:mediaPlan.length,uploadsRequired:mediaInputs.length}}:{}),
       ...(revision && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(revision)?{workflowUpdatedAt:revision}:{}),
       catalogState:catalog?'available':checkRemoteServer?'unavailable':'not_requested',
@@ -1161,14 +1191,16 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Connect to Local ComfyUI",
       description:
-        "Auto-detect or connect to local ComfyUI Desktop (via Windows port-locks & common local ports 8188/8000) and start persistent WebSocket monitoring.",
+        "Auto-detect or connect to local ComfyUI Desktop and start WebSocket monitoring. A failed HTTP probe leaves the current device selected. Use the returned url to pin subsequent operations.",
       inputSchema: z.strictObject({
         url: z.string().optional().describe("Explicit ComfyUI HTTP URL, e.g. http://127.0.0.1:8188"),
         autoDetect: z.boolean().optional().default(true).describe("Auto-scan Comfy Desktop port locks and common ports"),
         allowRemote: z.boolean().optional().describe("Allow non-loopback host (default false)"),
       }),
     },
-    async ({ url, autoDetect, allowRemote }) => {
+    async ({ url, autoDetect, allowRemote }, extra) => {
+      extra.signal.throwIfAborted();
+      ctx.store.syncIfModifiedExternally();
       const settings = ctx.store.getSettings();
       if (allowRemote === true && !settings.allowRemote) throw Error('非本机地址须由本机操作人在共享设置中预先授权；MCP 不可授予自身远程权限。');
       const serial = ++epoch.value;
@@ -1187,40 +1219,53 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       }
 
       checkCurrent(serial);
+      extra.signal.throwIfAborted();
       const nextUrl = assertAllowedComfyUrl(targetUrl, useAllowRemote);
+      // Recheck the route even when reconnecting to the same URL.
+      const probe = new ComfyClient(nextUrl, useAllowRemote);
+      let systemStats;
+      try {
+        // Probe without moving the live client or closing its WebSocket.
+        systemStats = await probe.getSystemStats(extra.signal);
+      } catch (err) {
+        extra.signal.throwIfAborted();
+        checkCurrent(serial);
+        const error = err instanceof Error ? err.message : String(err);
+        return jsonTextResult({
+          connected: false,
+          code: "COMFY_CONNECT_FAILED",
+          attemptedUrl: nextUrl,
+          url: ctx.client.getBaseUrl(),
+          ws: ctx.ws.getStatus(),
+          discovered: discoveryResult?.candidates,
+          error: error.slice(0, 420),
+        }, [], true);
+      }
+      extra.signal.throwIfAborted();
+      checkCurrent(serial);
       ctx.store.updateSettings({
         comfyUrl: nextUrl,
         allowRemote: useAllowRemote,
         ...(autoDetect !== undefined ? { autoDetect } : {}),
       });
-      ctx.client.setEndpoint(nextUrl, useAllowRemote);
+      ctx.client.useVerifiedEndpoint(probe);
       ctx.ws.setEndpoint(nextUrl, useAllowRemote);
+      statsCache = {
+        selection: ctx.client.getEndpointSignal(), fetchedAt: Date.now(), stats: systemStats, pending: false,
+      };
       ctx.ws.start();
 
-      let systemStats;
-      let reachable = false;
-      let error: string | undefined;
-      try {
-        systemStats = await ctx.client.getSystemStats();
-        checkCurrent(serial);
-        reachable = true;
-        await ctx.jobManager.reconcileActiveJobs();
-      } catch (err: any) {
-        error = err?.message || String(err);
-      }
+      await ctx.jobManager.reconcileActiveJobs().catch(err => logger.warn("connect", String(err)));
       checkCurrent(serial);
 
       return jsonTextResult(
         {
-          connected: reachable,
+          connected: true,
           url: ctx.client.getBaseUrl(),
           ws: ctx.ws.getStatus(),
           systemStats,
           discovered: discoveryResult?.candidates,
-          ...(error ? { error } : {}),
         },
-        [],
-        !reachable,
       );
     },
   );
@@ -1988,12 +2033,13 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Validate ComfyUI Workflow",
       description:
-        "Validate a saved workflow or raw UI/API graph. Pass the same params, loadArea, batchCount, paramOverrides, seed strategy and outputNodes you intend to run. Validation never uploads files or submits jobs. includePlan:true summarizes per-entry effects. Running revalidates on the device.",
+        "Validate a saved workflow or raw UI/API graph. Pass the actual parameters, uploads, batch count, seed strategy and output nodes you intend to use. includePlan:true returns the device URL, saved revision and per-entry effects when available. Validation never uploads or submits jobs.",
       annotations: { readOnlyHint: true },
       inputSchema: z.strictObject({
         workflowId: z.string().optional(),
         workflowJson: z.union([z.string(), z.record(z.string(), z.any())]).optional(),
         expectedWorkflowUpdatedAt:workflowRevisionSchema,
+        expectedComfyUrl: expectedComfyUrlSchema,
         checkRemoteServer: z.boolean().optional().default(true).describe("Set false for a local structure check without contacting ComfyUI."),
         includePlan: z.boolean().optional().describe("Native workflows only. Return a bounded read-only execution summary without input values."),
         includeNodeCandidates:z.boolean().optional().describe("Opt-in candidate hints for exact missing node classes, from a locally provisioned Manager snapshot. Never install, fetch a database, or grant trust."),
@@ -2115,7 +2161,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Control Local ComfyUI Engine & Queue",
       description:
-        "Control the local ComfyUI device and sync or save Desktop workflows. Global clear/interrupt/history/save actions require confirm:true. For save_userdata_workflow choose original (imported JSON) or api (current executable graph with saved edits).",
+        "Control the local ComfyUI device and sync or save Desktop workflows. Pin the inspected device with expectedComfyUrl. Global clear/interrupt/history/save actions require confirm:true. For save_userdata_workflow choose original (imported JSON) or api (current executable graph with saved edits).",
       inputSchema: z.strictObject({
         action: z.enum([
           "free_vram",
@@ -2135,10 +2181,14 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         format: z.enum(["original", "api"]).optional().describe("For save only. Original preserves the imported JSON. API includes saved edits."),
         overwrite: z.boolean().optional().describe("For save only. Defaults to true for original and false for API exports."),
         expectedWorkflowUpdatedAt: workflowRevisionSchema,
+        expectedComfyUrl: expectedComfyUrlSchema,
       }),
     },
-    async ({ action, confirm, promptId, workflowId, filename, format, overwrite, expectedWorkflowUpdatedAt }, extra) => {
+    async ({ action, confirm, promptId, workflowId, filename, format, overwrite, expectedWorkflowUpdatedAt, expectedComfyUrl }, extra) => {
+      extra.signal.throwIfAborted();
       requireGlobalConfirmation(action, confirm);
+      const mismatch = endpointMismatch(expectedComfyUrl, ctx.client.getBaseUrl());
+      if (mismatch) return jsonTextResult({ ok: false, action, ...mismatch }, [], true);
       if (action === "free_vram") {
         await ctx.client.freeMemory(true, true);
         return jsonTextResult({ ok: true, action, message: "Requested ComfyUI to unload models and free VRAM/RAM." });
@@ -2192,10 +2242,11 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Run ComfyUI Workflow",
       description:
-        "Execute a saved workflow (recommended) or raw workflow JSON on local ComfyUI. Use an idempotencyKey for each intent; reuse it for the exact same request or use comfyui_find_submission if a reply is lost. mode='async' returns a job ID for comfyui_wait_job; mode='sync' waits with real-time progress. Supports parameter overrides, 1-8 runs, front priority, and Load Area media uploads.",
+        "Execute a saved workflow (recommended) or raw workflow JSON on local ComfyUI. Pass the device URL and saved revision from validation as expectedComfyUrl and expectedWorkflowUpdatedAt. Use a stable idempotencyKey and comfyui_find_submission if a reply is lost. mode='async' returns a job ID for comfyui_wait_job; mode='sync' waits for it.",
       inputSchema: z.strictObject({
         workflowId: z.string().optional().describe("ID or name of registered workflow to execute"),
         expectedWorkflowUpdatedAt:workflowRevisionSchema,
+        expectedComfyUrl: expectedComfyUrlSchema,
         idempotencyKey: z.string().trim().min(1).max(128).optional().describe("Use a stable key unique to this generation intent. A matching replay never submits again, even when ComfyUI is unavailable."),
         workflowJson: z
           .union([z.string(), z.record(z.string(), z.any())])
@@ -2224,7 +2275,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         },
       },
     },
-    async ({ workflowId, workflowJson, workflowName, params, loadArea, batchCount, paramOverrides, front, mode, waitTimeoutSec, idempotencyKey, outputNodes, managedBatch, startPaused, seedStrategy, seedKey, expectedWorkflowUpdatedAt }, extra) => {
+    async ({ workflowId, workflowJson, workflowName, params, loadArea, batchCount, paramOverrides, front, mode, waitTimeoutSec, idempotencyKey, outputNodes, managedBatch, startPaused, seedStrategy, seedKey, expectedWorkflowUpdatedAt, expectedComfyUrl }, extra) => {
       let reservedJobIds:string[]|undefined,mediaUploadAttempted=false;
       try {
         extra.signal.throwIfAborted();
@@ -2243,6 +2294,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         const request = {workflowId:workflowId??null,workflowJson:workflowJson??null,params:params??{}, ...(paramOverrides ? {paramOverrides} : {}), ...(front ? {front:true} : {}), loadArea:loadArea??{},count, ...(outputNodes ? {outputNodes:[...outputNodes].sort()} : {}),
           ...(managed ? {managed:true, startPaused:!!startPaused} : {}),
           ...(seedStrategy ? {seedStrategy} : {}), ...(seedKey ? {seedKey} : {}),
+          ...(expectedComfyUrl === undefined ? {} : { expectedComfyUrl }),
           ...(expectedWorkflowUpdatedAt===undefined?{}:{expectedWorkflowUpdatedAt})};
         const replay = (jobIds:string[]) => {
           ctx.store.syncIfModifiedExternally();
@@ -2263,6 +2315,8 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           const existing = await replaySubmission(reservationRoot,context.contextId,idempotencyKey,request,count);
           if (existing) return replay(existing.jobIds);
         }
+        const mismatch = endpointMismatch(expectedComfyUrl, ctx.client.getBaseUrl());
+        if (mismatch) return jsonTextResult(mismatch, [], true);
         let wf: WorkflowRecord | undefined=expectedWorkflowUpdatedAt===undefined?undefined:
           pinnedWorkflow(ctx.store,expectedWorkflowUpdatedAt,workflowId,workflowJson!==undefined);
         if ((workflowId!==undefined)===(workflowJson!==undefined))
@@ -2371,6 +2425,16 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         const noticePlan = managed ? await captureNativeNoticePlan(ctx.store.getSettings().notifyMode,
           ctx.store.getNotificationEpoch(), conversationId, new Date().toISOString(), context.contextId) : undefined;
 
+        const interruptedBatch = (knownJobs: ComfyJob[], index: number, error: string) => jsonTextResult({
+          ...submissionState(knownJobs), ...revisionEvidence,
+          code: "BATCH_DISPATCH_INTERRUPTED", batchCount: count,
+          failedBatchIndex: index, remainingUnattempted: count - index - 1,
+          ...(reservation ? { jobIds: reservation.jobIds } : {}),
+          job: summarizeJobForModel(knownJobs[0]), jobs: knownJobs.map(job => summarizeJobForModel(job)),
+          error,
+          nextStep: "批次已停止派发。按已返回的任务 ID 或原幂等键核对，再决定是否单独提交剩余项。",
+        });
+
         for (const row of dispatchRows) {
           const i=row.index;
           const plan: SubmitJobOptions = {
@@ -2394,15 +2458,10 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
               if (!submittedJobs.length || extra.signal.aborted) throw error;
               const interrupted = plan.reservedJobId ? ctx.store.getJob(plan.reservedJobId) : undefined;
               const knownJobs = interrupted ? [...submittedJobs, interrupted] : submittedJobs;
-              return jsonTextResult({
-                ...submissionState(knownJobs), ...revisionEvidence, code: "BATCH_DISPATCH_INTERRUPTED", batchCount: count,
-                failedBatchIndex: i, remainingUnattempted: count-i-1,
-                ...(reservation ? { jobIds: reservation.jobIds } : {}),
-                job: summarizeJobForModel(knownJobs[0]), jobs: knownJobs.map(job => summarizeJobForModel(job)),
-                error: variantIssue("BATCH_DISPATCH_INTERRUPTED", error).message,
-                nextStep: "批次已中止。按已返回的任务 ID 或原幂等键核对，再决定是否单独提交剩余项。",
-              });
+              return interruptedBatch(knownJobs, i, variantIssue("BATCH_DISPATCH_INTERRUPTED", error).message);
             }
+            if (i + 1 < count && submittedJobs[i].pendingPromptAck)
+              return interruptedBatch(submittedJobs, i, "设备未确认这条提交，已保留原任务并停止余下派发。");
             // An attempted first POST may already have reached the device. Finish
             // the admitted batch with the frozen graphs rather than switching to
             // the newer template or reporting the whole operation as unsent.
@@ -2902,27 +2961,32 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     },
   );
 
-  let cachedSystemStats: import("../shared/types.js").ComfySystemStats | null = null;
-  let lastStatsFetchMs = 0;
-  let statsFetchInFlight = false;
+  let statsCache: {
+    selection: AbortSignal;
+    fetchedAt: number;
+    stats: Awaited<ReturnType<ComfyClient["getSystemStats"]>> | null;
+    pending: boolean;
+  } | undefined;
+
+  const cachedSystemStats = () => statsCache?.selection === ctx.client.getEndpointSignal() ? statsCache.stats : null;
 
   const refreshSystemStatsAsync = (force = false) => {
     const now = Date.now();
-    if (statsFetchInFlight) return;
-    if (!force && now - lastStatsFetchMs < 4000) return;
-    statsFetchInFlight = true;
-    lastStatsFetchMs = now;
+    const selection = ctx.client.getEndpointSignal();
+    const current = statsCache?.selection === selection ? statsCache : undefined;
+    if (current?.pending || (!force && current && now - current.fetchedAt < 4000)) return;
+    const snapshot = { selection, fetchedAt: now, stats: current?.stats ?? null, pending: true };
+    statsCache = snapshot;
     void ctx.client
-      .getSystemStats()
-      .then((s) => {
-        cachedSystemStats = s;
+      .getSystemStats(selection)
+      .then((stats) => {
+        if (!selection.aborted) snapshot.stats = stats;
       })
       .catch(() => {
-        // leave last known stats or clear when disconnected
-        if (!ctx.ws.getStatus().connected) cachedSystemStats = null;
+        if (!ctx.ws.getStatus().connected) snapshot.stats = null;
       })
       .finally(() => {
-        statsFetchInFlight = false;
+        snapshot.pending = false;
       });
   };
 
@@ -2963,9 +3027,9 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
             .then((res) => {
               if (serial !== epoch.value) return;
               if (res.selected) {
+                ctx.store.updateSettings({ comfyUrl: res.selected.url });
                 ctx.client.setEndpoint(res.selected.url, settings.allowRemote);
                 ctx.ws.setEndpoint(res.selected.url, settings.allowRemote);
-                ctx.store.updateSettings({ comfyUrl: res.selected.url });
               }
               ctx.ws.start();
               refreshSystemStatsAsync(true);
@@ -2989,7 +3053,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         focusWorkflowId: workflowId,
         ws: ctx.ws.getStatus(),
         url: ctx.client.getBaseUrl(),
-        systemStats: cachedSystemStats,
+        systemStats: cachedSystemStats(),
         summary: {
           activeJobs: jobs.filter((j) => j.status === "queued" || j.status === "running").length,
           unresolvedJobs: jobs.filter((j) => j.status === "unresolved").length,
@@ -3096,7 +3160,8 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
 
       return jsonTextResult({
         ws: ctx.ws.getStatus(),
-        systemStats: cachedSystemStats,
+        activeComfyUrl: ctx.client.getBaseUrl(),
+        systemStats: cachedSystemStats(),
         externalExecution: ctx.jobManager.getExternalExecution(),
         pluginInfo,
         settings,
@@ -3219,6 +3284,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         jobId: z.string().optional(),
         assetId: z.string().optional(),idempotencyKey:z.string().trim().min(1).max(128).optional(),
         confirm: z.boolean().optional(),
+        expectedComfyUrl: expectedComfyUrlSchema,
       }),
       _meta: {
         ui: {
@@ -3227,8 +3293,10 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         },
       },
     },
-    async ({ action, jobId, assetId, confirm }, extra) => {
+    async ({ action, jobId, assetId, confirm, expectedComfyUrl }, extra) => {
       requireGlobalConfirmation(action, confirm);
+      const mismatch = endpointMismatch(expectedComfyUrl, ctx.client.getBaseUrl());
+      if (mismatch) return jsonTextResult({ ok: false, action, ...mismatch }, [], true);
       if (action === "cancel" && jobId) {
         const { job, receipt } = await ctx.jobManager.cancelJobWithReceipt(jobId, confirm);
         return queueControlResult({ job: summarizeJobForModel(job) }, receipt);
@@ -3260,7 +3328,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         const asset = assetId ? ctx.store.getAsset(assetId) : undefined;
         const job = jobId ? ctx.store.getJob(jobId) : undefined;
         if(asset && job && (job.studioScope || job.conversationId)) {
-          const selected=await nativeOutputPath(ctx.store,job.id,callScope()??{}, {outputId:asset.id});
+          const selected=await nativeOutputPath(ctx.store,job.id,callScope()??{}, {outputId:asset.id,device:ctx.client});
           const dir=path.dirname(selected.path);
           await openLocalFolder(dir); return jsonTextResult({ok:true,openedDir:dir});
         }
@@ -3333,6 +3401,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         includePlan: z.boolean().optional(),
         includeNodeCandidates:z.boolean().optional(),
         expectedWorkflowUpdatedAt:workflowRevisionSchema,
+        expectedComfyUrl: expectedComfyUrlSchema,
         editorView:editorViewSchema.optional().describe("Read one bounded revision-pinned Studio editor projection. Only used with read_editor."),
         idempotencyKey:z.string().trim().min(1).max(128).optional(),
         overwrite: z.boolean().optional().default(false),
@@ -3429,6 +3498,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           workflowId:args.workflowId,workflowJson:args.jsonText,params:args.params,loadArea:args.loadArea,
           outputNodes:args.outputNodes,batchCount:args.batchCount,paramOverrides:args.paramOverrides,
           seedStrategy:args.seedStrategy,seedKey:args.seedKey,includePlan:args.includePlan,expectedWorkflowUpdatedAt:args.expectedWorkflowUpdatedAt,
+          expectedComfyUrl:args.expectedComfyUrl,
           includeNodeCandidates:args.includeNodeCandidates,
         },extra.signal);
         if ('error' in validation) return jsonTextResult(validation,[],true);
@@ -3536,6 +3606,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         if (args.confirm !== true) throw Error("保存工作流到 ComfyUI Desktop 需要明确确认 (confirm:true)。");
         const result = await saveUserDataWorkflow(args.workflowId, {
           filename: args.userDataFile, format: args.format, expectedWorkflowUpdatedAt: args.expectedWorkflowUpdatedAt,
+          expectedComfyUrl: args.expectedComfyUrl,
         }, extra.signal);
         return jsonTextResult(result, [], 'error' in result);
       }

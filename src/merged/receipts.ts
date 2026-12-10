@@ -253,7 +253,7 @@ export async function getNativeMedia(
   store: PluginStore,
   jobId: string,
   scope: NativeScope,
-  opts: MediaReadOptions & { outputId: string; deviceSignal?: AbortSignal },
+  opts: MediaReadOptions & { outputId: string; device?: ComfyClient },
 ) {
   const j = ownJob(store, jobId, scope),
     o = visible(store, j).find((x) => x.id === opts.outputId);
@@ -267,7 +267,12 @@ export async function getNativeMedia(
   }
   // If archiving failed temporarily or exceeded its memory budget, the original
   // local output remains readable. Do not probe another device, arbitrary URLs, input or temp files.
-  const selected = store.getSettings().comfyUrl;
+  const currentUrl = () => {
+    if (opts.device) return opts.device.getBaseUrl();
+    store.syncIfModifiedExternally();
+    return store.getSettings().comfyUrl;
+  };
+  const selected = currentUrl();
   if (
     !j.comfyUrl ||
     o.type !== "output" ||
@@ -275,16 +280,15 @@ export async function getNativeMedia(
       assertAllowedComfyUrl(selected, false)
   )
     throw Error("请先连接生成此媒体的原本机设备。");
-  const signals = [opts.signal, opts.deviceSignal].filter((signal): signal is AbortSignal => !!signal);
+  const signals = [opts.signal, opts.device?.getEndpointSignal()].filter((signal): signal is AbortSignal => !!signal);
   const signal = signals.length ? AbortSignal.any(signals) : undefined;
   const assertSelected = () => {
     signal?.throwIfAborted();
-    store.syncIfModifiedExternally();
-    if (store.getSettings().comfyUrl !== selected)
+    if (currentUrl() !== selected)
       throw Error("读取媒体时已切换 ComfyUI 设备；请重新打开原设备的输出。");
   };
   assertSelected();
-  const client = new ComfyClient(j.comfyUrl),
+  const client = opts.device ?? new ComfyClient(j.comfyUrl),
     entry = (await client.getHistory(j.promptId,undefined,signal))?.[j.promptId];
   assertSelected();
   const tuple = entry?.prompt,
@@ -309,7 +313,7 @@ export async function nativeOutputPath(
   store: PluginStore,
   jobId: string,
   scope: NativeScope,
-  opts: { outputId: string },
+  opts: { outputId: string; device?: ComfyClient },
 ) {
   const j = ownJob(store, jobId, scope), o=visible(store,j).find(x=>x.id===opts.outputId);
   if(!o) throw Error("未找到此任务的本机输出。");
@@ -321,7 +325,7 @@ export async function nativeOutputPath(
   }
   // Directory grant is for locating an owned, known formal output only; no
   // arbitrary pathname argument, media read, temp/input, upload, or removal.
-  if(!j.comfyUrl || assertAllowedComfyUrl(j.comfyUrl,false)!==assertAllowedComfyUrl(store.getSettings().comfyUrl,false))
+  if(!j.comfyUrl || assertAllowedComfyUrl(j.comfyUrl,false)!==assertAllowedComfyUrl(opts.device?.getBaseUrl() ?? store.getSettings().comfyUrl,false))
     throw Error("请先连接生成此输出的原本机设备。");
   return {path:deviceOutputFile(store,o)};
 }

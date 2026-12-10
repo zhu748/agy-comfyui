@@ -43,7 +43,7 @@ export function createComfyMcpRuntime(options: { dataDir?: string } = {}): Comfy
       version: VERSION,
     },
     {
-      instructions: "只有一个 ComfyUI Studio。直接用 comfyui_connect、list_workflows、run_workflow 和 wait_job；每次意图保留同一个 idempotencyKey，答复丢失用 comfyui_find_submission。旧数据仅在用户明确提供既有密钥时恢复。",
+      instructions: "用 comfyui_connect、comfyui_list_workflows 选设备和工作流，再用 comfyui_validate_workflow({includePlan:true}) 检查实际参数。运行时沿用计划中的设备 URL 和模板版本，传 expectedComfyUrl、expectedWorkflowUpdatedAt 和稳定的 idempotencyKey。异步提交后等原 jobId（comfyui_wait_job）。回执丢失时用 comfyui_find_submission 查原键。旧数据仅在用户明确提供既有密钥时恢复。",
       capabilities: {
         tools: {},
         resources: {},

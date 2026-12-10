@@ -6,7 +6,7 @@
 
 - 原 GitHub 快照：`95fe7f6e06693feae1b05b93b20c2e186902a4a0`；上次交付 0.2.0：`c05b6e3ae348c27748551d05d354d49245a55df2`。比较的是这些固定版本，不把可能变化的远端 HEAD 当作证据。
 - 以两次交付的实际源码和安装 ZIP 为准。分别验证归档 SHA-256、源码包内的运行文件和发布包字节一致，并实际启动旧 MCP。0.1.0：77 个源码归档条目、32 个安装条目、33 个对外工具。0.1.1：90、34、34；新增的对外工具是 `find_submission`，没有删除 0.1.0 的工具。源码包之间：13 个新增文件、42 个修改、0 个删除。
-- [旧版握手清单](PRIOR-INVENTORY.json)含四份原始哈希。拿到四个原件后可用 `node scripts/verify/prior-releases.mjs <旧ZIP所在目录>` 独立重建。具体测试从两份**旧包各自写入的数据**起步，不是仅用新版伪造兼容数据。[本版实际 MCP 清单](MCP-INVENTORY.json)来自打包入口的 SDK 调用。
+- [旧版握手清单](../PRIOR-INVENTORY.json)含四份原始哈希。拿到四个原件后可用 `node scripts/verify/prior-releases.mjs <旧ZIP所在目录>` 独立重建。具体测试从两份**旧包各自写入的数据**起步，不是仅用新版伪造兼容数据。[本版实际 MCP 清单](../MCP-INVENTORY.json)来自打包入口的 SDK 调用。
 - 下表中的工具名省略共同前缀 `comfyui_`。0.1.1 包含 0.1.0 的主要行为；“补齐”也包括原语义在新旧统一入口不对齐的情况。
 
 ## 用户可达行为与取舍
@@ -43,4 +43,4 @@
 - 原版写入/当前恢复：`tests/integration-versions.test.mjs`、`integration-preset-references.test.mjs`、`integration-workflow-identity.test.mjs`。
 - 普通 MCP 路径和分页：`integration-mcp-bridge`、`integration-mcp-parity`、`integration-mcp-progress`、`integration-catalog-page`。
 - WS、取消、历史与媒体：`integration-runtime-021`、`integration-runtime`、`integration-receipts` 和 `tests/scoped/engine/`。
-- 宿主消息、UI：`integration-ui-pipeline`、`integration-ui-surface`、`integration-notifications`。升级回退：`tests/scoped/host/lifecycle.test.mjs`。实测数据与未测项见 [TEST_REPORT](../TEST_REPORT.md)。
+- 宿主消息、UI：`integration-ui-pipeline`、`integration-ui-surface`、`integration-notifications`。升级回退：`tests/scoped/host/lifecycle.test.mjs`。实测数据与未测项见 [TEST_REPORT](TEST_REPORT.md)。

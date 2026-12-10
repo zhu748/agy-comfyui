@@ -2,7 +2,7 @@
 
 # agy-comfyui 研究笔记与兼容性边界
 
-核查日期：2026-12-09。目标是 **Windows 上本地 ComfyUI Desktop + Google Antigravity**。先从公开协议和源码确认对端会做什么，再决定插件能承诺什么。下文的「官方」指有公开文档或对应上游版本源码；不是本机已跑通的同义词。本次开发机不是用户的 Windows 机器；发布版具体测试、测量条件和仍需验收的项目见 [TEST_REPORT.md](../../TEST_REPORT.md)。
+核查日期：2026-12-09。目标是 **Windows 上本地 ComfyUI Desktop + Google Antigravity**。先从公开协议和源码确认对端会做什么，再决定插件能承诺什么。下文的「官方」指有公开文档或对应上游版本源码；不是本机已跑通的同义词。本次开发机不是用户的 Windows 机器；发布版具体测试、测量条件和仍需验收的项目见 [TEST_REPORT.md](TEST_REPORT.md)。
 
 ## 1. 能力结论：什么能立即返回，什么能唤醒会话？
 
@@ -77,4 +77,4 @@
 
 ## 0.1.1 复审的范围
 
-本轮不把新 UI 或修复宣称为新的宿主 API。使用同一官方 CLI、固定上游资料和 0.1.0 实际交付包，对照 Windows 路径分隔符、当前 ComfyUI 节点/动态下拉 schema、局部工作室授权及宿主生命周期。0.1.1 的对照用例与是否实测见 [测试报告](../../TEST_REPORT.md)，真实 Windows/Antigravity App/模型 turn 仍独立待验。
+本轮不把新 UI 或修复宣称为新的宿主 API。使用同一官方 CLI、固定上游资料和 0.1.0 实际交付包，对照 Windows 路径分隔符、当前 ComfyUI 节点/动态下拉 schema、局部工作室授权及宿主生命周期。0.1.1 的对照用例与是否实测见 [测试报告](TEST_REPORT.md)，真实 Windows/Antigravity App/模型 turn 仍独立待验。

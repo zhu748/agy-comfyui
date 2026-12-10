@@ -40,13 +40,20 @@ async function fixture(t, deviceOptions = {}) {
   await ws.ready();
   const run = () => jobs.submitWorkflow({ prompt: graph, workflowName: "text fixture", mode: "async", studioScope: "text-studio", noticePlan: null });
   const read = (job) => store.getJob(job.id);
-  function binary(job, node, text) {
+  function binary(job, node, text, explicitPromptId) {
     const id = Buffer.from(node, "utf8");
     const header = Buffer.alloc(8);
     header.writeUInt32BE(3);
     header.writeUInt32BE(id.length, 4);
     const socket = device.sockets.get(device.posts.find(p => p.id === job.promptId).client_id);
-    socket.send(Buffer.concat([header, id, Buffer.from(text, "utf8")]));
+    const body = [header.subarray(4), id, Buffer.from(text, "utf8")];
+    if (explicitPromptId !== undefined) {
+      const prompt = Buffer.from(explicitPromptId, "utf8");
+      const length = Buffer.alloc(4);
+      length.writeUInt32BE(prompt.length);
+      body.unshift(length, prompt);
+    }
+    socket.send(Buffer.concat([header.subarray(0, 4), ...body]));
   }
   async function emit(job, type, data) {
     const received = once(ws, type);
@@ -153,6 +160,26 @@ test("unattributed binary text with two active prompts never reaches either job"
   await f.emit(b, "executed", { node: "explicit", output: { text: "known prompt" } });
   assert.equal(f.read(a).textOutputs, undefined);
   assert.deepEqual(f.read(b).textOutputs.map(x => x.nodeId), ["explicit"]);
+});
+
+test("negotiated progress text uses its explicit prompt ID during overlapping executions", async t => {
+  const f = await fixture(t);
+  const a = await f.run();
+  const b = await f.run();
+  await until(() => f.device.flags[0]?.data.supports_progress_text_metadata);
+  await f.emit(a, "execution_start");
+  f.binary(b, "before-handshake", "queued prefixed frame", b.promptId);
+  await f.emit(a, "feature_flags", { supports_progress_text_metadata: true });
+  assert.equal(f.read(a).textOutputs, undefined);
+  await f.emit(b, "execution_start");
+  f.binary(b, "wrong-prompt", "belongs elsewhere", "outside-the-studio");
+  f.binary(b, "missing-prompt", "cannot be associated", "");
+  f.binary(b, "selected-node", "专属于第二项", b.promptId);
+  await until(() => f.read(b).textOutputs?.length);
+  assert.equal(f.read(a).textOutputs, undefined);
+  assert.deepEqual(f.read(b).textOutputs.map(({ nodeId, text }) => ({ nodeId, text })), [
+    { nodeId: "selected-node", text: "专属于第二项" },
+  ]);
 });
 
 test("a bounded pre-ACK text observation follows its legacy server ID only after association", async t => {

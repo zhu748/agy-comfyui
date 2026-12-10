@@ -138,6 +138,7 @@ interface UpdateApplyView {
 interface StudioStatePayload {
   revision?: string;
   linkedLegacy?: boolean;
+  activeComfyUrl?: string;
   assetTotal?:number; assetOffset?:number; jobTotal?:number; jobOffset?:number;
   assetNextOffset?:number|null; jobNextOffset?:number|null;
   viewRecoveryAvailable?:boolean;
@@ -153,6 +154,9 @@ interface StudioStatePayload {
   assets: AssetRecord[];
   logs: LogEntry[];
 }
+
+const studioEndpoint = (snapshot?: StudioStatePayload | null) =>
+  snapshot?.activeComfyUrl ?? snapshot?.settings?.comfyUrl;
 
 type TabKey = "queue" | "workflows" | "assets" | "settings";
 
@@ -304,7 +308,10 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [lightboxAsset, setLightboxAsset] = useState<AssetRecord | null>(null);
   const [lightboxDataUrl, setLightboxDataUrl] = useState<string | null>(null);
   type DeviceAction = 'clear_pending_queue' | 'interrupt_current' | 'clear_history';
-  const [deviceAction, setDeviceAction] = useState<DeviceAction | null>(null);
+  const [deviceRequest, setDeviceRequest] = useState<{ action: DeviceAction; url?: string } | null>(null);
+  const deviceAction = deviceRequest?.action;
+  const confirmDeviceAction = (action: DeviceAction) =>
+    setDeviceRequest({ action, url: studioEndpoint(telemetry.current) });
   const deviceDialog = useRef<HTMLDialogElement>(null);
   const deviceBusy = useRef(false);
   useEffect(() => {
@@ -388,7 +395,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
 
   const appRef = useRef<ReturnType<typeof createStudioApp> | null>(null);
   const queuePeek=useDeviceQueuePeek({
-    app:appRef.current,endpoint:state?.settings?.comfyUrl,scope:JSON.stringify([scopeEpoch.current,!!state?.linkedLegacy]),
+    app:appRef.current,endpoint:studioEndpoint(state),scope:JSON.stringify([scopeEpoch.current,!!state?.linkedLegacy]),
     visible:tab==="queue",
   });
 
@@ -419,7 +426,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       ...(wait && revision ? {afterRevision:revision,watchMs:18000} : {}),
     },signal);
     if(signal?.aborted || appRef.current!==app || n<accepted.current || queryKey!==listQueryKey.current || queryKey!==wantedQuery.current)return;
-    if(telemetry.current && telemetry.current.settings?.comfyUrl!==next.settings?.comfyUrl)deviceVisit.current++;
+    if(telemetry.current && studioEndpoint(telemetry.current)!==studioEndpoint(next))deviceVisit.current++;
     if(telemetry.current?.linkedLegacy && !next.linkedLegacy){
       scopeEpoch.current++;lightboxIdentity.current='';rerunLedger.current.clear(); setDetailJob(null);setAssetAttach(false);setCopyFallback('');applyAssetParams.current=null;retryIntent.current.clear();setLightboxAsset(null);setLightboxDataUrl(null);setThumbUrls({});setFlowDetail(null);
       setSkillContent('');setSkillOpen(false);setSelectedWfId(null);setParamDraft({});attempt.current.clear();setTemplateReview(new Map());
@@ -1115,6 +1122,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     // must be tied to the revision returned with the hydrated parameters.
     const expectedRevision = w.guarded ? undefined : pagedWorkflow ? pagedRevision :
       workflowRevision(legacyLarge ? w.detailUpdatedAt : w.updatedAt);
+    const endpoint = w.guarded ? undefined : studioEndpoint(telemetry.current);
+    const device = endpoint ? { expectedComfyUrl: endpoint } : {};
     const customSeeds = managed && !!seedStrategy;
     const seedOptions = customSeeds ? {seedStrategy,
       ...(seedKey && (seedStrategy==="increment" || seedStrategy==="random") ? {seedKey} : {}),
@@ -1123,10 +1132,10 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     return {
       count:batchCount,
       expectedRevision,
-      validate:{action:"validate",...source,...(managed ? {batchCount,...seedOptions} : {}),
+      validate:{action:"validate",...source,...device,...(managed ? {batchCount,...seedOptions} : {}),
         ...(expectedRevision ? {expectedWorkflowUpdatedAt:expectedRevision} : {}),
         ...(managed || expectedRevision ? {includePlan:true} : {})},
-      run:{action:"run",...source,batchCount,...seedOptions,
+      run:{action:"run",...source,...device,batchCount,...seedOptions,
         ...(!w.guarded && frontPriority ? {front:true} : {}),
         ...(managed ? {managedBatch:true,startPaused} : {})},
     };
@@ -1148,10 +1157,10 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     const request=++validationRead.current, before=editEpoch.current, scope=scopeEpoch.current;
     const navigation=visibleTab.current.revision;
     const visit=deviceVisit.current;
-    const endpoint=telemetry.current?.settings?.comfyUrl;
+    const endpoint=studioEndpoint(telemetry.current);
     const fresh=()=>request===validationRead.current && before===editEpoch.current && scope===scopeEpoch.current &&
       appRef.current===app && showWorkflowFeedback(w.id) && navigation===visibleTab.current.revision &&
-      visit===deviceVisit.current && endpoint===telemetry.current?.settings?.comfyUrl &&
+      visit===deviceVisit.current && endpoint===studioEndpoint(telemetry.current) &&
       w.updatedAt===telemetry.current?.workflows.find(item=>item.id===w.id)?.updatedAt;
     setDraftCheck(null);
     if(includeCandidates)setCandidateRead(()=>fresh);
@@ -1194,7 +1203,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     const before = editEpoch.current, retry = retryIntent.current.get(w.id);
     const key = retry?.key ?? crypto.randomUUID();
     const scope = scopeEpoch.current;
-    const endpoint = telemetry.current?.settings?.comfyUrl;
+    const endpoint = studioEndpoint(telemetry.current);
     let inFlight: WorkflowAttempt | undefined;
     let expected: string | undefined;
     try {
@@ -1209,6 +1218,10 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       }
       const checked=await callServerJson<ValidationReply>(app,'comfyui_ui_workflow_action',intent.validate);
       const observed=workflowRevision(checked.validation?.executionPlan?.workflowUpdatedAt);
+      const checkedEndpoint = checked.validation?.executionPlan?.comfyUrl;
+      if (!w.guarded && endpoint && checkedEndpoint && checkedEndpoint !== endpoint)
+        throw Error(lang === "en" ? "ComfyUI changed during validation. Review the selected device."
+          : "校验期间 ComfyUI 已切换。请核对当前设备后再运行。");
       if(expected && observed && expected!==observed){
         if(scope===scopeEpoch.current && showWorkflowFeedback(w.id)){
           noteTemplateReview(w.id,expected);
@@ -1222,7 +1235,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         ? "Nothing was submitted. Verify the server and template, then try again."
         : "未提交。请核实服务与模板后再试。"));
       if(before!==editEpoch.current || !showWorkflowFeedback(w.id) || scope!==scopeEpoch.current ||
-        endpoint!==telemetry.current?.settings?.comfyUrl ||
+        endpoint!==studioEndpoint(telemetry.current) ||
         w.updatedAt!==telemetry.current?.workflows.find(item=>item.id===w.id)?.updatedAt) {
         throw Error('验证期间输入已修改；未提交，请确认当前参数和设备。');
       }
@@ -1242,6 +1255,17 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       }
       await loadSnapshot();
     }catch(e){
+      if(e instanceof ServerToolError && e.data && typeof e.data === "object" &&
+        "code" in e.data && e.data.code === "COMFY_ENDPOINT_MISMATCH" &&
+        "submitted" in e.data && e.data.submitted === false) {
+        if(inFlight && attempt.current.get(w.id)===inFlight)
+          updateAttempt(w.id,retry?{...inFlight,stage:"unknown"}:undefined);
+        if(scope===scopeEpoch.current && showWorkflowFeedback(w.id)){
+          setStatusBanner(e.message);
+          await loadSnapshot();
+        }
+        return;
+      }
       if(e instanceof ServerToolError && workflowRevisionRefusal(e.data,w.id,expected) && expected){
         // Fresh typed refusal is pre-write. A retry may still have an earlier
         // unresolved outcome; keep its exact key available for read-only lookup.
@@ -1344,11 +1368,11 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     const app = appRef.current;
     if (!app || !promptId || attachLock.current ||
       source.mode==="snapshot" && (!source.current() || !isQueueAttachReceipt(source.attachReceipt))) return;
-    const scope=scopeEpoch.current,endpoint=telemetry.current?.settings?.comfyUrl,legacy=telemetry.current?.linkedLegacy;
+    const scope=scopeEpoch.current,endpoint=studioEndpoint(telemetry.current),legacy=telemetry.current?.linkedLegacy;
     const navigation=visibleTab.current.revision;
     const sameView=()=>appRef.current===app && visibleTab.current.revision===navigation && scope===scopeEpoch.current &&
       legacy===telemetry.current?.linkedLegacy;
-    const fresh=()=>sameView() && endpoint===telemetry.current?.settings?.comfyUrl &&
+    const fresh=()=>sameView() && endpoint===studioEndpoint(telemetry.current) &&
       (source.mode==="manual" || source.current());
     attachLock.current=true;setAttachBusy(true);
     try {
@@ -1464,7 +1488,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         ref={deviceDialog}
         class="device-dialog"
         aria-labelledby="device-action-title"
-        onCancel={() => setDeviceAction(null)}
+        onCancel={() => setDeviceRequest(null)}
       >
         {deviceAction && (
           <>
@@ -1488,20 +1512,21 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                     : "interruptRisk",
               )}
             </p>
+            {deviceRequest?.url && <p class="muted">{deviceRequest.url}</p>}
             <div class="row" style={{ justifyContent: "flex-end" }}>
-              <button class="btn" autoFocus onClick={() => setDeviceAction(null)}>
+              <button class="btn" autoFocus onClick={() => setDeviceRequest(null)}>
                 {t(lang, "goBack")}
               </button>
               <button
                 class="btn danger"
                 onClick={async () => {
-                  if (deviceBusy.current || !deviceAction) return;
-                  const action = deviceAction;
+                  if (deviceBusy.current || !deviceRequest) return;
+                  const { action, url } = deviceRequest;
                   deviceBusy.current = true;
-                  setDeviceAction(null);
+                  setDeviceRequest(null);
                   try {
                     queuePeek.invalidate();
-                    await runJobAction(action, { confirm: true });
+                    await runJobAction(action, { confirm: true, ...(url ? { expectedComfyUrl: url } : {}) });
                   } finally {
                     deviceBusy.current = false;
                   }
@@ -1569,11 +1594,11 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
             <span class="toolbar-sep" aria-hidden="true" />
 
             <div class="toolbar-group">
-              <button class="btn sm" onClick={() => setDeviceAction("clear_pending_queue")}>
+              <button class="btn sm" onClick={() => confirmDeviceAction("clear_pending_queue")}>
                 <IconTrash size={12} />
                 {t(lang, "clearQueue")}
               </button>
-              <button class="btn danger sm" onClick={() => setDeviceAction("interrupt_current")}>
+              <button class="btn danger sm" onClick={() => confirmDeviceAction("interrupt_current")}>
                 <IconStop size={11} />
                 {t(lang, "interruptNow")}
               </button>
@@ -1644,7 +1669,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
               <span class="muted">
                 {wsConnected
                   ? "已连接本地 ComfyUI"
-                  : `等待连接 ${state?.settings.comfyUrl || "http://127.0.0.1:8188"}`}
+                  : `等待连接 ${studioEndpoint(state) || "http://127.0.0.1:8188"}`}
               </span>
             )}
             {ramTotal > 0 && (
@@ -1664,7 +1689,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
               </span>
             )}
           </div>
-          {state?.settings.comfyUrl && <span class="endpoint-tag">{state.settings.comfyUrl}</span>}
+          {studioEndpoint(state) && <span class="endpoint-tag">{studioEndpoint(state)}</span>}
         </div>
 
         <nav class="tabs" aria-label="Studio Navigation">
@@ -1741,7 +1766,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                   <IconList size={12} />
                   {t(lang, "peekQueue")}
                 </button>
-                <button class="btn sm" onClick={() => setDeviceAction("clear_history")}>
+                <button class="btn sm" onClick={() => confirmDeviceAction("clear_history")}>
                   <IconTrash size={12} />
                   {t(lang, "clearHistory")}
                 </button>
@@ -1907,7 +1932,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                     <strong>ComfyUI Desktop 外部任务运行中</strong>
                     <span class="endpoint-tag">{state.externalExecution.promptId.slice(0, 12)}</span>
                   </div>
-                  <button class="btn danger sm" onClick={() => setDeviceAction("interrupt_current")}>
+                  <button class="btn danger sm" onClick={() => confirmDeviceAction("interrupt_current")}>
                     <IconStop size={11} />
                     {t(lang, "interruptNow")}
                   </button>

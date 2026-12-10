@@ -510,7 +510,7 @@ export async function startMockComfyServer(options = {}) {
     if (req.method === "POST" && pathname.startsWith("/api/userdata/")) {
       await readBody();
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end("{}");
+      res.end(JSON.stringify(decodeURIComponent(pathname.slice("/api/userdata/".length))));
       return;
     }
 

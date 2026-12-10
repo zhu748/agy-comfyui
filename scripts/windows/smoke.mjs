@@ -9,6 +9,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
 
 const bundle = fileURLToPath(new URL("../../", import.meta.url));
 const usage = "node scripts/windows/smoke.mjs [--url http://127.0.0.1:8188] [--generate]";
@@ -213,12 +214,14 @@ async function run(o) {
     const listing = await client.request("tools/list", {});
     for (const name of [
       "connect",
+      "get_settings",
       "system_info",
       "list_nodes",
       "list_models",
       "import_workflow",
       "validate_workflow",
       "run_workflow",
+      "find_submission",
       "wait_job",
       "get_outputs",
     ])
@@ -244,8 +247,16 @@ async function run(o) {
       );
     }
     const sysInfo = await use("system_info");
+    let liveTransport = cnn.ws?.connected || sysInfo.ws?.connected;
+    // HTTP readiness and the WS upgrade are separate. A route fallback can
+    // legitimately finish after the first system snapshot.
+    const deadline = performance.now() + 4500;
+    while (cnn.connected === true && !liveTransport && performance.now() < deadline) {
+      await delay(100, undefined, { signal: controller.signal });
+      liveTransport = (await use("get_settings", {}, 5000)).connection?.connected === true;
+    }
     check(
-      cnn?.connected === true && (cnn.ws?.connected || sysInfo.ws?.connected),
+      cnn?.connected === true && liveTransport,
       "ComfyUI WebSocket 未连通。",
     );
     pass("本机 ComfyUI HTTP + WebSocket 已连接：" + clean(cnn.url));
@@ -281,9 +292,11 @@ async function run(o) {
     const { graph, name } = await colorCard(),
       wf = (await use("import_workflow", { name: "Windows 本机验收色卡", workflowJson: graph })).workflow;
     check(wf?.id, "未能导入本地色卡。");
-    const v = await use("validate_workflow", { workflowId: wf.id });
+    const pinned = { workflowId: wf.id, expectedWorkflowUpdatedAt: wf.updatedAt, expectedComfyUrl: cnn.url };
+    const v = await use("validate_workflow", { ...pinned, includePlan: true });
     check(
-      v.valid === true && v.missingNodes?.length === 0 && v.missingModels?.length === 0,
+      v.valid === true && v.liveValidated === true && v.missingNodes?.length === 0 && v.missingModels?.length === 0 &&
+      v.executionPlan?.workflowUpdatedAt === wf.updatedAt && v.executionPlan?.comfyUrl === cnn.url,
       "色卡未通过实时节点校验：" +
         clean(
           v.issues
@@ -296,12 +309,10 @@ async function run(o) {
     info("仅提交一次。将保留 ComfyUI 输出目录中的 agy-studio/" + name + "*.png。");
     attempt = true;
     const t = performance.now();
-    const first = (
-      await use("run_workflow", {
-        workflowId: wf.id,
-        mode: "async",
-      })
-    ).job;
+    const idempotencyKey = "local-smoke-" + randomUUID();
+    const request = { ...pinned, idempotencyKey, mode: "async" };
+    const submitted = await use("run_workflow", request);
+    const first = submitted.job;
     check(first?.id, "提交结果缺少任务 ID。");
     info(
       "任务 ID：" +
@@ -320,6 +331,12 @@ async function run(o) {
         ((performance.now() - t) / 1000).toFixed(2) +
         " 秒（不是界面或事件传输延迟）。",
     );
+    const found = await use("find_submission", { idempotencyKey });
+    check(found.found === true && found.job?.id === first.id, "未能按原幂等键找回任务。");
+    const replay = await use("run_workflow", request);
+    check(replay.replayed === true && replay.jobIds?.length === 1 && replay.jobIds[0] === first.id,
+      "原请求重放未返回相同任务 ID。");
+    pass("原提交键可找回同一个任务，重放返回原 ID。");
     const media = await use("get_outputs", { jobId: first.id, includeImageBlocks: true });
     const outputs = media.assets;
     const im =

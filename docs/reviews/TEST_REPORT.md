@@ -1,10 +1,39 @@
+# 本轮 AGY 与 ComfyUI 验收 · 基线 `6a970cb`
+
+环境为 Linux，Node.js 24.22.3，Chromium 156.0.8078.79，官方 Antigravity CLI 1.5.28，官方 ComfyUI 0.48.0（`96489a7`，PyTorch CPU）。两个 ComfyUI 实例使用独立的用户和输出目录。验收工作流采用无需模型的本地节点。
+
+| 验收点 | 结果和证据 |
+| --- | --- |
+| 官方 AGY 安装 | 官方严格校验返回零条问题。安装到隔离配置后，`agy plugin list --json` 显示插件已启用，并登记了 MCP 服务、规则、技能和 Hook。 |
+| 已装插件 → 真实 ComfyUI | 从 AGY 安装目录读取清单并启动原生模式的 stdio 服务。握手返回 45 个工具与两个 MCP Apps 资源。验收客户端按宿主协议提供测试会话标识。 |
+| 选设备与失败恢复 | 实际连接失败后仍能访问原设备。切至第二个实例后，携带旧地址的运行和清队列请求被拒绝，第二台无新增历史。旧键重放回到原任务，第一台的归档仍可读。 |
+| 转图、参数与幂等 | v1 画布导入后将宽修改为 144，并只选输出节点 2。收到 WebSocket 进度与一张 144×96 PNG。用幂等键找回和重放后，设备历史仍只增加一条。 |
+| 保存、同步和输入上传 | 将新版本的执行图写入 userdata 中的嵌套 `.JSON` 文件。按 ComfyUI API 回读宽度为 152，并从同一目录同步回来。旧模板版本被拒绝。将原 PNG 上传，再用真实 `LoadImage` 生成 144×96 输出。 |
+| 批次与队列 | 托管批次从暂停开始，跳过第二项后恢复，逐项得到「完成、跳过、完成」。从第二台设备的队列取得关联回执，并定向取消仍在等待的外部任务；设备确认该项已移除。 |
+| 代理与进度文字 | 用只暴露 `/api/*` 的回环代理访问第一个实际实例。基线的冒烟脚本报告 WebSocket 未连通；修复后经 `/api/ws` 出图、找回原提交键并验得 128×96 PNG。真实 `GetImageSize` 结果可按原任务和节点分片回读。 |
+| 媒体 | 真实设备输出 PNG、128×96 VP9 WebM、16 kHz 单声道 1 秒 FLAC。对三种文件的设备原始响应和插件归档分片逐字节比较；使用 ffprobe 确认视频和音频格式。 |
+| Studio | 真实 Chromium 通过测试宿主打开已装插件的 Studio。在面板点击「一键运行」，检查发出的设备地址和模板版本，最终在真实 ComfyUI 历史确认一张图。 |
+
+`npm run verify` 共 516 项，507 项通过、9 项条件跳过、0 项失败。跳过项需要未提供的历史安装包、解包目录或未受管上游样本。最终运行文件另通过 48 项定向回归，冒烟命令通过 3 项回归。安装包和源码包均核对逐文件哈希、公共运行文件和解包后的 MCP 握手。
+
+真实 AGY 对话调用等待 Google 登录。CLI 已实机验证安装与清单读取；生成链路由测试客户端从安装目录启动。GPU、Windows Desktop 宿主和 Sidecar 会话通知的验收状态为待测。
+
+可用下列命令复跑完整回归与一张实际无模型色卡。
+
+```bash
+AGY_REQUIRE_CLI=1 AGY_CHROMIUM=/usr/bin/chromium npm run verify
+node scripts/windows/smoke.mjs --url http://127.0.0.1:8188 --generate
+```
+
+---
+
 # agy-comfyui 0.2.2 合入验收
 
 以 `zhu748/agy-comfyui` 的 `9137d60` 为基准，在 Linux 运行仓库的完整 `npm run verify`。165 项测试中 155 项通过、10 项按原测试条件跳过、0 项失败。官方 `agy 1.5.27` 严格校验通过。
 
 新增测试使用实际打包的 stdio MCP 入口、回环 ComfyUI 模拟服务和真实 Chromium 沙箱，覆盖外部任务接管与隔离、迟到的历史、64 位 Seed 实际 HTTP 请求体、选择输出、持久批次控制，以及拒绝提交后的任务 ID 和节点错误。原工作台的旧档恢复与结果浏览链路继续通过。一次原链路测试中，采样到 DOM 为 60 毫秒，完成到 DOM 为 53 毫秒。
 
-Windows GPU、本机 Antigravity App 及真实 Agent 唤醒仍需在目标设备验收。[合并记录](docs/CONTROL-MERGE.md)
+Windows GPU、本机 Antigravity App 及真实 Agent 唤醒仍需在目标设备验收。[合并记录](CONTROL-MERGE.md)
 
 ---
 
@@ -12,7 +41,7 @@ Windows GPU、本机 Antigravity App 及真实 Agent 唤醒仍需在目标设备
 
 ## 本轮验证了什么
 
-两个真实旧版本的源码和安装包均核对 SHA-256；以旧 MCP 写入资料，再从 GitHub Studio 的普通入口读取、运行、搜索、导出和回退。0.2.0 的通过结果不计入 0.2.1。下方保留原 0.2.0 历史报告供比较。新功能对照与有意不移植项见 [行为矩阵](docs/PARITY-0.2.1.md)。
+两个真实旧版本的源码和安装包均核对 SHA-256；以旧 MCP 写入资料，再从 GitHub Studio 的普通入口读取、运行、搜索、导出和回退。0.2.0 的通过结果不计入 0.2.1。下方保留原 0.2.0 历史报告供比较。新功能对照与有意不移植项见 [行为矩阵](PARITY-0.2.1.md)。
 
 | 在 0.2.0 安装包观察到的异常 | 0.2.1 验收场景 |
 |---|---|
@@ -47,7 +76,7 @@ Windows GPU、本机 Antigravity App 及真实 Agent 唤醒仍需在目标设备
 | 项目全量 | **129/129**，0 失败、0 跳过。包括原 GitHub 套件、移植的旧版回归及合并专属用例。使用 Node 24.22.3、归属脚本覆盖 105 个包/版本（含打包器），SDK stdio、WS、mock ComfyUI、Playwright Chromium 158、官方 agy 1.5.27 和 Linux PowerShell。 |
 | 最低 Node 版本 | Node **22.15.0** 对合并入口、三方工作流迁移和隔离协议回归额外运行 **9/9**。 |
 | 官方插件格式 | 分别对目录和安装 ZIP 运行 `agy plugin validate --strict`，无 findings；1 个 MCP、1 个 Sidecar 定义、1 组 Hook 组件文件、1 个 Skill、1 个规则组件。校验不等于启动，也不等于替用户安装。 |
-| 单服务的整合 | SDK 读取发行配置启动唯一 MCP；实际 tools/list、resources/list 和入口元数据见 [MCP-INVENTORY.json](docs/MCP-INVENTORY.json)。全屏与侧栏均打开相同 studio.html，另只有 inline-card.html。普通 API 对同一幂等键只提交一次；恢复旧键后同一列表展示旧和新记录，不扫描其他人的库。 |
+| 单服务的整合 | SDK 读取发行配置启动唯一 MCP；实际 tools/list、resources/list 和入口元数据见 [MCP-INVENTORY.json](../MCP-INVENTORY.json)。全屏与侧栏均打开相同 studio.html，另只有 inline-card.html。普通 API 对同一幂等键只提交一次；恢复旧键后同一列表展示旧和新记录，不扫描其他人的库。 |
 | 消息、界面和媒体 | 在真实 Chromium 的沙箱 iframe 中运行 GitHub Studio、监听实际 stdio 和 WebSocket。针对旧纪录恢复、同屏新旧列表、18/28 节点采样进度、固定预览、结果 PNG 解码、设备级确认/撤销、任务卡归属与未确认状态做回归。旧独立工作室页面已删除，没有把其历史浏览器测试计作本版实际通过项。 |
 | 运行与权限 | 多进程写入/任务去重、断线恢复、重连前后乱序事件、早到终态与迟到历史、并发任务预览归属、错误/中断/待确认提交、跨域目录禁止、8 MiB 音频跨代理传输、主进程交接及正常关闭。 |
 | 通知链路 | 在临时 profile 和测试 agentapi 上验原会话绑定/新会话选项、旧绑定及过期回执拒绝、撤销、完成前后崩溃与不重复投递。**未向真实用户或模型发通知**。 |

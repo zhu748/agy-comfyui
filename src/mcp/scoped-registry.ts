@@ -154,9 +154,9 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     }
     if(k==='open_session')return callScoped(broker,'open_session',raw,e);
     if(explicit && (!has(k)||k==='read_completion'))throw Error('该操作不接受旧工作区密钥。');
-    function unsupportedLegacyRead(){return raw.expectedWorkflowUpdatedAt !== undefined || raw.parameterView !== undefined || raw.connectionView !== undefined || raw.editorView !== undefined || raw.includeNodeCandidates!==undefined || (k==='ui_workflow_action' && raw.action==='read_editor');}
+    function unsupportedLegacyRead(){return raw.expectedWorkflowUpdatedAt !== undefined || raw.expectedComfyUrl !== undefined || raw.parameterView !== undefined || raw.connectionView !== undefined || raw.editorView !== undefined || raw.includeNodeCandidates!==undefined || (k==='ui_workflow_action' && raw.action==='read_editor');}
     const legacyReadError = () => text({ code:'WORKFLOW_OPTION_UNSUPPORTED', submitted:false,
-      error:'旧工作室不支持此原生模板选项（版本、参数分页、连线视图或本机节点线索）；未执行。请导入原生工作流库后再使用。' },true);
+      error:'旧工作室不支持此原生模板选项（设备或版本约束、参数分页、连线视图或本机节点线索）；未执行。请导入原生工作流库后再使用。' },true);
     if(k==='ui_workflow_action'&&raw.includeNodeCandidates!==undefined&&raw.action!=='validate')
       return text({code:'WORKFLOW_OPTION_UNSUPPORTED',submitted:false,error:'本机节点线索只可和 validate 一起读取；未执行。'},true);
     if(k==='get_job' && raw.textView!==undefined && raw.reconcile===true)
@@ -311,11 +311,11 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       if(k==='create_receipt'&&!targetPrivate)return text(await native.issueNativeReceipt(ctx.store,raw.jobId,owner));
       if(k==='get_media'&&!targetPrivate)return text(await native.getNativeMedia(ctx.store,raw.jobId,owner,{
         outputId:raw.outputId,offset:raw.offset,limit:raw.limit,mediaRevision:raw.mediaRevision,signal:e.signal,
-        deviceSignal:ctx.client.getEndpointSignal(),
+        device:ctx.client,
       }));
       if(k==='get_preview'&&!targetPrivate)return text(await native.getNativePreview(ctx.store,raw.jobId,owner,raw));
       if(k==='output_path'&&!targetPrivate){
-        const p=await native.nativeOutputPath(ctx.store,raw.jobId,owner,raw as any);
+        const p=await native.nativeOutputPath(ctx.store,raw.jobId,owner,{outputId:raw.outputId,device:ctx.client});
         if(raw.openDirectory){
           e.signal.throwIfAborted();
           const dir=path.dirname(p.path);
@@ -386,7 +386,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       if(['list_jobs','list_workflows','get_outputs','ui_state','snapshot'].includes(k))
         return merged(k,raw,e,key,scope.contextId);
       if(k==='ui_workflow_action'&&raw.action==='run'){
-        const r=await callback('run_workflow',keep({workflowId:raw.workflowId,expectedWorkflowUpdatedAt:raw.expectedWorkflowUpdatedAt,params:raw.params,loadArea:raw.loadArea,paramOverrides:raw.paramOverrides,batchCount:raw.batchCount,front:raw.front,outputNodes:raw.outputNodes,managedBatch:raw.managedBatch,startPaused:raw.startPaused,seedStrategy:raw.seedStrategy,seedKey:raw.seedKey,idempotencyKey:raw.idempotencyKey,mode:'async'}),e);
+        const r=await callback('run_workflow',keep({workflowId:raw.workflowId,expectedWorkflowUpdatedAt:raw.expectedWorkflowUpdatedAt,expectedComfyUrl:raw.expectedComfyUrl,params:raw.params,loadArea:raw.loadArea,paramOverrides:raw.paramOverrides,batchCount:raw.batchCount,front:raw.front,outputNodes:raw.outputNodes,managedBatch:raw.managedBatch,startPaused:raw.startPaused,seedStrategy:raw.seedStrategy,seedKey:raw.seedKey,idempotencyKey:raw.idempotencyKey,mode:'async'}),e);
         const d=unpack(r);
         if(r.isError && d.job?.submissionStatus!=='rejected')return r;
         return text({...d,ok:!r.isError,jobs:d.jobs??(d.job?[d.job]:[])});
@@ -443,7 +443,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
           if(st.isFile()&&st.size<32768){const state=JSON.parse(await fs.promises.readFile(path,'utf8')),ts=Date.parse(state.updatedAt),age=Date.now()-ts;
             if(Number.isFinite(ts))sidecar={state:state.running===false?'stopped':age>=0&&age<30000?'recent-heartbeat':'stale-heartbeat',lastHeartbeat:new Date(ts).toISOString()};}
         }catch{/* Stopped/never-enabled is a diagnostic, not evidence of failure. */}
-        return text({version:VERSION,isTestBuild:VERSION.includes('-'),updateChannel:'main',settings:ctx.store.getSettings(),connection:ctx.ws.getStatus(),sidecar,linkedLegacy:!!key});
+        return text({version:VERSION,isTestBuild:VERSION.includes('-'),updateChannel:'main',settings:ctx.store.getSettings(),activeComfyUrl:ctx.client.getBaseUrl(),connection:ctx.ws.getStatus(),sidecar,linkedLegacy:!!key});
       }
       if(k==='debug_log'){
         const rows=ctx.store.listJobs().filter(visibleJob).slice(0,80).map(j=>({jobId:j.id,status:j.status,at:j.completedAt??j.startedAt??j.createdAt}));

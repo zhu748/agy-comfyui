@@ -1,4 +1,4 @@
-> 上游 95fe7f6 原研究记录，不是本次整合版的验收结果。当前结论以本包根目录 RESEARCH.md 为准。
+> 上游 95fe7f6 原研究记录，不是本次整合版的验收结果。当前结论以同目录的 [RESEARCH.md](RESEARCH.md) 为准。
 
 # RESEARCH.md — Antigravity 插件机制与 ComfyUI 协议调研报告
 

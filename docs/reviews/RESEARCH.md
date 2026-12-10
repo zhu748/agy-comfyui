@@ -1,6 +1,6 @@
 # Antigravity 与 ComfyUI：证据和边界
 
-本次整合使用上游 GitHub 快照及两份实际交付源码。2026-12-09 复核了 [Google 插件结构](https://antigravity.google/docs/build-plugins/)、[MCP Apps](https://antigravity.google/docs/mcp-apps/) 和 [Sidecars](https://antigravity.google/docs/sidecars/)。[MCP 工具配置](https://antigravity.google/docs/mcp/)和[Hooks](https://antigravity.google/docs/hooks/)是下列宿主适配的依据。详细前期代码研究见[隔离实现研究记录](docs/upstream/SCOPED-RESEARCH.md)、[共享库调研记录](docs/upstream/SHARED-RESEARCH.md)；两文记录的是各自当时的实现，不替代本版说明。
+本次整合使用上游 GitHub 快照及两份实际交付源码。2026-12-09 复核了 [Google 插件结构](https://antigravity.google/docs/build-plugins/)、[MCP Apps](https://antigravity.google/docs/mcp-apps/) 和 [Sidecars](https://antigravity.google/docs/sidecars/)。[MCP 工具配置](https://antigravity.google/docs/mcp/)和[Hooks](https://antigravity.google/docs/hooks/)是下列宿主适配的依据。详细前期代码研究见[隔离实现研究记录](SCOPED-RESEARCH.md)、[共享库调研记录](SHARED-RESEARCH.md)；两文记录的是各自当时的实现，不替代本版说明。
 
 | 能力 | 本次交付如何使用 | 验证边界 |
 |---|---|---|
@@ -11,6 +11,6 @@
 | 启动新会话 | 仅用户选择且对应 Sidecar 的 projectId 配置匹配时尝试 | 与恢复原对话不同；默认关闭 |
 | Windows Desktop 动态端口 | 回环端口候选与 PID 有效性检查，原生与旧记录兼容路径共用 Desktop 端口锁读取；再验证 Comfy 系统信息与 WS | 回环 mock 和模拟目录通过；用户的真实 Desktop 安装未在开发机访问 |
 
-开源参考：[dsh-comfyui](https://github.com/fandc520/dsh-comfyui) 用作 Harness 调度、工作流转换/参数、二进制预览与资源归档对照；原共享实现的许可在 [NOTICE](NOTICE)。[comfy-mcp](https://github.com/Comfy-Org/comfy-mcp) 是独立服务，不能无缝替代这里的本地用户授权、任务恢复和宿主面板；未捆绑。端点/事件以 [ComfyUI](https://github.com/Comfy-Org/ComfyUI) 的公开实现为依据。没有私有数据库、宿主进程注入或云出图通路。
+开源参考：[dsh-comfyui](https://github.com/fandc520/dsh-comfyui) 用作 Harness 调度、工作流转换/参数、二进制预览与资源归档对照；原共享实现的许可在 [NOTICE](../../NOTICE)。[comfy-mcp](https://github.com/Comfy-Org/comfy-mcp) 是独立服务，不能无缝替代这里的本地用户授权、任务恢复和宿主面板；未捆绑。端点/事件以 [ComfyUI](https://github.com/Comfy-Org/ComfyUI) 的公开实现为依据。没有私有数据库、宿主进程注入或云出图通路。
 
 **0.2.1 进度复核**：[MCP 官方 TypeScript SDK 的进度语义](https://ts.sdk.modelcontextprotocol.io/v2/servers/logging-progress-cancellation)要求同一 token 的进度递增；未知总量不填 total。本插件仍用锁定的 SDK 版本，未升级宿主协议：两个采样节点可分别从 1 开始，真实步数在 message/Studio 呈现，协议序号按请求计数。

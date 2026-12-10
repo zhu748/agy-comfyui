@@ -151,6 +151,7 @@ export interface ComfyJob {
   studioScope?: string; // trusted native Studio context; not an MCP credential
   receiptKeepUntil?: number; // keep metadata while a native read-only receipt is valid
   historySignalAt?: string; // durable, non-authoritative end hint for targeted history recovery
+  observedMediaNodes?: string[]; // bounded evidence from this job's executed events, before history is committed
   revision?: number; // monotonic v1-compatible revision for event/recovery arbitration
   id: string; // stable internal agy-comfyui job ID
   comfyUrl?: string; // Comfy instance pinned when this job was submitted

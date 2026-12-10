@@ -61,6 +61,8 @@ description: 使用 agy-comfyui 插件操作本地 Windows ComfyUI Desktop 生�
 
 对耗时或只想运行个别输出的请求，先将实际 `params`、`outputNodes` 和 `includePlan:true` 传给 `comfyui_validate_workflow`。读 `valid`、`liveValidated` 以及 `executionPlan.outputSelection.status`，不要只看 MCP 调用是否成功。若只验证了整图结构或返回 `unverified`，不能说所选分支已经核过。计划不会排队；获得运行授权后，原样传入所核对的参数和分支，另带这次意图的稳定 `idempotencyKey`。旧档不支持这个计划时，不要静默换图提交。
 
+把计划的 `executionPlan.comfyUrl` 作为 `expectedComfyUrl` 随同提交。设备控制也可传入刚核对的地址。若返回 `COMFY_ENDPOINT_MISMATCH`，按返回地址核对所选设备再重新校验。已有幂等键仍可在原会话查回原任务。连接失败时，`attemptedUrl` 是尝试的地址，`url` 是保留的当前地址。
+
 ### 批次停住或只收到部分回执
 
 - 按原键调用 `comfyui_find_submission`。原生多项预留的 `entries` 是按顺序排列的本地证据：`reservation_only` 不表示排队；`unconfirmed` 不表示被拒绝。只对明确存在、属于本次意图的任务 ID 调 `comfyui_get_job` 或 `comfyui_wait_job`。

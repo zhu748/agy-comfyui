@@ -6,12 +6,12 @@ import path from "node:path";
 import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { ComfyClient, ComfyResponseTooLargeError } from "../src/comfyui/client.ts";
+import { ComfyClient, ComfyResponseTooLargeError, UserDataSaveUnconfirmedError } from "../src/comfyui/client.ts";
 import { ComfyWsMonitor } from "../src/comfyui/ws-monitor.ts";
 import { JobManager } from "../src/jobs/job-manager.ts";
 import { PluginStore } from "../src/store/store.ts";
 import { createComfyMcpRuntime } from "../src/mcp/server.ts";
-import { mock } from "./scoped/engine/mock.mjs";
+import { descriptor, mock, PNG, until } from "./scoped/engine/mock.mjs";
 
 const devUrl = "http://127.0.0.1:8188";
 const tmpStore = (t) => {
@@ -67,6 +67,30 @@ test("workflow listing and file reading enforce their byte budgets before buffer
   assert.equal(calls, 1);
   await assert.rejects(client.getUserDataFile("workflows/example.json"), ComfyResponseTooLargeError);
   assert.equal(calls, 2);
+});
+
+test("userdata save requires the device to acknowledge the exact destination", async () => {
+  const client = new ComfyClient(devUrl);
+  const path = "workflows/sub/sample.JSON";
+  const responses = [
+    Response.json("workflows\\sub\\sample.JSON"),
+    Response.json("workflows/sub/another.JSON"),
+    new Response(null, { status: 204 }),
+    new Response("internal error", { status: 500 }),
+    new Response("already exists", { status: 409 }),
+  ];
+  client.requestRaw = async (route, init) => {
+    assert.equal(route, "/api/userdata/" + encodeURIComponent(path) + "?overwrite=false");
+    assert.equal(init.method, "POST");
+    return responses.shift();
+  };
+  const save = () => client.saveUserDataFile("sub/sample.JSON", "{}", { overwrite: false });
+  assert.equal(await save(), path);
+  for (const status of [200, 204, 500])
+    await assert.rejects(save, error => error instanceof UserDataSaveUnconfirmedError &&
+      error.targetPath === path && error.status === status);
+  await assert.rejects(save, /HTTP 409/);
+  assert.equal(responses.length, 0);
 });
 
 test("prompt send fence runs after route negotiation and prevents late admissions", async (t) => {
@@ -127,8 +151,71 @@ async function toolFixture(t, options = {}) {
     return unpack(result);
   };
   await call("connect", { url: device.base, autoDetect: false });
-  return {call, raw, unpack, device, runtime};
+  return {call, raw, unpack, device, runtime, objectInfo};
 }
+
+test("a failed connection probe preserves the selected device and its existing monitor", async t => {
+  const { call, raw, unpack, device, runtime } = await toolFixture(t);
+  const unreachable = await mock({ failStats: true });
+  t.after(() => unreachable.stop());
+  await runtime.ws.ready();
+  const firstSocket = device.sockets.get(runtime.ws.getClientId());
+  const failed = await raw("connect", { url: unreachable.base, autoDetect: true });
+  const receipt = unpack(failed);
+  assert.equal(failed.isError, true);
+  assert.equal(receipt.code, "COMFY_CONNECT_FAILED");
+  assert.equal(receipt.attemptedUrl, unreachable.base);
+  assert.equal(receipt.url, device.base);
+  assert.equal((await call("system_info", {})).url, device.base);
+  const { settings, activeComfyUrl } = await call("get_settings", {});
+  assert.equal(settings.comfyUrl, device.base);
+  assert.equal(settings.autoDetect, false);
+  assert.equal(activeComfyUrl, device.base);
+  assert.equal(device.sockets.get(runtime.ws.getClientId()), firstSocket);
+  assert.equal(unreachable.wsCount, 0);
+});
+
+test("native validation, run and controls honor the reviewed device, while replay can recover across a switch", async t => {
+  const { call, raw, unpack, device, runtime, objectInfo } = await toolFixture(t);
+  const next = await mock({ objectInfo });
+  t.after(() => next.stop());
+  const { workflow } = await call("import_workflow", { workflowJson: smoke, name: "Pinned device" });
+  const request = {
+    workflowId: workflow.id, expectedWorkflowUpdatedAt: workflow.updatedAt, expectedComfyUrl: device.base,
+  };
+  const plan = await call("validate_workflow", { ...request, includePlan: true });
+  assert.equal(plan.valid, true);
+  assert.equal(plan.executionPlan.comfyUrl, device.base);
+  const run = { ...request, mode: "async", idempotencyKey: "accepted-on-first-device" };
+  const accepted = await call("run_workflow", run);
+  assert.equal(accepted.submitted, true);
+
+  // A preference edited by another process does not identify this runtime's
+  // selected connection or the source of the telemetry it returns.
+  runtime.store.updateSettings({ comfyUrl: next.base });
+  const snapshot = await call("ui_state", {});
+  assert.equal(snapshot.settings.comfyUrl, next.base);
+  assert.equal(snapshot.activeComfyUrl, device.base);
+  assert.equal(snapshot.systemStats.system.os, "mock");
+
+  await call("connect", { url: next.base, autoDetect: false });
+  for (const [tool, args] of [
+    ["validate_workflow", { ...request, includePlan: true }],
+    ["run_workflow", { ...run, idempotencyKey: "fresh-stale-device" }],
+    ["ui_workflow_action", { ...request, action: "run", idempotencyKey: "fresh-stale-studio" }],
+    ["control", { expectedComfyUrl: device.base, action: "free_memory_only" }],
+    ["ui_job_action", { expectedComfyUrl: device.base, action: "clear_pending_queue", confirm: true }],
+  ]) {
+    const refused = await raw(tool, args);
+    assert.equal(refused.isError, true);
+    assert.equal(unpack(refused).code, "COMFY_ENDPOINT_MISMATCH");
+    assert.equal(unpack(refused).submitted, false);
+  }
+  assert.equal((await call("find_submission", { idempotencyKey: "fresh-stale-device" })).found, false);
+  assert.equal((await call("run_workflow", run)).job.id, accepted.job.id);
+  assert.equal(device.wirePrompts.length, 1);
+  assert.ok(next.requests.every(route => !route.startsWith("POST ")));
+});
 
 test("API userdata export includes saved edits and guards revision and overwrite", async (t) => {
   const userData = new Map();
@@ -186,6 +273,50 @@ test("interrupted batch retains known jobs and cannot switch to a second device"
   assert.equal(replay.replayed,true);
   assert.deepEqual(replay.jobIds,result.jobIds);
   assert.equal(device.posts.length,1);
+});
+
+test("a lost prompt acknowledgement stops a batch with an exact recovery key", async t => {
+  const { call, device } = await toolFixture(t, {
+    onSubmit(server, id, _data, _req, res) {
+      if (server.posts.length === 2) res.destroy();
+    },
+  });
+  const args = { workflowJson: smoke, batchCount: 4, mode: "async", idempotencyKey: "lost-batch-ack" };
+  const result = await call("run_workflow", args);
+  assert.equal(result.code, "BATCH_DISPATCH_INTERRUPTED");
+  assert.equal(result.failedBatchIndex, 1);
+  assert.equal(result.remainingUnattempted, 2);
+  assert.equal(result.submitted, true);
+  assert.equal(result.pendingConfirmation, true);
+  assert.equal(result.jobs[1].submissionStatus, "unconfirmed");
+  assert.equal(result.jobIds.length, 4);
+  assert.deepEqual((await call("run_workflow", args)).jobIds, result.jobIds);
+  const found = await call("find_submission", { idempotencyKey: args.idempotencyKey });
+  assert.deepEqual(found.entries.slice(2).map(row => row.submissionStatus), ["reservation_only", "reservation_only"]);
+  assert.equal(device.wirePrompts.length, 2);
+});
+
+test("native jobs keep waiting when success history is incomplete or contradicts observed media", async t => {
+  const { call, device, runtime } = await toolFixture(t);
+  const { job } = await call("run_workflow", { workflowJson: smoke, mode: "async" });
+  const output = { images: [descriptor("confirmed-native.png")] };
+  const status = { status_str: "success", completed: true };
+  device.media.set("confirmed-native.png", PNG);
+  device.event(job.promptId, "executed", { node: "2", output });
+  await until(() => runtime.store.getJob(job.id)?.observedMediaNodes?.includes("2"));
+
+  for (const fragment of [{}, { outputs: [] }, { outputs: { 2: null } }, { outputs: {} }]) {
+    device.history.set(job.promptId, { status, ...fragment });
+    const read = await call("get_job", { jobId: job.id, reconcile: true });
+    assert.notEqual(read.job.status, "completed");
+  }
+  const waiting = call("wait_job", { jobId: job.id, timeoutSec: 3 });
+  device.finish(job.promptId, { outputs: { 2: output }, notify: false });
+  const { job: done } = await waiting;
+  assert.equal(done.status, "completed");
+  assert.equal((await call("get_outputs", { jobId: job.id, includeImageBlocks: false })).assets[0].filename,
+    "confirmed-native.png");
+  assert.equal(device.wirePrompts.length, 1);
 });
 
 test("retry reuses its verified catalog, records lineage and retains its key if dispatch is interrupted", async (t) => {

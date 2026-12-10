@@ -18,6 +18,29 @@ const target = "http://127.0.0.1:8188";
 const batchId = "batch_" + "b".repeat(32);
 const jobId = "job_" + "a".repeat(32);
 
+test("WebSocket connects through the official API alias when the direct route is absent", async t => {
+  const upgrades = [];
+  const server = http.createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  server.on("upgrade", (req, socket, head) => {
+    const route = new URL(req.url, "http://127.0.0.1");
+    upgrades.push(route.pathname);
+    if (route.pathname === "/api/ws") wss.handleUpgrade(req, socket, head, () => {});
+    else socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const ws = new ComfyWsMonitor({ httpUrl: "http://127.0.0.1:" + server.address().port });
+  t.after(async () => {
+    ws.stop();
+    for (const peer of wss.clients) peer.terminate();
+    await new Promise(resolve => wss.close(resolve));
+    await new Promise(resolve => server.close(resolve));
+  });
+  await ws.ready(2000);
+  assert.deepEqual(upgrades, ["/ws", "/api/ws"]);
+  assert.equal(new URL(ws.getStatus().url).pathname, "/api/ws");
+});
+
 async function until(predicate) {
   for (let n = 0; n < 150; n++) {
     if (predicate()) return;

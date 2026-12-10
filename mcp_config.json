@@ -20,7 +20,13 @@
         "comfyui_import_workflow": {
           "eager": true
         },
+        "comfyui_validate_workflow": {
+          "eager": true
+        },
         "comfyui_run_workflow": {
+          "eager": true
+        },
+        "comfyui_find_submission": {
           "eager": true
         },
         "comfyui_wait_job": {

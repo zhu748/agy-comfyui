@@ -123,7 +123,8 @@ test('MCP does not switch the active device if the settings write fails', { time
   const failedSave = await f.raw('ui_settings_action', { action: 'save', settings: { comfyUrl: newer.base } });
   assert.equal(failedSave.isError, true);
   assert.equal((await f.call('system_info')).url, old.base);
-  assert.ok(newer.requests.every(route => !route.endsWith('/system_stats')));
+  assert.deepEqual(newer.requests, ['GET /system_stats'], 'only the read-only candidate probe reached the new device');
+  assert.equal(newer.wsCount, 0);
 });
 
 test('a newer explicit connect beats startup discovery without stranding persisted batches', { timeout: 15000 }, async t => {

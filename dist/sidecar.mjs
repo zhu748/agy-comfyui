@@ -6798,6 +6798,13 @@ var ComfyQueueMutationError = class extends ComfyClientError {
     this.name = "ComfyQueueMutationError";
   }
 };
+var UserDataSaveUnconfirmedError = class extends ComfyClientError {
+  constructor(targetPath, status) {
+    super("ComfyUI \u672A\u786E\u8BA4\u76EE\u6807\u5DE5\u4F5C\u6D41\u5DF2\u4FDD\u5B58\u3002\u8BF7\u5148\u5728\u539F\u8BBE\u5907\u6838\u5BF9\u76EE\u6807\u6587\u4EF6\u3002", status);
+    this.targetPath = targetPath;
+    this.name = "UserDataSaveUnconfirmedError";
+  }
+};
 var UPLOAD_RECEIPT_TTL_MS = 24 * 60 * 60 * 1e3;
 var MAX_UPLOAD_RECEIPTS = 256;
 var MAX_UPLOAD_RECEIPT_FILE_BYTES = 2 * 1024 * 1024;
@@ -6898,18 +6905,24 @@ var ComfyClient = class {
   }
   setEndpoint(baseUrl, allowRemote = this.allowRemote) {
     const next = assertAllowedComfyUrl(baseUrl, allowRemote);
-    if (next !== this.baseUrl) {
-      this.endpointRevision++;
-      const previousEndpoint = this.endpointAbort;
-      this.endpointAbort = new AbortController();
-      previousEndpoint.abort(new Error("ComfyUI endpoint changed."));
-    }
     this.allowRemote = allowRemote;
+    if (next === this.baseUrl) return;
+    this.endpointRevision++;
+    const previousEndpoint = this.endpointAbort;
+    this.endpointAbort = new AbortController();
     this.baseUrl = next;
     this.catalogReads = /* @__PURE__ */ new WeakSet();
     this.latestCatalog = void 0;
     this.apiPrefix = "";
     this.routeKnown = false;
+    previousEndpoint.abort(new Error("ComfyUI endpoint changed."));
+  }
+  /** Transfer the route discovered by a successful, read-only connection probe. */
+  useVerifiedEndpoint(probe) {
+    if (!probe.routeKnown) throw Error("ComfyUI endpoint has not been verified.");
+    this.setEndpoint(probe.baseUrl, probe.allowRemote);
+    this.apiPrefix = probe.apiPrefix;
+    this.routeKnown = true;
   }
   buildUrl(route) {
     const cleanRoute = route.startsWith("/") ? route : `/${route}`;
@@ -7499,7 +7512,7 @@ var ComfyClient = class {
         }
         if (typeof name !== "string") continue;
         const rel = name.replace(/\\/g, "/").replace(/^workflows\//i, "");
-        if (rel.endsWith(".json") && safeSub(rel)) collected.add(rel);
+        if (/\.json$/i.test(rel) && safeSub(rel)) collected.add(rel);
         if (collected.size >= MAX_USERDATA_WORKFLOWS) break;
       }
       return [...collected];
@@ -7540,35 +7553,53 @@ var ComfyClient = class {
       throw new Error("Invalid userdata workflow filename.");
     }
     const base = path6.posix.basename(cleanSub);
-    const finalBase = base.endsWith(".json") ? base : `${base}.json`;
+    const finalBase = /\.json$/i.test(base) ? base : `${base}.json`;
     if (!safePart(finalBase)) {
       throw new Error("Invalid userdata workflow filename.");
     }
     const dir = path6.posix.dirname(cleanSub);
     const normalizedRel = dir === "." ? `workflows/${finalBase}` : `workflows/${dir}/${finalBase}`;
-    const res = await this.requestRaw(
-      `/api/userdata/${encodeURIComponent(normalizedRel)}${options.overwrite === false ? "?overwrite=false" : ""}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: content,
-        signal: options.signal
-      },
-      1e4,
-      false,
-      options.beforeDispatch
-    );
-    await res.body?.cancel().catch(() => {
-    });
+    const selection = this.getEndpointSignal();
+    let dispatched = false;
+    let res;
+    try {
+      res = await this.requestRaw(
+        `/api/userdata/${encodeURIComponent(normalizedRel)}${options.overwrite === false ? "?overwrite=false" : ""}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: content,
+          signal: options.signal
+        },
+        1e4,
+        false,
+        () => {
+          options.beforeDispatch?.();
+          dispatched = true;
+        }
+      );
+    } catch (error) {
+      if (dispatched) throw new UserDataSaveUnconfirmedError(normalizedRel);
+      throw error;
+    }
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {
+      });
+      if (res.status >= 500 || res.status === 408)
+        throw new UserDataSaveUnconfirmedError(normalizedRel, res.status);
       throw new ComfyClientError(
         `Failed to save userdata ${normalizedRel}: HTTP ${res.status}`,
         res.status
       );
     }
-    if (res.headers.get("content-type")?.toLowerCase().includes("text/html"))
-      throw Error("ComfyUI \u672A\u8FD4\u56DE\u53EF\u8BC6\u522B\u7684\u5DE5\u4F5C\u6D41\u4FDD\u5B58\u56DE\u6267\u3002\u8BF7\u5148\u5728\u539F\u8BBE\u5907\u6838\u5BF9\u6587\u4EF6\u3002");
-    return normalizedRel;
+    try {
+      const receipt = JSON.parse((await readBounded(res, 8192)).toString("utf8"));
+      selection.throwIfAborted();
+      options.signal?.throwIfAborted();
+      if (typeof receipt === "string" && receipt.replace(/\\/g, "/") === normalizedRel) return normalizedRel;
+    } catch {
+    }
+    throw new UserDataSaveUnconfirmedError(normalizedRel, res.status);
   }
 };
 
@@ -7754,7 +7785,7 @@ ConditioningCombine ConditioningConcat ConditioningAverage ConditioningZeroOut C
 KSampler KSamplerAdvanced EmptyLatentImage EmptySD3LatentImage EmptyFlux2LatentImage EmptyHunyuanLatentVideo EmptyHunyuanLatentVideo15 EmptyLTXVLatentVideo EmptyMochiLatentVideo EmptyWanLatentVideo
 ModelSamplingDiscrete ModelSamplingSD3 ModelSamplingFlux ModelSamplingAuraFlow ModelSamplingContinuousEDM ModelSamplingContinuousV
 VAEEncode VAEEncodeTiled VAEEncodeForInpaint VAEDecode VAEDecodeTiled InpaintModelConditioning
-ImageScale ImageScaleBy ImageScaleToTotalPixels ImageCrop ImageBatch ImageFromBatch ImagePadForOutpaint ImageCompositeMasked ImageInvert ImageBlur ImageSharpen ImageQuantize EmptyImage
+ImageScale ImageScaleBy ImageScaleToTotalPixels ImageCrop ImageBatch ImageFromBatch ImagePadForOutpaint ImageCompositeMasked ImageInvert ImageBlur ImageSharpen ImageQuantize EmptyImage GetImageSize
 SolidMask FeatherMask InvertMask GrowMask CropMask ThresholdMask MaskComposite MaskToImage ImageToMask LatentCompositeMasked SetLatentNoiseMask
 LatentUpscale LatentUpscaleBy LatentAdd LatentSubtract LatentMultiply LatentInterpolate LatentCut LatentBlend RepeatLatentBatch LatentFromBatch LatentComposite LatentCrop
 LoadImage LoadImageMask PreviewImage SaveImage SaveAnimatedWEBP SaveAnimatedPNG ControlNetLoader DiffControlNetLoader ControlNetApply ControlNetApplyAdvanced
@@ -8917,12 +8948,13 @@ var JobManager = class _JobManager extends EventEmitter2 {
       }]);
     } else if (type === "executed" || type === "text_output") {
       if (!isTextOutputNodeId(ev.nodeId)) return;
+      if (type === "executed" && extractMediaRefsFromOutputMap({ [ev.nodeId]: ev.output }).length)
+        slot.events.push(["observed_media", { promptId: pid, nodeId: ev.nodeId }]);
       const captured = captureTextOutput(
         type === "executed" ? ev.output?.text : ev.text,
         { sourceTruncated: ev.sourceTruncated }
       );
-      if (!captured) return;
-      slot.events.push(["captured_text", { promptId: pid, nodeId: ev.nodeId, captured }]);
+      if (captured) slot.events.push(["captured_text", { promptId: pid, nodeId: ev.nodeId, captured }]);
     }
     if (slot.events.length > 12) slot.events.shift();
     this.early.set(pid, slot);
@@ -8936,6 +8968,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
     this.early.delete(j.promptId);
     for (const [type, ev] of slot.events) {
       if (type === "captured_text") this.recordLiveText(ev.promptId, ev.nodeId, ev.captured);
+      else if (type === "observed_media") this.recordObservedMedia(ev.promptId, ev.nodeId);
       else this.ws.emit(type, ev);
     }
     if (this.externalExecution?.promptId === j.promptId)
@@ -9444,14 +9477,9 @@ var JobManager = class _JobManager extends EventEmitter2 {
       const job = this.find(promptId);
       if (!job || isTerminal(job.status)) return;
       const refs = extractMediaRefsFromOutputMap({ [nodeId]: output });
-      if (refs.length > 0) {
-        logger.debug(
-          "job-manager",
-          `Incremental executed output on job ${job.id}: ${refs.length} files`
-        );
-      }
+      if (refs.length > 0) this.recordObservedMedia(promptId, nodeId);
       const captured = captureTextOutput(output?.text);
-      if (captured) this.recordLiveText(promptId, nodeId, captured, job);
+      if (captured) this.recordLiveText(promptId, nodeId, captured);
     });
     this.ws.on("text_output", ({ promptId, nodeId, text, sourceTruncated }) => {
       if (!promptId) return;
@@ -10169,10 +10197,8 @@ var JobManager = class _JobManager extends EventEmitter2 {
       this.finalizeCanceled(job, "ComfyUI execution interrupted (history)", void 0, entry.outputs);
       return;
     }
-    if (statusStr === "error") {
-      const errTuple = messages.find(
-        (m) => Array.isArray(m) && m[0] === "execution_error"
-      );
+    const errTuple = messages.find((m) => Array.isArray(m) && m[0] === "execution_error");
+    if (statusStr === "error" || errTuple) {
       const errPayload = errTuple?.[1] || {};
       const rawTraceback = Array.isArray(errPayload.traceback) ? errPayload.traceback.filter((line2) => typeof line2 === "string").slice(-24).map((line2) => line2.length > 400 ? `${line2.slice(0, 400)}...` : line2) : void 0;
       this.finalizeError(job, {
@@ -10186,23 +10212,29 @@ var JobManager = class _JobManager extends EventEmitter2 {
       }, entry.outputs);
       return;
     }
-    if (entry?.status?.completed || statusStr === "success" || !entry.status && entry.outputs) {
-      await this.handlePromptSuccess(job, entry);
+    const outputs2 = entry.outputs;
+    const outputMap = outputs2 && typeof outputs2 === "object" && !Array.isArray(outputs2) && Object.values(outputs2).every((value) => value && typeof value === "object" && !Array.isArray(value));
+    const success = entry?.status?.completed === true || statusStr === "success" || !entry.status && outputMap;
+    if (!success) return;
+    const refs = outputMap ? extractMediaRefsFromOutputMap(outputs2) : [];
+    if (!outputMap || !coversObservedMedia(job, refs)) {
+      this.recoverEnd(job);
+      return;
     }
+    await this.handlePromptSuccess(job, outputs2, refs);
   }
-  async handlePromptSuccess(job, history) {
+  async handlePromptSuccess(job, outputs2, refs) {
     const prior = this.completing.get(job.id);
     if (prior) return prior;
-    const pending = this.complete(job, history).finally(
+    const pending = this.complete(job, outputs2, refs).finally(
       () => this.completing.delete(job.id)
     );
     this.completing.set(job.id, pending);
     return pending;
   }
-  async complete(job, preloadedHistoryEntry) {
-    const entry = preloadedHistoryEntry;
+  async complete(job, historyOutputs, refs) {
     const epoch = this.identityEpoch;
-    if (!entry || !this.current(job) || entry.status && !entry.status.completed && entry.status.status_str !== "success") return;
+    if (!this.current(job)) return;
     const abort = new AbortController();
     const endpoint = this.client.getEndpointSignal?.();
     const signal = endpoint ? AbortSignal.any([abort.signal, endpoint]) : abort.signal;
@@ -10223,7 +10255,6 @@ var JobManager = class _JobManager extends EventEmitter2 {
       }
       return live;
     };
-    const refs = entry.outputs ? extractMediaRefsFromOutputMap(entry.outputs) : [];
     let stage;
     let unlock;
     let committed = false;
@@ -10269,6 +10300,10 @@ var JobManager = class _JobManager extends EventEmitter2 {
         }
       }
       job = { ...assertActive(true) };
+      if (!coversObservedMedia(job, refs)) {
+        this.recoverEnd(job);
+        return;
+      }
       const modelSummary = inferModelSummary(job.promptGraph);
       const now = (/* @__PURE__ */ new Date()).toISOString();
       const savedOutputs = refs.map((ref, idx) => {
@@ -10308,7 +10343,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       };
       this.commitTerminal(job, "job_completed", assets, () => {
         committed = true;
-      }, void 0, entry.outputs);
+      }, void 0, historyOutputs);
       if (committed) this.store.pruneOldJobs(120);
     } finally {
       stage?.dispose(committed);
@@ -10386,6 +10421,14 @@ var JobManager = class _JobManager extends EventEmitter2 {
     }));
     return archived;
   }
+  recordObservedMedia(promptId, nodeId) {
+    if (!isTextOutputNodeId(nodeId)) return;
+    const job = this.find(promptId);
+    if (!job || isTerminal(job.status)) return;
+    const previous = job.observedMediaNodes ?? [];
+    if (previous.length < 32 && !previous.includes(nodeId))
+      this.persistAndNotify({ ...job, observedMediaNodes: [...previous, nodeId] });
+  }
   recordLiveText(promptId, nodeId, captured, found) {
     const job = found ?? this.find(promptId);
     if (!job || isTerminal(job.status)) return;
@@ -10426,6 +10469,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
   commitTerminal(job, event, assets = [], onCommitted, observed, historyOutputs) {
     delete job.pendingPromptAck;
     delete job.pendingAckSearchStoppedAt;
+    delete job.observedMediaNodes;
     const actual = this.store.finishJob(
       job,
       assets,
@@ -10466,6 +10510,11 @@ var JobManager = class _JobManager extends EventEmitter2 {
     }
   }
 };
+function coversObservedMedia(job, refs) {
+  if (!job.observedMediaNodes?.length) return true;
+  const matched = new Set(refs.flatMap((ref) => ref.nodeIds ?? [ref.nodeId]));
+  return job.observedMediaNodes.every((nodeId) => matched.has(nodeId));
+}
 function promptIssues(value) {
   if (!value || typeof value !== "object") return;
   const issues = Object.entries(value).flatMap(([nodeId, entry]) => {
@@ -14132,10 +14181,19 @@ var BINARY_TEXT = 3;
 var BINARY_PREVIEW_IMAGE_WITH_METADATA = 4;
 var MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024;
 var MAX_BINARY_TEXT_READ_BYTES = TEXT_OUTPUT_LIMITS.maxUnits * 3 + 4;
+var promptIdPattern = /^[A-Za-z0-9_-]{1,128}$/;
+function readBinaryId(frame, offset, limit) {
+  if (frame.length - offset < 4) return;
+  const length = frame.readUInt32BE(offset);
+  const end = offset + 4 + length;
+  if (!length || length > limit || end > frame.length) return;
+  return { value: frame.toString("utf8", offset + 4, end), end };
+}
 var ComfyWsMonitor = class extends EventEmitter5 {
   clientId;
   httpUrl;
   allowRemote;
+  apiWs = false;
   ws = null;
   reconnectTimer = null;
   heartbeatTimer = null;
@@ -14253,7 +14311,8 @@ var ComfyWsMonitor = class extends EventEmitter5 {
     const parsed = new URL(this.httpUrl);
     const proto = parsed.protocol === "https:" ? "wss:" : "ws:";
     const basePath = parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "");
-    return `${proto}//${parsed.host}${basePath}/ws?clientId=${encodeURIComponent(this.clientId)}`;
+    const route = this.apiWs ? "/api/ws" : "/ws";
+    return `${proto}//${parsed.host}${basePath}${route}?clientId=${encodeURIComponent(this.clientId)}`;
   }
   start() {
     this.closedExplicitly = false;
@@ -14265,6 +14324,7 @@ var ComfyWsMonitor = class extends EventEmitter5 {
     this.clearReconnectTimer();
     this.teardownSocket();
     this.reconnectAttempt = 0;
+    this.apiWs = false;
     this.openSocket();
   }
   stop() {
@@ -14350,6 +14410,7 @@ var ComfyWsMonitor = class extends EventEmitter5 {
     let sock;
     try {
       sock = new wrapper_default(wsUrl, {
+        followRedirects: false,
         handshakeTimeout: this.handshakeTimeoutMs,
         maxPayload: MAX_WS_MESSAGE_BYTES
       });
@@ -14360,6 +14421,21 @@ var ComfyWsMonitor = class extends EventEmitter5 {
       return;
     }
     this.ws = sock;
+    let rejectedStatus;
+    sock.on("unexpected-response", (_request, response) => {
+      rejectedStatus = response.statusCode;
+      if (this.ws !== sock) {
+        response.destroy();
+        return;
+      }
+      if (!this.apiWs && !new URL(this.httpUrl).pathname.endsWith("/api") && (rejectedStatus === 404 || rejectedStatus === 405)) {
+        this.apiWs = true;
+        this.openSocket();
+      } else {
+        sock.terminate();
+      }
+      response.destroy();
+    });
     sock.on("open", () => {
       if (this.ws !== sock) return;
       const wasReconnect = this.hasEverConnected;
@@ -14377,6 +14453,7 @@ var ComfyWsMonitor = class extends EventEmitter5 {
             type: "feature_flags",
             data: {
               supports_preview_metadata: true,
+              supports_progress_text_metadata: true,
               max_upload_size: 100 * 1024 * 1024
             }
           })
@@ -14430,7 +14507,7 @@ var ComfyWsMonitor = class extends EventEmitter5 {
     });
     sock.on("error", (err) => {
       if (this.ws !== sock) return;
-      this.lastError = err?.message || `WebSocket error connecting to ${wsUrl}`;
+      this.lastError = rejectedStatus === void 0 ? err?.message || `WebSocket error connecting to ${wsUrl}` : `Unexpected server response: ${rejectedStatus}`;
       logger.warn("ws-monitor", this.lastError);
     });
     sock.on("close", (code, reasonBuf) => {
@@ -14483,8 +14560,10 @@ var ComfyWsMonitor = class extends EventEmitter5 {
     const data = msg?.data ?? {};
     switch (type) {
       case "feature_flags":
-        this.serverFeatures = data;
-        this.emit("feature_flags", data);
+        if (data && typeof data === "object" && !Array.isArray(data)) {
+          this.serverFeatures = data;
+          this.emit("feature_flags", data);
+        }
         break;
       case "status": {
         const remaining = Number(data?.status?.exec_info?.queue_remaining ?? 0);
@@ -14626,18 +14705,27 @@ var ComfyWsMonitor = class extends EventEmitter5 {
       return;
     }
     if (eventType === BINARY_TEXT) {
-      const nodeIdLen = buf.readUInt32BE(4);
-      const promptId = this.unambiguous();
-      if (!promptId || nodeIdLen > 240 || buf.length < 8 + nodeIdLen) return;
-      const nodeId = buf.subarray(8, 8 + nodeIdLen).toString("utf8");
-      if (!isTextOutputNodeId(nodeId)) return;
-      const start = 8 + nodeIdLen;
+      let promptId;
+      let nodeOffset = 4;
+      if (this.serverFeatures?.supports_progress_text_metadata === true) {
+        const prompt = readBinaryId(buf, nodeOffset, 128);
+        if (!prompt || !promptIdPattern.test(prompt.value)) return;
+        promptId = prompt.value;
+        nodeOffset = prompt.end;
+      } else {
+        promptId = this.unambiguous();
+      }
+      if (!promptId) return;
+      const node = readBinaryId(buf, nodeOffset, 240);
+      if (!node || !isTextOutputNodeId(node.value)) return;
+      if (nodeOffset === 4 && readBinaryId(buf, node.end, 240)) return;
+      const start = node.end;
       const end = Math.min(buf.length, start + MAX_BINARY_TEXT_READ_BYTES);
       const sourceTruncated = end < buf.length;
       const text = new TextDecoder("utf8", { ignoreBOM: true }).decode(buf.subarray(start, end), { stream: sourceTruncated });
       this.emit("text_output", {
         promptId,
-        nodeId,
+        nodeId: node.value,
         text,
         sourceTruncated
       });
