@@ -61487,7 +61487,8 @@ function managedHandoff(backup, change, targetFree, restore) {
 
 // release-commits.json
 var release_commits_default = {
-  "0.0.1": "5a106180bc01837a9f9139c141e322f59f196434"
+  "0.0.1": "5a106180bc01837a9f9139c141e322f59f196434",
+  "0.0.2": "8a70767d3360ed168abe6c6afed41056bbf9ee51"
 };
 
 // src/config/updater.ts
