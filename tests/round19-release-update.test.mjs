@@ -38,7 +38,7 @@ const inventory = root => Object.fromEntries(
   read(root, BUNDLE_CHECKSUMS).toString().trimEnd().split("\n").map(line => [line.slice(66), line.slice(0, 64)]),
 );
 
-test("the built configure entrypoint pins the selected SHA and refreshes verified bundle file inventory", async t => {
+test("the built configure entrypoint pins the SHA, preserves operator changes and refreshes verified bundle inventory", async t => {
   const dir = fixture(t), local = path.join(dir, "bundle"), data = path.join(dir, "data");
   const published = runtimeFiles.map(rel => [rel, read(project, rel)]);
   const manifest = JSON.parse(published[0][1]);
@@ -66,7 +66,7 @@ test("the built configure entrypoint pins the selected SHA and refreshes verifie
   await once(srv, "listening");
   t.after(() => new Promise(resolve => { srv.close(resolve); srv.closeAllConnections(); }));
   const origin = "http://127.0.0.1:" + srv.address().port;
-  const argv = [path.join(project, "dist/scoped/configure.mjs")];
+  const argv = [process.env.AGY_TEST_CONFIGURE || path.join(project, "dist/scoped/configure.mjs")];
   const env = { ...process.env, AGY_COMFYUI_PLUGIN_ROOT: local, AGY_COMFYUI_DATA_DIR: data,
     AGY_COMFYUI_NO_POINTER: "1",
     AGY_COMFYUI_UPDATE_MANIFEST_URL: origin + "/manifest", AGY_COMFYUI_UPDATE_COMMIT_URL: origin + "/commit",
@@ -86,11 +86,42 @@ test("the built configure entrypoint pins the selected SHA and refreshes verifie
   await assert.rejects(cli("--check-update", "--expected-commit", remoteCommit), error => /完整提交/.test(error.stderr));
   assert.equal(requests.length, 4, "invalid arguments are rejected before contacting the update source");
 
-  const updated = JSON.parse((await cli("--update", "--branch", "review/candidate", "--expected-commit", remoteCommit)).stdout);
+  const update = () => cli("--update", "--branch", "review/candidate", "--expected-commit", remoteCommit);
+  const oldFile = "dist/obsolete-note.txt";
+  const oldBytes = read(local, oldFile);
+  const edited = "locally edited release file";
+  write(local, oldFile, edited);
+  await assert.rejects(update(), err => /本地改动.*dist\/obsolete-note\.txt/.test(err.stderr));
+  assert.equal(read(local, oldFile).toString(), edited);
+  assert.deepEqual(read(local, BUNDLE_CHECKSUMS), before);
+  assert.equal(fs.existsSync(path.join(local, "dist/new-release-note.txt")), false);
+
+  fs.unlinkSync(path.join(local, oldFile));
+  await assert.rejects(update(), err => /缺失.*dist\/obsolete-note\.txt/.test(err.stderr));
+  assert.equal(fs.existsSync(path.join(local, oldFile)), false);
+  assert.deepEqual(read(local, BUNDLE_CHECKSUMS), before);
+  write(local, oldFile, oldBytes);
+
+  const note = "skills/comfyui-studio/operator-notes.md";
+  write(local, note, "locally added operator notes");
+  await assert.rejects(update(), err => /不在原校验清单.*operator-notes\.md/.test(err.stderr));
+  assert.equal(read(local, note).toString(), "locally added operator notes");
+  assert.deepEqual(read(local, BUNDLE_CHECKSUMS), before);
+  fs.unlinkSync(path.join(local, note));
+
+  const extra = path.join(local, "dist", "local-empty");
+  fs.mkdirSync(extra);
+  await assert.rejects(update(), err => /不在原校验清单.*local-empty/.test(err.stderr));
+  assert.ok(fs.statSync(extra).isDirectory());
+  fs.rmdirSync(extra);
+  assert.equal(fs.readdirSync(local).some(name => name.startsWith(".agy-comfyui-")), false,
+    "preflight refusals never create an installation transaction");
+
+  const updated = JSON.parse((await update()).stdout);
   assert.equal(updated.newSha, fullCommit);
   assert.equal(updated.requiresReload, true);
   assert.equal(updated.updated, true);
-  assert.equal(requests.filter(req => req === "/bundle.zip").length, 1);
+  assert.equal(requests.filter(req => req === "/bundle.zip").length, 5);
   const sums = inventory(local);
   for (const [rel, bytes] of published) assert.equal(sums[rel], sha(bytes), rel);
   assert.equal(sums["dist/new-release-note.txt"], sha(read(local, "dist/new-release-note.txt")));

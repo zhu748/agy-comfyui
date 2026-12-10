@@ -123,7 +123,7 @@ test('missing catalog, exact target, and incompatible response modes remain sepa
   assert.equal(count(),before,'static, nonexistent, and non-identifier exact targets require no device catalogue');
   refusal(await raw('get_workflow',{...request,connectionView:{targetNodeId:'2',offset:1}}),'WORKFLOW_CONNECTION_REVISION_REQUIRED');
   refusal(await raw('get_workflow',{...request,connectionView:{targetNodeId:'2'},includePromptGraph:true}),'WORKFLOW_CONNECTION_OPTION_CONFLICT');
-  refusal(await raw('get_workflow',{...request,parameterView:{}}),'WORKFLOW_CONNECTION_OPTION_CONFLICT');
+  refusal(await raw('get_workflow',{...request,connectionView:{targetNodeId:'2'},parameterView:{}}),'WORKFLOW_CONNECTION_OPTION_CONFLICT');
   for(const key of Object.keys(catalog))delete catalog[key];
   const unavailable=await read({targetNodeId:'2',inputName:'image'});
   assert.equal(unavailable.catalogState,'unavailable');

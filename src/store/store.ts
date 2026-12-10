@@ -933,6 +933,7 @@ export class PluginStore {
         job.textOutputs = prev.textOutputs;
         job.textRetention = prev.textRetention;
       }
+      if (job.pendingTerminalOutputs) job.observedMediaNodes = prev.observedMediaNodes;
       mergeText?.(job);
       job.revision = (prev.revision ?? 0) + 1;
       job.notifiedAgent ||= prev.notifiedAgent;
@@ -951,6 +952,43 @@ export class PluginStore {
           status: job.status,
           createdAt: job.completedAt || new Date().toISOString(),
         });
+      this.save();
+      return job;
+    });
+  }
+
+  /** Add metadata from an explicitly reconciled terminal history row, never a
+   * second terminal transition, notification, or retry. The read may race a
+   * peer writer, pruning, or an already completed reconciliation. */
+  enrichTerminalJob(
+    observed: ComfyJob,
+    outputs: ComfyJob["outputs"],
+    mergeText: (job: ComfyJob) => void,
+    mayCommit: (live: ComfyJob) => boolean,
+  ): ComfyJob | undefined {
+    return this.change(() => {
+      const live = this.state.jobs[observed.id];
+      if (!live?.pendingTerminalOutputs || live.archiveIndexOnly ||
+          (live.status !== "failed" && live.status !== "canceled") ||
+          live.status !== observed.status || live.promptId !== observed.promptId ||
+          live.comfyUrl !== observed.comfyUrl || live.studioScope !== observed.studioScope ||
+          live.conversationId !== observed.conversationId ||
+          live.clientId !== observed.clientId || live.createdAt !== observed.createdAt ||
+          live.completedAt !== observed.completedAt || live.origin !== observed.origin ||
+          !mayCommit(live) ||
+          outputs.some(output => Object.hasOwn(this.state.assets, output.id))) return;
+      // Failure recovery indexes device references only; it does not recreate
+      // an output selection after the user removed one from the local catalog.
+      if (live.outputs.length) return;
+      const job = { ...live, outputs, revision: (live.revision ?? 0) + 1 };
+      mergeText(job);
+      delete job.pendingTerminalOutputs;
+      delete job.observedMediaNodes;
+      this.state.jobs[job.id] = job;
+      for (const output of outputs) this.state.assets[output.id] = {
+        ...output, jobId: job.id, promptId: job.promptId, studioScope: job.studioScope,
+        conversationId: job.conversationId, workflowId: job.workflowId, workflowName: job.workflowName,
+      };
       this.save();
       return job;
     });

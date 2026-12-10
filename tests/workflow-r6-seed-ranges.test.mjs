@@ -67,3 +67,24 @@ test('Comfy client remembers exact bounds from /object_info but leaves other JSO
   const ordinary = await client.requestJson('/some_other_endpoint');
   assert.equal(typeof ordinary.KSampler.input.required.seed[1].min, 'number');
 });
+
+test('Seed aliases in one layer are normalized before drawing, and a later layer wins without an obsolete draw', () => {
+  const prompt = { '3': { class_type: 'RandomNoise', inputs: { noise_seed: 12 } } };
+  const { params } = extractWorkflowParams(prompt);
+  let draws = 0;
+  const options = { randomSeed: () => { draws++; return 40; } };
+  assert.throws(() => applyWorkflowParams(prompt, params, { seed: 'random', '3.noise_seed': 42 }, options), /指定了冲突的值/);
+  assert.equal(draws, 0);
+  const equal = applyWorkflowParams(prompt, params, { seed: '0042', '3.noise_seed': 42 }, options);
+  assert.equal(equal.prompt['3'].inputs.noise_seed, 42);
+  const random = applyWorkflowParams(prompt, params, { seed: 'random', noise_seed: '-1', '3.noise_seed': -1 }, options);
+  assert.equal(random.prompt['3'].inputs.noise_seed, 40);
+  assert.equal(random.resolvedParams['3.noise_seed'], 40);
+  assert.equal(draws, 1);
+  const layered = applyWorkflowParams(prompt, params, { '3.noise_seed': 'random' },
+    { ...options, additionalOverrideLayers: [{ seed: 17 }] });
+  assert.equal(layered.prompt['3'].inputs.noise_seed, 17);
+  assert.equal(layered.resolvedParams['3.noise_seed'], 17);
+  assert.equal(draws, 1);
+  assert.equal(prompt['3'].inputs.noise_seed, 12);
+});

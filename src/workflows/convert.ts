@@ -602,9 +602,15 @@ export function convertWorkflowToApi(
         inputs[widgetNames[i]] = values[i];
     }
 
-    // 2. Resolve graph links (these override any local widget value for linked sockets)
+    // 2. Resolve graph links (these override any local widget value for linked sockets).
+    // Slot numbers are distinct canvas addresses, but the executor has one
+    // input per name. Never let the iteration order choose which cable survives.
+    const linkedNames = new Set<string>();
     for (const [slot, inp] of (node.inputs || []).entries()) {
       if (inp.link === null || inp.link === undefined) continue;
+      if (typeof inp.name !== "string" || !inp.name || linkedNames.has(inp.name))
+        throw apiExportRequired(node, "linked sockets do not identify distinct executable input names");
+      linkedNames.add(inp.name);
       const origin = resolveUiInputOrigin(node, slot, nodeMap, linkMap, setNodeMap);
       if (!origin) continue;
       if (origin.kind === "literal") {

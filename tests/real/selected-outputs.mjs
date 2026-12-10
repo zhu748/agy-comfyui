@@ -148,6 +148,20 @@ try {
   const {parameterPage}=await call('get_workflow',{workflowId:alternate.id,parameterView:{search:'format.quality',includeChoices:true,choiceLimit:8}});
   const row=parameterPage.items.find(p=>p.nodeId==='4' && p.inputName==='format.quality');
   assert.equal(row?.choiceSource,'live'); assert.deepEqual(row.choicePage.items,declared('opus'));
+  // The workbench parameter list has its own token, not the node catalogue token.
+  const savedView={workflowId:alternate.id,expectedWorkflowUpdatedAt:alternate.updatedAt,expectedComfyUrl:endpoint};
+  const filter={includeChoices:true,exactKeys:[row.key],choiceLimit:1};
+  const firstChoice=await call('get_workflow',{...savedView,parameterView:filter});
+  assert.equal(firstChoice.comfyUrl,endpoint);
+  const pageToken=firstChoice.parameterPage.revision, page1=firstChoice.parameterPage.items[0].choicePage;
+  assert.ok(pageToken); assert.deepEqual(page1.items,declared('opus').slice(0,1)); assert.equal(page1.nextOffset,1);
+  const nextChoice=await call('get_workflow',{...savedView,parameterView:{...filter,expectedRevision:pageToken,choiceOffset:page1.nextOffset,choiceLimit:8}});
+  assert.equal(nextChoice.parameterPage.revision,pageToken);
+  assert.deepEqual([...page1.items,...nextChoice.parameterPage.items[0].choicePage.items],declared('opus'));
+  const otherView=await client.callTool({name:'comfyui_get_workflow',arguments:{...savedView,parameterView:{...filter,exactKeys:['audio_format'],expectedRevision:pageToken}}});
+  assert.equal(otherView.isError,true);
+  assert.equal((otherView.structuredContent??JSON.parse(otherView.content[0].text)).code,'WORKFLOW_PARAMETER_PAGE_CHANGED');
+  console.log('PASS real saved Opus quality list: exact five device choices over two pinned pages; changed filter rejected.');
   assert.deepEqual(await (await read('/history')).json(),{});
   console.log('PASS real SaveAudioAdvanced /object_info: pinned MP3 continuation, crossed Opus pin refused, saved Opus parameter choices match the device; zero jobs.');
   const {workflow}=await call('import_workflow',{name:'Test selected outputs',workflowJson:graph});
@@ -178,7 +192,24 @@ try {
   assert.deepEqual(await (await read('/api/userdata/'+encodeURIComponent(desktopCopy.savedPath))).json(),graph);
   assert.deepEqual(await (await read('/api/history')).json(),{});
   console.log('PASS real Desktop list → endpoint-pinned import → separate userdata file: original graph content preserved and no device job.');
-  const args={workflowId:workflow.id,outputNodes:['2','4'],params:{'1.width':96}};
+  // R23: one scalar cannot mean two different widths in a single override map.
+  // On this real (initially empty) server check that both validation and dispatch
+  // refuse the request without creating a prompt, including a queued prompt.
+  const select={workflowId:workflow.id,outputNodes:['2','4'],expectedComfyUrl:endpoint};
+  const conflict={...select,params:{width:96,'1.width':128}};
+  const rejectedPlan=await call('validate_workflow',{...conflict,includePlan:true});
+  assert.equal(rejectedPlan.valid,false);
+  assert.ok(rejectedPlan.issues.some(i=>i.code==='INVALID_OVERRIDE'));
+  const rejected=await client.callTool({name:'comfyui_run_workflow',arguments:{...conflict,mode:'async'}});
+  assert.equal(rejected.isError,true);
+  const failure=rejected.structuredContent??JSON.parse(rejected.content[0].text);
+  assert.equal(failure.code,'INVALID_OVERRIDE'); assert.equal(failure.submitted,false);
+  assert.deepEqual(await (await read('/api/history')).json(),{});
+  const queue=await (await read('/api/queue')).json();
+  assert.deepEqual([queue.queue_running,queue.queue_pending],[[],[]]);
+  // A per-row override is intentionally a different layer. Agreeing aliases
+  // inside the row still select the original 96 px width for the PNG below.
+  const args={...select,params:{width:88},paramOverrides:[{width:96,'1.width':96}]};
   const plan=(await call('validate_workflow',{...args,includePlan:true})).executionPlan;
   assert.equal(plan.nodeCountAfterSelection,4); assert.equal(plan.nodeCountBeforeSelection,5);
   assert.equal(plan.outputSelection.status,'verified'); assert.deepEqual(plan.outputSelection.outputIds,['2','4']);
@@ -190,6 +221,7 @@ try {
   const history=await (await read('/history')).json(); assert.deepEqual(Object.keys(history),[job.promptId]);
   const entry=history[job.promptId]; assert.deepEqual(Object.keys(entry.prompt[2]).sort(),['1','2','3','4']);
   assert.deepEqual(Object.keys(entry.outputs).sort(),['2','4']);
+  assert.equal(entry.prompt[2]['1'].inputs.width,96);
   const expected={};
   for (const [node,key,kind] of [['2','images','image'],['4','audio','audio']]) {
     const [r]=entry.outputs[node][key], q=new URLSearchParams({filename:r.filename,subfolder:r.subfolder,type:r.type});
@@ -197,6 +229,7 @@ try {
   }
   assert.equal(expected.image.readUInt32BE(16),96); assert.equal(expected.image.readUInt32BE(20),72);
   assert.equal(expected.audio.toString('ascii',0,4),'fLaC');
+  console.log('PASS real duplicate aliases: conflicting width rejected with no queue/history change; agreeing row aliases overrode global width, device prompt and 96x72 output agree.');
   // Exercise the operator's read-only checker too. This job is sent by an SDK
   // client, not by Antigravity: verifying its device half is not host acceptance.
   const nonce=randomUUID().replaceAll('-','');
@@ -238,6 +271,41 @@ try {
   ].join('\n')],{input:deviceVideo,encoding:'utf8',timeout:15000});
   assert.equal(decoded.status,0,decoded.error?.message??decoded.stderr);
   assert.deepEqual(JSON.parse(decoded.stdout),['h264',64,48,6,1,3]);
+  // Stock SaveImage exposes its IMAGE as an output. Its consumer here rounds
+  // the legal 0.01 scale factor to zero pixels, a normal execution error. This
+  // tests what the server retained *before* the later node failed.
+  const partialGraph={
+    '1':{class_type:'EmptyImage',inputs:{width:16,height:16,batch_size:1,color:0x215379}},
+    '2':{class_type:'SaveImage',inputs:{images:['1',0],filename_prefix:'partial/kept'}},
+    '3':{class_type:'ImageScaleBy',inputs:{image:['2',0],upscale_method:'nearest-exact',scale_by:0.01}},
+    '4':{class_type:'SaveImage',inputs:{images:['3',0],filename_prefix:'partial/not-written'}},
+  };
+  const partialReq={workflowJson:partialGraph,expectedComfyUrl:endpoint,outputNodes:['2','4']};
+  const partialPlan=await call('validate_workflow',{...partialReq,includePlan:true});
+  assert.equal(partialPlan.valid,true,JSON.stringify(partialPlan.issues));
+  const partial=(await call('run_workflow',{...partialReq,mode:'async',idempotencyKey:'real-partial-output'})).job;
+  const failedWait=await client.callTool({name:'comfyui_wait_job',arguments:{jobId:partial.id,timeoutSec:30}});
+  assert.equal(failedWait.isError,true);
+  const failedJob=(failedWait.structuredContent??JSON.parse(failedWait.content[0].text)).job;
+  assert.equal(failedJob.status,'failed'); assert.equal(failedJob.error.nodeId,'3');
+  let partialRecord;
+  for (let n=0;n<40 && !partialRecord;n++) {
+    const records=await (await read('/api/history/'+partial.promptId)).json();
+    partialRecord=records[partial.promptId]; if(!partialRecord) await delay(50);
+  }
+  assert.equal(partialRecord?.prompt[3].agy_job_id,partial.id);
+  assert.equal(partialRecord.status.status_str,'error'); assert.deepEqual(Object.keys(partialRecord.outputs),['2']);
+  const enriched=(await call('get_job',{jobId:partial.id,reconcile:true})).job;
+  assert.equal(enriched.status,'failed'); assert.deepEqual(enriched.error,failedJob.error);
+  const partialFiles=(await call('get_outputs',{jobId:partial.id,includeImageBlocks:false})).outputs;
+  assert.equal(partialFiles.length,1); assert.equal(partialFiles[0].jobId,partial.id);
+  const [descriptor]=partialRecord.outputs['2'].images;
+  const earlyImage=Buffer.from(await (await read('/api/view?'+new URLSearchParams({
+    filename:descriptor.filename,type:descriptor.type,subfolder:descriptor.subfolder}))).arrayBuffer());
+  const partialMedia=await call('get_media',{jobId:partial.id,outputId:partialFiles[0].outputId,limit:65536});
+  assert.deepEqual(Buffer.from(partialMedia.data,'base64'),earlyImage);
+  assert.deepEqual([earlyImage.readUInt32BE(16),earlyImage.readUInt32BE(20)],[16,16]);
+  console.log('PASS real partial output: SaveImage succeeded before ImageScaleBy failed, preserved error on node 3 and recovered the exact earlier 16x16 PNG from the original job.');
   // Exercise the public upload entry point against the real multipart service.
   // Two different, patterned RGB fixtures under the same requested name force
   // ComfyUI (not the client) to choose a non-clobber name. Trust its exact receipt.

@@ -846,8 +846,10 @@ export function extractWorkflowTopology(
     });
 }
 
-function resolveSeed(value: unknown, random: () => number | string): number | string {
-  if (value === -1 || value === "-1" || value === "random") return random();
+const randomSeedRequest = Symbol("random Seed request");
+
+function normalizeSeed(value: unknown): number | string | typeof randomSeedRequest {
+  if (value === -1 || value === "-1" || value === "random") return randomSeedRequest;
   const integer = seedInteger(value);
   if (integer === undefined) throw Error("Seed 须为精确的无符号 64 位整数。整数较大时，请用十进制字符串。");
   return seedValue(integer);
@@ -869,79 +871,97 @@ export function applyWorkflowParams(
   baseApiPrompt: Record<string, any>,
   paramSpecs: WorkflowParamSpec[],
   overrides: Record<string, unknown> = {},
-  options: { randomSeed?: (target: SeedTarget) => number | string } = {},
+  options: {
+    randomSeed?: (target: SeedTarget) => number | string;
+    additionalOverrideLayers?: readonly Record<string, unknown>[];
+  } = {},
 ): { prompt: Record<string, any>; resolvedParams: Record<string, unknown> } {
   const prompt = structuredClone(baseApiPrompt);
   const resolvedParams: Record<string, unknown> = {};
   const specByKey = new Map(paramSpecs.map((s) => [s.key, s]));
-  const rollSeed = (nodeId: string, inputName: string) =>
-    options.randomSeed ? options.randomSeed({ nodeId, nodeType: prompt[nodeId].class_type, inputName }) : generateRandomSeed();
+  const locationKey = (nodeId: string, inputName: string) => JSON.stringify([nodeId, inputName]);
+  const specsByLocation = new Map<string, WorkflowParamSpec[]>();
 
-  // Preserve current param values first
+  // Preserve current param values first and index an exact socket's aliases.
   for (const spec of paramSpecs) {
     const actual = prompt[spec.nodeId]?.inputs?.[spec.inputName];
     const val = actual ?? spec.currentValue ?? spec.defaultValue;
-    if (val !== undefined) {
-      resolvedParams[spec.key] = val;
-    }
+    if (val !== undefined) resolvedParams[spec.key] = val;
+    const location = locationKey(spec.nodeId, spec.inputName);
+    const related = specsByLocation.get(location) ?? [];
+    related.push(spec);
+    specsByLocation.set(location, related);
   }
 
-  for (const [rawKey, rawVal] of Object.entries(overrides)) {
-    if (rawVal === undefined) continue;
+  type Write = { nodeId: string; inputName: string; value: unknown; keys: Set<string> };
+  const pending = new Map<string, Write>();
+  for (const layer of [overrides, ...(options.additionalOverrideLayers ?? [])]) {
+    const writes = new Map<string, Write>();
+    for (const [rawKey, rawVal] of Object.entries(layer)) {
+      if (rawVal === undefined) continue;
 
-    // 1. Direct "nodeId.inputName" override
-    const dotMatch = /^([^.]+)\.(.+)$/.exec(rawKey);
-    if (dotMatch && Object.hasOwn(prompt, dotMatch[1]) && prompt[dotMatch[1]]?.inputs) {
-      const [, nId, inName] = dotMatch;
-      const matchingSpecs = paramSpecs.filter((s) => s.nodeId === nId && s.inputName === inName);
-      let value: unknown;
-      if (isSeedInput(inName)) {
-        value = resolveSeed(rawVal, () => rollSeed(nId, inName));
-      } else if (
-        matchingSpecs.some((s) => s.valueType === "integer") &&
-        typeof rawVal === "number" &&
-        Number.isFinite(rawVal)
-      ) {
-        value = Math.round(rawVal);
+      const direct = /^([^.]+)\.(.+)$/.exec(rawKey);
+      let nodeId: string, inputName: string, value: unknown = rawVal;
+      const keys = new Set<string>();
+      if (direct && Object.hasOwn(prompt, direct[1]) && prompt[direct[1]]?.inputs) {
+        [, nodeId, inputName] = direct;
+        const related = specsByLocation.get(locationKey(nodeId, inputName)) ?? [];
+        keys.add(rawKey);
+        for (const spec of related) keys.add(spec.key);
+        if (isSeedInput(inputName)) value = normalizeSeed(rawVal);
+        else if (related.some(s => s.valueType === "integer") && typeof rawVal === "number" && Number.isFinite(rawVal))
+          value = Math.round(rawVal);
       } else {
-        value = rawVal;
+        const exact = specByKey.get(rawKey) ?? (rawKey === "prompt" ? specByKey.get("positive_prompt") : undefined);
+        const matches = exact ? [exact] : paramSpecs.filter(s => s.loadAreaSlot === rawKey ||
+          s.inputName === rawKey || (rawKey === "prompt" && s.kind === "positive_prompt"));
+        if (matches.length > 1)
+          throw Error("参数 " + rawKey + " 对应多个输入，请明确使用 " +
+            matches.slice(0, 6).map(s => s.nodeId + "." + s.inputName).join(" / ") + "。");
+        const spec = matches[0];
+        if (!spec || !prompt[spec.nodeId]?.inputs) continue;
+        ({ nodeId, inputName } = spec);
+        for (const related of specsByLocation.get(locationKey(nodeId, inputName)) ?? []) keys.add(related.key);
+        if (spec.kind === "seed") value = normalizeSeed(rawVal);
+        else if (spec.valueType === "integer" || spec.valueType === "number") {
+          const n = typeof rawVal === "number" || typeof rawVal === "string" && rawVal.trim() !== "" ? Number(rawVal) : NaN;
+          if (!Number.isFinite(n)) throw Error("参数必须是有限数值：" + rawKey);
+          value = spec.valueType === "integer" ? Math.round(n) : n;
+        } else if (spec.valueType === "boolean") {
+          if (![true, false, "true", "false", 0, 1].includes(rawVal as any)) throw Error("参数必须是布尔值：" + rawKey);
+          value = rawVal === true || rawVal === "true" || rawVal === 1;
+        } else if (spec.valueType === "string" && typeof rawVal !== "string") {
+          throw Error("参数必须是字符串：" + rawKey);
+        }
       }
-      prompt[nId].inputs[inName] = value;
-      resolvedParams[rawKey] = value;
-      for (const s of matchingSpecs) resolvedParams[s.key] = value;
-      continue;
+
+      const location = locationKey(nodeId, inputName);
+      const prior = writes.get(location);
+      if (prior) {
+        // JSON object order and alias spelling are not authority to choose a
+        // different value. Compare normalized values before sampling a Seed.
+        if (prior.value !== value)
+          throw Error("同一参数层给工作流输入 " + nodeId + "." + inputName + " 指定了冲突的值。请只使用一个参数键。");
+        for (const key of keys) prior.keys.add(key);
+      } else {
+        writes.set(location, { nodeId, inputName, value, keys });
+      }
     }
-
-    // 2. Semantic / LoadArea slot match
-    const exact = specByKey.get(rawKey) ?? (rawKey === "prompt" ? specByKey.get("positive_prompt") : undefined);
-    const matches = exact ? [exact] : paramSpecs.filter(s =>
-      s.loadAreaSlot === rawKey ||
-      s.inputName === rawKey ||
-      (rawKey === "prompt" && s.kind === "positive_prompt"),
-    );
-    if (matches.length > 1)
-      throw Error("参数 " + rawKey + " 对应多个输入，请明确使用 " +
-        matches.slice(0, 6).map(s => s.nodeId + "." + s.inputName).join(" / ") + "。");
-    const spec = matches[0];
-    if (!spec || !prompt[spec.nodeId]?.inputs) continue;
-
-    let nextVal: unknown = rawVal;
-    if (spec.kind === "seed") {
-      nextVal = resolveSeed(rawVal, () => rollSeed(spec.nodeId, spec.inputName));
-    } else if (spec.valueType === "integer" || spec.valueType === "number") {
-      const n = typeof rawVal === "number" || typeof rawVal === "string" && rawVal.trim() !== "" ? Number(rawVal) : NaN;
-      if (!Number.isFinite(n)) throw Error("参数必须是有限数值：" + rawKey);
-      nextVal = spec.valueType === "integer" ? Math.round(n) : n;
-    } else if (spec.valueType === "boolean") {
-      if (![true, false, "true", "false", 0, 1].includes(rawVal as any)) throw Error("参数必须是布尔值：" + rawKey);
-      nextVal = rawVal === true || rawVal === "true" || rawVal === 1;
-    } else if (spec.valueType === "string" && typeof rawVal !== "string") {
-      throw Error("参数必须是字符串：" + rawKey);
+    for (const [location, write] of writes) {
+      // A later layer is explicitly stronger (per-item edits, then media).
+      // Do not execute a random Seed that it replaced.
+      for (const key of pending.get(location)?.keys ?? []) write.keys.add(key);
+      pending.set(location, write);
     }
-
-    prompt[spec.nodeId].inputs[spec.inputName] = nextVal;
-    resolvedParams[spec.key] = nextVal;
   }
-
+  for (const { nodeId, inputName, value, keys } of pending.values()) {
+    const resolved = value === randomSeedRequest
+      ? options.randomSeed
+        ? options.randomSeed({ nodeId, nodeType: prompt[nodeId].class_type, inputName })
+        : generateRandomSeed()
+      : value;
+    prompt[nodeId].inputs[inputName] = resolved;
+    for (const key of keys) resolvedParams[key] = resolved;
+  }
   return { prompt, resolvedParams };
 }

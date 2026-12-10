@@ -61,7 +61,7 @@ test('later invalid sweep entry returns its evidence and prevents every prompt P
 
 test('increment sweep plan and actual submitted prompts agree through field aliases', {timeout:15000}, async t=>{
   const {call,device,workflowId}=await fixture(t);
-  const input={workflowId,params:{steps:4,'1.steps':5,'1.seed':3},paramOverrides:[{steps:2},{steps:7}],
+  const input={workflowId,params:{steps:5,'1.steps':5,'1.seed':3},paramOverrides:[{steps:2},{'1.steps':7}],
     outputNodes:['2'],seedStrategy:'increment'};
   const plan=(await call('validate_workflow',{...input,includePlan:true})).executionPlan;
   assert.deepEqual(plan.outputSelection.outputIds,['2']);

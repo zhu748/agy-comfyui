@@ -129,3 +129,57 @@ test('MCP explicitly rejects execution plans for restored or directly keyed old 
   }
   assert.equal(m.posts.length, 0);
 });
+
+test('native preflight and run reject competing aliases but preserve explicit row precedence', { timeout: 15000 }, async t => {
+  const { m, raw, call } = await fixture(t);
+  const { workflow } = await call('import_workflow', { name: 'Round 23 alias targets', autoValidate: false, workflowJson: graph });
+  const request = { workflowId: workflow.id, expectedWorkflowUpdatedAt: workflow.updatedAt, outputNodes: ['2'] };
+  for (const params of [{ width: 96, '1.width': 128 }, { '1.width': 128, width: 96 }]) {
+    const planned = await call('validate_workflow', { ...request, params, includePlan: true });
+    assert.equal(planned.valid, false);
+    assert.match(JSON.stringify(planned.issues), /INVALID_OVERRIDE.*1\.width/);
+    const refused = await raw('run_workflow', { ...request, params, mode: 'async' });
+    assert.equal(refused.isError, true);
+    assert.match(JSON.stringify(refused), /INVALID_OVERRIDE.*1\.width/);
+  }
+  assert.equal(m.posts.length, 0);
+  assert.equal(m.uploads.length, 0);
+  assert.equal((await call('list_jobs', {})).total, 0);
+  const identical = await call('validate_workflow', { ...request, params: { width: 128, '1.width': 128 }, includePlan: true });
+  assert.equal(identical.valid, true);
+  const layered = { ...request, params: { width: 96 }, paramOverrides: [{ '1.width': 192 }] };
+  assert.equal((await call('validate_workflow', { ...layered, includePlan: true })).valid, true);
+  await call('run_workflow', { ...layered, mode: 'async' });
+  assert.equal(m.posts.length, 1);
+  assert.equal(m.posts[0].prompt[1].inputs.width, 192);
+  assert.deepEqual(m.posts[0].partial_execution_targets, ['2']);
+});
+
+test('compiled MCP rejects duplicate cabled input names without saving or executing a lossy canvas', { timeout: 15000 }, async t => {
+  const { m, raw, call } = await fixture(t);
+  const imageSource = id => ({ id, type: 'EmptyImage', widgets_values: [64, 64, 1, 0], outputs: [{ name: 'IMAGE', links: [id] }] });
+  const canvas = {
+    nodes: [imageSource(1), imageSource(2), { id: 3, type: 'SaveImage', widgets_values: ['named-cables'],
+      inputs: [{ name: 'images', link: 1 }, { name: 'images', link: 2 }] }],
+    links: [[1, 1, 0, 3, 0, 'IMAGE'], [2, 2, 0, 3, 1, 'IMAGE']],
+  };
+  const rejected = await raw('import_workflow', { name: 'ambiguous named cables', workflowJson: canvas, autoValidate: false });
+  assert.equal(rejected.isError, true);
+  assert.match(JSON.stringify(rejected), /linked sockets do not identify distinct executable input names/);
+  assert.equal((await call('list_workflows', {})).total, 0);
+  const planned = await call('validate_workflow', { workflowJson: canvas, includePlan: true });
+  assert.equal(planned.valid, false);
+  assert.match(JSON.stringify(planned.issues), /linked sockets do not identify distinct executable input names/);
+  assert.equal((await raw('run_workflow', { workflowJson: canvas, mode: 'async' })).isError, true);
+  assert.equal(m.posts.length, 0);
+
+  const corrected = structuredClone(canvas);
+  corrected.nodes[2].inputs.pop();
+  corrected.nodes[1].outputs[0].links = [];
+  corrected.links.pop();
+  const { workflow } = await call('import_workflow', { name: 'unique named cable', workflowJson: corrected, autoValidate: false });
+  await call('run_workflow', { workflowId: workflow.id, outputNodes: ['3'], mode: 'async' });
+  assert.equal(m.posts.length, 1);
+  assert.deepEqual(Object.keys(m.posts[0].prompt), ['1', '3']);
+  assert.deepEqual(m.posts[0].prompt[3].inputs.images, ['1', 0]);
+});

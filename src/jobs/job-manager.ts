@@ -31,6 +31,7 @@ import type { PluginStore } from "../store/store.js";
 const MAX_STEP_PREVIEW_BYTES = 1024 * 1024;
 const MAX_ARCHIVE_JOB_BYTES = 768 * 1024 * 1024;
 const MAX_ARCHIVE_FILE_BYTES = 256 * 1024 * 1024;
+const MAX_TERMINAL_OUTPUT_REFERENCES = 256;
 
 function checkedArchiveDir(dir: string, root: string): fs.Stats {
   const st = fs.lstatSync(dir);
@@ -241,9 +242,35 @@ function queueIds(rows: ComfyQueueResponse["queue_pending"]) {
   return rows.flatMap(row => typeof row?.[1] === "string" && row[1] ? [row[1]] : []);
 }
 
-function interruptedInHistory(entry: any): boolean {
-  const messages = entry?.status?.messages;
-  return Array.isArray(messages) && messages.some(item => Array.isArray(item) && item[0] === "execution_interrupted");
+function terminalHistory(entry: any, promptId: string) {
+  const messages: unknown[] = Array.isArray(entry?.status?.messages) ? entry.status.messages : [];
+  let interrupted = false, successEvent = false, error: Record<string, unknown> | undefined;
+  for (const item of messages) {
+    if (!Array.isArray(item) ||
+        !["execution_interrupted", "execution_error", "execution_success"].includes(item[0])) continue;
+    const payload = item[1] && typeof item[1] === "object" && !Array.isArray(item[1]) ? item[1] : {};
+    if (Object.hasOwn(payload, "prompt_id") && payload.prompt_id !== promptId) return;
+    if (item[0] === "execution_interrupted") interrupted = true;
+    else if (item[0] === "execution_error") error ??= payload;
+    else successEvent = true;
+  }
+  const success = entry?.status?.completed === true || entry?.status?.status_str === "success" || successEvent;
+  const failed = entry?.status?.status_str === "error" || !!error;
+  // ComfyUI labels interruption status_str:error. Two contradictory *events*
+  // or an explicit success plus failure are not evidence of any terminal result.
+  if ((success && (interrupted || failed)) || (interrupted && error)) return;
+  const outputs = entry?.outputs;
+  const outputMap = outputs && typeof outputs === "object" && !Array.isArray(outputs) &&
+    Object.values(outputs).every(value => value && typeof value === "object" && !Array.isArray(value))
+    ? outputs as Record<string, unknown> : undefined;
+  const status: "canceled" | "failed" | "completed" | undefined = interrupted ? "canceled" : failed ? "failed" :
+    success || (!entry?.status && outputMap) ? "completed" : undefined;
+  return { status, error, outputMap };
+}
+
+function canRecoverTerminalOutputs(job: ComfyJob) {
+  return job.origin !== "external" && !job.archiveIndexOnly && !job.comfyEndpointInferred &&
+    !!job.comfyUrl && !!job.clientId && !job.pendingPromptAck && job.submissionStatus !== "rejected";
 }
 
 interface JobWaiter {
@@ -277,6 +304,7 @@ export class JobManager extends EventEmitter {
   private unresolvedCursor = 0;
   private boundHandlers = false;
   private completing = new Map<string, Promise<void>>();
+  private terminalReads = new Map<string, { selection?: AbortSignal; epoch: number; run: Promise<void> }>();
   private archiving = new Map<string, AbortController>();
   private recoveries = new Map<
     string,
@@ -803,9 +831,7 @@ export class JobManager extends EventEmitter {
       const observed = job ? this.store.getJob(job.id) : undefined;
       const exact = entry && (!Array.isArray(entry.prompt) || entry.prompt[1] === promptId) ? entry : undefined;
       const status = observed?.promptId === promptId && isTerminal(observed.status) ? observed.status
-        : !job && interruptedInHistory(exact) ? "canceled"
-        : !job && exact?.status?.status_str === "error" ? "failed"
-        : !job && (exact?.status?.completed || exact?.status?.status_str === "success") ? "completed" : undefined;
+        : !job && exact?.status ? terminalHistory(exact, promptId)?.status : undefined;
       if (status) return {targetStatus:status,
         ...(status === "canceled" ? job ? {interruptedJobId:job.id} : {interruptedExternalPromptId:promptId} : {}),
         receipt:{...target,requestStatus:"acknowledged",verificationStatus:"confirmed",reason:"target_terminal"},
@@ -839,6 +865,7 @@ export class JobManager extends EventEmitter {
       for (const t of this.ackTimers.values()) clearTimeout(t);
       this.ackTimers.clear();
       this.matching.clear();
+      this.terminalReads.clear();
       this.unresolvedCursor = 0;
       this.early.clear();
       this.externalExecution = null;
@@ -1153,7 +1180,7 @@ export class JobManager extends EventEmitter {
       }
       const job = this.find(ev.promptId);
       if (!job || isTerminal(job.status)) return;
-      this.finalizeError(job, {
+      this.finalizeError(canRecoverTerminalOutputs(job) ? { ...job, pendingTerminalOutputs: true } : job, {
         message: ev.exceptionMessage || "ComfyUI execution error",
         nodeId: ev.nodeId,
         nodeType: ev.nodeType,
@@ -1168,7 +1195,8 @@ export class JobManager extends EventEmitter {
       }
       const job = this.find(ev.promptId);
       if (!job || isTerminal(job.status)) return;
-      this.finalizeCanceled(job, "ComfyUI execution interrupted");
+      this.finalizeCanceled(canRecoverTerminalOutputs(job) ? { ...job, pendingTerminalOutputs: true } : job,
+        "ComfyUI execution interrupted");
     });
   }
 
@@ -1980,6 +2008,52 @@ export class JobManager extends EventEmitter {
     }
   }
 
+  /** Explicitly requested by a caller that has already checked ownership.
+   * Ordinary waiters, Studio snapshots and sidecars never poll terminal jobs. */
+  async reconcileJobReadback(jobId: string): Promise<void> {
+    this.store.syncIfModifiedExternally();
+    const job = this.store.getJob(jobId);
+    if (!job || !isTerminal(job.status)) return this.reconcileSingleJob(jobId);
+    if (!job.pendingTerminalOutputs || !canRecoverTerminalOutputs(job) || !this.current(job)) return;
+    const selection = this.client.getEndpointSignal?.(), epoch = this.identityEpoch;
+    const existing = this.terminalReads.get(jobId);
+    if (existing && existing.selection === selection && existing.epoch === epoch) return existing.run;
+    const isCurrent = () => !selection?.aborted && epoch === this.identityEpoch && this.current(job);
+    const run = (async () => {
+      try {
+        const history = await this.client.getHistory(job.promptId, undefined, selection);
+        if (!isCurrent() || !Object.hasOwn(history, job.promptId)) return;
+        this.recoverTerminalOutputs(job, history[job.promptId], isCurrent);
+      } catch {
+        // A read failure does not change the recorded terminal result or
+        // establish absence of earlier outputs. Explicit recheck remains possible.
+      }
+    })().finally(() => {
+      if (this.terminalReads.get(jobId)?.run === run) this.terminalReads.delete(jobId);
+    });
+    this.terminalReads.set(jobId, { selection, epoch, run });
+    return run;
+  }
+
+  private recoverTerminalOutputs(job: ComfyJob, entry: any, isCurrent: () => boolean) {
+    if (!job.pendingTerminalOutputs || !canRecoverTerminalOutputs(job) ||
+        !provesNativePrompt(job, entry?.prompt, job.promptId)) return;
+    const history = terminalHistory(entry, job.promptId);
+    if (!history?.outputMap || history.status !== job.status) return;
+    const refs = extractMediaRefsFromOutputMap(history.outputMap, MAX_TERMINAL_OUTPUT_REFERENCES + 1);
+    if (refs.length > MAX_TERMINAL_OUTPUT_REFERENCES) return;
+    // No local copy is made, and existing remote-media readback authorizes
+    // formal outputs only. Do not advertise inputs or temporary previews.
+    const visible = refs.filter(ref => ref.type === "output");
+    const outputs = visible.map((ref, i): JobOutputMedia => ({
+      ...ref, id: `asset_${job.id}_${i + 1}`, kind: ref.kind || guessMediaKind(ref.filename),
+      mimeType: guessMimeType(ref.filename), createdAt: job.completedAt || job.createdAt,
+    }));
+    const result = this.store.enrichTerminalJob(job, outputs, row => mergeHistoryText(row, history.outputMap),
+      live => isCurrent() && canRecoverTerminalOutputs(live) && coversObservedMedia(live, refs));
+    if (result) this.emit("job_updated", result);
+  }
+
   private async reconcileHistoryEntry(job: ComfyJob, entry: any) {
     this.store.syncIfModifiedExternally();
     const live = this.store.getJob(job.id);
@@ -1988,6 +2062,8 @@ export class JobManager extends EventEmitter {
         !this.current(live) || isTerminal(live.status)) return;
     job = live;
     if (!matchesNativePrompt(job, entry.prompt)) return;
+    const history = terminalHistory(entry, job.promptId);
+    if (!history) return;
     if (job.pendingPromptAck) {
       // An exact history URL is not proof that a preallocated prompt ID
       // was accepted. For an unacknowledged job require the original client
@@ -1998,50 +2074,49 @@ export class JobManager extends EventEmitter {
       job = verified;
     }
 
-    const statusStr = entry?.status?.status_str;
-    const messages = Array.isArray(entry?.status?.messages)
-      ? entry.status.messages
-      : [];
-    if (interruptedInHistory(entry)) {
-      this.finalizeCanceled(job, "ComfyUI execution interrupted (history)", undefined, entry.outputs);
-      return;
-    }
-    const errTuple = messages.find((m: any) => Array.isArray(m) && m[0] === "execution_error");
-    if (statusStr === "error" || errTuple) {
-      const errPayload = (errTuple?.[1] || {}) as Record<string, any>;
-      const rawTraceback = Array.isArray(errPayload.traceback)
-        ? errPayload.traceback.slice(-24)
-            .filter((line: unknown): line is string => typeof line === "string")
-            .map((line: string) => line.slice(0, 400))
-        : undefined;
-      const field = (value: unknown, limit: number) => typeof value === "string" && value
-        ? value.slice(0, limit) : undefined;
-      this.finalizeError(job, {
-        message: field(errPayload.exception_message, 1600) || "Execution failed (from history)",
-        nodeId: typeof errPayload.node_id === "number" && Number.isSafeInteger(errPayload.node_id)
-          ? String(errPayload.node_id) : field(errPayload.node_id, 240),
-        nodeType: field(errPayload.node_type, 160),
-        exceptionType: field(errPayload.exception_type, 160),
-        ...(rawTraceback && rawTraceback.length > 0 ? { traceback: rawTraceback } : {}),
-      }, entry.outputs);
+    if (history.status === "canceled" || history.status === "failed") {
+      const recoverable = canRecoverTerminalOutputs(job);
+      const endpoint = this.client.getEndpointSignal?.(), epoch = this.identityEpoch;
+      const terminal = recoverable ? { ...job, pendingTerminalOutputs: true as const } : job;
+      const isCurrent = () => !endpoint?.aborted && epoch === this.identityEpoch && this.current(job);
+      if (history.status === "canceled") {
+        this.finalizeCanceled(terminal, "ComfyUI execution interrupted (history)", undefined,
+          job.origin === "external" ? history.outputMap : undefined);
+      } else {
+        const errPayload = history.error ?? {};
+        const rawTraceback = Array.isArray(errPayload.traceback)
+          ? errPayload.traceback.slice(-24)
+              .filter((line: unknown): line is string => typeof line === "string")
+              .map((line: string) => line.slice(0, 400))
+          : undefined;
+        const field = (value: unknown, limit: number) => typeof value === "string" && value
+          ? value.slice(0, limit) : undefined;
+        this.finalizeError(terminal, {
+          message: field(errPayload.exception_message, 1600) || "Execution failed (from history)",
+          nodeId: typeof errPayload.node_id === "number" && Number.isSafeInteger(errPayload.node_id)
+            ? String(errPayload.node_id) : field(errPayload.node_id, 240),
+          nodeType: field(errPayload.node_type, 160),
+          exceptionType: field(errPayload.exception_type, 160),
+          ...(rawTraceback && rawTraceback.length > 0 ? { traceback: rawTraceback } : {}),
+        }, job.origin === "external" ? history.outputMap : undefined);
+      }
+      // An already fetched exact terminal history can carry outputs now;
+      // otherwise leave a durable hint for an explicit read after publication.
+      const current = this.store.getJob(job.id);
+      if (current?.status === history.status) this.recoverTerminalOutputs(current, entry, isCurrent);
       return;
     }
 
-    const outputs = entry.outputs;
-    const outputMap = outputs && typeof outputs === "object" && !Array.isArray(outputs) &&
-      Object.values(outputs).every(value => value && typeof value === "object" && !Array.isArray(value));
-    const success = entry?.status?.completed === true || statusStr === "success" ||
-      (!entry.status && outputMap);
-    if (!success) return;
+    if (history.status !== "completed") return;
 
     // A terminal status can appear before the output map is available. Keep
     // the job recoverable, including any media evidence already seen over WS.
-    const refs = outputMap ? extractMediaRefsFromOutputMap(outputs) : [];
-    if (!outputMap || !coversObservedMedia(job, refs)) {
+    const refs = history.outputMap ? extractMediaRefsFromOutputMap(history.outputMap) : [];
+    if (!history.outputMap || !coversObservedMedia(job, refs)) {
       this.recoverEnd(job);
       return;
     }
-    await this.handlePromptSuccess(job, outputs, refs);
+    await this.handlePromptSuccess(job, history.outputMap, refs);
   }
 
   private async handlePromptSuccess(
@@ -2340,7 +2415,7 @@ export class JobManager extends EventEmitter {
   ): boolean {
     delete job.pendingPromptAck;
     delete job.pendingAckSearchStoppedAt;
-    delete job.observedMediaNodes;
+    if (!job.pendingTerminalOutputs) delete job.observedMediaNodes;
     const actual = this.store.finishJob(job, assets, observed,
       historyOutputs === undefined ? undefined : row => mergeHistoryText(row, historyOutputs), mayCommit);
     const committed = actual === job && this.store.getJob(job.id) === actual;
@@ -2437,6 +2512,7 @@ export function isTerminal(status: ComfyJob["status"]): status is "completed" | 
 
 export function extractMediaRefsFromOutputMap(
   outputs: Record<string, any>,
+  limit = Infinity,
 ): ComfyMediaRef[] {
   const results: ComfyMediaRef[] = [];
   const seen = new Map<string, number>();
@@ -2492,6 +2568,7 @@ export function extractMediaRefsFromOutputMap(
               ? item.format
               : undefined,
         });
+        if (results.length >= limit) return results;
       }
     }
   }

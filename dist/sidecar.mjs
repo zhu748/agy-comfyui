@@ -8886,6 +8886,7 @@ function mergeHistoryText(job, outputs2) {
 var MAX_STEP_PREVIEW_BYTES = 1024 * 1024;
 var MAX_ARCHIVE_JOB_BYTES = 768 * 1024 * 1024;
 var MAX_ARCHIVE_FILE_BYTES = 256 * 1024 * 1024;
+var MAX_TERMINAL_OUTPUT_REFERENCES = 256;
 function checkedArchiveDir(dir, root) {
   const st = fs10.lstatSync(dir);
   if (!st.isDirectory() || st.isSymbolicLink() || assertPathAuthorized(dir, [root]) !== dir)
@@ -9017,9 +9018,27 @@ function verificationFailure(target, requestStatus, error, reason = "verificatio
 function queueIds(rows) {
   return rows.flatMap((row) => typeof row?.[1] === "string" && row[1] ? [row[1]] : []);
 }
-function interruptedInHistory(entry) {
-  const messages = entry?.status?.messages;
-  return Array.isArray(messages) && messages.some((item) => Array.isArray(item) && item[0] === "execution_interrupted");
+function terminalHistory(entry, promptId) {
+  const messages = Array.isArray(entry?.status?.messages) ? entry.status.messages : [];
+  let interrupted = false, successEvent = false, error;
+  for (const item of messages) {
+    if (!Array.isArray(item) || !["execution_interrupted", "execution_error", "execution_success"].includes(item[0])) continue;
+    const payload = item[1] && typeof item[1] === "object" && !Array.isArray(item[1]) ? item[1] : {};
+    if (Object.hasOwn(payload, "prompt_id") && payload.prompt_id !== promptId) return;
+    if (item[0] === "execution_interrupted") interrupted = true;
+    else if (item[0] === "execution_error") error ??= payload;
+    else successEvent = true;
+  }
+  const success = entry?.status?.completed === true || entry?.status?.status_str === "success" || successEvent;
+  const failed = entry?.status?.status_str === "error" || !!error;
+  if (success && (interrupted || failed) || interrupted && error) return;
+  const outputs2 = entry?.outputs;
+  const outputMap = outputs2 && typeof outputs2 === "object" && !Array.isArray(outputs2) && Object.values(outputs2).every((value) => value && typeof value === "object" && !Array.isArray(value)) ? outputs2 : void 0;
+  const status = interrupted ? "canceled" : failed ? "failed" : success || !entry?.status && outputMap ? "completed" : void 0;
+  return { status, error, outputMap };
+}
+function canRecoverTerminalOutputs(job) {
+  return job.origin !== "external" && !job.archiveIndexOnly && !job.comfyEndpointInferred && !!job.comfyUrl && !!job.clientId && !job.pendingPromptAck && job.submissionStatus !== "rejected";
 }
 var JobManager = class _JobManager extends EventEmitter2 {
   constructor(store, client, ws, archiveLimits = {}) {
@@ -9046,6 +9065,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
   unresolvedCursor = 0;
   boundHandlers = false;
   completing = /* @__PURE__ */ new Map();
+  terminalReads = /* @__PURE__ */ new Map();
   archiving = /* @__PURE__ */ new Map();
   recoveries = /* @__PURE__ */ new Map();
   static historyWindowMs = 12e4;
@@ -9478,7 +9498,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       this.store.syncIfModifiedExternally();
       const observed = job ? this.store.getJob(job.id) : void 0;
       const exact = entry && (!Array.isArray(entry.prompt) || entry.prompt[1] === promptId) ? entry : void 0;
-      const status = observed?.promptId === promptId && isTerminal(observed.status) ? observed.status : !job && interruptedInHistory(exact) ? "canceled" : !job && exact?.status?.status_str === "error" ? "failed" : !job && (exact?.status?.completed || exact?.status?.status_str === "success") ? "completed" : void 0;
+      const status = observed?.promptId === promptId && isTerminal(observed.status) ? observed.status : !job && exact?.status ? terminalHistory(exact, promptId)?.status : void 0;
       if (status) return {
         targetStatus: status,
         ...status === "canceled" ? job ? { interruptedJobId: job.id } : { interruptedExternalPromptId: promptId } : {},
@@ -9516,6 +9536,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       for (const t of this.ackTimers.values()) clearTimeout(t);
       this.ackTimers.clear();
       this.matching.clear();
+      this.terminalReads.clear();
       this.unresolvedCursor = 0;
       this.early.clear();
       this.externalExecution = null;
@@ -9772,7 +9793,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       }
       const job = this.find(ev.promptId);
       if (!job || isTerminal(job.status)) return;
-      this.finalizeError(job, {
+      this.finalizeError(canRecoverTerminalOutputs(job) ? { ...job, pendingTerminalOutputs: true } : job, {
         message: ev.exceptionMessage || "ComfyUI execution error",
         nodeId: ev.nodeId,
         nodeType: ev.nodeType,
@@ -9786,7 +9807,10 @@ var JobManager = class _JobManager extends EventEmitter2 {
       }
       const job = this.find(ev.promptId);
       if (!job || isTerminal(job.status)) return;
-      this.finalizeCanceled(job, "ComfyUI execution interrupted");
+      this.finalizeCanceled(
+        canRecoverTerminalOutputs(job) ? { ...job, pendingTerminalOutputs: true } : job,
+        "ComfyUI execution interrupted"
+      );
     });
   }
   async submitWorkflow(opts) {
@@ -10493,48 +10517,101 @@ var JobManager = class _JobManager extends EventEmitter2 {
     } catch {
     }
   }
+  /** Explicitly requested by a caller that has already checked ownership.
+   * Ordinary waiters, Studio snapshots and sidecars never poll terminal jobs. */
+  async reconcileJobReadback(jobId) {
+    this.store.syncIfModifiedExternally();
+    const job = this.store.getJob(jobId);
+    if (!job || !isTerminal(job.status)) return this.reconcileSingleJob(jobId);
+    if (!job.pendingTerminalOutputs || !canRecoverTerminalOutputs(job) || !this.current(job)) return;
+    const selection = this.client.getEndpointSignal?.(), epoch = this.identityEpoch;
+    const existing = this.terminalReads.get(jobId);
+    if (existing && existing.selection === selection && existing.epoch === epoch) return existing.run;
+    const isCurrent = () => !selection?.aborted && epoch === this.identityEpoch && this.current(job);
+    const run = (async () => {
+      try {
+        const history = await this.client.getHistory(job.promptId, void 0, selection);
+        if (!isCurrent() || !Object.hasOwn(history, job.promptId)) return;
+        this.recoverTerminalOutputs(job, history[job.promptId], isCurrent);
+      } catch {
+      }
+    })().finally(() => {
+      if (this.terminalReads.get(jobId)?.run === run) this.terminalReads.delete(jobId);
+    });
+    this.terminalReads.set(jobId, { selection, epoch, run });
+    return run;
+  }
+  recoverTerminalOutputs(job, entry, isCurrent) {
+    if (!job.pendingTerminalOutputs || !canRecoverTerminalOutputs(job) || !provesNativePrompt(job, entry?.prompt, job.promptId)) return;
+    const history = terminalHistory(entry, job.promptId);
+    if (!history?.outputMap || history.status !== job.status) return;
+    const refs = extractMediaRefsFromOutputMap(history.outputMap, MAX_TERMINAL_OUTPUT_REFERENCES + 1);
+    if (refs.length > MAX_TERMINAL_OUTPUT_REFERENCES) return;
+    const visible = refs.filter((ref) => ref.type === "output");
+    const outputs2 = visible.map((ref, i) => ({
+      ...ref,
+      id: `asset_${job.id}_${i + 1}`,
+      kind: ref.kind || guessMediaKind(ref.filename),
+      mimeType: guessMimeType(ref.filename),
+      createdAt: job.completedAt || job.createdAt
+    }));
+    const result = this.store.enrichTerminalJob(
+      job,
+      outputs2,
+      (row) => mergeHistoryText(row, history.outputMap),
+      (live) => isCurrent() && canRecoverTerminalOutputs(live) && coversObservedMedia(live, refs)
+    );
+    if (result) this.emit("job_updated", result);
+  }
   async reconcileHistoryEntry(job, entry) {
     this.store.syncIfModifiedExternally();
     const live = this.store.getJob(job.id);
     if (!entry || !live || live.promptId !== job.promptId || live.comfyUrl !== job.comfyUrl || live.studioScope !== job.studioScope || live.clientId !== job.clientId || live.origin !== job.origin || !this.current(live) || isTerminal(live.status)) return;
     job = live;
     if (!matchesNativePrompt(job, entry.prompt)) return;
+    const history = terminalHistory(entry, job.promptId);
+    if (!history) return;
     if (job.pendingPromptAck) {
       if (!provesNativePrompt(job, entry.prompt, job.promptId)) return;
       const verified = this.store.acknowledgePrompt(job, job.promptId);
       if (!verified || isTerminal(verified.status)) return;
       job = verified;
     }
-    const statusStr = entry?.status?.status_str;
-    const messages = Array.isArray(entry?.status?.messages) ? entry.status.messages : [];
-    if (interruptedInHistory(entry)) {
-      this.finalizeCanceled(job, "ComfyUI execution interrupted (history)", void 0, entry.outputs);
+    if (history.status === "canceled" || history.status === "failed") {
+      const recoverable = canRecoverTerminalOutputs(job);
+      const endpoint = this.client.getEndpointSignal?.(), epoch = this.identityEpoch;
+      const terminal4 = recoverable ? { ...job, pendingTerminalOutputs: true } : job;
+      const isCurrent = () => !endpoint?.aborted && epoch === this.identityEpoch && this.current(job);
+      if (history.status === "canceled") {
+        this.finalizeCanceled(
+          terminal4,
+          "ComfyUI execution interrupted (history)",
+          void 0,
+          job.origin === "external" ? history.outputMap : void 0
+        );
+      } else {
+        const errPayload = history.error ?? {};
+        const rawTraceback = Array.isArray(errPayload.traceback) ? errPayload.traceback.slice(-24).filter((line2) => typeof line2 === "string").map((line2) => line2.slice(0, 400)) : void 0;
+        const field = (value, limit) => typeof value === "string" && value ? value.slice(0, limit) : void 0;
+        this.finalizeError(terminal4, {
+          message: field(errPayload.exception_message, 1600) || "Execution failed (from history)",
+          nodeId: typeof errPayload.node_id === "number" && Number.isSafeInteger(errPayload.node_id) ? String(errPayload.node_id) : field(errPayload.node_id, 240),
+          nodeType: field(errPayload.node_type, 160),
+          exceptionType: field(errPayload.exception_type, 160),
+          ...rawTraceback && rawTraceback.length > 0 ? { traceback: rawTraceback } : {}
+        }, job.origin === "external" ? history.outputMap : void 0);
+      }
+      const current = this.store.getJob(job.id);
+      if (current?.status === history.status) this.recoverTerminalOutputs(current, entry, isCurrent);
       return;
     }
-    const errTuple = messages.find((m) => Array.isArray(m) && m[0] === "execution_error");
-    if (statusStr === "error" || errTuple) {
-      const errPayload = errTuple?.[1] || {};
-      const rawTraceback = Array.isArray(errPayload.traceback) ? errPayload.traceback.slice(-24).filter((line2) => typeof line2 === "string").map((line2) => line2.slice(0, 400)) : void 0;
-      const field = (value, limit) => typeof value === "string" && value ? value.slice(0, limit) : void 0;
-      this.finalizeError(job, {
-        message: field(errPayload.exception_message, 1600) || "Execution failed (from history)",
-        nodeId: typeof errPayload.node_id === "number" && Number.isSafeInteger(errPayload.node_id) ? String(errPayload.node_id) : field(errPayload.node_id, 240),
-        nodeType: field(errPayload.node_type, 160),
-        exceptionType: field(errPayload.exception_type, 160),
-        ...rawTraceback && rawTraceback.length > 0 ? { traceback: rawTraceback } : {}
-      }, entry.outputs);
-      return;
-    }
-    const outputs2 = entry.outputs;
-    const outputMap = outputs2 && typeof outputs2 === "object" && !Array.isArray(outputs2) && Object.values(outputs2).every((value) => value && typeof value === "object" && !Array.isArray(value));
-    const success = entry?.status?.completed === true || statusStr === "success" || !entry.status && outputMap;
-    if (!success) return;
-    const refs = outputMap ? extractMediaRefsFromOutputMap(outputs2) : [];
-    if (!outputMap || !coversObservedMedia(job, refs)) {
+    if (history.status !== "completed") return;
+    const refs = history.outputMap ? extractMediaRefsFromOutputMap(history.outputMap) : [];
+    if (!history.outputMap || !coversObservedMedia(job, refs)) {
       this.recoverEnd(job);
       return;
     }
-    await this.handlePromptSuccess(job, outputs2, refs);
+    await this.handlePromptSuccess(job, history.outputMap, refs);
   }
   async handlePromptSuccess(job, outputs2, refs) {
     const prior = this.completing.get(job.id);
@@ -10799,7 +10876,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
   commitTerminal(job, event, assets = [], onCommitted, observed, historyOutputs, mayCommit) {
     delete job.pendingPromptAck;
     delete job.pendingAckSearchStoppedAt;
-    delete job.observedMediaNodes;
+    if (!job.pendingTerminalOutputs) delete job.observedMediaNodes;
     const actual = this.store.finishJob(
       job,
       assets,
@@ -10879,7 +10956,7 @@ function promptIssues(value) {
 function isTerminal(status) {
   return status === "completed" || status === "failed" || status === "canceled";
 }
-function extractMediaRefsFromOutputMap(outputs2) {
+function extractMediaRefsFromOutputMap(outputs2, limit = Infinity) {
   const results = [];
   const seen = /* @__PURE__ */ new Map();
   for (const [nodeId, nodeOut] of Object.entries(outputs2 || {})) {
@@ -10924,6 +11001,7 @@ function extractMediaRefsFromOutputMap(outputs2) {
           kind: guessMediaKind(filename),
           format: typeof item.format === "string" && item.format.length <= 160 ? item.format : void 0
         });
+        if (results.length >= limit) return results;
       }
     }
   }
@@ -15930,6 +16008,7 @@ var PluginStore = class {
         job.textOutputs = prev.textOutputs;
         job.textRetention = prev.textRetention;
       }
+      if (job.pendingTerminalOutputs) job.observedMediaNodes = prev.observedMediaNodes;
       mergeText?.(job);
       job.revision = (prev.revision ?? 0) + 1;
       job.notifiedAgent ||= prev.notifiedAgent;
@@ -15944,6 +16023,32 @@ var PluginStore = class {
           status: job.status,
           createdAt: job.completedAt || (/* @__PURE__ */ new Date()).toISOString()
         });
+      this.save();
+      return job;
+    });
+  }
+  /** Add metadata from an explicitly reconciled terminal history row, never a
+   * second terminal transition, notification, or retry. The read may race a
+   * peer writer, pruning, or an already completed reconciliation. */
+  enrichTerminalJob(observed, outputs2, mergeText, mayCommit) {
+    return this.change(() => {
+      const live = this.state.jobs[observed.id];
+      if (!live?.pendingTerminalOutputs || live.archiveIndexOnly || live.status !== "failed" && live.status !== "canceled" || live.status !== observed.status || live.promptId !== observed.promptId || live.comfyUrl !== observed.comfyUrl || live.studioScope !== observed.studioScope || live.conversationId !== observed.conversationId || live.clientId !== observed.clientId || live.createdAt !== observed.createdAt || live.completedAt !== observed.completedAt || live.origin !== observed.origin || !mayCommit(live) || outputs2.some((output) => Object.hasOwn(this.state.assets, output.id))) return;
+      if (live.outputs.length) return;
+      const job = { ...live, outputs: outputs2, revision: (live.revision ?? 0) + 1 };
+      mergeText(job);
+      delete job.pendingTerminalOutputs;
+      delete job.observedMediaNodes;
+      this.state.jobs[job.id] = job;
+      for (const output of outputs2) this.state.assets[output.id] = {
+        ...output,
+        jobId: job.id,
+        promptId: job.promptId,
+        studioScope: job.studioScope,
+        conversationId: job.conversationId,
+        workflowId: job.workflowId,
+        workflowName: job.workflowName
+      };
       this.save();
       return job;
     });

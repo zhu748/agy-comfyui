@@ -98,15 +98,19 @@ test('MCP raw runs share their live catalog and batch seeds respect explicit ali
   assert.equal(countCatalog() - before, 1);
   assert.deepEqual(device.posts.map(p => p.prompt[4].inputs.seed), [0, 0]);
 
-  await f.call('run_workflow', {
+  const increment = await f.call('run_workflow', {
     workflowJson: seedGraph, mode: 'async', idempotencyKey: 'increment-alias-priority',
-    batchCount: 2, params: { seed: 21, '4.seed': 24 }, seedStrategy: 'increment',
+    batchCount: 2, params: { seed: 24, '4.seed': 24 }, seedStrategy: 'increment',
   });
   assert.deepEqual(device.posts.map(p => p.prompt[4].inputs.seed), [0, 0, 24, 25]);
+  const { job: incrementedJob } = await f.call('get_job', { jobId: increment.jobs[1].id });
+  assert.equal(incrementedJob.paramsUsed.seed, 25);
+  assert.equal(incrementedJob.paramsUsed['4.seed'], 25, 'qualified readback agrees with the replayable Seed');
+
 
   await f.call('run_workflow', {
     workflowJson: seedGraph, mode: 'async', idempotencyKey: 'sweep-alias-priority',
-    params: { seed: 21, '4.seed': 24 }, paramOverrides: [{ seed: 0 }, { '4.seed': 3 }],
+    params: { seed: 24, '4.seed': 24 }, paramOverrides: [{ seed: 0 }, { '4.seed': 3 }],
   });
   assert.deepEqual(device.posts.map(p => p.prompt[4].inputs.seed), [0, 0, 24, 25, 0, 3]);
 });

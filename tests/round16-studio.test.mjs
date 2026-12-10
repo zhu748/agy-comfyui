@@ -108,6 +108,42 @@ test('Studio does not send an unpinned persistent write when older service omits
 });
 
 const job=(id,workflowName,status='unresolved')=>({id,workflowName,status,outputs:[],createdAt:v1,progress:{percent:0,isDeterminate:false,label:'Job progress'}});
+test('inline input pins the job, and late invocation results cannot replace a verified restricted watch',opts,async t=>{
+  const began=Promise.withResolvers(),release=Promise.withResolvers();
+  t.after(release.resolve);
+  const calls=[];
+  const {f,notify,errors}=await fixture(t,{file:'inline-card.html',async handler(name,args){
+    calls.push({name,args});
+    assert.equal(name,'comfyui_watch_job');
+    assert.equal(args.jobId,'exact');
+    began.resolve();
+    await release.promise;
+    return reply({progressOnly:true,revision:2,job:{...job('exact','', 'completed'),
+      progress:{percent:100,isDeterminate:true,label:'Restricted watch readback'}}});
+  }});
+  await f.getByText('ComfyUI 生成任务',{exact:true}).waitFor();
+  await notify('ui/notifications/tool-input',{arguments:{jobId:'exact'}});
+  await began.promise;
+  await notify('ui/notifications/tool-result',reply({job:{...job('other','Unrelated terminal launch','completed'),
+    outputs:[{id:'other-output',kind:'image'}]}}));
+  await notify('ui/notifications/tool-result',reply({job:{id:'exact',status:'completed'}}));
+  await notify('ui/notifications/host-context-changed',{theme:'dark'});
+  await t.waitFor(async()=>assert.equal(await f.locator('html').getAttribute('data-theme'),'dark'));
+  assert.equal(await f.getByText('Unrelated terminal launch',{exact:true}).count(),0);
+  assert.deepEqual(calls.map(c=>[c.name,c.args.jobId]),[['comfyui_watch_job','exact']]);
+  release.resolve();
+  await f.getByText('Restricted watch readback',{exact:true}).waitFor();
+  await notify('ui/notifications/tool-result',reply({job:{...job('exact','Late launch','completed'),
+    error:{message:'Do not restore full access'},outputs:[{id:'unverified-output',kind:'image'}]}}));
+  await notify('ui/notifications/host-context-changed',{theme:'light'});
+  await t.waitFor(async()=>assert.equal(await f.locator('html').getAttribute('data-theme'),'light'));
+  await f.getByText('Restricted watch readback',{exact:true}).waitFor();
+  assert.equal(await f.getByText(/Do not restore full access/).count(),0);
+  assert.equal(await f.getByRole('button',{name:'重新运行',exact:true}).count(),0);
+  assert.deepEqual(calls.map(c=>[c.name,c.args.jobId]),[['comfyui_watch_job','exact']]);
+  assert.deepEqual(errors,[]);
+});
+
 test('inline recheck reply cannot replace a later visit to the same job',opts,async t=>{
   let release,started;
   const waiting=new Promise(resolve=>{started=resolve;});

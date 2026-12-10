@@ -1870,7 +1870,7 @@ var PluginStore = class {
       if (!prev || ["completed", "failed", "canceled"].includes(prev.status))
         return prev || job;
       if (prev.promptId !== job.promptId || job.comfyUrl !== void 0 && prev.comfyUrl !== job.comfyUrl || prev.studioScope !== job.studioScope || observed && ((prev.revision ?? 0) !== observed.revision || prev.promptId !== observed.promptId || prev.comfyUrl !== observed.comfyUrl) || mayCommit && !mayCommit(prev)) return prev;
-      (mergeText || (prev.revision ?? 0) !== (job.revision ?? 0)) && (job.textOutputs = prev.textOutputs, job.textRetention = prev.textRetention), mergeText?.(job), job.revision = (prev.revision ?? 0) + 1, job.notifiedAgent ||= prev.notifiedAgent, this.state.jobs[job.id] = job;
+      (mergeText || (prev.revision ?? 0) !== (job.revision ?? 0)) && (job.textOutputs = prev.textOutputs, job.textRetention = prev.textRetention), job.pendingTerminalOutputs && (job.observedMediaNodes = prev.observedMediaNodes), mergeText?.(job), job.revision = (prev.revision ?? 0) + 1, job.notifiedAgent ||= prev.notifiedAgent, this.state.jobs[job.id] = job;
       for (let asset of assets) this.state.assets[asset.id] = asset;
       return (job.status !== "canceled" || job.noticePlan) && !job.notifiedAgent && !this.state.pendingWakeups.some((w) => w.jobId === job.id) && this.state.pendingWakeups.push({
         jobId: job.id,
@@ -1880,6 +1880,27 @@ var PluginStore = class {
         status: job.status,
         createdAt: job.completedAt || (/* @__PURE__ */ new Date()).toISOString()
       }), this.save(), job;
+    });
+  }
+  /** Add metadata from an explicitly reconciled terminal history row, never a
+   * second terminal transition, notification, or retry. The read may race a
+   * peer writer, pruning, or an already completed reconciliation. */
+  enrichTerminalJob(observed, outputs, mergeText, mayCommit) {
+    return this.change(() => {
+      let live = this.state.jobs[observed.id];
+      if (!live?.pendingTerminalOutputs || live.archiveIndexOnly || live.status !== "failed" && live.status !== "canceled" || live.status !== observed.status || live.promptId !== observed.promptId || live.comfyUrl !== observed.comfyUrl || live.studioScope !== observed.studioScope || live.conversationId !== observed.conversationId || live.clientId !== observed.clientId || live.createdAt !== observed.createdAt || live.completedAt !== observed.completedAt || live.origin !== observed.origin || !mayCommit(live) || outputs.some((output) => Object.hasOwn(this.state.assets, output.id)) || live.outputs.length) return;
+      let job = { ...live, outputs, revision: (live.revision ?? 0) + 1 };
+      mergeText(job), delete job.pendingTerminalOutputs, delete job.observedMediaNodes, this.state.jobs[job.id] = job;
+      for (let output of outputs) this.state.assets[output.id] = {
+        ...output,
+        jobId: job.id,
+        promptId: job.promptId,
+        studioScope: job.studioScope,
+        conversationId: job.conversationId,
+        workflowId: job.workflowId,
+        workflowName: job.workflowName
+      };
+      return this.save(), job;
     });
   }
   /** At-most-once attempt, not proof of delivery. Persist before external notification. */
@@ -2643,8 +2664,36 @@ function stageBundleChecksums(root, stage, swap) {
     baseline.set(row[2], row[1]);
   }
   if (!baseline.has("plugin.json")) throw Error(invalid);
-  let selected = new Set(swap.filter((rel) => fileStat(path10.join(stage, rel))));
-  for (let name of baseline.keys()) selected.has(name.split("/")[0]) && baseline.delete(name);
+  let selected = new Set(swap.filter((rel) => fileStat(path10.join(stage, rel)))), remaining = /* @__PURE__ */ new Map(), managedDirs = /* @__PURE__ */ new Set();
+  for (let [name, hash] of baseline) {
+    if (!selected.has(name.split("/")[0])) continue;
+    remaining.set(name, hash);
+    let parent = name;
+    for (; parent.includes("/"); )
+      parent = parent.slice(0, parent.lastIndexOf("/")), managedDirs.add(parent);
+  }
+  let changed = (rel) => {
+    throw Error("\u66F4\u65B0\u5C06\u8986\u76D6\u672C\u5730\u6539\u52A8\u3001\u7F3A\u5931\u6216\u4E0D\u5728\u539F\u6821\u9A8C\u6E05\u5355\u5185\u7684\u5185\u5BB9\uFF0C\u672A\u66F4\u65B0\u3002\u8BF7\u5148\u5907\u4EFD\u5E76\u4F7F\u7528\u5E72\u51C0\u7684\u53D1\u884C\u5305\uFF1A" + JSON.stringify(rel));
+  }, buffer = Buffer.allocUnsafe(64 * 1024), checkLocal = (rel) => {
+    let full = path10.join(root, rel), st = fileStat(full);
+    if (st?.isDirectory() && managedDirs.has(rel)) {
+      for (let leaf of fs10.readdirSync(full)) checkLocal(rel + "/" + leaf);
+      return;
+    }
+    let hash = remaining.get(rel);
+    if (!st?.isFile() || !hash) return changed(rel);
+    let digest2 = createHash2("sha256"), fd2 = fs10.openSync(full, "r");
+    try {
+      for (let read; read = fs10.readSync(fd2, buffer, 0, buffer.length, null); )
+        digest2.update(buffer.subarray(0, read));
+    } finally {
+      fs10.closeSync(fd2);
+    }
+    digest2.digest("hex") !== hash && changed(rel), remaining.delete(rel), baseline.delete(rel);
+  };
+  for (let rel of selected)
+    fileStat(path10.join(root, rel)) && checkLocal(rel);
+  remaining.size && changed(remaining.keys().next().value);
   let visit = (rel) => {
     assertReleasePath(rel);
     let full = path10.join(stage, rel), st = fs10.lstatSync(full);

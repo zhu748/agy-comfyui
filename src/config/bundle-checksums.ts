@@ -30,7 +30,49 @@ export function stageBundleChecksums(root: string, stage: string, swap: readonly
   if (!baseline.has("plugin.json")) throw Error(invalid);
 
   const selected = new Set(swap.filter(rel => fileStat(path.join(stage, rel))));
-  for (const name of baseline.keys()) if (selected.has(name.split("/")[0])) baseline.delete(name);
+  // Each selected top-level directory is replaced as a unit. A valid
+  // inventory is not permission to discard edits or locally added files.
+  // Inspect only the roots this update will replace; leave every other
+  // checksum row (including locally edited files) exactly as it was.
+  const remaining = new Map<string, string>();
+  const managedDirs = new Set<string>();
+  for (const [name, hash] of baseline) {
+    if (!selected.has(name.split("/")[0])) continue;
+    remaining.set(name, hash);
+    let parent = name;
+    while (parent.includes("/")) {
+      parent = parent.slice(0, parent.lastIndexOf("/"));
+      managedDirs.add(parent);
+    }
+  }
+  const changed = (rel: string): never => {
+    throw Error("更新将覆盖本地改动、缺失或不在原校验清单内的内容，未更新。请先备份并使用干净的发行包：" + JSON.stringify(rel));
+  };
+  const buffer = Buffer.allocUnsafe(64 * 1024);
+  const checkLocal = (rel: string) => {
+    const full = path.join(root, rel), st = fileStat(full);
+    if (st?.isDirectory() && managedDirs.has(rel)) {
+      for (const leaf of fs.readdirSync(full)) checkLocal(rel + "/" + leaf);
+      return;
+    }
+    const hash = remaining.get(rel);
+    if (!st?.isFile() || !hash) return changed(rel);
+    const digest = createHash("sha256");
+    const fd = fs.openSync(full, "r");
+    try {
+      for (let read; (read = fs.readSync(fd, buffer, 0, buffer.length, null));)
+        digest.update(buffer.subarray(0, read));
+    } finally { fs.closeSync(fd); }
+    if (digest.digest("hex") !== hash) changed(rel);
+    remaining.delete(rel);
+    baseline.delete(rel);
+  };
+  for (const rel of selected) {
+    // Entirely new roots may be added if neither the inventory nor the
+    // installation already owns them. Missing tracked files are edits too.
+    if (fileStat(path.join(root, rel))) checkLocal(rel);
+  }
+  if (remaining.size) changed(remaining.keys().next().value!);
   const visit = (rel: string) => {
     assertReleasePath(rel);
     const full = path.join(stage, rel), st = fs.lstatSync(full);

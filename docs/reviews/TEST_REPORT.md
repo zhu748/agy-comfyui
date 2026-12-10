@@ -1,3 +1,29 @@
+# 第二十三轮：从参数页到部分输出
+
+基线 `362963c7768dc32c1ed8e583cd707f4e2c1cbc35`，盘点 333 个已跟踪条目：`src/` 97（含库说明）、`scripts/` 18、`tests/` 160、`dist/` 7。五组从公开调用、工作流、执行与持久化、Studio／Hook、安装发布分别审查，随后检查组合后的发行入口；没有把静态审阅当成宿主或设备实测。
+
+| 检查的路径 | 场景和证据 |
+| --- | --- |
+| `src/mcp/`：server、tools、scoped-calls/registry、UI bridge、目录/选择/模板/进度/输出/队列回执；`src/merged/`：context、projection、receipts、submissions、目录/节点策略、工作流身份和 UI 事件 | 新 `round23-mcp-parameter-continuation` 使用真实 stdio、两个 MCP 进程及回环 HTTP 设备。选项数不变但尚未读到的值改变、跨筛选/模板/设备、读取中外部保存、设备 A→B→A 均不能合并；无关节点变动不破坏原模板分页。旧作用域和连接视图的拒绝路径、无生成无上传另有断言。 |
+| `src/workflows/{convert,graph,analyze,input-schema,params,parameter-page,seed,outputs,conditioning,connection-view,edge-draft,node-dependencies,reference-name,transfer,skillpack}`；`src/scoped/library/{graph,index}`；`src/comfyui/{discovery,client,system-stats}` | 核对画布/API、子图/跳过节点、输出裁剪、实时分支和模型声明、媒体和预设来源。扩展 `mcp-execution-plan`、`workflow-r6-seed-ranges`、`mcp-model-reliability`：基线 stdio 既接收同层冲突也丢失重名连线；修复后负例不入库／不入队，正例核对实际 POST 的宽度、来源槽和最终 Seed。 |
+| `src/{jobs,comfyui,shared,store,sidecar}/`；`src/scoped/{contracts,engine,service}/` 的 transport、store、broker、gate、runtime、operator、watcher | 核对 HTTP/WS、队列归属、重启/并发、资产和文字索引、选主/授权及 Sidecar 通知。`round23-runtime-terminal-readback` 在 stdio + 真实回环 HTTP/WS 进程边界测试失败/中断、重启、本机拒绝、临时或输入文件、身份不符、矛盾终态、重复读取合并及读到一半切机。原生写锁内补索引，不重复发任务和通知；没有真实通知送达测试。 |
+| `src/ui/` 的 Studio、内联卡、作业/队列、媒体、编辑/版本/参数、RPC、语言和样式；`src/hooks/main`、`src/scoped/hook`、`hooks.json` | `round16-studio` 增加 Chromium 真实 iframe：基线收到迟到结果会显示别的作业；现核对显式 ID、无效快照、只读进度及操作状态。复验其他面板的确认、版本、等待、绑定/撤销与媒体读取。使用模拟 MCP Apps 宿主，不冒充已登录的 AGY UI。 |
+| `src/config/`、`src/scoped/configure`、根与 scripts 下 PS/CMD、`scripts/{build,test,package*,validate-plugin,windows/*,verify/*}`、Windows CI 与包/锁、插件/MCP/Sidecar 清单 | `round19-release-update` 经构建后的 configure 和回环发行源：用旧版复现篡改过的本地文件未被保护；新版本对本地修改、缺失、额外文件和空目录均在换包前拒绝，并验证干净候选更新成功。还核对 README、宿主与使用 Skill/规则/示例、许可证/上游归属与清单；没有新增依赖、权限或后台服务。 |
+
+**全量回归：692 项，684 通过，0 失败，8 条件跳过。** 使用 Linux、Node 24.22.3、Chromium 158、官方 CLI 与真实设备提供的节点声明，执行 `npm run verify`（类型、重建、自动发现全部测试、官方严格插件检查、两种 ZIP 所有条目校验、公共内容逐字相同，各自独立解包并启动 MCP 读取工具与两个应用资源）。另将两个新专项指向独立解开的源码 ZIP，又通过 7/7 个真实 stdio 用例。8 个跳过需要指定的旧正式发行包或旧 Broker。第一次并行整合时，一项旧测试把「固定保存版本 + 参数页」当成非法组合；新合同允许该用法。改为检查真正互斥的连接视图和参数视图，并保留原来拒绝旧档回退和避免暴露整图的断言。
+
+**官方 AGY 识别与真实设备分开验收。** 官方 Linux CLI 1.5.28 在全新 profile 中安装独立解开的安装 ZIP；`agy plugin list --json` 只有一个已启用的 `agy-comfyui`，声明 `comfyui` MCP；管理器确认完整性、宿主识别、默认不装 Sidecar。核对安装文件与发行文件相同，再卸载并确认名单中消失。未执行登录、AGY 对话或由 AGY 发起的工具调用。
+
+使用独立 SDK 启动**发行 MCP**连接[官方固定 ComfyUI 0.48.0](https://github.com/Comfy-Org/ComfyUI/tree/96489a738aa2b10cf8505d63348543d5d9e0595a)，CPU、隔离数据目录、无自定义节点：
+- 实际 `SaveAudioAdvanced` 的 Opus 质量五种选择，分两页与设备逐项相同；把同一标记用在另一筛选时明确拒绝。
+- 同一层的冲突宽度在预演和运行时都被拒绝，设备队列与历史均为空。换成两层时，行内两个等价别名覆盖全局 88；设备实际收到了 96，PNG 为 96×72。
+- `EmptyImage → SaveImage → ImageScaleBy → SaveImage`：第一个保存节点写出 16×16 PNG；后一个缩放将尺寸算成 0，设备在节点 3 报错，历史中只有节点 2 的输出。对原失败作业执行 `get_job({reconcile:true})`，失败原因不变；`get_media` 回读和设备文件字节一致。**这是原设备仍在线时的元数据核对和媒体读取，不是失败任务的离线归档保证。**
+- 复验设备的 1,119 个类与 27 个模型分类、userdata 往返、精确历史删除、同名上传非覆盖和 91 个 RGB 像素、PNG/FLAC 与解码三帧 64×48 H.264 的离线归档。设备端这些结果都不是 AGY 模型回合。
+
+复验入口：隔离环境中设置 `AGY_TEST_CLI`、`AGY_CLI`、`AGY_REQUIRE_CLI=1`、`AGY_CHROMIUM`、`AGY_TEST_UPSTREAM_DIR` 和 `AGY_ROUND18_REAL_URL`，运行 `npm run verify`。包内用 `node scripts/windows/manage.mjs install|inspect|uninstall`（每次一个动作），设备测试用 `AGY_BUNDLE_DIR=/已安装目录 node tests/real/selected-outputs.mjs /path/to/ComfyUI /path/to/python`。未实际运行原生 Windows/PowerShell 5.1、GPU 权重推理、第三方节点、已登录的宿主 GUI，以及缺少对应旧 ZIP 的升级路径。
+
+---
+
 # 第二十二轮：发行包和真实设备的独立验收
 
 基线 `48dc9385596f3fcfbaf513757f6c327da793d03a`。以 `git ls-files` 盘点 **327 个跟踪条目**：`src/` 97（含库说明）、`scripts/` 18、`tests/` 154、`dist/` 7。五组独立核查分别负责工具、工作流、原生运行时、Studio、发布，另行核查兼容协调器并做集成回归。下表区分代码阅读、自动化和实机证据，不把每个文件都说成在真实宿主上运行过。

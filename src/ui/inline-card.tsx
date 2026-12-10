@@ -10,6 +10,17 @@ import { RetryJob, type RetryLedger } from "./job-tools.js";
 import { IconStudio, IconStop, IconSend } from "./icons.js";
 import "./styles.css";
 
+const jobIdOk = (value: unknown): value is string =>
+  typeof value === "string" && value.length > 0 && value.length <= 256;
+function isJobSnapshot(value: unknown): value is ComfyJob {
+  if (!value || typeof value !== "object") return false;
+  const job = value as Partial<ComfyJob>;
+  return jobIdOk(job.id) &&
+    ["running", "queued", "completed", "failed", "canceled", "unresolved"].includes(job.status ?? "") &&
+    !!job.progress && typeof job.progress === "object" &&
+    (job.outputs === undefined || Array.isArray(job.outputs));
+}
+
 function InlineJobCard() {
   const [job, setJob] = useState<ComfyJob | null>(null);
   const [ws, setWs] = useState<WsStatusSnapshot | null>(null);
@@ -46,6 +57,8 @@ function InlineJobCard() {
     let proof: string | undefined;
     let revision: number | undefined;
     let failures = 0;
+    let explicitHostTarget: string | undefined;
+    let observedByWatch = false;
     const setWatchAccess = (limited: boolean) => {
       if (limited !== access.current.progressOnly) {
         access.current = { progressOnly: limited, epoch: access.current.epoch + 1 };
@@ -80,7 +93,7 @@ function InlineJobCard() {
       const loadMedia = async (snapshot: ComfyJob) => {
         if (snapshot.status !== "completed") return;
         const output = snapshot.outputs?.find(
-          (o) => o.kind === "image" || o.kind === "video" || o.kind === "audio",
+          (o) => !!o && jobIdOk(o.id) && (o.kind === "image" || o.kind === "video" || o.kind === "audio"),
         );
         const kind=output?.kind;
         if (!output || (kind!=="image" && kind!=="video" && kind!=="audio"))return;
@@ -115,7 +128,9 @@ function InlineJobCard() {
           );
           if (!alive()) return;
           if (res.job?.id !== id) throw new Error("宿主返回了不同的任务编号；未展示该结果。");
+          if (!isJobSnapshot(res.job)) throw new Error("宿主未返回可显示的任务快照。");
           failures = 0;
+          observedByWatch = true;
           setWatchAccess(res.progressOnly === true);
           revision = Number.isInteger(res.revision) ? res.revision : undefined;
           // A job-scoped result can refresh the meter, not replace the original
@@ -149,7 +164,7 @@ function InlineJobCard() {
       void watch(true);
     };
     const select = (id: string, data?: ComfyJob, watchProof?: string, initialProgressOnly=false) => {
-      if (closed || typeof id !== "string" || !id || id.length > 256 || (data && data.id !== id)) {
+      if (closed || !jobIdOk(id) || (data && (!isJobSnapshot(data) || data.id !== id))) {
         return;
       }
       if (data) current = data;
@@ -159,6 +174,7 @@ function InlineJobCard() {
         proof = undefined;
         revision = undefined;
         failures = 0;
+        observedByWatch = false;
         setWatchAccess(false);
         targetRef.current = id;
         setWs(null);
@@ -177,16 +193,29 @@ function InlineJobCard() {
     };
     selectRef.current = select;
     app.ontoolinput = ({ arguments: args }) => {
-      if (args && typeof args.jobId === "string") select(args.jobId);
+      if (!closed && jobIdOk(args?.jobId)) {
+        explicitHostTarget = args.jobId;
+        select(args.jobId);
+      }
     };
     app.ontoolresult = (params) => {
       try {
         const text = params.content?.find((c) => c.type === "text")?.text;
         const data = params.structuredContent || JSON.parse(text || "{}");
         const watchProof = params._meta?.["agy-comfyui/inline-watch"];
-        if (data.job?.id) select(data.job.id, data.job,
-          typeof watchProof === "string" && /^[1-9][0-9]{12}\.[a-f0-9]{64}$/.test(watchProof) ? watchProof : undefined,
-          data.progressOnly===true);
+        if (!isJobSnapshot(data?.job)) return;
+        // Tool-input provides an exact job for wait/watch. A separately delivered
+        // tool result must not retarget that invocation or a local rerun.
+        if (explicitHostTarget && (data.job.id !== explicitHostTarget || data.job.id !== targetRef.current)) return;
+        const nextProof = typeof watchProof === "string" && /^[1-9][0-9]{12}\.[a-f0-9]{64}$/.test(watchProof)
+          ? watchProof : undefined;
+        // Once our own watch has observed this job, an invocation result is
+        // only a possible source of a watch proof, not fresher job/access data.
+        if (data.job.id === targetRef.current && observedByWatch) {
+          if (nextProof) proof = nextProof;
+          return;
+        }
+        select(data.job.id, data.job, nextProof, data.progressOnly === true);
       } catch {
         /* No verified job to display yet. */
       }
@@ -244,7 +273,7 @@ function InlineJobCard() {
   };
 
   const handleAction = async (action: "cancel" | "recheck") => {
-    if (!appRef.current || !job || access.current.progressOnly || actionLock.current) return;
+    if (!appRef.current || !job || targetRef.current !== job.id || access.current.progressOnly || actionLock.current) return;
     actionLock.current = true;
     setBusy(true);
     const target = job.id;
@@ -270,13 +299,14 @@ function InlineJobCard() {
         const readback = controlReadback("cancel",res,"zh-CN",target);
         if(readback){
           setActionMessage(readback.message);
-          if(readback.confirmed && res.job?.id===target)selectRef.current(target,res.job);
+          if(readback.confirmed && isJobSnapshot(res.job) && res.job.id===target)selectRef.current(target,res.job);
           return;
         }
       }
       if (res.job?.id !== target) {
         throw Error("任务编号不匹配；未展示其他任务的结果。");
       }
+      if (!isJobSnapshot(res.job)) throw Error("宿主未返回可显示的任务快照。");
       if (action === "recheck") {
         setErrorMsg(
           res.job.status === "unresolved"

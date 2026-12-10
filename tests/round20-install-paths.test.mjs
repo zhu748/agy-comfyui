@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs/promises";
 import { createServer } from "node:http";
@@ -81,7 +82,10 @@ test("archived directory aliases stop the built updater before any swap", async 
 
 test("updating a checksum inventory never blesses a portable alias to an untouched path", async t => {
   const dir = await fixture(t), local = path.join(dir, "local"), stage = path.join(dir, "stage");
-  const before = `${sum}  plugin.json\n${sum}  DOCS/local.md\n`;
+  const original = meta("1.2.3");
+  const originalSum = createHash("sha256").update(original).digest("hex");
+  const before = `${originalSum}  plugin.json\n${sum}  DOCS/local.md\n`;
+  await put(local, "plugin.json", original);
   await put(local, BUNDLE_CHECKSUMS, before);
   await put(stage, "plugin.json", meta("1.2.4"));
   await put(stage, "docs/windows.md", "candidate");
