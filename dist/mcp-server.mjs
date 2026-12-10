@@ -13223,6 +13223,7 @@ var BATCH_MUTATION_HEADROOM = MAX_ENTRIES * (420 * 6 + 128);
 var MAX_CACHED_BATCH_PROJECTIONS = 4096;
 var MAX_CACHED_BATCH_PROJECTION_BYTES = 16 * 1024 * 1024;
 var MAX_ONE_PROJECTION_BYTES = 16 * 1024;
+var FALLBACK_SCAN_MS = 3500;
 function summarizeEntryParams(params) {
   if (!params) return {};
   const out2 = {};
@@ -13272,6 +13273,7 @@ var ManagedBatches = class extends EventEmitter {
     this.folder = path4.join(store.paths.dataDir, "managed-batches");
   }
   folder;
+  started = false;
   watcher;
   storeWatcher;
   timer;
@@ -13284,15 +13286,30 @@ var ManagedBatches = class extends EventEmitter {
   projections = /* @__PURE__ */ new Map();
   projectionBytes = 0;
   start() {
-    if (this.watcher || this.closed) return;
+    if (this.started || this.closed) return;
     fs4.mkdirSync(this.folder, { recursive: true, mode: 448 });
-    this.watcher = fs4.watch(this.folder, { persistent: false }, (_event, file3) => {
-      if (!file3 || batchIdPattern.test(String(file3).replace(/\.json$/, ""))) {
-        this.emit("changed");
-        this.kick(40);
-      }
-    });
-    this.watcher.on("error", (error62) => logger.warn("batches", String(error62)));
+    this.started = true;
+    try {
+      const watcher = fs4.watch(this.folder, { persistent: false }, (_event, file3) => {
+        if (!file3 || batchIdPattern.test(String(file3).replace(/\.json$/, ""))) {
+          this.emit("changed");
+          this.kick(40);
+        }
+      });
+      this.watcher = watcher;
+      watcher.on("close", () => {
+        if (this.watcher === watcher) {
+          this.watcher = void 0;
+          this.kick(40);
+        }
+      });
+      watcher.on("error", (error62) => {
+        logger.warn("batches", String(error62));
+        watcher.close();
+      });
+    } catch (error62) {
+      logger.warn("batches", String(error62));
+    }
     try {
       const storeName = path4.basename(this.store.paths.storeFile);
       this.storeWatcher = fs4.watch(this.store.paths.dataDir, { persistent: false }, (_event, file3) => {
@@ -13624,7 +13641,7 @@ var ManagedBatches = class extends EventEmitter {
       this.running = false;
       const refresh = this.refreshRequested;
       this.refreshRequested = false;
-      if (!this.timer && (refresh || active2)) this.kick(refresh ? 40 : 3500);
+      if (!this.timer && (refresh || active2 || !this.watcher)) this.kick(refresh ? 40 : FALLBACK_SCAN_MS);
     }
   }
   async dispatchOne(snapshot) {
@@ -43903,11 +43920,11 @@ var ComfyClient = class {
     const res = await this.requestRaw(route, init, timeoutMs, true, onDispatch);
     return this.readJsonResponse(res, route, parse3);
   }
-  async readJsonResponse(res, route, parse3 = JSON.parse) {
+  async readJsonResponse(res, route, parse3 = JSON.parse, allowEmpty = true) {
     const text3 = (await readBounded(res, res.ok ? 32 * 1024 * 1024 : 128 * 1024)).toString("utf8");
     let parsed = text3;
     try {
-      parsed = text3 ? (res.ok ? parse3 : JSON.parse)(text3) : {};
+      parsed = text3 ? (res.ok ? parse3 : JSON.parse)(text3) : allowEmpty ? {} : text3;
     } catch {
     }
     if (!res.ok) {
@@ -44017,7 +44034,12 @@ var ComfyClient = class {
     if (maxItems !== void 0 && (!Number.isSafeInteger(maxItems) || maxItems < 1))
       throw new Error("Invalid ComfyUI history limit.");
     const route = promptId ? `/history/${encodeURIComponent(promptId)}` : maxItems === void 0 ? "/history" : `/history?max_items=${maxItems}`;
-    const history = await this.requestJson(route, { signal });
+    const history = await this.readJsonResponse(
+      await this.requestRaw(route, { signal }),
+      route,
+      JSON.parse,
+      false
+    );
     if (!history || typeof history !== "object" || Array.isArray(history))
       throw new ComfyClientError("Endpoint did not return a valid ComfyUI history.");
     if (promptId && !Object.hasOwn(history, promptId) && Object.keys(history).length)
@@ -45741,7 +45763,7 @@ function outputAncestors(g, info) {
   }
   return live;
 }
-function promptRoles(g, info) {
+function promptRoleEvidence(g, info) {
   const reachable = outputAncestors(g, info);
   const consumers = Object.entries(g).flatMap(([id2, n]) => !reachable || reachable.has(id2) ? [n] : []);
   const found = /* @__PURE__ */ new Map(), used = /* @__PURE__ */ new Set();
@@ -45789,7 +45811,10 @@ function promptRoles(g, info) {
       }
     }
   }
-  return found;
+  return { roles: found, outputReachable: reachable };
+}
+function promptRoles(g, info) {
+  return promptRoleEvidence(g, info).roles;
 }
 
 // src/scoped/library/graph.ts
@@ -47810,6 +47835,12 @@ var JobManager = class _JobManager extends EventEmitter3 {
       }
       const waiter = { done: onDoneListener, progress: options2.onProgress };
       this.waiters.get(jobId).add(waiter);
+      const readSharedResult = () => {
+        this.store.syncIfModifiedExternally();
+        const updated = this.store.getJob(jobId);
+        if (updated && (isTerminal2(updated.status) || !initiallyUnresolved && updated.status === "unresolved"))
+          onDoneListener(updated);
+      };
       if (options2.signal) {
         if (options2.signal.aborted) {
           onAbort();
@@ -47819,6 +47850,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
       }
       if (timeoutMs > 0) {
         timer = setTimeout(() => {
+          readSharedResult();
           if (settled) return;
           settled = true;
           cleanup();
@@ -47829,15 +47861,15 @@ var JobManager = class _JobManager extends EventEmitter3 {
         watch = fs10.watch(this.store.paths.dataDir, (_event, file3) => {
           if (file3 && String(file3) !== path10.basename(this.store.paths.storeFile))
             return;
-          this.store.syncIfModifiedExternally();
-          const updated = this.store.getJob(jobId);
-          if (updated && (isTerminal2(updated.status) || !initiallyUnresolved && updated.status === "unresolved"))
-            onDoneListener(updated);
+          readSharedResult();
         });
         watch.on("error", () => watch?.close());
       } catch {
       }
-      if (existing.historySignalAt) this.recoverEnd(existing);
+      readSharedResult();
+      if (settled) return;
+      const latest = this.store.getJob(jobId);
+      if (latest?.historySignalAt) this.recoverEnd(latest);
       this.scheduleWaitCheck(jobId, initiallyUnresolved);
     });
   }
@@ -50731,8 +50763,10 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
     }
     throw Error("No local ComfyUI HTTP + WebSocket service found on the selected ports.");
   }
-  async systemInfo() {
-    return this.systemInfoAt(this.base);
+  async systemInfo(signal) {
+    this.enforceOpen();
+    const endpoint = this.recoveryAbort.signal;
+    return this.systemInfoAt(this.base, signal ? AbortSignal.any([signal, endpoint]) : endpoint);
   }
   async systemInfoAt(target, signal) {
     const x = await json(target, "/system_stats", { signal }, this.httpMs, 1024 * 1024);
@@ -50754,7 +50788,9 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
       return clone2(this.nodeCache.value);
     if (!this.nodeFlight) {
       const b = this.base;
-      const p = json(b, "/object_info", {}, Math.max(this.httpMs, 2e4), 40 * 1024 * 1024).then((x) => {
+      const endpoint = this.recoveryAbort.signal;
+      const p = json(b, "/object_info", { signal: endpoint }, Math.max(this.httpMs, 2e4), 40 * 1024 * 1024).then((x) => {
+        endpoint.throwIfAborted();
         if (!isObj(x)) throw Error("Invalid node catalog.");
         if (this.base === b) this.nodeCache = { base: b, at: Date.now(), value: x };
         return x;
@@ -50765,7 +50801,22 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
       }).catch(() => {
       });
     }
-    return clone2(await this.nodeFlight);
+    const flight = this.nodeFlight;
+    if (!signal) return clone2(await flight);
+    let onAbort = () => {
+    };
+    try {
+      const catalog = await new Promise((resolve2, reject) => {
+        onAbort = () => reject(signal.reason);
+        signal.addEventListener("abort", onAbort, { once: true });
+        if (signal.aborted) onAbort();
+        flight.then(resolve2, reject);
+      });
+      signal.throwIfAborted();
+      return clone2(catalog);
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+    }
   }
   async listModels(folder, signal) {
     if (folder !== void 0 && !safePart(folder)) throw Error("Invalid model folder.");
@@ -52652,7 +52703,7 @@ var Runtime = class {
       }
       case "system_info": {
         this.pinnedHttp(s);
-        return { system: await s.engine.systemInfo(), connection: s.engine.connection() };
+        return { system: await s.engine.systemInfo(signal), connection: s.engine.connection() };
       }
       case "list_nodes": {
         this.pinnedHttp(s);
@@ -52956,11 +53007,12 @@ var Runtime = class {
         return { forgotten: true, upstreamFileDeleted: false };
       }
       case "output_path": {
+        const selection = s.state.settings.outputDirectory;
         const p = await policyFor(s.dir);
         if (!p.outputDirectory) fail("\u8BF7\u5148\u4ECE\u672C\u5730\u8BBE\u7F6E\u547D\u4EE4\u6388\u6743 ComfyUI \u8F93\u51FA\u6839\u76EE\u5F55\u3002");
         const o = this.job(s, s.engine.get(s.key, a.jobId)).outputs.find((o2) => o2.id === a.outputId);
         if (!o || o.type !== "output") fail("\u53EA\u5141\u8BB8\u5F53\u524D\u5DE5\u4F5C\u5BA4\u7684\u8F93\u51FA\u8BB0\u5F55\u3002");
-        const root = await this.chosenDir(p.outputDirectory, s.state.settings.outputDirectory);
+        const root = await this.chosenDir(p.outputDirectory, selection);
         if (!root) fail("\u5DF2\u9009\u8F93\u51FA\u76EE\u5F55\u5DF2\u79FB\u52A8\u6216\u5931\u6548\uFF0C\u8BF7\u5728\u672C\u673A\u91CD\u65B0\u6388\u6743/\u9009\u62E9\u3002");
         const fromComfy = await authorizedDir(
           p.outputDirectory,
@@ -52968,6 +53020,9 @@ var Runtime = class {
         );
         const dest = await authorizedDir(root, fromComfy);
         if (!(await fs12.stat(dest)).isFile()) fail("\u8F93\u51FA\u6587\u4EF6\u4E0D\u5B58\u5728");
+        const current = await policyFor(s.dir);
+        if (current.outputDirectory !== p.outputDirectory || s.state.settings.outputDirectory !== selection)
+          fail("\u8F93\u51FA\u76EE\u5F55\u6388\u6743\u6216\u9009\u62E9\u5DF2\u66F4\u6539\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4\u540E\u518D\u8BFB\u53D6\u3002");
         if (s.state.hidden.includes(hid(a.jobId, a.outputId))) fail("\u8BE5\u8D44\u4EA7\u8BB0\u5F55\u5DF2\u79FB\u9664\u3002");
         if (this.closing || signal?.aborted) fail("\u5DE5\u4F5C\u5BA4\u8BF7\u6C42\u5DF2\u505C\u6B62\u3002");
         const dir = path12.dirname(dest);
@@ -56985,7 +57040,7 @@ var friendlyPromptKeys = /* @__PURE__ */ new Set([
   ...["text_l", "text_g", "clip_l", "t5xxl"].flatMap((field2) => [promptKey(false, field2), promptKey(true, field2)])
 ]);
 var isWorkflowPromptAlias = (key2) => friendlyPromptKeys.has(key2);
-function activePromptBindings(graph2, objectInfo, roles = promptRoles(graph2, objectInfo)) {
+function activePromptBindings(graph2, roles) {
   const bindings = /* @__PURE__ */ new Map();
   for (const [nodeId, role] of roles) {
     const node2 = graph2[nodeId];
@@ -57007,19 +57062,27 @@ function activePromptBindings(graph2, objectInfo, roles = promptRoles(graph2, ob
 function resolvePromptAliases(graph2, specs2, overrides2, objectInfo) {
   const requested = Object.keys(overrides2).filter(isWorkflowPromptAlias);
   if (!requested.length) return overrides2;
-  const bindings = activePromptBindings(graph2, objectInfo);
+  const { roles, outputReachable } = promptRoleEvidence(graph2, objectInfo);
+  const bindings = activePromptBindings(graph2, roles);
   const values = { ...overrides2 };
   for (const key2 of requested) {
     const candidates = bindings.get(key2);
-    if (!candidates?.length) continue;
+    const storedAlias = specs2.find((spec) => spec.key === key2) ?? (key2 === "prompt" ? specs2.find((spec) => spec.key === "positive_prompt") : void 0);
+    if (!candidates?.length) {
+      const fallback = storedAlias ?? (key2 === "prompt" ? specs2.find((spec) => spec.kind === "positive_prompt") : void 0);
+      const expectedRole = key2.startsWith("negative_") ? "negative" : "positive";
+      const traced = fallback && roles.get(fallback.nodeId);
+      if (fallback && (outputReachable && !outputReachable.has(fallback.nodeId) || traced?.size && !traced.has(expectedRole)))
+        throw Error("\u63D0\u793A\u8BCD\u522B\u540D\u672A\u6307\u5411\u4F5C\u7528\u4E8E\u8F93\u51FA\u7684\u5BF9\u5E94\u63D0\u793A\u8BCD\u8F93\u5165\u3002\u8BF7\u6838\u5BF9\u8FDE\u7EBF\uFF0C\u6216\u4F7F\u7528\u786E\u5207\u7684\u8282\u70B9 ID.\u8F93\u5165\u540D\u3002");
+      continue;
+    }
     if (candidates.length !== 1)
       throw Error("\u63D0\u793A\u8BCD\u522B\u540D\u5BF9\u5E94\u4E0D\u552F\u4E00\u7684\u6D3B\u52A8\u8F93\u5165\uFF0C\u8BF7\u4F7F\u7528\u786E\u5207\u7684\u8282\u70B9 ID.\u8F93\u5165\u540D\u3002");
     const target = candidates[0];
     const matches = (spec) => spec.nodeId === target.nodeId && spec.inputName === target.inputName;
-    const existing = specs2.find((spec) => spec.key === key2) ?? (key2 === "prompt" ? specs2.find((spec) => spec.key === "positive_prompt") : void 0);
-    if (existing && !matches(existing))
+    if (storedAlias && !matches(storedAlias))
       throw Error("\u4FDD\u5B58\u7684\u63D0\u793A\u8BCD\u522B\u540D\u4E0E\u5B9E\u9645\u8FDE\u7EBF\u4E0D\u7B26\u3002\u8BF7\u4F7F\u7528\u786E\u5207\u7684\u8282\u70B9 ID.\u8F93\u5165\u540D\uFF0C\u6216\u91CD\u65B0\u5BFC\u5165\u540E\u6838\u5BF9\u53C2\u6570\u3002");
-    const exact = existing ?? specs2.find(matches);
+    const exact = storedAlias ?? specs2.find(matches);
     if (!exact)
       throw Error("\u5DF2\u4FDD\u5B58\u7684\u53C2\u6570\u6CA1\u6709\u5217\u51FA\u8BE5\u63D0\u793A\u8BCD\u8F93\u5165\u3002\u8BF7\u4F7F\u7528\u786E\u5207\u7684\u8282\u70B9 ID.\u8F93\u5165\u540D\uFF0C\u6216\u91CD\u65B0\u5BFC\u5165\u540E\u6838\u5BF9\u53C2\u6570\u3002");
     if (exact.key === key2) continue;
@@ -57033,8 +57096,8 @@ function resolvePromptAliases(graph2, specs2, overrides2, objectInfo) {
 function extractWorkflowParams(apiPrompt, objectInfo) {
   const params = [];
   const loadArea = [];
-  const roles = promptRoles(apiPrompt, objectInfo);
-  const promptBindings = activePromptBindings(apiPrompt, objectInfo, roles);
+  const { roles, outputReachable } = promptRoleEvidence(apiPrompt, objectInfo);
+  const promptBindings = activePromptBindings(apiPrompt, roles);
   let imgIdx = 0;
   let vidIdx = 0;
   let audIdx = 0;
@@ -57100,7 +57163,7 @@ function extractWorkflowParams(apiPrompt, objectInfo) {
         if (typeof inputs[field2] !== "string") continue;
         const preferred = promptKey(isNegative, linkedPrompt ? "text" : field2);
         params.push({
-          key: claimKey(preferred, nodeId, field2, (promptBindings.get(preferred)?.length ?? 0) > (role ? 1 : 0)),
+          key: claimKey(preferred, nodeId, field2, outputReachable !== void 0 && !outputReachable.has(nodeId) || (promptBindings.get(preferred)?.length ?? 0) > (role ? 1 : 0)),
           label: `${role?.size === 2 ? "Shared Positive/Negative" : isNegative ? "Negative" : "Positive"} Prompt (${field2})`,
           labelZh: role?.size === 2 ? "\u6B63\u53CD\u5171\u7528\u63D0\u793A\u8BCD" : isNegative ? "\u53CD\u5411\u63D0\u793A\u8BCD" : "\u6B63\u5411\u63D0\u793A\u8BCD",
           kind,
@@ -57789,6 +57852,11 @@ function applyWorkflowParams(baseApiPrompt, paramSpecs, overrides2 = {}, options
           continue;
         }
         ({ nodeId, inputName } = spec);
+        const target = Object.hasOwn(prompt, nodeId) ? prompt[nodeId] : void 0;
+        const inputs = target?.inputs;
+        const present = inputs && Object.hasOwn(inputs, inputName);
+        if (!inputs || target.class_type !== spec.nodeType || (present ? !["string", "number", "boolean"].includes(typeof inputs[inputName]) : !spec.loadAreaSlot))
+          throw Error("\u4FDD\u5B58\u7684\u53C2\u6570\u4E0E\u56FE\u4E2D\u53EF\u7F16\u8F91\u7684\u6807\u91CF\u8F93\u5165\u4E0D\u7B26\uFF1A" + rawKey + "\u3002\u8BF7\u91CD\u65B0\u6838\u5BF9\u5DE5\u4F5C\u6D41\u3002");
         for (const related of specsByLocation.get(locationKey(nodeId, inputName)) ?? []) keys.add(related.key);
         if (spec.kind === "seed") value = normalizeSeed(rawVal);
         else if (spec.valueType === "integer" || spec.valueType === "number") {
@@ -58672,11 +58740,16 @@ function isExactEditorValue(value, param, bytes) {
   return param.valueType === "string" && typeof value === "string" && value.length <= bytes && !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/u.test(value) && Buffer.byteLength(JSON.stringify(value)) <= bytes;
 }
 function activeEditorInput(param, apiPrompt) {
-  const inputs = ownValue(ownValue(apiPrompt, param.nodeId), "inputs");
-  return apiPrompt ? { hasNode: inputs !== null && typeof inputs === "object", current: ownValue(inputs, param.inputName) } : { hasNode: true, current: param.currentValue };
+  const node2 = ownValue(apiPrompt, param.nodeId);
+  const inputs = ownValue(node2, "inputs");
+  const nodeType = ownValue(node2, "class_type");
+  return apiPrompt ? {
+    hasInput: inputs !== null && typeof inputs === "object" && !Array.isArray(inputs) && (Object.hasOwn(inputs, param.inputName) || !!param.loadAreaSlot) && (nodeType === void 0 || nodeType === param.nodeType),
+    current: ownValue(inputs, param.inputName)
+  } : { hasInput: true, current: param.currentValue };
 }
 function editableEditorInput(param, active2) {
-  return active2.hasNode && valueTypes.has(param.valueType) && (active2.current === void 0 || ["string", "number", "boolean"].includes(typeof active2.current)) && [param.key, param.nodeId, param.inputName].every((id2) => boundedLiteral(id2, WORKFLOW_PARAMETER_PAGE_LIMITS.identifierBytes));
+  return active2.hasInput && valueTypes.has(param.valueType) && (active2.current === void 0 || ["string", "number", "boolean"].includes(typeof active2.current)) && [param.key, param.nodeId, param.inputName].every((id2) => boundedLiteral(id2, WORKFLOW_PARAMETER_PAGE_LIMITS.identifierBytes));
 }
 function editorValues(param, current, bytes) {
   const values = {};
@@ -61003,6 +61076,37 @@ function registerComfyTools(server, ctx) {
   const epoch = ctx.endpointEpoch ?? { value: 0 };
   const attachReceipts = queueAttachReceipts();
   const edgeReceipts = edgeSaveProofs();
+  const deleteReviewedWorkflow = (id2, expected, signal, app = false) => {
+    if (!/^[\p{L}\p{N}_-]{1,80}$/u.test(id2))
+      return jsonTextResult({
+        ok: false,
+        deleted: false,
+        code: "WORKFLOW_REVISION_INVALID_TARGET",
+        error: "\u5220\u9664\u9700\u8981\u7CBE\u786E\u7684\u539F\u751F\u5DE5\u4F5C\u6D41 ID\uFF1B\u672A\u5220\u9664\u5DE5\u4F5C\u6D41\u3002"
+      }, [], true);
+    signal.throwIfAborted();
+    try {
+      const deleted = ctx.store.deleteWorkflow(id2, { expectedUpdatedAt: expected });
+      return jsonTextResult({
+        ok: deleted,
+        ...!app ? { deleted } : {},
+        workflowId: id2,
+        ...deleted ? { deletedWorkflowUpdatedAt: expected } : {}
+      }, [], !deleted);
+    } catch (error62) {
+      if (error62 instanceof WorkflowRevisionConflictError)
+        return jsonTextResult({
+          ok: false,
+          code: "WORKFLOW_REVISION_MISMATCH",
+          deleted: false,
+          workflowId: id2,
+          expectedWorkflowUpdatedAt: expected,
+          ...error62.currentUpdatedAt ? { currentWorkflowUpdatedAt: error62.currentUpdatedAt } : {},
+          error: "\u5DF2\u4FDD\u5B58\u5DE5\u4F5C\u6D41\u5DF2\u7F16\u8F91\u6216\u5220\u9664\uFF1B\u672C\u6B21\u672A\u5220\u9664\u3002\u8BF7\u91CD\u65B0\u8BFB\u53D6\u5F53\u524D\u7248\u672C\u3002"
+        }, [], true);
+      throw error62;
+    }
+  };
   const editorRevisionKey = randomBytes10(32);
   const checkCurrent = (serial) => {
     if (serial !== epoch.value) throw Error("\u8FDE\u63A5\u9009\u62E9\u5DF2\u88AB\u8F83\u65B0\u7684\u64CD\u4F5C\u53D6\u4EE3\uFF1B\u672A\u6539\u52A8\u7AEF\u70B9\u3002");
@@ -62380,20 +62484,23 @@ function registerComfyTools(server, ctx) {
     "comfyui_delete_workflow",
     {
       title: "Delete Saved ComfyUI Workflow",
-      description: "Delete a saved native workflow from the library (requires confirm:true).",
+      description: "Delete a saved native workflow (requires confirm:true). Pass the selected exact workflowId and its expectedWorkflowUpdatedAt from the workflow list to avoid deleting a changed or recreated template.",
       inputSchema: external_exports.strictObject({
-        workflowId: external_exports.string().describe("Workflow ID or exact name"),
+        workflowId: external_exports.string().describe("Exact native workflow ID from the library. A name is accepted only on the unpinned compatibility path."),
+        expectedWorkflowUpdatedAt: workflowRevisionSchema,
         confirm: external_exports.literal(true)
-      })
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false }
     },
-    async ({ workflowId }) => {
+    async ({ workflowId, expectedWorkflowUpdatedAt }, extra) => {
+      if (expectedWorkflowUpdatedAt !== void 0)
+        return deleteReviewedWorkflow(workflowId, expectedWorkflowUpdatedAt, extra.signal);
       ctx.store.syncIfModifiedExternally();
       const wf = ctx.store.getWorkflow(workflowId);
-      const ok = !!wf && ctx.store.deleteWorkflow(wf.id);
-      if (!ok) {
+      if (!wf) {
         return jsonTextResult({ error: `Workflow "${workflowId}" not found.` }, [], true);
       }
-      return jsonTextResult({ deleted: true, workflowId: wf.id });
+      return deleteReviewedWorkflow(wf.id, wf.updatedAt, extra.signal);
     }
   );
   server.registerTool(
@@ -63820,46 +63927,28 @@ function registerComfyTools(server, ctx) {
     },
     async (args, extra) => {
       if (args.action === "read_editor") return readWorkflowEditor(args.workflowId, args.expectedWorkflowUpdatedAt, args.editorView, extra.signal);
-      if (args.action === "import_json") {
-        if (!args.jsonText) return jsonTextResult({ error: "Missing jsonText" }, [], true);
-        const raw = parseWorkflowJson(args.jsonText);
-        const analyzeCtx = await gatherAnalyzeContext(ctx.client, []).catch(() => ({}));
-        const wf = importWorkflowJson(
-          ctx.store,
-          raw,
-          {
-            name: args.name || "Imported Workflow",
-            category: args.category,
-            tags: args.tags,
-            description: args.description,
-            overwrite: args.overwrite
-          },
-          analyzeCtx
-        );
-        return jsonTextResult({
-          ok: true,
-          workflow: summarizeWorkflowForUi(
-            wf,
-            listSkillPackFiles(ctx.store.paths.skillsDir, wf.id)
-          )
+      if (args.action === "import_json" || args.action === "import_zip") {
+        const input2 = args.action === "import_json" ? args.jsonText : args.zipBase64;
+        if (!input2) return jsonTextResult({ error: `Missing ${args.action === "import_json" ? "jsonText" : "zipBase64"}` }, [], true);
+        const target = readbackSelection();
+        const mismatch = endpointMismatch(args.expectedComfyUrl, target.endpoint);
+        if (mismatch) return jsonTextResult({ imported: false, ...mismatch }, [], true);
+        const raw = args.action === "import_json" ? parseWorkflowJson(input2) : void 0;
+        const analyzeCtx = await gatherAnalyzeContext(ctx.client, [], void 0, target.signal(extra.signal)).catch((error62) => {
+          extra.signal.throwIfAborted();
+          if (!target.changed()) throw error62;
+          return void 0;
         });
-      }
-      if (args.action === "import_zip") {
-        if (!args.zipBase64) return jsonTextResult({ error: "Missing zipBase64" }, [], true);
-        const analyzeCtx = await gatherAnalyzeContext(ctx.client, []).catch(() => ({}));
-        const wf = importWorkflowPresetZip(
-          ctx.store,
-          Buffer.from(args.zipBase64, "base64"),
-          { nameOverride: args.name, overwrite: args.overwrite },
-          analyzeCtx
-        );
-        return jsonTextResult({
-          ok: true,
-          workflow: summarizeWorkflowForUi(
-            wf,
-            listSkillPackFiles(ctx.store.paths.skillsDir, wf.id)
-          )
-        });
+        extra.signal.throwIfAborted();
+        if (!analyzeCtx || target.changed()) return target.staleReply();
+        const wf = raw !== void 0 ? importWorkflowJson(ctx.store, raw, {
+          name: args.name || "Imported Workflow",
+          category: args.category,
+          tags: args.tags,
+          description: args.description,
+          overwrite: args.overwrite
+        }, analyzeCtx) : importWorkflowPresetZip(ctx.store, Buffer.from(input2, "base64"), { nameOverride: args.name, overwrite: args.overwrite }, analyzeCtx);
+        return jsonTextResult({ ok: true, workflow: summarizeWorkflowForUi(wf, listSkillPackFiles(ctx.store.paths.skillsDir, wf.id)) });
       }
       if (args.action === "export_zip" && args.workflowId) {
         const exported = exportWorkflowPresetZip(ctx.store, args.workflowId);
@@ -64040,25 +64129,7 @@ function registerComfyTools(server, ctx) {
         const expected = args.expectedWorkflowUpdatedAt;
         if (expected === void 0)
           return jsonTextResult({ ok: false, error: "\u5220\u9664\u9700\u8981\u6240\u9009\u539F\u751F\u5DE5\u4F5C\u6D41\u7684\u7CBE\u786E\u4FDD\u5B58\u7248\u672C\uFF1B\u672A\u5220\u9664\u5DE5\u4F5C\u6D41\u3002" }, [], true);
-        if (!/^[\p{L}\p{N}_-]{1,80}$/u.test(args.workflowId))
-          return jsonTextResult({ ok: false, error: "\u5220\u9664\u9700\u8981\u7CBE\u786E\u7684\u539F\u751F\u5DE5\u4F5C\u6D41 ID\uFF1B\u672A\u5220\u9664\u5DE5\u4F5C\u6D41\u3002" }, [], true);
-        extra.signal.throwIfAborted();
-        try {
-          const ok = ctx.store.deleteWorkflow(args.workflowId, { expectedUpdatedAt: expected });
-          return jsonTextResult({ ok, workflowId: args.workflowId, ...ok ? { deletedWorkflowUpdatedAt: expected } : {} }, [], !ok);
-        } catch (error62) {
-          if (error62 instanceof WorkflowRevisionConflictError)
-            return jsonTextResult({
-              ok: false,
-              code: "WORKFLOW_REVISION_MISMATCH",
-              deleted: false,
-              workflowId: args.workflowId,
-              expectedWorkflowUpdatedAt: expected,
-              ...error62.currentUpdatedAt ? { currentWorkflowUpdatedAt: error62.currentUpdatedAt } : {},
-              error: "\u5DF2\u4FDD\u5B58\u5DE5\u4F5C\u6D41\u5DF2\u7F16\u8F91\u6216\u5220\u9664\uFF1B\u672C\u6B21\u672A\u5220\u9664\u3002\u8BF7\u91CD\u65B0\u8BFB\u53D6\u5F53\u524D\u7248\u672C\u3002"
-            }, [], true);
-          throw error62;
-        }
+        return deleteReviewedWorkflow(args.workflowId, expected, extra.signal, true);
       }
       return jsonTextResult({ error: "Unsupported workflow action" }, [], true);
     }
@@ -64518,7 +64589,7 @@ function combinedRegistry(server, broker, ctx) {
       if (!h2 && typeof fid === "string" && overlap2.has(fid)) throw Error("\u8BE5\u5DE5\u4F5C\u6D41 ID \u5728\u4E24\u4E2A\u5DF2\u6388\u6743\u7684\u6765\u6E90\u4E2D\u90FD\u5B58\u5728\u3002\u8BF7\u4ECE\u5F53\u524D\u5DE5\u4F5C\u6D41\u5217\u8868\u9009\u62E9\u5E26 native: \u6216 legacy: \u7684\u7CBE\u786E ID\uFF1B\u672A\u6267\u884C\u3002");
       if (h2) {
         if (h2.origin === "legacy") requiredKey(key2);
-        const pinned = raw.expectedWorkflowUpdatedAt !== void 0 && (k === "run_workflow" || k === "validate_workflow" || k === "get_workflow" || k === "ui_workflow_action" && (raw.action === "run" || raw.action === "validate" || raw.action === "read_editor" || raw.action === "update_params" || raw.action === "delete"));
+        const pinned = raw.expectedWorkflowUpdatedAt !== void 0 && (k === "run_workflow" || k === "validate_workflow" || k === "get_workflow" || k === "delete_workflow" || k === "ui_workflow_action" && (raw.action === "run" || raw.action === "validate" || raw.action === "read_editor" || raw.action === "update_params" || raw.action === "delete"));
         if (h2.origin === "native" && !pinned && ctx.store.getWorkflow(fid)?.id !== fid) throw Error("\u5F53\u524D\u539F\u751F\u5DE5\u4F5C\u6D41\u4E0D\u5B58\u5728\u3002");
         raw = { ...raw, ...raw.workflowId !== void 0 ? { workflowId: fid } : {}, ...raw.id !== void 0 ? { id: fid } : {} };
       }

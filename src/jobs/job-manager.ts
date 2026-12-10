@@ -1399,6 +1399,14 @@ export class JobManager extends EventEmitter {
       const waiter: JobWaiter = { done: onDoneListener, progress: options.onProgress };
       this.waiters.get(jobId)!.add(waiter);
 
+      const readSharedResult = () => {
+        this.store.syncIfModifiedExternally();
+        const updated = this.store.getJob(jobId);
+        if (updated && (isTerminal(updated.status) ||
+            (!initiallyUnresolved && updated.status === "unresolved")))
+          onDoneListener(updated);
+      };
+
       if (options.signal) {
         if (options.signal.aborted) {
           onAbort();
@@ -1409,6 +1417,9 @@ export class JobManager extends EventEmitter {
 
       if (timeoutMs > 0) {
         timer = setTimeout(() => {
+          // Filesystem notifications may be coalesced, dropped, or still
+          // queued. A durable peer result already here wins over the deadline.
+          readSharedResult();
           if (settled) return;
           settled = true;
           cleanup();
@@ -1423,20 +1434,19 @@ export class JobManager extends EventEmitter {
             String(file) !== path.basename(this.store.paths.storeFile)
           )
             return;
-          this.store.syncIfModifiedExternally();
-          const updated = this.store.getJob(jobId);
-          if (
-            updated &&
-            (isTerminal(updated.status) || (!initiallyUnresolved && updated.status === "unresolved"))
-          )
-            onDoneListener(updated);
+          readSharedResult();
         });
         watch.on("error", () => watch?.close());
       } catch {
         /* WS and bounded history reconciliation remain available */
       }
 
-      if (existing.historySignalAt) this.recoverEnd(existing);
+      // Cover a peer rename after the initial snapshot but before fs.watch
+      // became active. The watcher and this read together leave no gap.
+      readSharedResult();
+      if (settled) return;
+      const latest = this.store.getJob(jobId);
+      if (latest?.historySignalAt) this.recoverEnd(latest);
       // Even the first reconciliation of an unresolved ID is inside the
       // caller's deadline. A timeout ends waiting, not the original run.
       this.scheduleWaitCheck(jobId, initiallyUnresolved);

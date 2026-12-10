@@ -569,8 +569,10 @@ export class JobEngine extends EventEmitter {
     }
     throw Error('No local ComfyUI HTTP + WebSocket service found on the selected ports.');
   }
-  async systemInfo() {
-    return this.systemInfoAt(this.base);
+  async systemInfo(signal?: AbortSignal) {
+    this.enforceOpen();
+    const endpoint = this.recoveryAbort.signal;
+    return this.systemInfoAt(this.base, signal ? AbortSignal.any([signal, endpoint]) : endpoint);
   }
   private async systemInfoAt(target: string, signal?: AbortSignal) {
     const x = await json(target, '/system_stats', { signal }, this.httpMs, 1024 * 1024);
@@ -592,7 +594,9 @@ export class JobEngine extends EventEmitter {
       return clone(this.nodeCache.value);
     if (!this.nodeFlight) {
       const b = this.base;
-      const p = json(b, '/object_info', {}, Math.max(this.httpMs, 20000), 40 * 1024 * 1024).then((x) => {
+      const endpoint = this.recoveryAbort.signal;
+      const p = json(b, '/object_info', { signal: endpoint }, Math.max(this.httpMs, 20000), 40 * 1024 * 1024).then((x) => {
+        endpoint.throwIfAborted();
         if (!isObj(x)) throw Error('Invalid node catalog.');
         if (this.base === b) this.nodeCache = { base: b, at: Date.now(), value: x };
         return x;
@@ -602,7 +606,24 @@ export class JobEngine extends EventEmitter {
         if (this.nodeFlight === p) this.nodeFlight = undefined;
       }).catch(() => {});
     }
-    return clone(await this.nodeFlight);
+    const flight = this.nodeFlight;
+    if (!signal) return clone(await flight);
+    // A caller that drops its read must release the endpoint gate even if a
+    // different caller still needs the coalesced catalog. Tie the actual HTTP
+    // fetch to the endpoint lifetime, not to its first requesting caller.
+    let onAbort: () => void = () => {};
+    try {
+      const catalog = await new Promise<Record<string, any>>((resolve, reject) => {
+        onAbort = () => reject(signal.reason);
+        signal.addEventListener('abort', onAbort, { once: true });
+        if (signal.aborted) onAbort();
+        flight.then(resolve, reject);
+      });
+      signal.throwIfAborted();
+      return clone(catalog);
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+    }
   }
   async listModels(folder?: string, signal?: AbortSignal): Promise<string[]> {
     if (folder !== undefined && !safePart(folder)) throw Error('Invalid model folder.');

@@ -26,7 +26,7 @@ description: 使用 agy-comfyui 插件操作本地 Windows ComfyUI Desktop 生�
    - 查设备模型时，省略 `type` 可列分类，再指定单个分类读精确模型名。若有 `nextOffset`，保留原分类与搜索词，用 `offset:nextOffset`、`expectedRevision:revision`、`expectedComfyUrl:comfyUrl` 继续；遇到 `MODEL_CATALOG_CHANGED` 就丢弃旧页；若为 `COMFY_ENDPOINT_MISMATCH`，先核对设备。随后从正确设备的第一页重查。不要把分类页的标记用于模型名页。只有 `source:"live-comfyui"` 才能这样固定，显式指定 `fromDirectory:true` 的本机目录清单不代表设备已加载该模型。
 
 2. **选择、导入、修改与验证工作流**
-   - 先调用 `comfyui_list_workflows` 查找已注册工作流（含同步自 ComfyUI `userdata` 子目录的图）；支持 `comfyui_import_workflow`（含 `definitions.subgraphs` 展开）、`comfyui_update_workflow`、`comfyui_delete_workflow({ workflowId, confirm: true })` 与 `save_userdata_workflow` 推回 ComfyUI。
+   - 先调用 `comfyui_list_workflows` 查找已注册工作流（含同步自 ComfyUI `userdata` 子目录的图）；支持 `comfyui_import_workflow`（含 `definitions.subgraphs` 展开）、`comfyui_update_workflow`、`comfyui_delete_workflow({ workflowId, expectedWorkflowUpdatedAt, confirm: true })` 与 `save_userdata_workflow` 推回 ComfyUI。
    - 选定原生工作流后，调用 `comfyui_get_workflow({ workflowId, liveChoices: true, includeTopology: true })` 查看基础参数、`nodeId.inputName` 节点直覆路径与拓扑。原生工作流的 `liveCatalogAvailable: false` 表示只拿到已保存的参数，不能据此断言模型已安装；先恢复 HTTP 连接，再做实时校验。节点搜索返回 `nextOffset` 时，把它作为下一次 `comfyui_list_nodes` 的 `offset`，无需读取整个节点目录。
    - 分页查看原生拓扑或随后展开原图/输出时，使用精确 `workflowId`，将已读的 `updatedAt` 作为 `expectedWorkflowUpdatedAt`；设备相关读取再带上 `expectedComfyUrl`。版本变化就重新选图，不拼接旧页。
    - 关联的旧工作流可用 `{workflowId, includeTopology:true}` 读已存拓扑；不要为旧档要求实时选项或输出节点清单。普通导入以返回的 ID 为准：若原名已占用，含以前留下的原图或技能包，系统会另分配 ID，不会接管旧参考。

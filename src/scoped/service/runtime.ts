@@ -809,7 +809,7 @@ export class Runtime {
       }
       case 'system_info': {
         this.pinnedHttp(s);
-        return { system: await s.engine.systemInfo(), connection: s.engine.connection() };
+        return { system: await s.engine.systemInfo(signal), connection: s.engine.connection() };
       }
       case 'list_nodes': {
         this.pinnedHttp(s);
@@ -1123,11 +1123,12 @@ export class Runtime {
         return { forgotten: true, upstreamFileDeleted: false };
       }
       case 'output_path': {
+        const selection = s.state.settings.outputDirectory;
         const p = await policyFor(s.dir);
         if (!p.outputDirectory) fail('请先从本地设置命令授权 ComfyUI 输出根目录。');
         const o = this.job(s, s.engine.get(s.key, a.jobId)).outputs.find((o) => o.id === a.outputId);
         if (!o || o.type !== 'output') fail('只允许当前工作室的输出记录。');
-        const root = await this.chosenDir(p.outputDirectory, s.state.settings.outputDirectory);
+        const root = await this.chosenDir(p.outputDirectory, selection);
         if (!root) fail('已选输出目录已移动或失效，请在本机重新授权/选择。');
         const fromComfy = await authorizedDir(
           p.outputDirectory,
@@ -1135,6 +1136,12 @@ export class Runtime {
         );
         const dest = await authorizedDir(root, fromComfy);
         if (!(await fs.stat(dest)).isFile()) fail('输出文件不存在');
+        // The local operator may revoke or replace the grant while these
+        // filesystem calls are in flight. An independent Studio call can
+        // also select a different subtree, without changing the grant.
+        const current = await policyFor(s.dir);
+        if (current.outputDirectory !== p.outputDirectory || s.state.settings.outputDirectory !== selection)
+          fail('输出目录授权或选择已更改，请重新确认后再读取。');
         // Path resolution can wait on disk while a different Studio call
         // hides the selected record. Keep path readback and Explorer scoped
         // to an asset that is still visible at the point of use.

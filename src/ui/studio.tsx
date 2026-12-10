@@ -677,6 +677,11 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const formIdentity=selectedWf && !detailsPending ? JSON.stringify([selectedWf.id,selectedWf.updatedAt,assetParamEpoch,pagedWorkflow]) : '';
   const selectedWorkflowRef = useRef<string | undefined>();
   selectedWorkflowRef.current = selectedWf?.id;
+  const workflowVisit = useRef<{ id?:string; revision?:string }>({});
+  // A→B→A is a new visit, not the editor that started the original request.
+  // Keep the per-workflow submission ledger across visits but fence UI effects.
+  if(workflowVisit.current.id!==selectedWf?.id || workflowVisit.current.revision!==selectedWf?.updatedAt)
+    workflowVisit.current={id:selectedWf?.id,revision:selectedWf?.updatedAt};
   const showWorkflowFeedback = (id: string) => selectedWorkflowRef.current === id;
   const noteTemplateReview = (workflowId:string, prior:string) => {
     setTemplateReview(map=>map.get(workflowId)===prior ? map : new Map(map).set(workflowId,prior));
@@ -1000,10 +1005,10 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     | { action:"import_zip"; zipBase64:string };
   const importWorkflow = async (prepare:()=>ImportRequest|Promise<ImportRequest>, fromDialog=false) => {
     const app=appRef.current, scope=scopeEpoch.current, navigation=visibleTab.current.revision;
-    const workflow=selectedWorkflowRef.current;
+    const editorVisit=workflowVisit.current;
     if (!app || importLock.current || visibleTab.current.tab!=="workflows") return;
     const sameScope=()=>appRef.current===app && scope===scopeEpoch.current;
-    const current=()=>sameScope() && visibleTab.current.revision===navigation && selectedWorkflowRef.current===workflow;
+    const current=()=>sameScope() && visibleTab.current.revision===navigation && workflowVisit.current===editorVisit;
     // JSON and ZIP imports are not idempotent. A second in-flight import can
     // create a second saved template under a newly allocated ID.
     importLock.current=true;setImporting(true);
@@ -1511,12 +1516,13 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     if(!app||!w||!formReady||editingBlocked||staleTemplate||runLock.current||Object.keys(uploadBlocks).length||attempt.current.has(w.id))return;
     const before = editEpoch.current, retry = retryIntent.current.get(w.id);
     const navigation = visibleTab.current.revision, visit = deviceVisit.current;
+    const editorVisit = workflowVisit.current;
     const key = retry?.key ?? crypto.randomUUID();
     const scope = scopeEpoch.current;
     const endpoint = studioEndpoint(telemetry.current);
     const sameScope = () => appRef.current===app && scope===scopeEpoch.current;
     const sameView = () => sameScope() &&
-      navigation===visibleTab.current.revision && visit===deviceVisit.current && showWorkflowFeedback(w.id);
+      navigation===visibleTab.current.revision && visit===deviceVisit.current && workflowVisit.current===editorVisit;
     let inFlight: WorkflowAttempt | undefined;
     let expected: string | undefined;
     try {
@@ -1547,8 +1553,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       if(expected && !observed)throw Error(revisionNotConfirmed+" "+(lang==="en"
         ? "Nothing was submitted. Verify the server and template, then try again."
         : "未提交。请核实服务与模板后再试。"));
-      if(appRef.current!==app || before!==editEpoch.current || !showWorkflowFeedback(w.id) || scope!==scopeEpoch.current ||
-        navigation!==visibleTab.current.revision || visit!==deviceVisit.current || endpoint!==studioEndpoint(telemetry.current) ||
+      if(!sameView() || before!==editEpoch.current || endpoint!==studioEndpoint(telemetry.current) ||
         w.updatedAt!==telemetry.current?.workflows.find(item=>item.id===w.id)?.updatedAt) {
         throw Error('验证期间输入已修改；未提交，请确认当前参数和设备。');
       }
@@ -1618,8 +1623,9 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     const app=appRef.current, old=attempt.current.get(id);
     if (!app || !old || old.stage==="checking" || old.stage==="sending" || (old.legacyBatchCount && !old.stoppedBatch)) return;
     const scope=scopeEpoch.current, navigation=visibleTab.current.revision, visit=deviceVisit.current;
+    const editorVisit=workflowVisit.current;
     const sameView=()=>appRef.current===app && scope===scopeEpoch.current && navigation===visibleTab.current.revision &&
-      visit===deviceVisit.current && showWorkflowFeedback(id);
+      visit===deviceVisit.current && workflowVisit.current===editorVisit && editorVisit.id===id;
     const checking: WorkflowAttempt = {...old,stage:"checking"};
     updateAttempt(id,checking);
     try {

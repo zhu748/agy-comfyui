@@ -276,14 +276,19 @@ function isExactEditorValue(value: unknown, param: WorkflowParamSpec, bytes: num
 }
 
 function activeEditorInput(param: WorkflowParamSpec, apiPrompt?: Record<string, unknown>) {
-  const inputs = ownValue(ownValue(apiPrompt, param.nodeId), "inputs");
+  const node = ownValue(apiPrompt, param.nodeId);
+  const inputs = ownValue(node, "inputs");
+  const nodeType = ownValue(node, "class_type");
   return apiPrompt
-    ? { hasNode: inputs !== null && typeof inputs === "object", current: ownValue(inputs, param.inputName) }
-    : { hasNode: true, current: param.currentValue };
+    ? { hasInput: inputs !== null && typeof inputs === "object" && !Array.isArray(inputs) &&
+        (Object.hasOwn(inputs, param.inputName) || !!param.loadAreaSlot) &&
+        (nodeType === undefined || nodeType === param.nodeType),
+      current: ownValue(inputs, param.inputName) }
+    : { hasInput: true, current: param.currentValue };
 }
 
 function editableEditorInput(param: WorkflowParamSpec, active: ReturnType<typeof activeEditorInput>) {
-  return active.hasNode && valueTypes.has(param.valueType) &&
+  return active.hasInput && valueTypes.has(param.valueType) &&
     (active.current === undefined || ["string", "number", "boolean"].includes(typeof active.current)) &&
     ([param.key, param.nodeId, param.inputName] as const).every(id => boundedLiteral(id, WORKFLOW_PARAMETER_PAGE_LIMITS.identifierBytes));
 }

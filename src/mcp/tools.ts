@@ -804,6 +804,24 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
   const epoch = ctx.endpointEpoch ?? { value: 0 };
   const attachReceipts = queueAttachReceipts();
   const edgeReceipts=edgeSaveProofs();
+  const deleteReviewedWorkflow = (id:string, expected:string, signal:AbortSignal, app=false) => {
+    if (!/^[\p{L}\p{N}_-]{1,80}$/u.test(id))
+      return jsonTextResult({ok:false,deleted:false,code:"WORKFLOW_REVISION_INVALID_TARGET",
+        error:"删除需要精确的原生工作流 ID；未删除工作流。"},[],true);
+    signal.throwIfAborted();
+    try {
+      const deleted = ctx.store.deleteWorkflow(id,{expectedUpdatedAt:expected});
+      return jsonTextResult({ok:deleted,...(!app?{deleted}:{}),workflowId:id,
+        ...(deleted ? {deletedWorkflowUpdatedAt:expected} : {})},[],!deleted);
+    } catch (error) {
+      if (error instanceof WorkflowRevisionConflictError)
+        return jsonTextResult({ok:false,code:"WORKFLOW_REVISION_MISMATCH",deleted:false,
+          workflowId:id,expectedWorkflowUpdatedAt:expected,
+          ...(error.currentUpdatedAt ? {currentWorkflowUpdatedAt:error.currentUpdatedAt} : {}),
+          error:"已保存工作流已编辑或删除；本次未删除。请重新读取当前版本。"},[],true);
+      throw error;
+    }
+  };
   // Process-local, opaque catalogue epochs; the client cannot derive or reuse
   // them as identifiers for a device, workflow value or another server run.
   const editorRevisionKey=randomBytes(32);
@@ -2156,20 +2174,25 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Delete Saved ComfyUI Workflow",
       description:
-        "Delete a saved native workflow from the library (requires confirm:true).",
+        "Delete a saved native workflow (requires confirm:true). Pass the selected exact workflowId and its expectedWorkflowUpdatedAt from the workflow list to avoid deleting a changed or recreated template.",
       inputSchema: z.strictObject({
-        workflowId: z.string().describe("Workflow ID or exact name"),
+        workflowId: z.string().describe("Exact native workflow ID from the library. A name is accepted only on the unpinned compatibility path."),
+        expectedWorkflowUpdatedAt:workflowRevisionSchema,
         confirm: z.literal(true),
       }),
+      annotations: { readOnlyHint:false, destructiveHint:true, openWorldHint:false },
     },
-    async ({ workflowId }) => {
+    async ({ workflowId,expectedWorkflowUpdatedAt },extra) => {
+      if(expectedWorkflowUpdatedAt!==undefined)
+        return deleteReviewedWorkflow(workflowId,expectedWorkflowUpdatedAt,extra.signal);
+      // Keep historical name/ID calls, but don't delete a concurrently edited
+      // record between that compatibility lookup and the locked store mutation.
       ctx.store.syncIfModifiedExternally();
       const wf=ctx.store.getWorkflow(workflowId);
-      const ok = !!wf&&ctx.store.deleteWorkflow(wf.id);
-      if (!ok) {
+      if (!wf) {
         return jsonTextResult({ error: `Workflow "${workflowId}" not found.` }, [], true);
       }
-      return jsonTextResult({ deleted: true, workflowId:wf!.id });
+      return deleteReviewedWorkflow(wf.id,wf.updatedAt,extra.signal);
     },
   );
 
@@ -3585,47 +3608,27 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     },
     async (args, extra) => {
       if(args.action==='read_editor')return readWorkflowEditor(args.workflowId,args.expectedWorkflowUpdatedAt,args.editorView,extra.signal);
-      if (args.action === "import_json") {
-        if (!args.jsonText) return jsonTextResult({ error: "Missing jsonText" }, [], true);
-        const raw = parseWorkflowJson(args.jsonText);
-        const analyzeCtx = await gatherAnalyzeContext(ctx.client, []).catch(() => ({}));
-        const wf = importWorkflowJson(
-          ctx.store,
-          raw,
-          {
-            name: args.name || "Imported Workflow",
-            category: args.category,
-            tags: args.tags,
-            description: args.description,
-            overwrite: args.overwrite,
-          },
-          analyzeCtx,
-        );
-        return jsonTextResult({
-          ok: true,
-          workflow: summarizeWorkflowForUi(
-            wf,
-            listSkillPackFiles(ctx.store.paths.skillsDir, wf.id),
-          ),
+      if (args.action === "import_json" || args.action === "import_zip") {
+        const input=args.action==="import_json"?args.jsonText:args.zipBase64;
+        if (!input) return jsonTextResult({error:`Missing ${args.action==="import_json"?"jsonText":"zipBase64"}`},[],true);
+        const target=readbackSelection();
+        const mismatch=endpointMismatch(args.expectedComfyUrl,target.endpoint);
+        if(mismatch)return jsonTextResult({imported:false,...mismatch},[],true);
+        const raw=args.action==="import_json"?parseWorkflowJson(input):undefined;
+        // Offline analysis remains supported. Cancellation and selection change
+        // are not offline failures; they must never turn into a library write.
+        const analyzeCtx = await gatherAnalyzeContext(ctx.client, [], undefined, target.signal(extra.signal)).catch(error=>{
+          extra.signal.throwIfAborted();
+          if(!target.changed())throw error;
+          return undefined;
         });
-      }
-
-      if (args.action === "import_zip") {
-        if (!args.zipBase64) return jsonTextResult({ error: "Missing zipBase64" }, [], true);
-        const analyzeCtx = await gatherAnalyzeContext(ctx.client, []).catch(() => ({}));
-        const wf = importWorkflowPresetZip(
-          ctx.store,
-          Buffer.from(args.zipBase64, "base64"),
-          { nameOverride: args.name, overwrite: args.overwrite },
-          analyzeCtx,
-        );
-        return jsonTextResult({
-          ok: true,
-          workflow: summarizeWorkflowForUi(
-            wf,
-            listSkillPackFiles(ctx.store.paths.skillsDir, wf.id),
-          ),
-        });
+        extra.signal.throwIfAborted();
+        if(!analyzeCtx||target.changed())return target.staleReply();
+        const wf=raw!==undefined
+          ? importWorkflowJson(ctx.store,raw,{name:args.name||"Imported Workflow",category:args.category,tags:args.tags,
+            description:args.description,overwrite:args.overwrite},analyzeCtx)
+          : importWorkflowPresetZip(ctx.store,Buffer.from(input,"base64"),{nameOverride:args.name,overwrite:args.overwrite},analyzeCtx);
+        return jsonTextResult({ok:true,workflow:summarizeWorkflowForUi(wf,listSkillPackFiles(ctx.store.paths.skillsDir,wf.id))});
       }
 
       if (args.action === "export_zip" && args.workflowId) {
@@ -3810,20 +3813,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         const expected = args.expectedWorkflowUpdatedAt;
         if (expected === undefined)
           return jsonTextResult({ok:false,error:"删除需要所选原生工作流的精确保存版本；未删除工作流。"},[],true);
-        if (!/^[\p{L}\p{N}_-]{1,80}$/u.test(args.workflowId))
-          return jsonTextResult({ok:false,error:"删除需要精确的原生工作流 ID；未删除工作流。"},[],true);
-        extra.signal.throwIfAborted();
-        try {
-          const ok = ctx.store.deleteWorkflow(args.workflowId,{expectedUpdatedAt:expected});
-          return jsonTextResult({ok, workflowId:args.workflowId,...(ok ? {deletedWorkflowUpdatedAt:expected} : {})},[],!ok);
-        } catch (error) {
-          if (error instanceof WorkflowRevisionConflictError)
-            return jsonTextResult({ok:false,code:"WORKFLOW_REVISION_MISMATCH",deleted:false,
-              workflowId:args.workflowId,expectedWorkflowUpdatedAt:expected,
-              ...(error.currentUpdatedAt ? {currentWorkflowUpdatedAt:error.currentUpdatedAt} : {}),
-              error:"已保存工作流已编辑或删除；本次未删除。请重新读取当前版本。"},[],true);
-          throw error;
-        }
+        return deleteReviewedWorkflow(args.workflowId,expected,extra.signal,true);
       }
 
       return jsonTextResult({ error: "Unsupported workflow action" }, [], true);

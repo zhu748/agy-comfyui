@@ -102,6 +102,7 @@ test("release preflight requires manifest tools, both Studio routes and exact se
   const root = await temp(t), prefix = "ui://agy-comfyui/", mime = "text/html;profile=mcp-app";
   const config = JSON.parse(await readFile(path.join(project, "mcp_config.json"), "utf8"));
   const toolCfg = config.mcpServers.comfyui.tools;
+  const catalog = JSON.parse(await readFile(path.join(project, "docs/MCP-INVENTORY.json"), "utf8")).tools;
   const html = "<html><body>Expected packaged UI</body></html>";
   await put(root, "mcp_config.json", JSON.stringify(config));
   for (const file of ["studio.html", "inline-card.html"]) await put(root, "dist/ui/" + file, html);
@@ -109,13 +110,16 @@ test("release preflight requires manifest tools, both Studio routes and exact se
     const card = ["comfyui_run_workflow", "comfyui_wait_job", "comfyui_watch_job"];
     const studio = ["comfyui_ui_state", "comfyui_ui_job_media", "comfyui_ui_job_action",
       "comfyui_ui_workflow_action", "comfyui_ui_settings_action"];
-    const tools = [...new Set([...Object.keys(toolCfg), ...card, ...studio])]
+    const tools = [...catalog]
       .filter(name => mode !== "missing" || name !== "comfyui_list_workflows")
       .filter(name => mode !== "missing-studio-rpc" || name !== "comfyui_ui_job_action")
+      .filter(name => mode !== "missing-media" || name !== "comfyui_get_media")
       .map(name => {
         const panel = name === "comfyui_open_panel", appOnly = studio.includes(name);
         const cardPath = name === "comfyui_wait_job" && mode === "dangling-card" ? "gone.html" : "inline-card.html";
         const uri = card.includes(name) ? prefix + cardPath : panel || appOnly ? prefix + "studio.html" : undefined;
+        if (name === "comfyui_cancel_job" && mode === "hidden-cancel")
+          return { name, _meta: { ui: { visibility: ["app"] } } };
         if (!uri || (mode === "missing-card" && name === "comfyui_watch_job")) return { name };
         return { name, _meta: {
           ui: { resourceUri: uri, ...(appOnly && !(mode === "visible-studio-rpc" && name === "comfyui_ui_job_action")
@@ -127,7 +131,9 @@ test("release preflight requires manifest tools, both Studio routes and exact se
         } };
       });
     const list = {
-      initialize: { serverInfo: { name: "agy-comfyui", version: "1.0.0" } },
+      initialize: { serverInfo: { name: "agy-comfyui", version: "1.0.0" }, capabilities: {
+        ...(mode === "no-tools" ? {} : { tools: {} }), resources: mode === "bad-resources" ? [] : {},
+      } },
       "tools/list": { tools },
       "resources/list": { resources: ["studio.html", "inline-card.html"].map(file => ({ uri: prefix + file, mimeType: mime })) },
     };
@@ -144,6 +150,10 @@ createInterface({ input: process.stdin }).on("line", line => {
   await makeRuntime("ok");
   await verifyRuntime(root, "1.0.0");
   for (const [mode, expected] of [
+    ["missing-media", /missing required integration tool: comfyui_get_media/],
+    ["hidden-cancel", /visibility.*comfyui_cancel_job/],
+    ["no-tools", /capability.*tools/],
+    ["bad-resources", /capability.*resources/],
     ["missing", /missing required integration tool: comfyui_list_workflows/],
     ["route", /native navigation entrypoint/],
     ["fallback", /does not match packaged HTML/],

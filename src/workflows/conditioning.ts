@@ -70,7 +70,7 @@ function outputAncestors(g: WorkflowInputs, info?: Record<string, unknown>): Set
 }
 /** Trace text that actually contributes to each conditioning role; a zeroed branch
  * deliberately stops the trace because changes to its upstream text have no effect. */
-export function promptRoles(g: WorkflowInputs, info?: Record<string, unknown>): Map<string, Set<PromptRole>> {
+export function promptRoleEvidence(g: WorkflowInputs, info?: Record<string, unknown>) {
     const reachable = outputAncestors(g, info);
     const consumers = Object.entries(g).flatMap(([id, n]) => !reachable || reachable.has(id) ? [n] : []);
     const found = new Map<string, Set<PromptRole>>(), used = new Set<string>();
@@ -125,5 +125,9 @@ export function promptRoles(g: WorkflowInputs, info?: Record<string, unknown>): 
             }
         }
     }
-    return found;
+    return { roles: found, outputReachable: reachable };
+}
+
+export function promptRoles(g: WorkflowInputs, info?: Record<string, unknown>): Map<string, Set<PromptRole>> {
+    return promptRoleEvidence(g, info).roles;
 }

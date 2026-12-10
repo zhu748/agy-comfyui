@@ -339,13 +339,14 @@ export class ComfyClient {
     res: Response,
     route: string,
     parse: (text: string) => unknown = JSON.parse,
+    allowEmpty = true,
   ): Promise<T> {
     const text = (
       await readBounded(res, res.ok ? 32 * 1024 * 1024 : 128 * 1024)
     ).toString("utf8");
     let parsed: unknown = text;
     try {
-      parsed = text ? (res.ok ? parse : JSON.parse)(text) : {};
+      parsed = text ? (res.ok ? parse : JSON.parse)(text) : allowEmpty ? {} : text;
     } catch {
       // leave as raw text
     }
@@ -473,7 +474,11 @@ export class ComfyClient {
     const route = promptId
       ? `/history/${encodeURIComponent(promptId)}`
       : maxItems === undefined ? "/history" : `/history?max_items=${maxItems}`;
-    const history = await this.requestJson<Record<string, any>>(route, {signal});
+    // Only a JSON dictionary can prove absence. A proxy's empty 200 or
+    // bodyless 204 must not confirm cancellation after queue deletion.
+    const history = await this.readJsonResponse<Record<string, any>>(
+      await this.requestRaw(route, { signal }), route, JSON.parse, false,
+    );
     if (!history || typeof history !== "object" || Array.isArray(history))
       throw new ComfyClientError("Endpoint did not return a valid ComfyUI history.");
     if (promptId && !Object.hasOwn(history, promptId) && Object.keys(history).length)

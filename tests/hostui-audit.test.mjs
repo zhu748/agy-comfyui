@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
@@ -160,7 +161,7 @@ async function fixture(t, file, route) {
   });
   await new Promise((ok, no) => server.once('error', no).listen(0, '127.0.0.1', ok));
   t.after(() => new Promise(ok => { server.close(ok); server.closeAllConnections(); }));
-  const browser = await chromium.launch({ executablePath: executable, headless: true });
+  const browser = await chromium.launch({ executablePath: executable, headless: true, timeout: 12000 });
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1100, height: 800 } });
   page.setDefaultTimeout(7000);
@@ -173,31 +174,53 @@ async function fixture(t, file, route) {
     try { return { content: [{ type: 'text', text: JSON.stringify(await route(p.name, p.arguments, p._meta)) }] }; }
     catch (e) { return { isError: true, content: [{ type: 'text', text: String(e) }] }; }
   });
-  await page.goto('http://127.0.0.1:' + server.address().port);
+  await page.goto('http://127.0.0.1:' + server.address().port, { waitUntil: 'domcontentloaded', timeout: 8000 });
   return { page, f: page.frameLocator('iframe'), errors, consoleMessages };
 }
 
 const browserOptions = { skip: !executable && 'No Chromium', timeout: 30000 };
 const workflow = id => ({ id, name: 'Workflow ' + id, sourceFormat: 'api', category: 'image', tags: [], params: [], loadArea: [], skillFiles: [], nodeCount: 1 });
 const job = (id, status = 'completed') => ({ id, status, workflowName: 'Target ' + id, outputs: [], paramsUsed: {}, createdAt: new Date().toISOString(), progress: { percent: 100, isDeterminate: true, label: '' } });
+const heldReply = t => {
+  const gate = Promise.withResolvers();
+  t.after(() => gate.resolve());
+  return gate;
+};
+async function waitForRpc(t, gate, label) {
+  const timer = new AbortController();
+  try {
+    await Promise.race([gate.promise, delay(7000, undefined, { signal: AbortSignal.any([timer.signal, t.signal]) })
+      .then(() => { throw Error(`Studio did not dispatch ${label}`); })]);
+  } finally { timer.abort(); }
+}
+
+async function selectWorkflow(f, id) {
+  const name = new RegExp(`^Workflow ${id}\\b`);
+  // Use the sidebar control rather than ambiguous text shared with the heading,
+  // and wait for the newly chosen editor to render before releasing held RPCs.
+  await f.getByRole('button', { name }).click();
+  await f.getByRole('button', { name, pressed: true }).waitFor();
+}
 
 test('Studio keeps uncertain submissions in their own workflow and never unlocks a reservation-only result', browserOptions, async t => {
   const posts = new Map(), lookups = [];
-  let finishA;
   const seenA = Promise.withResolvers();
-  const finishLookupA = Promise.withResolvers();
   const seenLookupA = Promise.withResolvers();
+  const afterRecoveryRefresh = Promise.withResolvers();
+  let returningRecovery = false;
+  const finishA = heldReply(t), finishLookupA = heldReply(t);
   const { f, errors } = await fixture(t, 'studio.html', async (name, args) => {
-    if (name === 'comfyui_ui_state') return { ws: { connected: true }, settings: { language: 'zh-CN' }, jobs: [], assets: [], logs: [], workflows: [workflow('A'), workflow('B')] };
+    if (name === 'comfyui_ui_state') {
+      if (returningRecovery && !args.afterRevision) afterRecoveryRefresh.resolve();
+      return { revision: 'workflow-state', ws: { connected: true }, settings: { language: 'zh-CN' }, jobs: [], assets: [], logs: [], workflows: [workflow('A'), workflow('B')] };
+    }
     if (name === 'comfyui_ui_workflow_action' && args.action === 'validate') return { validation: { valid: true } };
     if (name === 'comfyui_ui_workflow_action' && args.action === 'run') {
       assert.ok(!posts.has(args.workflowId), 'must not issue a second run');
       posts.set(args.workflowId, args.idempotencyKey);
       if (args.workflowId === 'A') {
-        const pending = Promise.withResolvers();
-        finishA = pending.resolve;
         seenA.resolve();
-        await pending.promise;
+        await finishA.promise;
       }
       throw Error('Simulated lost submission reply');
     }
@@ -206,39 +229,85 @@ test('Studio keeps uncertain submissions in their own workflow and never unlocks
       if (lookups.length === 1) return { found: true, jobIds: ['reserved-a'], pendingConfirmation: true };
       seenLookupA.resolve();
       await finishLookupA.promise;
+      returningRecovery = true;
       return { found: true, job: job('known-a'), jobIds: ['known-a'] };
     }
     throw Error('Unexpected operation ' + name);
   });
-  const choose = id => f.getByText('Workflow ' + id, { exact: true }).first().click();
   const run = f.getByRole('button', { name: '一键运行', exact: true });
   const find = f.getByRole('button', { name: '按原提交键找回', exact: true });
   await f.getByRole('button', { name: /工作流管理/ }).click();
-  await choose('A');
+  await selectWorkflow(f, 'A');
   await run.click();
-  await seenA.promise;
-  await choose('B');
-  finishA();
+  await waitForRpc(t, seenA, 'the original Workflow A run');
+  await selectWorkflow(f, 'B');
+  finishA.resolve();
   // B can be submitted, and its recovery pane never contains A's key.
   await run.click();
   await find.waitFor();
   await f.locator('code').getByText(posts.get('B'), { exact: true }).waitFor();
   assert.equal(await f.getByText(posts.get('A'), { exact: true }).count(), 0);
-  await choose('A');
+  await selectWorkflow(f, 'A');
+  await f.locator('code').getByText(posts.get('A'), { exact: true }).waitFor();
   await find.click();
   await f.getByText(/尚未发现实际任务或批次/).waitFor();
   assert.equal(await run.isDisabled(), true);
   assert.equal(await f.getByRole('button', { name: /我已核实未提交/ }).count(), 0);
   await find.click();
-  await seenLookupA.promise;
-  await choose('B');
+  await waitForRpc(t, seenLookupA, 'the second lookup for Workflow A');
+  await selectWorkflow(f, 'B');
   finishLookupA.resolve();
-  await f.locator('code').getByText(posts.get('B'), { exact: true }).waitFor();
+  // Watch the meaningful outcome rather than asserting against the already
+  // visible B pane before the asynchronous recovery has reached the app.
+  await waitForRpc(t, afterRecoveryRefresh, 'the snapshot after recovering Workflow A');
+  await f.getByRole('button', { name: /^Workflow B\b/, pressed: true }).waitFor();
   assert.equal(await run.isDisabled(), true, 'A lookup cannot clear B');
+  await selectWorkflow(f, 'A');
+  await run.and(f.locator('button:enabled')).waitFor();
+  await selectWorkflow(f, 'B');
+  await f.locator('code').getByText(posts.get('B'), { exact: true }).waitFor();
+  assert.equal(await run.isDisabled(), true);
   assert.deepEqual(lookups, [posts.get('A'), posts.get('A')]);
   assert.deepEqual([...posts.keys()], ['A', 'B']);
   assert.deepEqual(errors, []);
 });
+
+for (const recover of [false, true]) {
+  test(`Studio does not steal a new visit to the same workflow after a late ${recover ? 'recovery' : 'run'} receipt`, browserOptions, async t => {
+    const issued = Promise.withResolvers(), ack = heldReply(t);
+    const original = [], lookups = [];
+    const updatedAt = '2026-12-10T08:00:00.000Z';
+    const { f, errors } = await fixture(t, 'studio.html', async (name, args) => {
+      if (name === 'comfyui_ui_state') return { ws: { connected: true }, settings: { language: 'zh-CN' }, jobs: [], assets: [], logs: [], workflows: ['A', 'B'].map(id => ({ ...workflow(id), updatedAt })) };
+      if (name === 'comfyui_ui_workflow_action' && args.action === 'validate') return { validation: { valid: true, executionPlan: { workflowUpdatedAt: updatedAt } } };
+      if (name === 'comfyui_ui_workflow_action' && args.action === 'run') {
+        assert.equal(args.expectedWorkflowUpdatedAt, updatedAt);
+        original.push({ id: args.workflowId, key: args.idempotencyKey });
+        if (recover) throw Error('Simulated lost submission reply');
+      } else if (name === 'comfyui_find_submission') lookups.push(args.idempotencyKey);
+      else throw Error('Unexpected operation ' + name);
+      issued.resolve();
+      await ack.promise;
+      return { found: true, job: job('original-a') };
+    });
+    const run = f.getByRole('button', { name: '一键运行', exact: true });
+    await f.getByRole('button', { name: /工作流管理/ }).click();
+    await selectWorkflow(f, 'A');
+    await run.click();
+    if (recover) await f.getByRole('button', { name: '按原提交键找回', exact: true }).click();
+    await waitForRpc(t, issued, recover ? 'recovery of Workflow A' : 'the original Workflow A run');
+    await selectWorkflow(f, 'B');
+    await selectWorkflow(f, 'A');
+    ack.resolve();
+    // The original attempt may clear from the ledger, but it must not force
+    // navigation to the queue or reissue anything in the new visit to A.
+    await run.and(f.locator('button:enabled')).waitFor();
+    assert.deepEqual(original.map(item => item.id), ['A']);
+    assert.ok(original[0].key);
+    assert.deepEqual(lookups, recover ? [original[0].key] : []);
+    assert.deepEqual(errors, []);
+  });
+}
 
 test('inline rerun remains tied to its original job until a persisted replacement is found', browserOptions, async t => {
   const reruns = [], searches = [];

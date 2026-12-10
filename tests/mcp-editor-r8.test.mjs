@@ -16,13 +16,16 @@ const choices=Array.from({length:760},(_,n)=>'sampler_'+String(n).padStart(4,'0'
 function buildGraph() {
   const g={1:{class_type:'CLIPTextEncode',inputs:{text:longPrompt}}};
   for(let n=2;n<=95;n++)g[n]={class_type:'KSampler',inputs:{steps:12,seed,sampler_name:choices[0]}};
+  // The large caption is deliberately an active positive input, not a spare
+  // encoder left on the canvas. Only node 2 supplies the outputs below.
+  g[2].inputs.positive=['1',0];
   for(let n=96;n<=156;n++)g[n]={class_type:'SaveImage',inputs:{images:['2',0],filename_prefix:'review'}};
   return g;
 }
 function buildCatalog() {
   return {
     CLIPTextEncode:{input:{required:{text:['STRING']}},output:['CONDITIONING'],python_module:'nodes'},
-    KSampler:{input:{required:{steps:['INT'],seed:['INT'],sampler_name:[[...choices]]}},output:['IMAGE'],python_module:'nodes'},
+    KSampler:{input:{optional:{positive:['CONDITIONING']},required:{steps:['INT'],seed:['INT'],sampler_name:[[...choices]]}},output:['IMAGE'],python_module:'nodes'},
     SaveImage:{input:{required:{images:['IMAGE'],filename_prefix:['STRING']}},output_node:true,output:[],python_module:'nodes'},
   };
 }

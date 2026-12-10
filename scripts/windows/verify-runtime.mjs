@@ -10,13 +10,16 @@ const mimeType = "text/html;profile=mcp-app";
 const cardTools = ["comfyui_run_workflow", "comfyui_wait_job", "comfyui_watch_job"];
 const studioTools = ["comfyui_ui_state", "comfyui_ui_job_media", "comfyui_ui_job_action",
   "comfyui_ui_workflow_action", "comfyui_ui_settings_action"];
-const integrationTools = [
-  "comfyui_control",
-  "comfyui_run_workflow",
-  "comfyui_bind_chat",
-  "comfyui_open_panel",
-  "comfyui_find_submission",
-];
+// This is the published control contract, independent of both the candidate
+// server and its generated inventory. New tools may be added; a partial
+// runtime must not turn a missing recovery/readback action into the new norm.
+const modelTools = `
+  attach_job batch_control bind_chat cancel_job check_update connect control create_receipt
+  debug_log delete_workflow find_submission forget_asset get_job get_media get_outputs get_preview
+  get_queue get_settings get_workflow import_workflow list_jobs list_models list_nodes list_workflows
+  open_panel output_path read_completion restore_legacy retry_job run_workflow snapshot system_info
+  update_plugin update_settings update_workflow upload_media validate_workflow wait_job watch_job workflow_skill
+`.trim().split(/\s+/).map(name => "comfyui_" + name);
 export async function verifyRuntime(stage, expectedVersion) {
   const spec = JSON.parse(await readFile(path.join(stage, "mcp_config.json"), "utf8"))?.mcpServers;
   const cfg = spec?.comfyui;
@@ -35,7 +38,7 @@ export async function verifyRuntime(stage, expectedVersion) {
   if (!cfg.tools || typeof cfg.tools !== "object" || Array.isArray(cfg.tools) ||
       cfg.tools.comfyui_wait_job?.background !== "always")
     throw Error("Expected comfyui_wait_job to be configured for background execution.");
-  const expectedTools = new Set([...integrationTools, ...cardTools, ...studioTools, ...Object.keys(cfg.tools)]);
+  const expectedTools = new Set([...modelTools, ...studioTools, ...Object.keys(cfg.tools)]);
   const configuredEntry = cfg.args[0].replace("${PLUGIN_ROOT}", stage);
   const dir = await mkdtemp(path.join(tmpdir(), "agy-runtime-preflight-"));
   const env = {
@@ -136,6 +139,13 @@ export async function verifyRuntime(stage, expectedVersion) {
           expectedVersion +
           ". Rebuild or extract the correct complete release; no plugin installed.",
       );
+    // SDK clients can withhold discovery when a server did not advertise the
+    // capability, even if a raw JSON-RPC request would happen to work.
+    for (const capability of ["tools", "resources"]) {
+      const advertised = hello.capabilities?.[capability];
+      if (!advertised || typeof advertised !== "object" || Array.isArray(advertised))
+        throw Error("Staged MCP did not advertise its discovery capability: " + capability);
+    }
     send({ method: "notifications/initialized" });
     const tools = await call("tools/list");
     if (!Array.isArray(tools?.tools) || tools.nextCursor)
@@ -175,7 +185,7 @@ export async function verifyRuntime(stage, expectedVersion) {
           (legacyUri !== undefined && legacyUri !== uri))
         throw Error("Staged MCP App binding is missing or inconsistent: " + tool.name);
       if ((appOnly && (!Array.isArray(ui?.visibility) || ui.visibility.length !== 1 || ui.visibility[0] !== "app")) ||
-          (!appOnly && expected !== undefined && ui?.visibility !== undefined &&
+          (!appOnly && expectedTools.has(tool.name) && ui?.visibility !== undefined &&
             (!Array.isArray(ui.visibility) || !ui.visibility.includes("model"))))
         throw Error("Staged MCP App visibility does not match its role: " + tool.name);
     }

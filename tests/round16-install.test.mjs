@@ -113,9 +113,17 @@ test("one updater lock protects the same install reached through an alias", { ti
     assert.equal(commitCalls, 1);
   } finally {
     finish();
-    await first;
-    server.close();
-    server.closeAllConnections();
+    // If the first update itself rejects (e.g. a failed junction lookup or
+    // invalid readback), still release the listener; otherwise the failed
+    // test is printed but the Windows CI worker can remain alive indefinitely.
+    try {
+      await first;
+    } finally {
+      await new Promise(resolve => {
+        server.close(resolve);
+        server.closeAllConnections();
+      });
+    }
   }
   assert.equal(JSON.parse(read(path.join(install, "plugin.json"))).version, "1.2.3");
 });

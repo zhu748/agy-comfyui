@@ -203,6 +203,8 @@ node dist/scoped/configure.mjs --disable-notifications
 
 如果失败项重跑返回 `BATCH_RETRY_INTERRUPTED`，使用原幂等键查找预留批次和任务 ID。查询时以实际批次记录及逐项状态为准。
 
+删除原生模板前，用列表或详情中的精确 ID 和 `updatedAt` 调用 `comfyui_delete_workflow({workflowId, expectedWorkflowUpdatedAt: updatedAt, confirm: true})`。版本不符时重新查看模板，不要为了让删除成功而移除版本条件。同名模板和已经删除的模板不代替原目标。
+
 使用 `comfyui_get_media` 读取原生作业时，续读必须带上首块返回的 `mediaRevision` 和 `nextOffset`。版本变化时丢弃旧片段，从头读取。设备没有强版本标记，或正在通过统一工具查看已关联旧工作室的输出时，只能从偏移量 0 一次读取完整的小文件。若文件超过单次上限，请在原设备查看文件，不要按文件名或等长字节拼接。
 
 ### 把保存后的参数同步到 ComfyUI

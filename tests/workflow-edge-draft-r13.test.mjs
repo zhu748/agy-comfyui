@@ -57,7 +57,8 @@ test('R12 proposed edge becomes a clean independent unverified API record with e
   assert.equal(seed.currentValue, '18446744073709551615');
   assert.equal(seed.defaultValue, '18446744073709551615');
   assert.match(JSON.stringify(wirePromptSeeds(draft.apiPrompt, catalog)), /"seed":18446744073709551615(?=[,}])/);
-  assert.equal(draft.params.find(p => p.key === 'positive_prompt').currentValue, 'executable prompt literal');
+  assert.equal(draft.params.find(p => p.nodeId === '5' && p.inputName === 'text').currentValue, 'executable prompt literal');
+  assert.ok(!draft.params.some(p => p.key === 'positive_prompt')); // #5 is detached from the saved output.
   assert.ok(draft.params.every(p => !p.nodeTitle && !p.choices));
   assert.deepEqual(draft.loadArea.map(slot => [slot.slotId, slot.filename]), [['image_1', 'local/still.png']]);
   assert.deepEqual(listOutputNodes(draft.apiPrompt, catalog), [{ id: '6', title: 'SaveImage' }]);

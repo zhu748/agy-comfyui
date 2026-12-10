@@ -41,6 +41,7 @@ const BATCH_MUTATION_HEADROOM = MAX_ENTRIES * (420 * 6 + 128);
 const MAX_CACHED_BATCH_PROJECTIONS = 4096;
 const MAX_CACHED_BATCH_PROJECTION_BYTES = 16 * 1024 * 1024;
 const MAX_ONE_PROJECTION_BYTES = 16 * 1024;
+const FALLBACK_SCAN_MS = 3500;
 type Diagnostics = {
   blockingJobId?: string;
   nextJobId?: string;
@@ -94,6 +95,7 @@ function projectBatch(batch: Batch): BatchProjection {
 /** Stores admission plans independently of high-frequency job/preview snapshots. */
 export class ManagedBatches extends EventEmitter {
   private readonly folder: string;
+  private started = false;
   private watcher?: fs.FSWatcher;
   private storeWatcher?: fs.FSWatcher;
   private timer?: NodeJS.Timeout;
@@ -112,15 +114,28 @@ export class ManagedBatches extends EventEmitter {
   }
 
   start() {
-    if (this.watcher || this.closed) return;
+    if (this.started || this.closed) return;
     fs.mkdirSync(this.folder, { recursive: true, mode: 0o700 });
-    this.watcher = fs.watch(this.folder, { persistent: false }, (_event, file) => {
-      if (!file || batchIdPattern.test(String(file).replace(/\.json$/, ""))) {
-        this.emit("changed");
-        this.kick(40);
-      }
-    });
-    this.watcher.on("error", error => logger.warn("batches", String(error)));
+    this.started = true;
+    try {
+      const watcher = fs.watch(this.folder, { persistent: false }, (_event, file) => {
+        if (!file || batchIdPattern.test(String(file).replace(/\.json$/, ""))) {
+          this.emit("changed");
+          this.kick(40);
+        }
+      });
+      this.watcher = watcher;
+      watcher.on("close", () => {
+        if (this.watcher === watcher) {
+          this.watcher = undefined;
+          this.kick(40);
+        }
+      });
+      watcher.on("error", error => {
+        logger.warn("batches", String(error));
+        watcher.close();
+      });
+    } catch (error) { logger.warn("batches", String(error)); }
     // The MCP server and Sidecar can commit the terminal record independently.
     // React to the store rename without waiting for the periodic safety scan.
     try {
@@ -475,7 +490,11 @@ export class ManagedBatches extends EventEmitter {
       this.running = false;
       const refresh = this.refreshRequested;
       this.refreshRequested = false;
-      if (!this.timer && (refresh || active)) this.kick(refresh ? 40 : 3500);
+      // A filesystem may not support notifications (e.g. a network
+      // volume). Keep scanning the local index even after a paused/empty
+      // pass, so another process can still create/resume a durable batch.
+      // An idle scan never touches the ComfyUI API.
+      if (!this.timer && (refresh || active || !this.watcher)) this.kick(refresh ? 40 : FALLBACK_SCAN_MS);
     }
   }
 

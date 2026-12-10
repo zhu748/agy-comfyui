@@ -131,6 +131,32 @@ try {
     }
     assert.deepEqual(await (await read('/api/history')).json(),{});
     console.log('PASS two active stock output branches: semantic override rejected, each exact node edit affects only that encoder; planning only.');
+    // R28: the only real SaveImage has no dependency on this spare text node.
+    // The model must neither promise to change the image nor delete a newer template.
+    const spare=(await call('import_workflow',{name:'Detached stock caption',autoValidate:false,workflowJson:{
+      1:n('CLIPTextEncode',{text:'spare'}),
+      2:n('EmptyImage',{width:64,height:64,batch_size:1,color:1}),
+      3:n('SaveImage',{images:['2',0],filename_prefix:'unsubmitted'}),
+    }})).workflow;
+    const args={workflowId:spare.id,checkRemoteServer:false,includePlan:true};
+    const ignored=await call('validate_workflow',{...args,params:{positive_prompt:'not active'}});
+    assert.equal(ignored.valid,false);
+    assert.ok(ignored.issues.some(x=>x.code==='INVALID_OVERRIDE'));
+    const edited=await call('validate_workflow',{...args,params:{'1.text':'exact edit'}});
+    assert.deepEqual(edited.executionPlan.parameterEffects.changedNodeIds,['1']);
+    const changed=(await call('update_workflow',{workflowId:spare.id,expectedWorkflowUpdatedAt:spare.updatedAt,
+      description:'keep this edit until reviewed'})).workflow;
+    assert.notEqual(changed.updatedAt,spare.updatedAt);
+    const stale=await client.callTool({name:'comfyui_delete_workflow',arguments:{
+      workflowId:spare.id,expectedWorkflowUpdatedAt:spare.updatedAt,confirm:true,
+    }});
+    assert.equal(stale.isError,true);
+    assert.equal((stale.structuredContent??JSON.parse(stale.content[0].text)).code,'WORKFLOW_REVISION_MISMATCH');
+    assert.equal((await call('get_workflow',{workflowId:spare.id})).description,'keep this edit until reviewed');
+    const deletion=await call('delete_workflow',{workflowId:spare.id,expectedWorkflowUpdatedAt:changed.updatedAt,confirm:true});
+    assert.equal(deletion.deletedWorkflowUpdatedAt,changed.updatedAt);
+    assert.deepEqual(await (await read('/api/history')).json(),{});
+    console.log('PASS real stock graph: no friendly override for detached caption, exact input plan retained; stale deletion refused, current revision deleted, zero device submissions.');
   }
   // R21: use the device's raw numeric tokens here; JSON numbers above
   // MAX_SAFE_INTEGER must never be compared after binary64 rounding.

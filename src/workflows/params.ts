@@ -1,4 +1,4 @@
-import { conditioningTextFields, primitiveTextNodes, promptRoles, textNodes } from "./conditioning.js";
+import { conditioningTextFields, primitiveTextNodes, promptRoleEvidence, textNodes } from "./conditioning.js";
 import { DYNAMIC_COMBO_V3, dynamicComboChoiceSlots, parameterInputLookup } from "./input-schema.js";
 import { isApiLink } from "./graph.js";
 import { isSeedInput, isTextSamplingSeed, seedInteger, seedValue, type SeedTarget } from "./seed.js";
@@ -69,8 +69,7 @@ const friendlyPromptKeys = new Set(["prompt", "positive_prompt", "negative_promp
   ...["text_l", "text_g", "clip_l", "t5xxl"].flatMap(field => [promptKey(false, field), promptKey(true, field)])]);
 export const isWorkflowPromptAlias = (key: string) => friendlyPromptKeys.has(key);
 
-function activePromptBindings(graph: Record<string, any>, objectInfo?: Record<string, unknown>,
-  roles = promptRoles(graph, objectInfo)) {
+function activePromptBindings(graph: Record<string, any>, roles: ReturnType<typeof promptRoleEvidence>["roles"]) {
   const bindings = new Map<string, Array<{ nodeId: string; inputName: string; shared: boolean }>>();
   for (const [nodeId, role] of roles) {
     const node = graph[nodeId];
@@ -99,20 +98,31 @@ function resolvePromptAliases(
 ): Record<string, unknown> {
   const requested = Object.keys(overrides).filter(isWorkflowPromptAlias);
   if (!requested.length) return overrides;
-  const bindings = activePromptBindings(graph, objectInfo);
+  const { roles, outputReachable } = promptRoleEvidence(graph, objectInfo);
+  const bindings = activePromptBindings(graph, roles);
   const values = { ...overrides };
   for (const key of requested) {
     const candidates = bindings.get(key);
-    if (!candidates?.length) continue; // Offline snippets or unclassified roles retain legacy keys.
+    const storedAlias = specs.find(spec => spec.key === key) ??
+      (key === "prompt" ? specs.find(spec => spec.key === "positive_prompt") : undefined);
+    if (!candidates?.length) {
+      // Fallback is for genuinely unclassified roles (e.g. snippets), not a
+      // known detached encoder or an old alias for the opposite proven role.
+      const fallback = storedAlias ?? (key === "prompt" ? specs.find(spec => spec.kind === "positive_prompt") : undefined);
+      const expectedRole = key.startsWith("negative_") ? "negative" : "positive";
+      const traced = fallback && roles.get(fallback.nodeId);
+      if (fallback && ((outputReachable && !outputReachable.has(fallback.nodeId)) ||
+          (traced?.size && !traced.has(expectedRole))))
+        throw Error("提示词别名未指向作用于输出的对应提示词输入。请核对连线，或使用确切的节点 ID.输入名。");
+      continue;
+    }
     if (candidates.length !== 1)
       throw Error("提示词别名对应不唯一的活动输入，请使用确切的节点 ID.输入名。");
     const target = candidates[0];
     const matches = (spec: WorkflowParamSpec) => spec.nodeId === target.nodeId && spec.inputName === target.inputName;
-    const existing = specs.find(spec => spec.key === key) ??
-      (key === "prompt" ? specs.find(spec => spec.key === "positive_prompt") : undefined);
-    if (existing && !matches(existing))
+    if (storedAlias && !matches(storedAlias))
       throw Error("保存的提示词别名与实际连线不符。请使用确切的节点 ID.输入名，或重新导入后核对参数。");
-    const exact = existing ?? specs.find(matches);
+    const exact = storedAlias ?? specs.find(matches);
     if (!exact)
       throw Error("已保存的参数没有列出该提示词输入。请使用确切的节点 ID.输入名，或重新导入后核对参数。");
     if (exact.key === key) continue;
@@ -134,8 +144,8 @@ export function extractWorkflowParams(apiPrompt: Record<string, any>, objectInfo
 
   // Follow executable conditioning through common wrappers instead of guessing from
   // encoder order or titles. This is shared with the guarded API workflow library.
-  const roles = promptRoles(apiPrompt, objectInfo);
-  const promptBindings = activePromptBindings(apiPrompt, objectInfo, roles);
+  const { roles, outputReachable } = promptRoleEvidence(apiPrompt, objectInfo);
+  const promptBindings = activePromptBindings(apiPrompt, roles);
 
   let imgIdx = 0;
   let vidIdx = 0;
@@ -208,7 +218,8 @@ export function extractWorkflowParams(apiPrompt: Record<string, any>, objectInfo
         if (typeof inputs[field] !== "string") continue;
         const preferred = promptKey(isNegative, linkedPrompt ? "text" : field);
         params.push({
-          key: claimKey(preferred, nodeId, field, (promptBindings.get(preferred)?.length ?? 0) > (role ? 1 : 0)),
+          key: claimKey(preferred, nodeId, field, (outputReachable !== undefined && !outputReachable.has(nodeId)) ||
+            (promptBindings.get(preferred)?.length ?? 0) > (role ? 1 : 0)),
           label: `${role?.size === 2 ? "Shared Positive/Negative" : isNegative ? "Negative" : "Positive"} Prompt (${field})`,
           labelZh: role?.size === 2 ? "正反共用提示词" : isNegative ? "反向提示词" : "正向提示词",
           kind,
@@ -988,6 +999,14 @@ export function applyWorkflowParams(
           continue;
         }
         ({ nodeId, inputName } = spec);
+        const target = Object.hasOwn(prompt, nodeId) ? prompt[nodeId] : undefined;
+        const inputs = target?.inputs;
+        const present = inputs && Object.hasOwn(inputs, inputName);
+        // Persisted metadata is not authority to recreate a retired socket or
+        // overwrite a cable. A reviewed media slot may intentionally start empty.
+        if (!inputs || target.class_type !== spec.nodeType ||
+          (present ? !["string", "number", "boolean"].includes(typeof inputs[inputName]) : !spec.loadAreaSlot))
+          throw Error("保存的参数与图中可编辑的标量输入不符：" + rawKey + "。请重新核对工作流。");
         for (const related of specsByLocation.get(locationKey(nodeId, inputName)) ?? []) keys.add(related.key);
         if (spec.kind === "seed") value = normalizeSeed(rawVal);
         else if (spec.valueType === "integer" || spec.valueType === "number") {
