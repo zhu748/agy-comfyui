@@ -1,3 +1,4 @@
+import {assertCheckoutRoot,checkoutEnv} from './git-checkout-env.mjs';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { lstat, readdir, readFile } from 'node:fs/promises';
@@ -29,7 +30,9 @@ export async function gitPackagePaths(root) {
   catch(e) { if(e.code!=='ENOENT') throw e; }
   let names;
   if (index) {
-    names=execFileSync('git',['-C',root,'ls-files','--cached','-z'],{encoding:'utf8'}).split('\0').filter(Boolean);
+    const options={env:checkoutEnv(),encoding:'utf8'};
+    assertCheckoutRoot(root,execFileSync('git',['-C',root,'rev-parse','--show-toplevel'],options).trim());
+    names=execFileSync('git',['-C',root,'ls-files','--cached','-z'],options).split('\0').filter(Boolean);
   } else {
     // An extracted source release has no index but *does* have a path list.
     // Do not include personal files added beside its build inputs. This list

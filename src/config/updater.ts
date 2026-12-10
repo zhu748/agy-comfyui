@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { unzipSync } from "fflate";
 import { releasePathRegistry } from "../../scripts/windows/release-paths.mjs";
 import locks from "proper-lockfile";
+import { assertCheckoutRoot, checkoutEnv } from "../../scripts/git-checkout-env.mjs";
 import { BUNDLE_TRANSACTION_DIR, recoverBundleSwap, swapBundleEntries } from "./bundle-update.js";
 import { BUNDLE_CHECKSUMS, prepareBundleLayout, sourceBundleRoots, stageBundleChecksums } from "./bundle-checksums.js";
 import { snapshotManagedInstall, managedHandoff } from "./managed-backup.js";
@@ -358,6 +359,7 @@ function writeUpdateState(dataDir: string | undefined, patch: Partial<StoredUpda
 
 function runGit(pluginRoot: string, args: string[], timeoutMs = 25000): string {
   return execFileSync("git", ["-C", pluginRoot, ...args], {
+    env: checkoutEnv(),
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
     timeout: timeoutMs,
@@ -404,13 +406,16 @@ function inspectPluginRoot(pluginRoot: string, dataDir?: string): LocalInstallIn
     let localCommitSha: string | undefined;
     let localBranch: string | undefined;
     let dirty: boolean | undefined;
+    let top: string | undefined;
     try {
+      top = runGit(pluginRoot, ["rev-parse", "--show-toplevel"], 5000);
       localCommitSha = runGit(pluginRoot, ["rev-parse", "HEAD"], 5000);
       localBranch = runGit(pluginRoot, ["rev-parse", "--abbrev-ref", "HEAD"], 5000);
-      dirty = runGit(pluginRoot, ["status", "--porcelain"], 5000).length > 0;
+      dirty = runGit(pluginRoot, ["status", "--porcelain", "--untracked-files=normal"], 5000).length > 0;
     } catch {
       // git unavailable on PATH despite .git dir
     }
+    if (top !== undefined) assertCheckoutRoot(pluginRoot, top);
     return {
       pluginRoot,
       installMode: "git",
@@ -955,7 +960,7 @@ async function applyCheckedUpdate(options: UpdateOptions, root: string): Promise
     const branchHead = switching ? readBranchHead() : info.localCommitSha;
     if (branchHead && runGit(info.pluginRoot, ["merge-base", branchHead, fetched],5000) !== branchHead)
       throw Error(`本地 ${branch} 领先或与官方提交分叉，无法快进。`);
-    if (runGit(info.pluginRoot,["status","--porcelain"],5000) ||
+    if (runGit(info.pluginRoot,["status","--porcelain","--untracked-files=normal"],5000) ||
         runGit(info.pluginRoot,["rev-parse","HEAD"],5000) !== info.localCommitSha ||
         runGit(info.pluginRoot,["rev-parse","--abbrev-ref","HEAD"],5000) !== info.localBranch ||
         (switching && readBranchHead() !== branchHead))

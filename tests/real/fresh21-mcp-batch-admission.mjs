@@ -1,6 +1,6 @@
 /** Optional packaged stdio check on a fresh stock ComfyUI CPU device.
- * node tests/real/fresh21-mcp-batch-admission.mjs http://127.0.0.1:PORT /path/to/unpacked-or-installed/bundle
- * A loopback-only forwarding fixture damages the second submission's prompt ID.
+ * node tests/real/fresh21-mcp-batch-admission.mjs http://127.0.0.1:PORT /path/to/unpacked-or-installed/bundle [final]
+ * A loopback-only forwarding fixture damages the second (or final) submission's prompt ID.
  * Stock ComfyUI (not the fixture) performs validation, execution, and history.
  */
 import assert from 'node:assert/strict';
@@ -13,7 +13,9 @@ import {join,resolve} from 'node:path';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
 
-const [raw,bundle]=process.argv.slice(2);
+const [raw,bundle,position]=process.argv.slice(2);
+const count=3,rejectedAt=position==='final'?count-1:1;
+assert.ok(position===undefined||position==='final','position must be absent or final');
 if(!raw||!bundle)throw Error('Pass a fresh isolated loopback CPU endpoint and unpacked bundle folder.');
 const device=new URL(raw);
 assert.equal(device.href,device.origin+'/');
@@ -46,7 +48,7 @@ const proxy=createServer(async (incoming,out)=>{
       const payload=JSON.parse(Buffer.concat(chunks).toString('utf8'));
       mark={jobId:payload.extra_data?.agy_job_id,promptId:payload.prompt_id};
       writes.push(mark);
-      if(writes.length===2)payload.prompt_id='invalid-fixture-prompt-id';
+      if(writes.length===rejectedAt+1)payload.prompt_id='invalid-fixture-prompt-id';
       body=Buffer.from(JSON.stringify(payload));
       delete headers['transfer-encoding'];
       headers['content-length']=String(body.length);
@@ -95,34 +97,44 @@ try{
   const graph={'1':{class_type:'EmptyImage',inputs:{width:64,height:48,batch_size:1,color:0x884411}},
     '2':{class_type:'SaveImage',inputs:{images:['1',0],filename_prefix:'fresh21-batch/'+randomUUID()}}};
   await call('connect',{url,autoDetect:false});
-  const args={workflowJson:graph,expectedComfyUrl:url,batchCount:3,mode:'async',idempotencyKey:'reviewed-batch'};
-  assert.equal((await call('validate_workflow',{workflowJson:graph,expectedComfyUrl:url,batchCount:3,includePlan:true})).valid,true);
+  const args={workflowJson:graph,expectedComfyUrl:url,batchCount:count,mode:'async',idempotencyKey:'reviewed-batch'};
+  assert.equal((await call('validate_workflow',{workflowJson:graph,expectedComfyUrl:url,batchCount:count,includePlan:true})).valid,true);
   const stopped=await call('run_workflow',args);
   assert.equal(stopped.code,'BATCH_DISPATCH_INTERRUPTED');
   assert.equal(stopped.stopReason,'prompt_rejected');
-  assert.equal(stopped.failedBatchIndex,1);
-  assert.equal(stopped.remainingUnattempted,1);
+  assert.equal(stopped.failedBatchIndex,rejectedAt);
+  assert.equal(stopped.remainingUnattempted,count-rejectedAt-1);
   assert.equal(stopped.pendingConfirmation,false);
-  assert.deepEqual(writes.map(v=>v.status),[200,400]);
-  assert.deepEqual(writes.map(v=>v.jobId),stopped.jobIds.slice(0,2));
-  const done=(await call('wait_job',{jobId:stopped.jobIds[0],timeoutSec:20})).job;
-  assert.equal(done.status,'completed');
+  assert.deepEqual(writes.map(v=>v.status),[...Array(rejectedAt).fill(200),400]);
+  assert.deepEqual(writes.map(v=>v.jobId),stopped.jobIds.slice(0,rejectedAt+1));
+  const completed=[];
+  for(const jobId of stopped.jobIds.slice(0,rejectedAt)){
+    const {job}=await call('wait_job',{jobId,timeoutSec:20});
+    assert.equal(job.status,'completed');
+    completed.push(job);
+  }
   const {entries}=await call('find_submission',{idempotencyKey:args.idempotencyKey});
-  assert.deepEqual(entries.map(v=>[v.jobId,v.submissionStatus]),stopped.jobIds.map((id,i)=>[id,['accepted','rejected','reservation_only'][i]]));
+  assert.deepEqual(entries.map(v=>[v.jobId,v.submissionStatus]),stopped.jobIds.map((id,i)=>
+    [id,i<rejectedAt?'accepted':i===rejectedAt?'rejected':'reservation_only']));
   const replay=await call('run_workflow',args);
   assert.equal(replay.replayed,true);
   assert.deepEqual(replay.jobIds,stopped.jobIds);
-  assert.equal(writes.length,2);
+  assert.equal(writes.length,rejectedAt+1);
   const found=await history();
-  assert.deepEqual(Object.keys(found),[done.promptId]);
-  assert.equal(found[done.promptId].prompt[3].agy_job_id,done.id);
-  const [{filename,subfolder,type}]=found[done.promptId].outputs['2'].images;
-  const png=Buffer.from(await (await read('/view?'+new URLSearchParams({filename,subfolder,type}))).arrayBuffer());
-  assert.equal(png.readUInt32BE(16),64);
-  assert.equal(png.readUInt32BE(20),48);
+  assert.deepEqual(Object.keys(found).sort(),completed.map(job=>job.promptId).sort());
+  const pngs=[];
+  for(const done of completed){
+    assert.equal(found[done.promptId].prompt[3].agy_job_id,done.id);
+    const [{filename,subfolder,type}]=found[done.promptId].outputs['2'].images;
+    const png=Buffer.from(await (await read('/view?'+new URLSearchParams({filename,subfolder,type}))).arrayBuffer());
+    assert.equal(png.subarray(0,8).toString('hex'),'89504e470d0a1a0a');
+    assert.equal(png.readUInt32BE(16),64);
+    assert.equal(png.readUInt32BE(20),48);
+    pngs.push({promptId:done.promptId,width:64,height:48,bytes:png.length});
+  }
   assert.deepEqual(await (await read('/queue')).json(),{queue_running:[],queue_pending:[]});
   console.log(JSON.stringify({version:stats.system.comfyui_version,device:'cpu',writes,jobIds:stopped.jobIds,
-    acceptedPrompt:done.promptId,replayExtraWrites:0,png:{width:64,height:48,bytes:png.length},queue:'empty'}));
+    failedBatchIndex:rejectedAt,remainingUnattempted:stopped.remainingUnattempted,replayExtraWrites:0,pngs,queue:'empty'}));
 }finally{
   await client.close().catch(()=>{});
   for(const socket of sockets)socket.destroy();

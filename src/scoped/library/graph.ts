@@ -1,3 +1,4 @@
+import { stockPreviewAnyModule } from "../../workflows/outputs.js";
 import { conditioningTextFields, primitiveTextNodes, promptRoles, textNodes } from "../../workflows/conditioning.js";
 import { findApiWorkflowCycle, identifyWorkflowSource, isApiLink } from "../../workflows/graph.js";
 import { DYNAMIC_COMBO_V3, displacedDynamicWidgets, dynamicComboChoiceSlots, dynamicComboOptions, selectedDynamicComboInputs } from "../../workflows/input-schema.js";
@@ -62,7 +63,7 @@ VAEEncode VAEEncodeTiled VAEEncodeForInpaint VAEDecode VAEDecodeTiled InpaintMod
 ImageScale ImageScaleBy ImageScaleToTotalPixels ImageCrop ImageBatch ImageFromBatch ImagePadForOutpaint ImageCompositeMasked ImageInvert ImageBlur ImageSharpen ImageQuantize EmptyImage GetImageSize
 SolidMask FeatherMask InvertMask GrowMask CropMask ThresholdMask MaskComposite MaskToImage ImageToMask LatentCompositeMasked SetLatentNoiseMask
 LatentUpscale LatentUpscaleBy LatentAdd LatentSubtract LatentMultiply LatentInterpolate LatentCut LatentBlend RepeatLatentBatch LatentFromBatch LatentComposite LatentCrop
-LoadImage LoadImageMask PreviewImage SaveImage SaveAnimatedWEBP SaveAnimatedPNG ControlNetLoader DiffControlNetLoader ControlNetApply ControlNetApplyAdvanced
+LoadImage LoadImageMask PreviewImage PreviewAny SaveImage SaveAnimatedWEBP SaveAnimatedPNG ControlNetLoader DiffControlNetLoader ControlNetApply ControlNetApplyAdvanced
 StyleModelLoader StyleModelApply GLIGENLoader GLIGENTextBoxApply DifferentialDiffusion PerturbedAttentionGuidance
 RandomNoise DisableNoise KSamplerSelect BasicScheduler Flux2Scheduler LTXVScheduler BasicGuider CFGGuider DualCFGGuider PerpNegGuider SamplerCustom SamplerCustomAdvanced
 SamplerDPMPP_2M_SDE SamplerDPMPP_SDE SamplerDPMPP_3M_SDE SamplerDPMAdaptative SamplerER_SDE SamplerEulerAncestral SamplerEulerAncestralCFGPP SamplerLCMUpscale SamplerLMS SamplerLCMS
@@ -174,7 +175,7 @@ export function safeComfyName(x: unknown): boolean {
     return x.split(/[\\/]/).every(part => !!part && part !== '.' && part !== '..' && !/[. ]$/.test(part) && !/^\s/.test(part) && !(/^(con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part)));
 }
 /** Classify the same /object_info implementation metadata in native and scoped routes. */
-export function nodeTrustMetadata(def: Record<string, unknown>) {
+export function nodeTrustMetadata(def: Record<string, unknown>, cls: string) {
     const enabled = (value: unknown) => value === true || value === 1 ||
         (typeof value === 'string' && ['true', '1'].includes(value.trim().toLowerCase()));
     const pythonModule = typeof def.python_module === 'string' ? def.python_module : undefined;
@@ -182,7 +183,10 @@ export function nodeTrustMetadata(def: Record<string, unknown>) {
     return {
         pythonModule,
         cloud: enabled(def.api_node) || enabled(def.is_api_node) || /(?:^|\.)comfy_api_nodes(?:\.|$)/.test(modulePath),
-        custom: /(?:^|\.)custom_nodes(?:\.|$)/.test(modulePath),
+        // PreviewAny is admitted specifically as the reviewed stock implementation.
+        // A missing or different module still requires the operator's exact grant.
+        custom: /(?:^|\.)custom_nodes(?:\.|$)/.test(modulePath) ||
+            (cls === 'PreviewAny' && pythonModule !== stockPreviewAnyModule),
     };
 }
 function nodeSchema(info: ObjectInfo | undefined, cls: string) { const x = info && own(info, cls) ? info[cls] : undefined; return record(x) ? x : undefined; }
@@ -483,7 +487,7 @@ export function validateWorkflow(raw: unknown, info?: ObjectInfo, options: Valid
         if (def && (!record(def.input) || !Array.isArray(def.output)))
             add(prefix + '：当前节点声明不完整，请刷新 /object_info。');
         if (def) {
-            const { cloud, custom } = nodeTrustMetadata(def);
+            const { cloud, custom } = nodeTrustMetadata(def, cls);
             if (cloud)
                 add(prefix + '：云端/API 节点不可用于本地工作流。');
             if (custom && !extra.has(cls))

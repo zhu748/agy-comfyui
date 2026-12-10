@@ -2598,7 +2598,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Run ComfyUI Workflow",
       description:
-        "Execute a saved workflow (recommended) or raw workflow JSON on local ComfyUI. Pass the device URL and saved revision from validation as expectedComfyUrl and expectedWorkflowUpdatedAt. Use a stable idempotencyKey and comfyui_find_submission if a reply is lost. mode='async' returns a job ID for comfyui_wait_job; mode='sync' waits for it. An immediate batch stops on a rejected or unconfirmed prompt; inspect its original entry receipts before deciding what to run next.",
+        "Execute a saved workflow (recommended) or raw workflow JSON on local ComfyUI. Pass the device URL and saved revision from validation as expectedComfyUrl and expectedWorkflowUpdatedAt. Use a stable idempotencyKey and comfyui_find_submission if a reply is lost. mode='async' returns a job ID for comfyui_wait_job; mode='sync' waits for it. An immediate batch reports the first rejected or unconfirmed prompt, including the final entry, and does not dispatch later items. Inspect its original entry receipts before deciding what to run next.",
       inputSchema: z.strictObject({
         workflowId: z.string().optional().describe("ID or name of registered workflow to execute"),
         expectedWorkflowUpdatedAt:workflowRevisionSchema,
@@ -2799,7 +2799,9 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           jobIds: reservation?.jobIds ?? knownJobs.map(job => job.id),
           job: summarizeJobForModel(knownJobs[0]), jobs: knownJobs.map(job => summarizeJobForModel(job)),
           error,
-          nextStep: "批次已停止派发。按已返回的任务 ID 或原幂等键核对，再决定是否单独提交剩余项。",
+          nextStep: index + 1 < count
+            ? "批次已停止派发。按已返回的任务 ID 或原幂等键核对，再决定是否单独提交后续未尝试的条目。"
+            : "最后一项的派发未获确认或已被拒绝。请按已返回的任务 ID 或原幂等键核对，不要重跑整个批次。",
         });
 
         for (const row of dispatchRows) {
@@ -2828,10 +2830,11 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
               return interruptedBatch(knownJobs, i, "dispatch_interrupted", variantIssue("BATCH_DISPATCH_INTERRUPTED", error).message);
             }
             const current = submittedJobs[i];
-            if (i + 1 < count && current.submissionStatus === "rejected")
-              return interruptedBatch(submittedJobs, i, "prompt_rejected", "设备明确拒绝了这条提交；未派发后续条目。");
-            if (i + 1 < count && current.pendingPromptAck)
-              return interruptedBatch(submittedJobs, i, "prompt_unconfirmed", "设备未确认这条提交，已保留原任务并停止余下派发。");
+            // A last-entry failure still matters when an earlier item was accepted.
+            if (count > 1 && current.submissionStatus === "rejected")
+              return interruptedBatch(submittedJobs, i, "prompt_rejected", "设备明确拒绝了这条提交。");
+            if (count > 1 && current.pendingPromptAck)
+              return interruptedBatch(submittedJobs, i, "prompt_unconfirmed", "设备未确认这条提交，已保留原任务。");
             // An attempted first POST may already have reached the device. Finish
             // the admitted batch with the frozen graphs rather than switching to
             // the newer template or reporting the whole operation as unsent.

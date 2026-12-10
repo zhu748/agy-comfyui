@@ -4,16 +4,16 @@ import {execFileSync} from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import assert from 'node:assert/strict';
+import {assertCheckoutRoot,checkoutEnv} from '../git-checkout-env.mjs';
 
 export async function checkoutOrigin(root,version) {
   try { await fs.lstat(path.join(root,'.git')); }
   catch(e) { if(e.code==='ENOENT') return; throw e; }
-  const git=(...args)=>execFileSync('git',['-C',root,...args],{encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
-  if (await fs.realpath(git('rev-parse','--show-toplevel')) !== await fs.realpath(root))
-    throw Error('Cannot confirm release checkout root.');
+  const git=(...args)=>execFileSync('git',['-C',root,...args],{env:checkoutEnv(),encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
+  assertCheckoutRoot(root,git('rev-parse','--show-toplevel'));
   const commit=git('rev-parse','--verify','HEAD^{commit}');
   if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) throw Error('Cannot confirm release checkout commit.');
-  return {version,commit,branch:git('rev-parse','--abbrev-ref','HEAD'),dirty:!!git('status','--porcelain')};
+  return {version,commit,branch:git('rev-parse','--abbrev-ref','HEAD'),dirty:!!git('status','--porcelain','--untracked-files=normal')};
 }
 
 export async function verifyBuildOrigin(root, version, archives) {

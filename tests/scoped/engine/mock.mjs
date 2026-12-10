@@ -65,6 +65,7 @@ export async function mock(opts = {}) {
         });
       }
       if (route === '/object_info' || route.startsWith('/object_info/')) {
+        if(opts.onObjectInfo) await opts.onObjectInfo(route);
         const catalog = opts.objectInfo ?? {
           KSampler: { api_node: false },
           SaveImage: {},

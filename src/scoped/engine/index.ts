@@ -187,7 +187,7 @@ export class JobEngine extends EventEmitter {
   private lastOfflineCheck = 0;
   private base: string;
   private socket?: WebSocket;
-  private opening?: Promise<void>;
+  private opening?: { promise: Promise<void>; abandon: AbortController; readers: number };
   private reconnect?: NodeJS.Timeout;
   private pulse?: NodeJS.Timeout;
   private tries = 0;
@@ -451,34 +451,48 @@ export class JobEngine extends EventEmitter {
     this.reconnectRecoveryAbort.abort();
     this.reconnectRecoveryAbort = new AbortController();
   }
-  private ensureWs(): Promise<void> {
+  private ensureWs(caller?: AbortSignal): Promise<void> {
     this.enforceOpen();
-    this.auto = true;
+    caller?.throwIfAborted();
     if (this.socket?.readyState === WebSocket.OPEN) return Promise.resolve();
-    if (this.opening) return this.opening;
-    if (this.reconnect) {
-      clearTimeout(this.reconnect);
-      this.reconnect = undefined;
-    }
-    const base = this.base;
-    const selection = this.recoveryAbort.signal;
-    const stop = AbortSignal.any([selection, this.shutdownAdmission.signal]);
-    const p = this.verifiedWs(base, stop, (sock, welcome) => this.attachWs(sock, welcome));
-    this.opening = p;
-    p.then(() => {
-      if (this.opening === p) this.opening = undefined;
-    }, (e) => {
-      if (this.opening === p) this.opening = undefined;
-      if (stop.aborted) return;
-      this.lastError = safeError(e instanceof Error ? e.message : String(e));
-      this.emit('connection', this.connection());
-      this.schedule();
-      if (this.tries >= 2 && Date.now() - this.lastOfflineCheck >= 3000) {
-        this.lastOfflineCheck = Date.now();
-        void this.recover({ offline: true }).catch(() => {});
+    let flight = this.opening;
+    if (!flight || flight.abandon.signal.aborted) {
+      if (this.reconnect) {
+        clearTimeout(this.reconnect);
+        this.reconnect = undefined;
       }
-    }).catch(() => {});
-    return p;
+      const base = this.base;
+      const abandon = new AbortController();
+      const stop = AbortSignal.any([this.recoveryAbort.signal, this.shutdownAdmission.signal, abandon.signal]);
+      const promise = this.verifiedWs(base, stop, (sock, welcome) => this.attachWs(sock, welcome));
+      const current = flight = this.opening = { promise, abandon, readers: 0 };
+      promise.then(() => {
+        if (this.opening === current) this.opening = undefined;
+      }, (e) => {
+        if (this.opening === current) this.opening = undefined;
+        if (stop.aborted) return;
+        this.lastError = safeError(e instanceof Error ? e.message : String(e));
+        this.emit('connection', this.connection());
+        this.schedule();
+        if (this.tries >= 2 && Date.now() - this.lastOfflineCheck >= 3000) {
+          this.lastOfflineCheck = Date.now();
+          void this.recover({ offline: true }).catch(() => {});
+        }
+      }).catch(() => {});
+    }
+    // A startup recovery or previously verified route owns reconnects even
+    // when no individual RPC is waiting. An idle studio doesn't: if all
+    // first-connect readers leave before the welcome, close that handshake.
+    if (!caller) return flight.promise;
+    const current = flight;
+    current.readers++;
+    return waitForCaller(current.promise, caller).finally(() => {
+      if (--current.readers === 0 && !this.auto && this.opening === current) {
+        this.opening = undefined;
+        current.abandon.abort();
+        this.emit('connection', this.connection());
+      }
+    });
   }
   private createWs(base: string) {
     const u = new URL('/ws', base);
@@ -646,9 +660,9 @@ export class JobEngine extends EventEmitter {
       return this.connection();
     }
     const alreadyConnected = this.socket?.readyState === WebSocket.OPEN;
-    // Existing endpoint reconnect/recovery may be shared by other readers;
-    // abandon this request without cancelling the shared socket or recovery.
-    await waitForCaller(this.ensureWs(), stop);
+    // Reconnect/recovery can be shared. Leaving this call only drops its
+    // own interest in a first handshake; active recovery is never canceled.
+    await this.ensureWs(stop);
     if (alreadyConnected) await waitForCaller(this.recover(), stop);
     verify();
     return this.connection();
@@ -868,7 +882,7 @@ export class JobEngine extends EventEmitter {
           const part = await this.listNodes(name, admission);
           const def = isObj(part) && Object.hasOwn(part, name) ? part[name] : undefined;
           if (!isObj(def)) throw Error('Missing local ComfyUI node: ' + safeError(name));
-          const { cloud, custom } = nodeTrustMetadata(def);
+          const { cloud, custom } = nodeTrustMetadata(def, name);
           if (cloud)
             throw Error('Cloud/API nodes are not enabled in this local-only studio: ' + safeError(name));
           if (!LOCAL_NODE_CLASSES.has(name) || custom) needsGrant.add(name);
@@ -877,7 +891,7 @@ export class JobEngine extends EventEmitter {
     }
     admission.throwIfAborted();
     if (this.base !== target) throw Error('ComfyUI endpoint changed; nothing was submitted.');
-    await waitForCaller(this.ensureWs(), admission);
+    await this.ensureWs(admission);
     this.enforceOpen();
     admission.throwIfAborted();
     if (this.base !== target) throw Error('ComfyUI endpoint changed; nothing was submitted.');

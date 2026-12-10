@@ -150,7 +150,7 @@ export async function checkNativeNodePolicy(
     const cls = n.class_type,
       def = Object.hasOwn(objectInfo, cls) ? objectInfo[cls] : undefined;
     if (!record(def)) continue;
-    const { pythonModule, cloud, custom } = nodeTrustMetadata(def);
+    const { pythonModule, cloud, custom } = nodeTrustMetadata(def, cls);
     if (cloud) {
       cloudNodes.add(cls);
       continue;

@@ -8185,7 +8185,8 @@ var coreMediaOutputs = /* @__PURE__ */ new Set([
   "PreviewAudio"
 ]);
 var isKnownCoreMediaOutput = (classType) => coreMediaOutputs.has(classType);
-var isKnownCoreOutput = (classType) => classType === "SaveLatent" || isKnownCoreMediaOutput(classType);
+var stockPreviewAnyModule = "comfy_extras.nodes_preview_any";
+var isKnownCoreOutput = (classType) => classType === "SaveLatent" || classType === "PreviewAny" || isKnownCoreMediaOutput(classType);
 
 // src/workflows/conditioning.ts
 var ZERO_CONDITIONING = "ConditioningZeroOut";
@@ -8377,7 +8378,7 @@ VAEEncode VAEEncodeTiled VAEEncodeForInpaint VAEDecode VAEDecodeTiled InpaintMod
 ImageScale ImageScaleBy ImageScaleToTotalPixels ImageCrop ImageBatch ImageFromBatch ImagePadForOutpaint ImageCompositeMasked ImageInvert ImageBlur ImageSharpen ImageQuantize EmptyImage GetImageSize
 SolidMask FeatherMask InvertMask GrowMask CropMask ThresholdMask MaskComposite MaskToImage ImageToMask LatentCompositeMasked SetLatentNoiseMask
 LatentUpscale LatentUpscaleBy LatentAdd LatentSubtract LatentMultiply LatentInterpolate LatentCut LatentBlend RepeatLatentBatch LatentFromBatch LatentComposite LatentCrop
-LoadImage LoadImageMask PreviewImage SaveImage SaveAnimatedWEBP SaveAnimatedPNG ControlNetLoader DiffControlNetLoader ControlNetApply ControlNetApplyAdvanced
+LoadImage LoadImageMask PreviewImage PreviewAny SaveImage SaveAnimatedWEBP SaveAnimatedPNG ControlNetLoader DiffControlNetLoader ControlNetApply ControlNetApplyAdvanced
 StyleModelLoader StyleModelApply GLIGENLoader GLIGENTextBoxApply DifferentialDiffusion PerturbedAttentionGuidance
 RandomNoise DisableNoise KSamplerSelect BasicScheduler Flux2Scheduler LTXVScheduler BasicGuider CFGGuider DualCFGGuider PerpNegGuider SamplerCustom SamplerCustomAdvanced
 SamplerDPMPP_2M_SDE SamplerDPMPP_SDE SamplerDPMPP_3M_SDE SamplerDPMAdaptative SamplerER_SDE SamplerEulerAncestral SamplerEulerAncestralCFGPP SamplerLCMUpscale SamplerLMS SamplerLCMS
@@ -8525,14 +8526,16 @@ function safeComfyName(x) {
     return false;
   return x.split(/[\\/]/).every((part) => !!part && part !== "." && part !== ".." && !/[. ]$/.test(part) && !/^\s/.test(part) && !/^(con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part));
 }
-function nodeTrustMetadata(def) {
+function nodeTrustMetadata(def, cls) {
   const enabled = (value) => value === true || value === 1 || typeof value === "string" && ["true", "1"].includes(value.trim().toLowerCase());
   const pythonModule = typeof def.python_module === "string" ? def.python_module : void 0;
   const modulePath = (pythonModule ?? "").trim().toLowerCase().replace(/[\\/]/g, ".");
   return {
     pythonModule,
     cloud: enabled(def.api_node) || enabled(def.is_api_node) || /(?:^|\.)comfy_api_nodes(?:\.|$)/.test(modulePath),
-    custom: /(?:^|\.)custom_nodes(?:\.|$)/.test(modulePath)
+    // PreviewAny is admitted specifically as the reviewed stock implementation.
+    // A missing or different module still requires the operator's exact grant.
+    custom: /(?:^|\.)custom_nodes(?:\.|$)/.test(modulePath) || cls === "PreviewAny" && pythonModule !== stockPreviewAnyModule
   };
 }
 function nodeSchema(info, cls) {
@@ -8828,7 +8831,7 @@ function validateWorkflow(raw, info, options = {}) {
     if (def && (!record2(def.input) || !Array.isArray(def.output)))
       add(prefix + "\uFF1A\u5F53\u524D\u8282\u70B9\u58F0\u660E\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u5237\u65B0 /object_info\u3002");
     if (def) {
-      const { cloud, custom } = nodeTrustMetadata(def);
+      const { cloud, custom } = nodeTrustMetadata(def, cls);
       if (cloud)
         add(prefix + "\uFF1A\u4E91\u7AEF/API \u8282\u70B9\u4E0D\u53EF\u7528\u4E8E\u672C\u5730\u5DE5\u4F5C\u6D41\u3002");
       if (custom && !extra.has(cls))
@@ -8975,7 +8978,7 @@ async function checkNativeNodePolicy(graph, objectInfo, endpoint, options = {}) 
     if (!record2(n) || typeof n.class_type !== "string") continue;
     const cls = n.class_type, def = Object.hasOwn(objectInfo, cls) ? objectInfo[cls] : void 0;
     if (!record2(def)) continue;
-    const { pythonModule, cloud, custom } = nodeTrustMetadata(def);
+    const { pythonModule, cloud, custom } = nodeTrustMetadata(def, cls);
     if (cloud) {
       cloudNodes.add(cls);
       continue;
@@ -11096,8 +11099,10 @@ var JobManager = class _JobManager extends EventEmitter2 {
           const pos = pending.exact && rank >= 0 ? rank + 1 : void 0;
           const matches = running.length + pending.rows.filter((row) => row[1] === job.promptId).length;
           if (matches === 1 && matchesBoundPrompt(job, running[0] ?? pending.rows[rank])) {
-            this.recordQueueReadback(job, running.length ? "running" : "queued", running.length ? 0 : pos, observed);
-            return { status: "observed", source: "device_queue", endpoint, observedStatus: running.length ? "running" : "queued" };
+            const status = running.length ? "running" : "queued";
+            if (!this.recordQueueReadback(job, status, running.length ? 0 : pos, observed))
+              return { status: "inconclusive", reason: "queue_snapshot_superseded", endpoint };
+            return { status: "observed", source: "device_queue", endpoint, observedStatus: status };
           }
         }
         return { status: "inconclusive", reason: "prompt_not_observed", endpoint };
@@ -11114,9 +11119,13 @@ var JobManager = class _JobManager extends EventEmitter2 {
   /** Queue snapshots can confirm a stage and rank, never terminal outcome or
    * step percent. The store rejects observations overtaken by WS/peer writes. */
   recordQueueReadback(job, status, queuePosition, observed) {
-    if (job.status === status && job.progress.queuePosition === queuePosition) return;
+    if (job.status === status && job.progress.queuePosition === queuePosition) {
+      this.store.syncIfModifiedExternally();
+      const live = this.store.getJob(job.id);
+      return !!live && matchesObservation(live, observed);
+    }
     const stageChanged = job.status !== status;
-    this.persistAndNotify({
+    return this.persistAndNotify({
       ...job,
       status,
       ...status === "running" ? { startedAt: job.startedAt || (/* @__PURE__ */ new Date()).toISOString() } : {},
@@ -11564,10 +11573,11 @@ var JobManager = class _JobManager extends EventEmitter2 {
   }
   persistAndNotify(job, observed) {
     const written = this.store.saveJob(job, observed);
-    if (observed && !written) return;
+    if (observed && !written) return false;
     const actual = this.store.getJob(job.id) || job;
     this.emit("job_updated", actual);
     if (isTerminal(actual.status)) this.resolveWaiters(actual);
+    return written;
   }
   resolveWaiters(job) {
     const set = this.waiters.get(job.id);
@@ -12660,36 +12670,47 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     this.reconnectRecoveryAbort.abort();
     this.reconnectRecoveryAbort = new AbortController();
   }
-  ensureWs() {
+  ensureWs(caller) {
     this.enforceOpen();
-    this.auto = true;
+    caller?.throwIfAborted();
     if (this.socket?.readyState === wrapper_default.OPEN) return Promise.resolve();
-    if (this.opening) return this.opening;
-    if (this.reconnect) {
-      clearTimeout(this.reconnect);
-      this.reconnect = void 0;
-    }
-    const base = this.base;
-    const selection = this.recoveryAbort.signal;
-    const stop = AbortSignal.any([selection, this.shutdownAdmission.signal]);
-    const p = this.verifiedWs(base, stop, (sock, welcome) => this.attachWs(sock, welcome));
-    this.opening = p;
-    p.then(() => {
-      if (this.opening === p) this.opening = void 0;
-    }, (e) => {
-      if (this.opening === p) this.opening = void 0;
-      if (stop.aborted) return;
-      this.lastError = safeError(e instanceof Error ? e.message : String(e));
-      this.emit("connection", this.connection());
-      this.schedule();
-      if (this.tries >= 2 && Date.now() - this.lastOfflineCheck >= 3e3) {
-        this.lastOfflineCheck = Date.now();
-        void this.recover({ offline: true }).catch(() => {
-        });
+    let flight = this.opening;
+    if (!flight || flight.abandon.signal.aborted) {
+      if (this.reconnect) {
+        clearTimeout(this.reconnect);
+        this.reconnect = void 0;
       }
-    }).catch(() => {
+      const base = this.base;
+      const abandon = new AbortController();
+      const stop = AbortSignal.any([this.recoveryAbort.signal, this.shutdownAdmission.signal, abandon.signal]);
+      const promise = this.verifiedWs(base, stop, (sock, welcome) => this.attachWs(sock, welcome));
+      const current2 = flight = this.opening = { promise, abandon, readers: 0 };
+      promise.then(() => {
+        if (this.opening === current2) this.opening = void 0;
+      }, (e) => {
+        if (this.opening === current2) this.opening = void 0;
+        if (stop.aborted) return;
+        this.lastError = safeError(e instanceof Error ? e.message : String(e));
+        this.emit("connection", this.connection());
+        this.schedule();
+        if (this.tries >= 2 && Date.now() - this.lastOfflineCheck >= 3e3) {
+          this.lastOfflineCheck = Date.now();
+          void this.recover({ offline: true }).catch(() => {
+          });
+        }
+      }).catch(() => {
+      });
+    }
+    if (!caller) return flight.promise;
+    const current = flight;
+    current.readers++;
+    return waitForCaller(current.promise, caller).finally(() => {
+      if (--current.readers === 0 && !this.auto && this.opening === current) {
+        this.opening = void 0;
+        current.abandon.abort();
+        this.emit("connection", this.connection());
+      }
     });
-    return p;
   }
   createWs(base) {
     const u = new URL("/ws", base);
@@ -12853,7 +12874,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
       return this.connection();
     }
     const alreadyConnected = this.socket?.readyState === wrapper_default.OPEN;
-    await waitForCaller(this.ensureWs(), stop);
+    await this.ensureWs(stop);
     if (alreadyConnected) await waitForCaller(this.recover(), stop);
     verify();
     return this.connection();
@@ -13028,7 +13049,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
           const part = await this.listNodes(name, admission);
           const def = isObj(part) && Object.hasOwn(part, name) ? part[name] : void 0;
           if (!isObj(def)) throw Error("Missing local ComfyUI node: " + safeError(name));
-          const { cloud, custom } = nodeTrustMetadata(def);
+          const { cloud, custom } = nodeTrustMetadata(def, name);
           if (cloud)
             throw Error("Cloud/API nodes are not enabled in this local-only studio: " + safeError(name));
           if (!LOCAL_NODE_CLASSES.has(name) || custom) needsGrant.add(name);
@@ -13037,7 +13058,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     }
     admission.throwIfAborted();
     if (this.base !== target) throw Error("ComfyUI endpoint changed; nothing was submitted.");
-    await waitForCaller(this.ensureWs(), admission);
+    await this.ensureWs(admission);
     this.enforceOpen();
     admission.throwIfAborted();
     if (this.base !== target) throw Error("ComfyUI endpoint changed; nothing was submitted.");

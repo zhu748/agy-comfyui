@@ -1283,7 +1283,7 @@ var require_lockfile = __commonJS({
     var retry = require_retry2();
     var onExit = require_signal_exit();
     var mtimePrecision = require_mtime_precision();
-    var locks10 = {};
+    var locks11 = {};
     function getLockFile(file3, options2) {
       return options2.lockfilePath || `${file3}.lock`;
     }
@@ -1343,7 +1343,7 @@ var require_lockfile = __commonJS({
       });
     }
     function updateLock(file3, options2) {
-      const lock2 = locks10[file3];
+      const lock2 = locks11[file3];
       if (lock2.updateTimeout) {
         return;
       }
@@ -1399,8 +1399,8 @@ var require_lockfile = __commonJS({
       if (lock2.updateTimeout) {
         clearTimeout(lock2.updateTimeout);
       }
-      if (locks10[file3] === lock2) {
-        delete locks10[file3];
+      if (locks11[file3] === lock2) {
+        delete locks11[file3];
       }
       lock2.options.onCompromised(err2);
     }
@@ -1434,7 +1434,7 @@ var require_lockfile = __commonJS({
             if (err3) {
               return callback(operation.mainError());
             }
-            const lock2 = locks10[file4] = {
+            const lock2 = locks11[file4] = {
               lockfilePath: getLockFile(file4, options2),
               mtime,
               mtimePrecision: mtimePrecision2,
@@ -1462,13 +1462,13 @@ var require_lockfile = __commonJS({
         if (err2) {
           return callback(err2);
         }
-        const lock2 = locks10[file4];
+        const lock2 = locks11[file4];
         if (!lock2) {
           return callback(Object.assign(new Error("Lock is not acquired/owned by you"), { code: "ENOTACQUIRED" }));
         }
         lock2.updateTimeout && clearTimeout(lock2.updateTimeout);
         lock2.released = true;
-        delete locks10[file4];
+        delete locks11[file4];
         removeLock(file4, options2, callback);
       });
     }
@@ -1493,11 +1493,11 @@ var require_lockfile = __commonJS({
       });
     }
     function getLocks() {
-      return locks10;
+      return locks11;
     }
     onExit(() => {
-      for (const file3 in locks10) {
-        const options2 = locks10[file3].options;
+      for (const file3 in locks11) {
+        const options2 = locks11[file3].options;
         try {
           options2.fs.rmdirSync(getLockFile(file3, options2));
         } catch (e) {
@@ -5490,50 +5490,50 @@ var require_fast_uri = __commonJS({
       schemelessOptions.skipEscape = true;
       return serialize(resolved, schemelessOptions);
     }
-    function resolveComponent(base, relative2, options2, skipNormalization) {
+    function resolveComponent(base, relative3, options2, skipNormalization) {
       const target = {};
       if (!skipNormalization) {
         base = parse3(serialize(base, options2), options2);
-        relative2 = parse3(serialize(relative2, options2), options2);
+        relative3 = parse3(serialize(relative3, options2), options2);
       }
       options2 = options2 || {};
-      if (!options2.tolerant && relative2.scheme) {
-        target.scheme = relative2.scheme;
-        target.userinfo = relative2.userinfo;
-        target.host = relative2.host;
-        target.port = relative2.port;
-        target.path = removeDotSegments(relative2.path || "");
-        target.query = relative2.query;
+      if (!options2.tolerant && relative3.scheme) {
+        target.scheme = relative3.scheme;
+        target.userinfo = relative3.userinfo;
+        target.host = relative3.host;
+        target.port = relative3.port;
+        target.path = removeDotSegments(relative3.path || "");
+        target.query = relative3.query;
       } else {
-        if (relative2.userinfo !== void 0 || relative2.host !== void 0 || relative2.port !== void 0) {
-          target.userinfo = relative2.userinfo;
-          target.host = relative2.host;
-          target.port = relative2.port;
-          target.path = removeDotSegments(relative2.path || "");
-          target.query = relative2.query;
+        if (relative3.userinfo !== void 0 || relative3.host !== void 0 || relative3.port !== void 0) {
+          target.userinfo = relative3.userinfo;
+          target.host = relative3.host;
+          target.port = relative3.port;
+          target.path = removeDotSegments(relative3.path || "");
+          target.query = relative3.query;
         } else {
-          if (!relative2.path) {
+          if (!relative3.path) {
             target.path = base.path;
-            if (relative2.query !== void 0) {
-              target.query = relative2.query;
+            if (relative3.query !== void 0) {
+              target.query = relative3.query;
             } else {
               target.query = base.query;
             }
           } else {
-            if (relative2.path[0] === "/") {
-              target.path = removeDotSegments(relative2.path);
+            if (relative3.path[0] === "/") {
+              target.path = removeDotSegments(relative3.path);
             } else {
               const baseHasAuthority = base.userinfo !== void 0 || base.host !== void 0 || base.port !== void 0;
               if (baseHasAuthority && !base.path) {
-                target.path = "/" + relative2.path;
+                target.path = "/" + relative3.path;
               } else if (!base.path) {
-                target.path = relative2.path;
+                target.path = relative3.path;
               } else {
-                target.path = base.path.slice(0, base.path.lastIndexOf("/") + 1) + relative2.path;
+                target.path = base.path.slice(0, base.path.lastIndexOf("/") + 1) + relative3.path;
               }
               target.path = base.scheme === void 0 && !baseHasAuthority && target.path[0] !== "/" ? removeDotSegmentsRelative(target.path) : removeDotSegments(target.path);
             }
-            target.query = relative2.query;
+            target.query = relative3.query;
           }
           target.userinfo = base.userinfo;
           target.host = base.host;
@@ -5541,7 +5541,7 @@ var require_fast_uri = __commonJS({
         }
         target.scheme = base.scheme;
       }
-      target.fragment = relative2.fragment;
+      target.fragment = relative3.fragment;
       return target;
     }
     function equal(uriA, uriB, options2) {
@@ -45965,7 +45965,8 @@ var coreMediaOutputs = /* @__PURE__ */ new Set([
   "PreviewAudio"
 ]);
 var isKnownCoreMediaOutput = (classType) => coreMediaOutputs.has(classType);
-var isKnownCoreOutput = (classType) => classType === "SaveLatent" || isKnownCoreMediaOutput(classType);
+var stockPreviewAnyModule = "comfy_extras.nodes_preview_any";
+var isKnownCoreOutput = (classType) => classType === "SaveLatent" || classType === "PreviewAny" || isKnownCoreMediaOutput(classType);
 function listOutputNodes(prompt, catalog) {
   return Object.entries(prompt).flatMap(([id2, node2]) => {
     const def = Object.hasOwn(catalog, node2.class_type) ? catalog[node2.class_type] : void 0;
@@ -46182,7 +46183,7 @@ VAEEncode VAEEncodeTiled VAEEncodeForInpaint VAEDecode VAEDecodeTiled InpaintMod
 ImageScale ImageScaleBy ImageScaleToTotalPixels ImageCrop ImageBatch ImageFromBatch ImagePadForOutpaint ImageCompositeMasked ImageInvert ImageBlur ImageSharpen ImageQuantize EmptyImage GetImageSize
 SolidMask FeatherMask InvertMask GrowMask CropMask ThresholdMask MaskComposite MaskToImage ImageToMask LatentCompositeMasked SetLatentNoiseMask
 LatentUpscale LatentUpscaleBy LatentAdd LatentSubtract LatentMultiply LatentInterpolate LatentCut LatentBlend RepeatLatentBatch LatentFromBatch LatentComposite LatentCrop
-LoadImage LoadImageMask PreviewImage SaveImage SaveAnimatedWEBP SaveAnimatedPNG ControlNetLoader DiffControlNetLoader ControlNetApply ControlNetApplyAdvanced
+LoadImage LoadImageMask PreviewImage PreviewAny SaveImage SaveAnimatedWEBP SaveAnimatedPNG ControlNetLoader DiffControlNetLoader ControlNetApply ControlNetApplyAdvanced
 StyleModelLoader StyleModelApply GLIGENLoader GLIGENTextBoxApply DifferentialDiffusion PerturbedAttentionGuidance
 RandomNoise DisableNoise KSamplerSelect BasicScheduler Flux2Scheduler LTXVScheduler BasicGuider CFGGuider DualCFGGuider PerpNegGuider SamplerCustom SamplerCustomAdvanced
 SamplerDPMPP_2M_SDE SamplerDPMPP_SDE SamplerDPMPP_3M_SDE SamplerDPMAdaptative SamplerER_SDE SamplerEulerAncestral SamplerEulerAncestralCFGPP SamplerLCMUpscale SamplerLMS SamplerLCMS
@@ -46330,14 +46331,16 @@ function safeComfyName(x) {
     return false;
   return x.split(/[\\/]/).every((part) => !!part && part !== "." && part !== ".." && !/[. ]$/.test(part) && !/^\s/.test(part) && !/^(con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part));
 }
-function nodeTrustMetadata(def) {
+function nodeTrustMetadata(def, cls) {
   const enabled = (value) => value === true || value === 1 || typeof value === "string" && ["true", "1"].includes(value.trim().toLowerCase());
   const pythonModule = typeof def.python_module === "string" ? def.python_module : void 0;
   const modulePath = (pythonModule ?? "").trim().toLowerCase().replace(/[\\/]/g, ".");
   return {
     pythonModule,
     cloud: enabled(def.api_node) || enabled(def.is_api_node) || /(?:^|\.)comfy_api_nodes(?:\.|$)/.test(modulePath),
-    custom: /(?:^|\.)custom_nodes(?:\.|$)/.test(modulePath)
+    // PreviewAny is admitted specifically as the reviewed stock implementation.
+    // A missing or different module still requires the operator's exact grant.
+    custom: /(?:^|\.)custom_nodes(?:\.|$)/.test(modulePath) || cls === "PreviewAny" && pythonModule !== stockPreviewAnyModule
   };
 }
 function nodeSchema(info, cls) {
@@ -46345,7 +46348,7 @@ function nodeSchema(info, cls) {
   return record3(x) ? x : void 0;
 }
 function schemaInputs(def, inputs) {
-  const fields2 = /* @__PURE__ */ Object.create(null), required2 = /* @__PURE__ */ new Set(), selectors = /* @__PURE__ */ new Set();
+  const fields2 = /* @__PURE__ */ Object.create(null), required2 = /* @__PURE__ */ new Set(), selectors2 = /* @__PURE__ */ new Set();
   const unresolvedSelectors = /* @__PURE__ */ new Set();
   let count = 0;
   const walk = (i, prefix, depth) => {
@@ -46366,7 +46369,7 @@ function schemaInputs(def, inputs) {
           required2.add(k);
         if (!Array.isArray(spec) || spec[0] !== DYNAMIC_COMBO_V3)
           continue;
-        selectors.add(k);
+        selectors2.add(k);
         const choices = (dynamicComboChoiceSlots(spec) ?? []).filter((key2) => key2 !== void 0);
         fields2[k] = ["COMBO", { options: choices }];
         if (!own3(inputs, k) || Array.isArray(inputs[k])) continue;
@@ -46378,7 +46381,7 @@ function schemaInputs(def, inputs) {
     }
   };
   walk(def?.input, "", 0);
-  return { fields: fields2, required: required2, selectors, unresolvedSelectors };
+  return { fields: fields2, required: required2, selectors: selectors2, unresolvedSelectors };
 }
 function getSpec(spec) {
   if (!Array.isArray(spec))
@@ -46633,7 +46636,7 @@ function validateWorkflow(raw, info, options2 = {}) {
     if (def && (!record3(def.input) || !Array.isArray(def.output)))
       add(prefix + "\uFF1A\u5F53\u524D\u8282\u70B9\u58F0\u660E\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u5237\u65B0 /object_info\u3002");
     if (def) {
-      const { cloud, custom: custom2 } = nodeTrustMetadata(def);
+      const { cloud, custom: custom2 } = nodeTrustMetadata(def, cls);
       if (cloud)
         add(prefix + "\uFF1A\u4E91\u7AEF/API \u8282\u70B9\u4E0D\u53EF\u7528\u4E8E\u672C\u5730\u5DE5\u4F5C\u6D41\u3002");
       if (custom2 && !extra.has(cls))
@@ -46644,7 +46647,7 @@ function validateWorkflow(raw, info, options2 = {}) {
       if (def.output_node)
         outputSeen = true;
     }
-    const { fields: fields2, required: required2, selectors, unresolvedSelectors } = schemaInputs(def, n.inputs);
+    const { fields: fields2, required: required2, selectors: selectors2, unresolvedSelectors } = schemaInputs(def, n.inputs);
     const i = def?.input;
     for (const k of required2)
       if (!own3(n.inputs, k))
@@ -46662,7 +46665,7 @@ function validateWorkflow(raw, info, options2 = {}) {
         add(loc + "\uFF1A\u5F53\u524D\u672C\u673A\u6CA1\u6709\u53EF\u8BC6\u522B\u7684\u8F93\u5165\u7C7B\u578B\u58F0\u660E\u3002");
       const fileSlot = own3(pathClasses, cls) && own3(pathClasses[cls], k) || k === "filename_prefix";
       if (Array.isArray(v)) {
-        if (selectors.has(k)) {
+        if (selectors2.has(k)) {
           add(loc + "\uFF1A\u52A8\u6001\u5206\u652F\u9009\u62E9\u53EA\u80FD\u4E3A\u56FA\u5B9A\u503C\u3002");
           continue;
         }
@@ -46780,7 +46783,7 @@ async function checkNativeNodePolicy(graph2, objectInfo, endpoint, options2 = {}
     if (!record3(n) || typeof n.class_type !== "string") continue;
     const cls = n.class_type, def = Object.hasOwn(objectInfo, cls) ? objectInfo[cls] : void 0;
     if (!record3(def)) continue;
-    const { pythonModule, cloud, custom: custom2 } = nodeTrustMetadata(def);
+    const { pythonModule, cloud, custom: custom2 } = nodeTrustMetadata(def, cls);
     if (cloud) {
       cloudNodes.add(cls);
       continue;
@@ -48861,8 +48864,10 @@ var JobManager = class _JobManager extends EventEmitter3 {
           const pos = pending.exact && rank >= 0 ? rank + 1 : void 0;
           const matches = running.length + pending.rows.filter((row) => row[1] === job2.promptId).length;
           if (matches === 1 && matchesBoundPrompt(job2, running[0] ?? pending.rows[rank])) {
-            this.recordQueueReadback(job2, running.length ? "running" : "queued", running.length ? 0 : pos, observed);
-            return { status: "observed", source: "device_queue", endpoint, observedStatus: running.length ? "running" : "queued" };
+            const status2 = running.length ? "running" : "queued";
+            if (!this.recordQueueReadback(job2, status2, running.length ? 0 : pos, observed))
+              return { status: "inconclusive", reason: "queue_snapshot_superseded", endpoint };
+            return { status: "observed", source: "device_queue", endpoint, observedStatus: status2 };
           }
         }
         return { status: "inconclusive", reason: "prompt_not_observed", endpoint };
@@ -48879,9 +48884,13 @@ var JobManager = class _JobManager extends EventEmitter3 {
   /** Queue snapshots can confirm a stage and rank, never terminal outcome or
    * step percent. The store rejects observations overtaken by WS/peer writes. */
   recordQueueReadback(job2, status2, queuePosition, observed) {
-    if (job2.status === status2 && job2.progress.queuePosition === queuePosition) return;
+    if (job2.status === status2 && job2.progress.queuePosition === queuePosition) {
+      this.store.syncIfModifiedExternally();
+      const live = this.store.getJob(job2.id);
+      return !!live && matchesObservation(live, observed);
+    }
     const stageChanged = job2.status !== status2;
-    this.persistAndNotify({
+    return this.persistAndNotify({
       ...job2,
       status: status2,
       ...status2 === "running" ? { startedAt: job2.startedAt || (/* @__PURE__ */ new Date()).toISOString() } : {},
@@ -49329,10 +49338,11 @@ var JobManager = class _JobManager extends EventEmitter3 {
   }
   persistAndNotify(job2, observed) {
     const written = this.store.saveJob(job2, observed);
-    if (observed && !written) return;
+    if (observed && !written) return false;
     const actual = this.store.getJob(job2.id) || job2;
     this.emit("job_updated", actual);
     if (isTerminal2(actual.status)) this.resolveWaiters(actual);
+    return written;
   }
   resolveWaiters(job2) {
     const set2 = this.waiters.get(job2.id);
@@ -51304,36 +51314,47 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
     this.reconnectRecoveryAbort.abort();
     this.reconnectRecoveryAbort = new AbortController();
   }
-  ensureWs() {
+  ensureWs(caller) {
     this.enforceOpen();
-    this.auto = true;
+    caller?.throwIfAborted();
     if (this.socket?.readyState === wrapper_default.OPEN) return Promise.resolve();
-    if (this.opening) return this.opening;
-    if (this.reconnect) {
-      clearTimeout(this.reconnect);
-      this.reconnect = void 0;
-    }
-    const base = this.base;
-    const selection = this.recoveryAbort.signal;
-    const stop = AbortSignal.any([selection, this.shutdownAdmission.signal]);
-    const p = this.verifiedWs(base, stop, (sock, welcome) => this.attachWs(sock, welcome));
-    this.opening = p;
-    p.then(() => {
-      if (this.opening === p) this.opening = void 0;
-    }, (e) => {
-      if (this.opening === p) this.opening = void 0;
-      if (stop.aborted) return;
-      this.lastError = safeError(e instanceof Error ? e.message : String(e));
-      this.emit("connection", this.connection());
-      this.schedule();
-      if (this.tries >= 2 && Date.now() - this.lastOfflineCheck >= 3e3) {
-        this.lastOfflineCheck = Date.now();
-        void this.recover({ offline: true }).catch(() => {
-        });
+    let flight = this.opening;
+    if (!flight || flight.abandon.signal.aborted) {
+      if (this.reconnect) {
+        clearTimeout(this.reconnect);
+        this.reconnect = void 0;
       }
-    }).catch(() => {
+      const base = this.base;
+      const abandon = new AbortController();
+      const stop = AbortSignal.any([this.recoveryAbort.signal, this.shutdownAdmission.signal, abandon.signal]);
+      const promise2 = this.verifiedWs(base, stop, (sock, welcome) => this.attachWs(sock, welcome));
+      const current2 = flight = this.opening = { promise: promise2, abandon, readers: 0 };
+      promise2.then(() => {
+        if (this.opening === current2) this.opening = void 0;
+      }, (e) => {
+        if (this.opening === current2) this.opening = void 0;
+        if (stop.aborted) return;
+        this.lastError = safeError(e instanceof Error ? e.message : String(e));
+        this.emit("connection", this.connection());
+        this.schedule();
+        if (this.tries >= 2 && Date.now() - this.lastOfflineCheck >= 3e3) {
+          this.lastOfflineCheck = Date.now();
+          void this.recover({ offline: true }).catch(() => {
+          });
+        }
+      }).catch(() => {
+      });
+    }
+    if (!caller) return flight.promise;
+    const current = flight;
+    current.readers++;
+    return waitForCaller(current.promise, caller).finally(() => {
+      if (--current.readers === 0 && !this.auto && this.opening === current) {
+        this.opening = void 0;
+        current.abandon.abort();
+        this.emit("connection", this.connection());
+      }
     });
-    return p;
   }
   createWs(base) {
     const u = new URL("/ws", base);
@@ -51497,7 +51518,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
       return this.connection();
     }
     const alreadyConnected = this.socket?.readyState === wrapper_default.OPEN;
-    await waitForCaller(this.ensureWs(), stop);
+    await this.ensureWs(stop);
     if (alreadyConnected) await waitForCaller(this.recover(), stop);
     verify();
     return this.connection();
@@ -51672,7 +51693,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
           const part = await this.listNodes(name, admission);
           const def = isObj(part) && Object.hasOwn(part, name) ? part[name] : void 0;
           if (!isObj(def)) throw Error("Missing local ComfyUI node: " + safeError(name));
-          const { cloud, custom: custom2 } = nodeTrustMetadata(def);
+          const { cloud, custom: custom2 } = nodeTrustMetadata(def, name);
           if (cloud)
             throw Error("Cloud/API nodes are not enabled in this local-only studio: " + safeError(name));
           if (!LOCAL_NODE_CLASSES.has(name) || custom2) needsGrant.add(name);
@@ -51681,7 +51702,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
     }
     admission.throwIfAborted();
     if (this.base !== target) throw Error("ComfyUI endpoint changed; nothing was submitted.");
-    await waitForCaller(this.ensureWs(), admission);
+    await this.ensureWs(admission);
     this.enforceOpen();
     admission.throwIfAborted();
     if (this.base !== target) throw Error("ComfyUI endpoint changed; nothing was submitted.");
@@ -55016,6 +55037,7 @@ function savedWorkflowCatalogRevision(key2, view, sessionKey, nativeStamp, guard
 }
 
 // src/merged/submissions.ts
+var import_proper_lockfile9 = __toESM(require_proper_lockfile(), 1);
 import { createHash as createHash11, randomUUID as randomUUID9 } from "node:crypto";
 import { mkdir as mkdir3, link, readFile as readFile2, writeFile as writeFile2, unlink as unlink2, lstat as lstat3 } from "node:fs/promises";
 import path15 from "node:path";
@@ -55082,6 +55104,38 @@ async function reserveSubmission(root, contextId, key2, request, count) {
     }
   } finally {
     await unlink2(tmp).catch(() => {
+    });
+  }
+}
+async function withLinkedSubmissionKeys(root, context, keys, requestSignal, dispatch) {
+  const dir = path15.join(root, "linked-submission-locks-v1");
+  requestSignal.throwIfAborted();
+  await mkdir3(dir, { recursive: true, mode: 448 });
+  if (!(await lstat3(dir)).isDirectory()) throw Error("Invalid linked submission lock directory.");
+  const compromised = new AbortController();
+  const signal = AbortSignal.any([requestSignal, compromised.signal]);
+  const unlock = [];
+  try {
+    for (const key2 of [...new Set(keys)].sort()) {
+      signal.throwIfAborted();
+      const file3 = path15.join(dir, path15.basename(keyFile(root, context, key2)));
+      try {
+        unlock.push(await import_proper_lockfile9.default.lock(file3, {
+          realpath: false,
+          retries: 0,
+          stale: 3e4,
+          update: 1e4,
+          onCompromised: (error62) => compromised.abort(error62)
+        }));
+      } catch (error62) {
+        if (error62.code === "ELOCKED") return;
+        throw error62;
+      }
+    }
+    signal.throwIfAborted();
+    return await dispatch(signal);
+  } finally {
+    for (const release of unlock.reverse()) await release().catch(() => {
     });
   }
 }
@@ -56856,8 +56910,8 @@ function savedBranchEdits(before, after, written, specs2 = []) {
   for (const [id2, keys] of written) {
     const previous = before[id2], node2 = after[id2];
     const inputs = Object.keys(previous.inputs);
-    const selectors = [...keys].filter((key2) => typeof previous.inputs[key2] === "string" && !Object.is(previous.inputs[key2], node2.inputs[key2]) && (hinted.get(id2)?.has(key2) || isKnownStockSelector(previous, key2) || inputs.some((child) => child.startsWith(key2 + "."))));
-    if (selectors.length) edits.set(id2, { node: node2, before: previous, written: keys, selectors });
+    const selectors2 = [...keys].filter((key2) => typeof previous.inputs[key2] === "string" && !Object.is(previous.inputs[key2], node2.inputs[key2]) && (hinted.get(id2)?.has(key2) || isKnownStockSelector(previous, key2) || inputs.some((child) => child.startsWith(key2 + "."))));
+    if (selectors2.length) edits.set(id2, { node: node2, before: previous, written: keys, selectors: selectors2 });
   }
   return edits;
 }
@@ -56896,7 +56950,7 @@ function scalarFitsBranch(key2, value, spec) {
 }
 function reconcileSavedBranchDefaults(edits, catalog) {
   const removed = /* @__PURE__ */ new Map();
-  for (const [id2, { node: node2, before, selectors, written }] of edits) {
+  for (const [id2, { node: node2, before, selectors: selectors2, written }] of edits) {
     if (!Object.hasOwn(catalog, node2.class_type))
       throw new SavedBranchError("WORKFLOW_BRANCH_CATALOG_UNAVAILABLE", "\u66F4\u6539\u5305\u542B\u5B50\u8F93\u5165\u7684\u9009\u9879\u524D\uFF0C\u8BF7\u8FDE\u63A5\u80FD\u8BFB\u53D6\u8BE5\u8282\u70B9\u5B9A\u4E49\u7684 ComfyUI \u8BBE\u5907\u3002\u5C1A\u672A\u4FDD\u5B58\u3002");
     const definition = catalog[node2.class_type];
@@ -56911,7 +56965,7 @@ function reconcileSavedBranchDefaults(edits, catalog) {
       );
     };
     const active2 = [];
-    for (const key2 of selectors) {
+    for (const key2 of selectors2) {
       const old2 = resolveWorkflowInputSpec(definition, key2, previous);
       const now = resolveWorkflowInputSpec(definition, key2, next);
       const separator = key2 + ".";
@@ -58174,7 +58228,8 @@ function convertWorkflowToApi(rawWorkflow, objectInfo) {
     const nodeId = String(node2.id);
     const def = objectInfo?.[node2.type];
     const widgetNames = Object.hasOwn(BUILTIN_WIDGET_FALLBACKS, node2.type) ? BUILTIN_WIDGET_FALLBACKS[node2.type] : void 0;
-    if (Array.isArray(node2.widgets_values) && isRecord(def?.input)) {
+    if (node2.type === "PreviewAny" && Array.isArray(node2.widgets_values) && node2.widgets_values.length <= 3 && node2.widgets_values.every((value) => value === null) && (def === void 0 || isRecord(def) && def.python_module === stockPreviewAnyModule && isRecord(def.input?.required) && Object.keys(def.input.required).length === 1 && def.input.required.source?.[0] === "*" && !Object.keys(def.input.optional ?? {}).length)) {
+    } else if (Array.isArray(node2.widgets_values) && isRecord(def?.input)) {
       Object.assign(inputs, positionalWidgetInputs(def, node2, node2.widgets_values));
     } else if (Array.isArray(node2.widgets_values) && widgetNames) {
       let wIdx = 0;
@@ -59663,7 +59718,7 @@ function reviewed(node2, def) {
   if (!LOCAL_NODE_CLASSES.has(node2.classType)) return false;
   const moduleName = own5(def, "python_module");
   if (typeof moduleName === "string" && moduleName.length > 256) return false;
-  const trust = nodeTrustMetadata(def);
+  const trust = nodeTrustMetadata(def, node2.classType);
   return !trust.cloud && !trust.custom;
 }
 function currentInput(raw, node2, inputName, catalog) {
@@ -60561,7 +60616,32 @@ function parseReleaseChecksums(text3) {
 }
 
 // src/config/updater.ts
-var import_proper_lockfile9 = __toESM(require_proper_lockfile(), 1);
+var import_proper_lockfile10 = __toESM(require_proper_lockfile(), 1);
+
+// scripts/git-checkout-env.mjs
+import { realpathSync as realpathSync3 } from "node:fs";
+import { relative as relative2 } from "node:path";
+var selectors = /* @__PURE__ */ new Set([
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_COMMON_DIR",
+  "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_NAMESPACE",
+  "GIT_IMPLICIT_WORK_TREE",
+  "GIT_PREFIX",
+  "GIT_SHALLOW_FILE",
+  "GIT_GRAFT_FILE",
+  "GIT_REPLACE_REF_BASE"
+]);
+function checkoutEnv() {
+  return Object.fromEntries(Object.entries(process.env).filter(([key2]) => !selectors.has(key2.toUpperCase())));
+}
+function assertCheckoutRoot(root, reported) {
+  if (!reported || relative2(realpathSync3(root), realpathSync3(reported)) !== "")
+    throw Error("Cannot confirm Git checkout root; plugin and Git worktree are different directories.");
+}
 
 // src/config/bundle-update.ts
 import fs20 from "node:fs";
@@ -61155,6 +61235,7 @@ function writeUpdateState(dataDir, patch) {
 }
 function runGit(pluginRoot, args, timeoutMs = 25e3) {
   return execFileSync("git", ["-C", pluginRoot, ...args], {
+    env: checkoutEnv(),
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
     timeout: timeoutMs,
@@ -61203,12 +61284,15 @@ function inspectPluginRoot(pluginRoot, dataDir) {
     let localCommitSha;
     let localBranch;
     let dirty;
+    let top;
     try {
+      top = runGit(pluginRoot, ["rev-parse", "--show-toplevel"], 5e3);
       localCommitSha = runGit(pluginRoot, ["rev-parse", "HEAD"], 5e3);
       localBranch = runGit(pluginRoot, ["rev-parse", "--abbrev-ref", "HEAD"], 5e3);
-      dirty = runGit(pluginRoot, ["status", "--porcelain"], 5e3).length > 0;
+      dirty = runGit(pluginRoot, ["status", "--porcelain", "--untracked-files=normal"], 5e3).length > 0;
     } catch {
     }
+    if (top !== void 0) assertCheckoutRoot(pluginRoot, top);
     return {
       pluginRoot,
       installMode: "git",
@@ -61568,7 +61652,7 @@ async function applyPluginUpdate(options2 = {}) {
     updateStorageOutsideInstall(root, path25.join(dataDir, "update-state.json"));
     options2 = { ...options2, dataDir };
   }
-  const release = await import_proper_lockfile9.default.lock(root, {
+  const release = await import_proper_lockfile10.default.lock(root, {
     realpath: false,
     stale: 3e5,
     retries: 0,
@@ -61681,7 +61765,7 @@ async function applyCheckedUpdate(options2, root) {
     const branchHead = switching ? readBranchHead() : info.localCommitSha;
     if (branchHead && runGit(info.pluginRoot, ["merge-base", branchHead, fetched], 5e3) !== branchHead)
       throw Error(`\u672C\u5730 ${branch} \u9886\u5148\u6216\u4E0E\u5B98\u65B9\u63D0\u4EA4\u5206\u53C9\uFF0C\u65E0\u6CD5\u5FEB\u8FDB\u3002`);
-    if (runGit(info.pluginRoot, ["status", "--porcelain"], 5e3) || runGit(info.pluginRoot, ["rev-parse", "HEAD"], 5e3) !== info.localCommitSha || runGit(info.pluginRoot, ["rev-parse", "--abbrev-ref", "HEAD"], 5e3) !== info.localBranch || switching && readBranchHead() !== branchHead)
+    if (runGit(info.pluginRoot, ["status", "--porcelain", "--untracked-files=normal"], 5e3) || runGit(info.pluginRoot, ["rev-parse", "HEAD"], 5e3) !== info.localCommitSha || runGit(info.pluginRoot, ["rev-parse", "--abbrev-ref", "HEAD"], 5e3) !== info.localBranch || switching && readBranchHead() !== branchHead)
       throw Error("\u68C0\u6D4B\u540E\u672C\u5730\u5DE5\u4F5C\u533A\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u68C0\u67E5\u3002");
     if (switching) {
       if (branchHead === fetched) runGit(info.pluginRoot, ["switch", "--no-guess", "--no-overwrite-ignore", "--", branch], 25e3);
@@ -64416,7 +64500,7 @@ function registerComfyTools(server, ctx) {
     "comfyui_run_workflow",
     {
       title: "Run ComfyUI Workflow",
-      description: "Execute a saved workflow (recommended) or raw workflow JSON on local ComfyUI. Pass the device URL and saved revision from validation as expectedComfyUrl and expectedWorkflowUpdatedAt. Use a stable idempotencyKey and comfyui_find_submission if a reply is lost. mode='async' returns a job ID for comfyui_wait_job; mode='sync' waits for it. An immediate batch stops on a rejected or unconfirmed prompt; inspect its original entry receipts before deciding what to run next.",
+      description: "Execute a saved workflow (recommended) or raw workflow JSON on local ComfyUI. Pass the device URL and saved revision from validation as expectedComfyUrl and expectedWorkflowUpdatedAt. Use a stable idempotencyKey and comfyui_find_submission if a reply is lost. mode='async' returns a job ID for comfyui_wait_job; mode='sync' waits for it. An immediate batch reports the first rejected or unconfirmed prompt, including the final entry, and does not dispatch later items. Inspect its original entry receipts before deciding what to run next.",
       inputSchema: external_exports.strictObject({
         workflowId: external_exports.string().optional().describe("ID or name of registered workflow to execute"),
         expectedWorkflowUpdatedAt: workflowRevisionSchema,
@@ -64624,7 +64708,7 @@ function registerComfyTools(server, ctx) {
           job: summarizeJobForModel(knownJobs[0]),
           jobs: knownJobs.map((job2) => summarizeJobForModel(job2)),
           error: error62,
-          nextStep: "\u6279\u6B21\u5DF2\u505C\u6B62\u6D3E\u53D1\u3002\u6309\u5DF2\u8FD4\u56DE\u7684\u4EFB\u52A1 ID \u6216\u539F\u5E42\u7B49\u952E\u6838\u5BF9\uFF0C\u518D\u51B3\u5B9A\u662F\u5426\u5355\u72EC\u63D0\u4EA4\u5269\u4F59\u9879\u3002"
+          nextStep: index + 1 < count ? "\u6279\u6B21\u5DF2\u505C\u6B62\u6D3E\u53D1\u3002\u6309\u5DF2\u8FD4\u56DE\u7684\u4EFB\u52A1 ID \u6216\u539F\u5E42\u7B49\u952E\u6838\u5BF9\uFF0C\u518D\u51B3\u5B9A\u662F\u5426\u5355\u72EC\u63D0\u4EA4\u540E\u7EED\u672A\u5C1D\u8BD5\u7684\u6761\u76EE\u3002" : "\u6700\u540E\u4E00\u9879\u7684\u6D3E\u53D1\u672A\u83B7\u786E\u8BA4\u6216\u5DF2\u88AB\u62D2\u7EDD\u3002\u8BF7\u6309\u5DF2\u8FD4\u56DE\u7684\u4EFB\u52A1 ID \u6216\u539F\u5E42\u7B49\u952E\u6838\u5BF9\uFF0C\u4E0D\u8981\u91CD\u8DD1\u6574\u4E2A\u6279\u6B21\u3002"
         });
         for (const row of dispatchRows) {
           const i = row.index;
@@ -64657,10 +64741,10 @@ function registerComfyTools(server, ctx) {
               return interruptedBatch(knownJobs, i, "dispatch_interrupted", variantIssue("BATCH_DISPATCH_INTERRUPTED", error62).message);
             }
             const current = submittedJobs[i];
-            if (i + 1 < count && current.submissionStatus === "rejected")
-              return interruptedBatch(submittedJobs, i, "prompt_rejected", "\u8BBE\u5907\u660E\u786E\u62D2\u7EDD\u4E86\u8FD9\u6761\u63D0\u4EA4\uFF1B\u672A\u6D3E\u53D1\u540E\u7EED\u6761\u76EE\u3002");
-            if (i + 1 < count && current.pendingPromptAck)
-              return interruptedBatch(submittedJobs, i, "prompt_unconfirmed", "\u8BBE\u5907\u672A\u786E\u8BA4\u8FD9\u6761\u63D0\u4EA4\uFF0C\u5DF2\u4FDD\u7559\u539F\u4EFB\u52A1\u5E76\u505C\u6B62\u4F59\u4E0B\u6D3E\u53D1\u3002");
+            if (count > 1 && current.submissionStatus === "rejected")
+              return interruptedBatch(submittedJobs, i, "prompt_rejected", "\u8BBE\u5907\u660E\u786E\u62D2\u7EDD\u4E86\u8FD9\u6761\u63D0\u4EA4\u3002");
+            if (count > 1 && current.pendingPromptAck)
+              return interruptedBatch(submittedJobs, i, "prompt_unconfirmed", "\u8BBE\u5907\u672A\u786E\u8BA4\u8FD9\u6761\u63D0\u4EA4\uFF0C\u5DF2\u4FDD\u7559\u539F\u4EFB\u52A1\u3002");
             promptAttempted = true;
           }
         }
@@ -66471,6 +66555,8 @@ function combinedRegistry(server, broker, ctx) {
       }
       const isPrivateFlow = h2 ? h2.origin === "legacy" : legacyFlow(fid) && !ctx.store.hasExactWorkflowId(fid);
       const targetPrivate = isPrivateFlow || legacyJob(raw.jobId) || !!parseAsset(raw.assetId);
+      const submissionOp = k === "run_workflow" || k === "retry_job" || k === "ui_workflow_action" && raw.action === "run" || k === "ui_job_action" && raw.action === "retry" || k === "batch_control" && raw.action === "retry_failed";
+      const sharedDispatchKeys = submissionOp && key2 && raw.idempotencyKey ? targetPrivate && k === "ui_workflow_action" && raw.action === "run" ? legacyBatchKeys(raw.idempotencyKey, raw.batchCount ?? 1) : [raw.idempotencyKey] : void 0;
       const dispatch = async () => {
         if (targetPrivate && unsupportedLegacyRead()) return legacyReadError();
         if (targetPrivate && (k === "run_workflow" || k === "validate_workflow") && raw.workflowJson !== void 0)
@@ -66479,11 +66565,9 @@ function combinedRegistry(server, broker, ctx) {
           const unsupported = unsupportedLegacyEvidence();
           if (unsupported) return unsupported;
         }
-        const submissionOp = k === "run_workflow" || k === "retry_job" || k === "ui_workflow_action" && raw.action === "run" || k === "ui_job_action" && raw.action === "retry" || k === "batch_control" && raw.action === "retry_failed";
-        if (submissionOp && key2 && raw.idempotencyKey) {
+        if (sharedDispatchKeys && key2) {
           if (targetPrivate) {
-            const keys = k === "ui_workflow_action" && raw.action === "run" ? legacyBatchKeys(raw.idempotencyKey, raw.batchCount ?? 1) : [raw.idempotencyKey];
-            for (const [conflictingIndex, idempotencyKey] of keys.entries()) {
+            for (const [conflictingIndex, idempotencyKey] of sharedDispatchKeys.entries()) {
               e.signal.throwIfAborted();
               const foreign = await findSubmission(ctx.store.paths.dataDir, scope.contextId, idempotencyKey);
               e.signal.throwIfAborted();
@@ -66800,7 +66884,15 @@ function combinedRegistry(server, broker, ctx) {
         if (has(k)) return privateCall(k, raw);
         throw Error("\u672A\u77E5\u5DE5\u4F5C\u5BA4\u64CD\u4F5C\u3002");
       };
-      let result3 = await dispatch();
+      let result3 = sharedDispatchKeys ? await withLinkedSubmissionKeys(ctx.store.paths.dataDir, scope.contextId, sharedDispatchKeys, e.signal, (signal) => {
+        e = { ...e, signal };
+        return dispatch();
+      }) : await dispatch();
+      if (!result3) return text2({
+        code: "SUBMISSION_KEY_IN_FLIGHT",
+        submitted: false,
+        error: "\u5F53\u524D\u5DF2\u5173\u8054\u89C6\u56FE\u6B63\u5728\u5904\u7406\u6B64\u63D0\u4EA4\u952E\uFF1B\u672C\u6B21\u6CA1\u6709\u518D\u6B21\u63D0\u4EA4\u3002\u8BF7\u7B49\u539F\u8BF7\u6C42\u7ED3\u675F\u540E\u4F7F\u7528 find_submission \u6838\u5BF9\u539F\u952E\u3002"
+      }, true);
       if ((k === "run_workflow" || k === "wait_job") && !result3.isError) {
         try {
           const id2 = unpack(result3)?.job?.id;

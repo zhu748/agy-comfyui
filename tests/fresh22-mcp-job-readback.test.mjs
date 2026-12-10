@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { descriptor, mock } from './scoped/engine/mock.mjs';
+import { descriptor, mock, snooze } from './scoped/engine/mock.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const graph = JSON.parse(await readFile(join(root,'examples/01-local-smoke.api.json'),'utf8'));
@@ -214,4 +214,46 @@ test('terminal readback coalesces identical device probes and aborts only for it
   assert.equal(fresh.readback.status,'observed');
   assert.equal(fresh.job.outputs[0].filename,'shared-partial.png');
   assert.equal(device.posts.length,1);
+});
+
+test('native get_job never promotes a queue snapshot superseded by newer socket evidence', {timeout:15000}, async t=>{
+  let gate;
+  const {device,submit,call}=await setup(t,{async onQueueSnapshot(queue){
+    const current=gate;
+    if (!current || !queue[current.field].some(row=>row[1]===current.promptId)) return;
+    current.reached.resolve();
+    await current.release.promise;
+  }});
+  const waitForLocal=async(id,status)=>{
+    for(let i=0;i<50;i++){
+      if ((await call('get_job',{jobId:id})).job.status===status) return;
+      await snooze(20);
+    }
+    assert.fail('Local job did not reach '+status);
+  };
+  for (const field of ['queue_pending','queue_running']) {
+    const {id,promptId}=await submit('stale-'+field);
+    // In one case the stale snapshot would be a no-op over the old local
+    // row; in the other it would try to change that row to running.
+    if (field==='queue_running') device.queue.get(promptId).state='running';
+    const current={field,promptId,reached:Promise.withResolvers(),release:Promise.withResolvers()};
+    gate=current;
+    let reading;
+    try{
+      reading=call('get_job',{jobId:id,reconcile:true});
+      void reading.catch(()=>{});
+      await current.reached.promise;
+      device.finish(promptId,{notify:false,status:'error',outputs:{}});
+      device.event(promptId,'execution_error',{exception_message:'newer socket evidence'});
+      await waitForLocal(id,'failed');
+    }finally{
+      gate=undefined;
+      current.release.resolve();
+    }
+    const answer=await reading;
+    assert.equal(answer.job.status,'failed');
+    assert.deepEqual(answer.readback,{status:'inconclusive',reason:'queue_snapshot_superseded',endpoint:device.base});
+  }
+  assert.equal(device.posts.length,2,'the read never replays either original submission');
+  assert.deepEqual(device.cancelRoutes,[]);
 });

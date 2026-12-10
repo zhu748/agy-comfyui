@@ -210,6 +210,7 @@ function matchesNativeWorkflowReceipt(selected:string, reported:unknown) {
   return reported===selected || (source?.origin==="native" && source.id===reported) ||
     (receipt?.origin==="native" && receipt.id===selected);
 }
+type WorkflowVisit = { id?:string; revision?:string };
 type QueueJobTarget = { id: string; identity: string; page: number; scope: number; device: number };
 function archiveIdentity(asset: AssetRecord) {
   const projected = asset as AssetRecord & {outputId?:string;guarded?:boolean};
@@ -340,8 +341,9 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [wfConfirmDelete, setWfConfirmDelete] = useState<{id:string;revision:string;scope:number;navigation:number}|null>(null);
   const deletingWorkflow = useRef(false);
   const [wfConfirmPush, setWfConfirmPush] = useState<{
-    id:string; revision:string; endpoint:string; device:number; scope:number; navigation:number;
+    id:string; revision:string; endpoint:string; device:number; scope:number; navigation:number; visit:WorkflowVisit;
   } | null>(null);
+  const [pushingDesktop,setPushingDesktop]=useState(false), pushLock=useRef(false);
   const [externalId,setExternalId] = useState("");
   const manualPromptVisit=useRef(0);
   const [attachBusy,setAttachBusy]=useState(false),attachLock=useRef(false);
@@ -784,7 +786,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const skillDraft = skillEditor.draft;
   const selectedWorkflowRef = useRef<string | undefined>();
   selectedWorkflowRef.current = selectedWf?.id;
-  const workflowVisit = useRef<{ id?:string; revision?:string }>({});
+  const workflowVisit = useRef<WorkflowVisit>({});
   // A→B→A is a new visit, not the editor that started the original request.
   // Keep the per-workflow submission ledger across visits but fence UI effects.
   if(workflowVisit.current.id!==selectedWf?.id || workflowVisit.current.revision!==selectedWf?.updatedAt)
@@ -1635,21 +1637,21 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     const w=selectedWf, endpoint=studioEndpoint(telemetry.current);
     const revision=w && displayedWorkflowRevision(w);
     return w && revision && endpoint && !staleTemplate && !detailsPending
-      ? {id:w.id,revision,endpoint,device:deviceVisit.current,scope:scopeEpoch.current,navigation:visibleTab.current.revision}
+      ? {id:w.id,revision,endpoint,device:deviceVisit.current,scope:scopeEpoch.current,navigation:visibleTab.current.revision,visit:workflowVisit.current}
       : null;
   };
   const pushTarget=currentPushTarget();
   const currentPush = (target:NonNullable<typeof wfConfirmPush>)=>{
     const w=telemetry.current?.workflows.find(item=>item.id===target.id);
-    return selectedWorkflowRef.current===target.id && w?.updatedAt===target.revision &&
+    return workflowVisit.current===target.visit && w?.updatedAt===target.revision &&
+      visibleTab.current.tab==="workflows" &&
       scopeEpoch.current===target.scope && deviceVisit.current===target.device &&
       studioEndpoint(telemetry.current)===target.endpoint && visibleTab.current.revision===target.navigation;
   };
   const applyDesktopPush=async ()=>{
     const app=appRef.current,target=wfConfirmPush;
-    if(!app || !target)return;
-    setWfConfirmPush(null);
-    if(!currentPush(target))return;
+    if(!app || !target || pushLock.current || !currentPush(target))return;
+    pushLock.current=true;setPushingDesktop(true);setWfConfirmPush(null);
     try {
       const r=await callServerJson<{ok?:boolean;savedPath?:string;comfyUrl?:string;workflowUpdatedAt?:string}>(app,"comfyui_ui_workflow_action",{
         action:"save_comfy_userdata",workflowId:target.id,confirm:true,
@@ -1663,6 +1665,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         throw Error(lang==="en"?"The save reply did not confirm a file. Check the original device before trying again.":"未核实保存结果，请先检查原设备再决定是否重试。");
       setStatusBanner(lang==="en" ? `Saved to ComfyUI Desktop (${r.savedPath})` : `已保存到 ComfyUI Desktop (${r.savedPath})`);
     } catch(e) { if(currentPush(target))setStatusBanner(String(e)); }
+    finally {pushLock.current=false;setPushingDesktop(false);}
   };
 
   const saveWorkflowDefaults = async () => {
@@ -1677,7 +1680,12 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       return;
     }
     const scope=scopeEpoch.current, visit=workflowVisit.current, editing=editEpoch.current;
-    const current=()=>appRef.current===app && scope===scopeEpoch.current && showWorkflowFeedback(w.id);
+    const navigation=visibleTab.current.revision;
+    const sameScope=()=>appRef.current===app && scope===scopeEpoch.current;
+    const current=()=>sameScope() && visibleTab.current.tab==="workflows" &&
+      visibleTab.current.revision===navigation && showWorkflowFeedback(w.id);
+    let dispatched=false;
+    if(!current())return;
     try{
       saveDefaultsLock.current=true;setSavingDefaults(true);
       const {params}=readWorkflowDraft(w,true);
@@ -1690,8 +1698,9 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         if(!current() || visit!==workflowVisit.current || editing!==editEpoch.current ||
           telemetry.current?.workflows.find(item=>item.id===w.id)?.updatedAt!==w.updatedAt)
           throw Error(revisionNotConfirmed);
+        dispatched=true;
       });
-      if(!current())return;
+      if(!sameScope())return;
       const confirmed=workflowRevision(res.workflow?.updatedAt);
       const verified=res.ok===true && res.workflow?.id===w.id && !!confirmed && confirmed!==expected;
       // Refresh the catalog and bounded first page; saving never starts a run.
@@ -1701,13 +1710,19 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         ?"The saved revision could not be confirmed. Reload the template before making further edits."
         :"未确认保存后的模板版本。请重新读取模板再继续编辑。");
     }catch(error){
-      if(!current())return;
+      if(!sameScope())return;
+      if(!dispatched){
+        if(current())setStatusBanner(error instanceof Error?error.message:String(error));
+        return;
+      }
       if(error instanceof ServerToolError && workflowRevisionRefusal(error.data,w.id,expected)){
         noteTemplateReview(w.id,expected);
-        setStatusBanner(lang==="en"?"The old template revision was not saved. Review the current template."
+        if(current())setStatusBanner(lang==="en"?"The old template revision was not saved. Review the current template."
           :"未保存旧版本的修改。请复核当前模板。");
-        await loadSnapshot();
-      }else setStatusBanner(error instanceof Error?error.message:String(error));
+      }else if(current())setStatusBanner(error instanceof Error?error.message:String(error));
+      // An observed or uncertain write may affect a shared catalog even
+      // after leaving the editor. Refresh it without reviving that UI visit.
+      await loadSnapshot();
     }finally{saveDefaultsLock.current=false;setSavingDefaults(false);}
   };
 
@@ -3199,13 +3214,14 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                               </button>
                               <button
                                 class="btn primary sm"
+                                disabled={pushingDesktop}
                                 onClick={()=>void applyDesktopPush()}
                               >
                                 {lang === "en" ? "Confirm Push" : "确认推送"}
                               </button>
                             </span>
                           ) : (
-                            <button class="btn sm" disabled={!pushTarget} onClick={() => setWfConfirmPush(currentPushTarget())}>
+                            <button class="btn sm" disabled={!pushTarget || pushingDesktop} onClick={() => setWfConfirmPush(currentPushTarget())}>
                               <IconUpload size={12} />
                               {t(lang, "saveToDesktop")}
                             </button>

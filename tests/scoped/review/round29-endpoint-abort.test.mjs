@@ -147,3 +147,59 @@ test('scoped detection cancelled during a focused scan does not probe its next c
     await scan;
   }
 });
+
+test('the scoped coordinator releases the first same-device WebSocket when its only peer leaves',
+  { timeout: 8000 }, async t => {
+    const home = await mkdtemp(path.join(os.tmpdir(), 'agy-fresh28-idle-ws-'));
+    const seed = new Broker(home), owner = new Broker(home), peer = new Broker(home);
+    const upgrades = [];
+    const wss = new WebSocketServer({ noServer: true });
+    const device = createServer((req, res) => res.end(JSON.stringify({
+      system: { os: 'mock', comfyui_version: 'fixture' }, devices: [{ name: 'CPU' }],
+    })));
+    device.on('upgrade', (req, socket, head) => wss.handleUpgrade(req, socket, head, ws => {
+      const sid = new URL(req.url, 'http://127.0.0.1').searchParams.get('clientId');
+      const closed = Promise.withResolvers();
+      ws.once('close', closed.resolve);
+      upgrades.push({ ws, sid, closed: closed.promise });
+    }));
+    await new Promise(resolve => device.listen(0, '127.0.0.1', resolve));
+    t.after(async () => {
+      await Promise.allSettled([seed.close(), owner.close(), peer.close()]);
+      for (const ws of wss.clients) ws.terminate();
+      wss.close();
+      await new Promise(resolve => { device.close(resolve); device.closeAllConnections(); });
+      await rm(home, { recursive: true, force: true });
+    });
+    const url = 'http://127.0.0.1:' + device.address().port;
+    const { sessionKey } = await seed.call('open_session', {});
+    const firstUse = seed.call('connect', { sessionKey, url });
+    const initial = await until(() => upgrades[0]);
+    const welcome = ({ ws, sid }) => ws.send(JSON.stringify({
+      type: 'status', data: { sid, status: { exec_info: { queue_remaining: 0 } } },
+    }));
+    welcome(initial);
+    assert.equal((await firstUse).connection.connected, true);
+    // A fresh owner must use these exact saved settings but have no automatic
+    // reconnect state, no live job and no surviving callers yet.
+    await seed.close();
+    await initial.closed;
+    assert.equal((await owner.call('system_info', { sessionKey })).connection.ws, 'disconnected');
+
+    const stop = new AbortController();
+    const abandoned = assert.rejects(peer.call('connect', { sessionKey, url }, stop.signal), { name: 'AbortError' });
+    const handshake = await until(() => upgrades[1]);
+    stop.abort();
+    await abandoned;
+    const assertClosed = AbortSignal.timeout(600);
+    const closed = await Promise.race([handshake.closed.then(() => true),
+      new Promise(resolve => assertClosed.addEventListener('abort', () => resolve(false), { once: true }))]);
+    assert.equal(closed, true, 'server saw close without supplying the required welcome');
+    assert.equal((await owner.call('system_info', { sessionKey })).connection.ws, 'disconnected');
+    assert.equal(upgrades.length, 2);
+
+    const retry = owner.call('connect', { sessionKey, url });
+    const live = await until(() => upgrades[2]);
+    welcome(live);
+    assert.equal((await retry).connection.connected, true);
+  });

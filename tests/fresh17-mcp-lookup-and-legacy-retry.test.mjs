@@ -109,13 +109,21 @@ test('restored Studio refuses a completed job retry instead of silently submitti
   const attempts=await Promise.all(['ui_job_action','ui_job_action','retry_job'].map(name=>
     raw(name,{jobId:success.id,idempotencyKey,...(name==='ui_job_action'?{action:'retry'}:{})})));
   assert.ok(attempts.every(r=>r.isError===true));
-  for(const response of attempts.slice(0,2)){
+  const expectCompletedRefusal=response=>{
+    assert.equal(response.isError,true);
     const result=unpack(response);
     assert.equal(result.code,'LEGACY_COMPLETED_RETRY_UNSUPPORTED');
     assert.equal(result.jobId,success.id);
     assert.equal(result.submitted,false);
     assert.equal(result.pendingConfirmation,false);
+  };
+  for(const response of attempts.slice(0,2)){
+    const result=unpack(response);
+    if(result.code==='SUBMISSION_KEY_IN_FLIGHT')assert.equal(result.submitted,false);
+    else expectCompletedRefusal(response);
   }
+  // Once contention ends the readback still names the precise blocked action.
+  expectCompletedRefusal(await raw('ui_job_action',{action:'retry',jobId:success.id,idempotencyKey}));
   assert.deepEqual(await call('find_submission',{idempotencyKey}),{found:false,jobIds:[]});
   assert.equal(device.wirePrompts.length,1);
 

@@ -13,6 +13,7 @@ import {
   type UiSubgraphDefinition,
   type UiWorkflowGraph,
 } from "./graph.js";
+import { stockPreviewAnyModule } from "./outputs.js";
 import { DYNAMIC_COMBO_V3, resolveWorkflowInputSpec, selectedDynamicComboInputs } from "./input-schema.js";
 
 /**
@@ -641,7 +642,15 @@ export function convertWorkflowToApi(
     const def = objectInfo?.[node.type];
     const widgetNames = Object.hasOwn(BUILTIN_WIDGET_FALLBACKS, node.type) ? BUILTIN_WIDGET_FALLBACKS[node.type] : undefined;
 
-    if (Array.isArray(node.widgets_values) && isRecord(def?.input)) {
+    if (node.type === "PreviewAny" && Array.isArray(node.widgets_values) &&
+      node.widgets_values.length <= 3 && node.widgets_values.every(value => value === null) &&
+      (def === undefined || (isRecord(def) && def.python_module === stockPreviewAnyModule &&
+        isRecord(def.input?.required) && Object.keys(def.input.required).length === 1 &&
+        def.input.required.source?.[0] === "*" && !Object.keys(def.input.optional ?? {}).length))) {
+      // The built-in frontend's text display and controls are not prompt
+      // inputs. Stock canvases may retain up to three null placeholders.
+      // The source socket is resolved below; never drop unknown widget data.
+    } else if (Array.isArray(node.widgets_values) && isRecord(def?.input)) {
       Object.assign(inputs, positionalWidgetInputs(def, node, node.widgets_values));
     } else if (Array.isArray(node.widgets_values) && widgetNames) {
       let wIdx = 0;

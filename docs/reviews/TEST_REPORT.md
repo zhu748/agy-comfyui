@@ -1,3 +1,22 @@
+# 第四十二轮：从最后一项的回执到独立设备的文本输出
+
+本系列第 28 轮，从干净检出 `0f0d4805e0de16a6d51b6a3f74add00361e2aafe` 开始。以 Git 跟踪清单划分 496 项：`src/` 110、`tests/` 305（260 个自动测试文件、33 个实机程序或配套夹具）、`scripts/` 23、生成的 `dist/` 7、`docs/` 19、`examples/` 6、其他 26。按以下入口划分独立工作区，拿基线与修复后的行为对照；清单不是行覆盖率，整套通过也不代替下面的场景证据。
+
+| 分区及检查路径 | 对照、结果与限制 |
+| --- | --- |
+| **MCP/代理控制。** `src/mcp/{server,tools,scoped-registry,scoped-calls,submission-readback,retry-source,queue-attach-receipt,call-scope}`、工作流/节点/模型目录和 UI bridge；`src/merged/{context,guarded-ui,projection,receipts,submissions}` | 基线在最后一项拒绝或丢确认时没有中断回执；另一反例中，原生与兼容入口同键交错，双方均先读到“未提交”，两台协议夹具各收一条 POST。修复后首/中/末失败逐项保留结果；同进程及两个独立 stdio 进程在已关联同一视图时，竞争请求返回未发送，原提交仍可找回。另测旧批次派生键、不同键和无键的独立操作、已完成重试的精确拒绝，以及原生重放。租约只覆盖共享数据根上的相关键：不承诺跨机器、跨用户或绕过统一入口的旧调用有全局幂等性，也不能撤回一个已发出的 POST。见 `fresh21-mcp-batch-admission`、`fresh17-mcp-lookup-and-legacy-retry`。 |
+| **图与工作流。** `src/workflows/{graph,convert,analyze,input-schema,conditioning,params,outputs,connection-view,saved-defaults,seed,edge-draft,transfer,skillpack}`、`src/scoped/library` 及两条节点准入路径、参数分页与五张示例 | 基线拒绝内置 PreviewAny 在画布留下的三个空显示值。现在只接受已知空占位，不遗漏非空配置；正向证明还要求设备声明的确切内置模块。检查命名连线、输出裁剪、子图插口、条件分支、节点许可、动态编码器范围与文本保留。以同一设备节点目录试转环境内 116 张蓝图，由 68 到 72 张通过**转换**；这不是 72 张运行成功。Stable Audio 蓝图后续的前端 CustomCombo 仍未支持，不推测其配置。 |
+| **原生传输、队列、任务和存储。** `src/comfyui/{client,discovery,queue-readback,ws-monitor,system-stats}`、`src/jobs/*`、`src/store/store.ts`、`src/shared/*` | stdio 对照故意令 /queue 回读晚于新终态：基线在同一答复里给“作业失败”和“设备排队”的当前证据。修后，无需更改的快照也验记录修订号；需要更新的快照若条件写失败，回执标为不确定，未取消或补发。另验独立的真机忙→空恢复：Sidecar 与 stock CPU 保持一个 WS、发一条 prompt、定向读取两次历史，未轮询 /queue，归档 57×43 PNG。前者是受控竞态，不是未经控制的实机网络。 |
+| **Sidecar、旧工作室及 Hook。** `src/{hooks,sidecar}/main.ts`、`src/scoped/{contracts,configure,hook,engine/*,service/*}`、`hooks.json` 和 Sidecar 清单 | 基线在首个同端点握手中撤回唯一调用后，空闲工作室仍保有待接纳的连接。现按调用者记录参与者，最后一个撤回时关闭未获欢迎的握手；保留并行等待者与已有作业恢复。测试含双客户端 stdio、协调器移交、端点撤回、真实 Sidecar 在 POST 前停机和重启后两项独立派发、原包字节与两个 64×64 归档匹配。核对通知许可、队列和本地桩，不把它当作实际宿主送达。 |
+| **Studio、任务卡。** `src/ui/{studio,inline-card,studio-modal,rpc,job-tools,device-queue,media,archive-thumbnails,workflow-editor,workflow-skill-editor,submission-recovery}` 及各类回读、语言、样式 | Chromium 撑满 3 个 RPC 名额，分别先点保存再离页、先确认推送再切模板 A→B→A：基线把两次旧写入都发给宿主代理，修后均未派发，新确认仍可用且推送在途不能重复。另用真实打包 Studio HTML、测试宿主中继和独立 MCP 连接 stock CPU：显式推送只写一次 `R28_CPU_Studio.json`（设备 UserData 列表与磁盘核实），一次校验、一次执行，界面完成且 PNG 落盘。不是 AGY 桌面渲染。 |
+| **安装、升级、发行与说明。** `src/config/{paths,updater,bundle-update,bundle-checksums,managed-backup}`、PS/CMD 安装/卸载、`scripts/{windows,verify}/*`、build/package/snapshot/test/validate、仓库 CI、manifest、规则、技能与文档 | 基线在外层 Git 提供另一组仓库环境时，把别的 HEAD 报给配置 CLI；关联工作树打包也因此不能核实来源。修后只使用指定检出，普通和关联工作树均核对；被 `status.showUntrackedFiles=no` 隐藏的未忽略文件仍使更新停止，两个仓库 HEAD、用户文件不变，也未 fetch。另测配置实际指向其他工作树时预先拒绝；升级收据/恢复、模型及目录设置、来源戳/清单一致性、安装和卸载另走现有门禁。没有修改 CI 的平台支持声明。 |
+
+**独立 CPU 与正式宿主。** 在隔离 profile 用官方 Linux AGY CLI 1.5.28 从解压的安装 ZIP 安装；`plugin list --json`、`manage.mjs inspect` 及运行文件比对确认唯一启用项、MCP `comfyui`、Hook `comfyui-events`、规则 `AGENTS.md`、技能 `comfyui-studio`、收据完整且已识别；默认未安装 Sidecar 定义。安装不是设备执行的证据：另由 SDK/stdio 直接启动**已安装的 MCP**，连接 stock ComfyUI 0.48.0（CPU、禁用自定义节点、临时数据）。三项批次测试的本地转发夹具只改最后一个 prompt ID，由真实设备实际返回 200/200/400：两张 64×48 PNG、失败序号 2、未尝试 0、同键重放多发 0；另外的丢 ACK 用协议夹具，不冒充同一实机反例。文本画布导入/验证时历史未变，一次授权运行新增一个 prompt，精确连线及 Unicode 文本在设备历史与 MCP 按版本读回的块中一致。另跑 `selected-outputs.mjs` 核对嵌套图、带来源的参数、部分失败时已产生的输出和离线归档。结束后卸载，并检查正式 CLI 列表无此插件；没有登录或借 AGY 执行工具。
+
+**升级正例。** 另设两个本地 Git 克隆，让配置 CLI 继承外层克隆的仓库、工作树和索引变量，按已检查提交升级指定的干净安装。只有指定检出快进，外层的 HEAD、工作文件未变，也未生成 FETCH_HEAD；不涉及远端 GitHub 写入。
+
+**两条支持线与交付边界。** Node 22.15.0、24.22.3 在独立检出、隔离 profile、真实回环 CPU 和 Chromium 158.0.8127.0 上分别执行 `npm run verify`：各 1071 项，1063 通过、0 失败、0 取消、8 条件跳过。跳过项缺少可核验的原始 0.1.0/0.1.1/0.2.0 发行包或对应旧协调器；没有用同版本号的另一实现或本地重打包代替。类型检查、构建、双 ZIP 校验、按检出核对内容与来源、两种安装布局的独立 stdio 握手均通过。另从源码 ZIP 在两条 Node 线上重建 7 个运行文件并逐字节比对。仍为 45 个工具和两项 UI 资源。不能据此宣称 Windows Desktop、GPU/模型推理、登录后的 AGY 工具调用或真实通知送达通过。本轮未推送、打标签或发布 Release。
+
 # 第四十一轮：从应用回执到两台设备上的实际输入
 
 本系列第 27 轮，基线 `8fbe4daa8b57e8cd1db21cab413eaed2ae3fa3eb`。`git ls-files` 共 489 项：`src/` 110、`tests/` 298（其中 255 个自动测试文件、31 个独立实机脚本）、`scripts/` 23、`dist/` 7、`docs/` 19、`examples/` 6、其他 26。将入口和状态边界分工审阅，在基线副本对照，最后用整合包做宿主和独立设备验证。盘点表示分区已纳入审阅，不表示每一行、每个模型或每个平台都执行过。

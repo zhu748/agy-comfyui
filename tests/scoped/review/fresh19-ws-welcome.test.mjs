@@ -119,3 +119,30 @@ test('simultaneous scoped connects share one socket, only accepting the exact we
   await closed;
   await until(() => !engine.connection().connected);
 });
+
+test('an abandoned first scoped readiness check closes the same-device handshake without enabling background reconnect',
+  { timeout: 7000 }, async t => {
+    const other = await candidate(t);
+    const home = await mkdtemp(path.join(os.tmpdir(), 'agy-fresh28-ws-no-readers-'));
+    const engine = await JobEngine.open({ dataDir: home, baseUrl: other.url, connectTimeoutMs: 1600 });
+    t.after(async () => {
+      await engine.close();
+      await rm(home, { recursive: true, force: true });
+    });
+    const stop = new AbortController();
+    const abandoned = engine.run({ scope: 'studio', workflow: graph, idempotencyKey: 'abandoned-ready' }, stop.signal);
+    const rejected = assert.rejects(abandoned, { name: 'AbortError' });
+    const { ws } = await other.opened;
+    const closed = Promise.withResolvers();
+    ws.once('close', closed.resolve);
+    stop.abort();
+    await rejected;
+    // The server intentionally withholds its welcome. Don't allow handshake
+    // timeout or a later autonomous reconnect to stand in for reader cleanup.
+    const result = await Promise.race([closed.promise.then(() => 'closed'),
+      new Promise(resolve => setTimeout(resolve, 500, 'still open'))]);
+    assert.equal(result, 'closed');
+    assert.equal(engine.connection().ws, 'disconnected');
+    assert.equal(engine.findByKey('studio', 'abandoned-ready'), undefined);
+    assert.equal(other.posts(), 0);
+  });

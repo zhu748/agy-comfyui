@@ -9,7 +9,9 @@ const coreMediaOutputs = new Set([
   "SaveWEBM", "SaveAudio", "SaveAudioMP3", "SaveAudioOpus", "SaveAudioAdvanced", "PreviewAudio",
 ]);
 export const isKnownCoreMediaOutput = (classType: string) => coreMediaOutputs.has(classType);
-export const isKnownCoreOutput = (classType: string) => classType === "SaveLatent" || isKnownCoreMediaOutput(classType);
+export const stockPreviewAnyModule = "comfy_extras.nodes_preview_any";
+export const isKnownCoreOutput = (classType: string) =>
+  classType === "SaveLatent" || classType === "PreviewAny" || isKnownCoreMediaOutput(classType);
 
 export function listOutputNodes(prompt: Graph, catalog: Record<string, unknown>) {
   return Object.entries(prompt).flatMap(([id, node]) => {

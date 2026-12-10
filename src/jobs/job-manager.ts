@@ -208,7 +208,7 @@ export interface QueueMutationReceipt {
 
 export type JobReadbackReceipt =
   | { status: "observed"; source: "device_history" | "device_queue"; endpoint: string; observedStatus: ComfyJob["status"] }
-  | { status: "inconclusive"; reason: "prompt_not_observed" | "history_not_bound" | "history_outcome_unverified" | "terminal_outputs_not_verified"; endpoint: string }
+  | { status: "inconclusive"; reason: "prompt_not_observed" | "history_not_bound" | "history_outcome_unverified" | "terminal_outputs_not_verified" | "queue_snapshot_superseded"; endpoint: string }
   | { status: "not_checked"; reason: "job_not_found" | "original_device_not_selected" | "archived_terminal"; endpoint: string }
   | { status: "unavailable"; reason: "endpoint_changed" | "device_read_failed"; endpoint: string };
 
@@ -2240,8 +2240,10 @@ export class JobManager extends EventEmitter {
           const pos = pending.exact && rank >= 0 ? rank + 1 : undefined;
           const matches = running.length + pending.rows.filter(row => row[1] === job.promptId).length;
           if (matches === 1 && matchesBoundPrompt(job, running[0] ?? pending.rows[rank])) {
-            this.recordQueueReadback(job, running.length ? "running" : "queued", running.length ? 0 : pos, observed);
-            return {status:"observed", source:"device_queue", endpoint, observedStatus:running.length ? "running" : "queued"};
+            const status = running.length ? "running" : "queued";
+            if (!this.recordQueueReadback(job, status, running.length ? 0 : pos, observed))
+              return {status:"inconclusive",reason:"queue_snapshot_superseded",endpoint};
+            return {status:"observed", source:"device_queue", endpoint, observedStatus:status};
           }
         }
         return {status:"inconclusive", reason:"prompt_not_observed", endpoint};
@@ -2261,9 +2263,15 @@ export class JobManager extends EventEmitter {
    * step percent. The store rejects observations overtaken by WS/peer writes. */
   private recordQueueReadback(job: ComfyJob, status: "running" | "queued", queuePosition: number | undefined,
     observed: JobObservation) {
-    if (job.status === status && job.progress.queuePosition === queuePosition) return;
+    if (job.status === status && job.progress.queuePosition === queuePosition) {
+      // A no-op still needs to confirm that the row observed before the
+      // request survived it. Newer WS or peer writes can supersede it too.
+      this.store.syncIfModifiedExternally();
+      const live = this.store.getJob(job.id);
+      return !!live && matchesObservation(live, observed);
+    }
     const stageChanged = job.status !== status;
-    this.persistAndNotify({
+    return this.persistAndNotify({
       ...job, status,
       ...(status === "running" ? { startedAt: job.startedAt || new Date().toISOString() } : {}),
       ...(stageChanged && status === "queued" ? { preview: undefined } : {}),
@@ -2756,12 +2764,13 @@ export class JobManager extends EventEmitter {
   private persistAndNotify(
     job: ComfyJob,
     observed?: { revision: number; promptId: string; comfyUrl?: string },
-  ): void {
+  ): boolean {
     const written = this.store.saveJob(job, observed);
-    if (observed && !written) return;
+    if (observed && !written) return false;
     const actual = this.store.getJob(job.id) || job;
     this.emit("job_updated", actual);
     if (isTerminal(actual.status)) this.resolveWaiters(actual);
+    return written;
   }
 
   private resolveWaiters(job: ComfyJob): void {

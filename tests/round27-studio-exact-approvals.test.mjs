@@ -224,3 +224,79 @@ test("MCP Studio deletion enforces exact revision under the shared store lock", 
   assert.equal(repeat.isError,true);
   assert.equal(unpack(repeat).deleted,false);
 });
+
+for (const scenario of ["save", "push"]) {
+  test(`queued workflow ${scenario} cannot dispatch after its exact editor visit is retired`, opts, async t => {
+    const gate = Promise.withResolvers(), pushAck = Promise.withResolvers();
+    t.after(() => {gate.resolve();pushAck.resolve();});
+    const other = {...workflow,id:"other",name:"Another workflow"};
+    const nextAt = "2026-12-10T08:01:00.000Z";
+    let row = workflow;
+    const {f,calls,errors} = await fixture(t, {
+      initial:{initialTab:"workflows",focusWorkflowId:workflow.id},
+      scene:()=>({workflows:[row,other]}),
+      async handle(name,args) {
+        assert.equal(name,"comfyui_ui_workflow_action");
+        if(args.action==="validate"){
+          await gate.promise;
+          return reply({validation:{valid:true,liveValidated:true,executionPlan:{workflowUpdatedAt:revision,comfyUrl:endpoint}}});
+        }
+        if(args.action==="update_params"){
+          assert.deepEqual(args,{action:"update_params",workflowId:workflow.id,
+            params:{"3.text":"Draft to keep"},expectedWorkflowUpdatedAt:revision});
+          row={...row,updatedAt:nextAt};
+          return reply({ok:true,workflow:{id:row.id,updatedAt:nextAt}});
+        }
+        assert.deepEqual(args,{action:"save_comfy_userdata",workflowId:workflow.id,confirm:true,
+          expectedComfyUrl:endpoint,expectedWorkflowUpdatedAt:revision});
+        await pushAck.promise;
+        return reply({ok:true,comfyUrl:endpoint,workflowUpdatedAt:revision,savedPath:"workflows/fixture.json"});
+      },
+    });
+    const btn = name => f.getByRole("button",{name,exact:true});
+    const draft = f.getByRole("textbox",{name:"Positive Prompt"});
+    const writes = () => calls.filter(c=>c.args.action===(
+      scenario==="save" ? "update_params" : "save_comfy_userdata"));
+    const approve = async () => {
+      if(scenario==="save")await btn("Save Params").click();
+      else{
+        await btn("Push to ComfyUI").click();
+        await btn("Confirm Push").click();
+      }
+    };
+
+    if(scenario==="save")await draft.fill("Draft to keep");
+    // Occupy all three iframe RPC slots with real clicks; writes must not
+    // reach the fake host until we release the pending replies.
+    for (let i=0;i<3;i++)await btn("Validate").click();
+    await t.waitFor(()=>assert.equal(calls.filter(c=>c.args.action==="validate").length,3));
+    await approve();
+    assert.equal(writes().length,0);
+    if(scenario==="save"){
+      await f.locator(".tab-btn").filter({hasText:"Settings"}).click();
+    }else{
+      await f.getByRole("button",{name:/Another workflow/}).click();
+      await f.locator(".wf-editor-title").getByText(other.name,{exact:true}).waitFor();
+      await f.getByRole("button",{name:/Workflow fixture/}).click();
+      await f.locator(".wf-editor-title").getByText(workflow.name,{exact:true}).waitFor();
+    }
+    gate.resolve();
+    if(scenario==="save"){
+      await f.locator(".tab-btn").filter({hasText:"Workflows"}).click();
+      await t.waitFor(async()=> assert.equal(await btn("Save Params").isEnabled(),true));
+      assert.equal(await draft.inputValue(),"Draft to keep");
+    }else{
+      await t.waitFor(async()=>assert.equal(await btn("Push to ComfyUI").isEnabled(),true));
+    }
+    assert.equal(writes().length,0, "a retired queued write must not reach the host");
+    await approve();
+    await t.waitFor(()=>assert.equal(writes().length,1));
+    if(scenario==="push"){
+      assert.equal(await btn("Push to ComfyUI").isEnabled(),false,"an in-flight push cannot be reconfirmed");
+      pushAck.resolve();
+      await f.getByText("Saved to ComfyUI Desktop (workflows/fixture.json)",{exact:true}).waitFor();
+    }
+    assert.equal(writes().length,1);
+    assert.deepEqual(errors,[]);
+  });
+}

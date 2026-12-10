@@ -20,7 +20,7 @@ import { boundWorkflowPage, guardedWorkflowIndex, nativeWorkflowCatalogStamp, sa
   savedWorkflowCatalogRevision, workflowCatalogRow } from './workflow-catalog.js';
 import { mergeCatalogPage, type CatalogPage } from './catalog-page.js';
 import { assertNativeNodePolicy } from '../merged/node-policy.js';
-import { findSubmission,replaySubmission,reserveSubmission } from '../merged/submissions.js';
+import { findSubmission,replaySubmission,reserveSubmission,withLinkedSubmissionKeys } from '../merged/submissions.js';
 import { waitForStudioChange } from '../merged/ui-events.js';
 import { guardedUiAction,legacyBatchKeys } from '../merged/guarded-ui.js';
 import { wholeLegacyMedia } from '../merged/legacy-media.js';
@@ -394,6 +394,11 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       }
       const isPrivateFlow=h?h.origin==='legacy':legacyFlow(fid) && !ctx.store.hasExactWorkflowId(fid);
       const targetPrivate=isPrivateFlow||legacyJob(raw.jobId)||!!parseAsset(raw.assetId);
+      const submissionOp=k==='run_workflow'||k==='retry_job'||k==='ui_workflow_action'&&raw.action==='run'||k==='ui_job_action'&&raw.action==='retry'||k==='batch_control'&&raw.action==='retry_failed';
+      const sharedDispatchKeys=submissionOp&&key&&raw.idempotencyKey
+        ? targetPrivate&&k==='ui_workflow_action'&&raw.action==='run'
+          ? legacyBatchKeys(raw.idempotencyKey,raw.batchCount??1):[raw.idempotencyKey]
+        : undefined;
       const dispatch=async():Promise<CallToolResult>=>{
       if(targetPrivate && unsupportedLegacyRead())return legacyReadError();
       if(targetPrivate && (k==='run_workflow'||k==='validate_workflow') && raw.workflowJson!==undefined)
@@ -402,16 +407,13 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
         const unsupported=unsupportedLegacyEvidence();
         if(unsupported)return unsupported;
       }
-      const submissionOp=k==='run_workflow'||k==='retry_job'||k==='ui_workflow_action'&&raw.action==='run'||k==='ui_job_action'&&raw.action==='retry'||k==='batch_control'&&raw.action==='retry_failed';
-      if(submissionOp&&key&&raw.idempotencyKey){
+      if(sharedDispatchKeys&&key){
         // Older engines used independent per-workspace key namespaces. Once a studio
         // links one, never turn an ambiguous replay into an extra submission.
         if(targetPrivate){
-          const keys=k==='ui_workflow_action'&&raw.action==='run'
-            ?legacyBatchKeys(raw.idempotencyKey,raw.batchCount??1):[raw.idempotencyKey];
           // The adapter dispatches each legacy batch item under its own key.
           // Check the entire bounded key list before shipping entry zero.
-          for(const [conflictingIndex,idempotencyKey] of keys.entries()){
+          for(const [conflictingIndex,idempotencyKey] of sharedDispatchKeys.entries()){
             e.signal.throwIfAborted();
             const foreign=await findSubmission(ctx.store.paths.dataDir,scope.contextId,idempotencyKey);
             e.signal.throwIfAborted();
@@ -661,7 +663,14 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       if(has(k))return privateCall(k,raw);
       throw Error('未知工作室操作。');
       };
-      let result=await dispatch();
+      let result=sharedDispatchKeys
+        ? await withLinkedSubmissionKeys(ctx.store.paths.dataDir,scope.contextId,sharedDispatchKeys,e.signal,signal=>{
+          e={...e,signal};
+          return dispatch();
+        })
+        : await dispatch();
+      if(!result)return text({code:'SUBMISSION_KEY_IN_FLIGHT',submitted:false,
+        error:'当前已关联视图正在处理此提交键；本次没有再次提交。请等原请求结束后使用 find_submission 核对原键。'},true);
       if((k==='run_workflow'||k==='wait_job')&&!result.isError){
         try{
           const id=unpack(result)?.job?.id;

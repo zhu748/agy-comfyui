@@ -2,6 +2,7 @@
 import {createHash,randomUUID} from 'node:crypto';
 import {mkdir,link,readFile,writeFile,unlink,lstat} from 'node:fs/promises';
 import path from 'node:path';
+import locks from 'proper-lockfile';
 const sha=(s:string)=>createHash('sha256').update(s).digest('hex');
 function canonical(v:unknown):string {
   if(v===null || typeof v==='boolean' || typeof v==='string' || typeof v==='number' && Number.isFinite(v)) return JSON.stringify(v);
@@ -52,4 +53,40 @@ export async function reserveSubmission(root:string,contextId:string,key:string,
   try{try {await link(tmp,file);return {fresh:true,jobIds};}
     catch(e){if((e as NodeJS.ErrnoException).code!=='EEXIST')throw e;const winner=await read(file);if(!winner)throw Error('Submission reservation changed; do not resubmit.');return same(winner);}
   }finally{await unlink(tmp).catch(()=>{});}
+}
+
+/** Serialize a linked view's cross-namespace check and dispatch. The native
+ * and classic engines each reserve durably, but neither owns the other's key.
+ * A contending call gets an explicit not-sent result instead of waiting on a
+ * foreground run. Lock each derived legacy batch key, in stable order. */
+export async function withLinkedSubmissionKeys<T>(
+  root: string, context: string, keys: string[], requestSignal: AbortSignal,
+  dispatch: (signal: AbortSignal) => Promise<T>,
+): Promise<T | undefined> {
+  const dir = path.join(root, 'linked-submission-locks-v1');
+  requestSignal.throwIfAborted();
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  if (!(await lstat(dir)).isDirectory()) throw Error('Invalid linked submission lock directory.');
+  const compromised = new AbortController();
+  const signal = AbortSignal.any([requestSignal, compromised.signal]);
+  const unlock: Array<() => Promise<void>> = [];
+  try {
+    for (const key of [...new Set(keys)].sort()) {
+      signal.throwIfAborted();
+      const file = path.join(dir, path.basename(keyFile(root, context, key)));
+      try {
+        unlock.push(await locks.lock(file, {
+          realpath: false, retries: 0, stale: 30000, update: 10000,
+          onCompromised: error => compromised.abort(error),
+        }));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ELOCKED') return;
+        throw error;
+      }
+    }
+    signal.throwIfAborted();
+    return await dispatch(signal);
+  } finally {
+    for (const release of unlock.reverse()) await release().catch(() => {});
+  }
 }

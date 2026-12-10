@@ -143,7 +143,7 @@ function reviewed(node: GraphNode, def: Row) {
   if (!LOCAL_NODE_CLASSES.has(node.classType)) return false;
   const moduleName = own(def, "python_module");
   if (typeof moduleName === "string" && moduleName.length > 256) return false;
-  const trust = nodeTrustMetadata(def);
+  const trust = nodeTrustMetadata(def, node.classType);
   return !trust.cloud && !trust.custom;
 }
 
