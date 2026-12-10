@@ -1,5 +1,6 @@
 import { promptRoles, textNodes } from "../../workflows/conditioning.js";
 import { identifyWorkflowSource, isApiLink } from "../../workflows/graph.js";
+import { DYNAMIC_COMBO_V3, dynamicComboOptions, selectedDynamicComboInputs } from "../../workflows/input-schema.js";
 import { isSeedInput, parseWorkflowJson, seedInteger, validateSeed } from "../../workflows/seed.js";
 /** Plain JSON API prompts, never executable files or Comfy frontend widget guesses. */
 export type Primitive = string | number | boolean;
@@ -189,6 +190,7 @@ function nodeSchema(info: ObjectInfo | undefined, cls: string) { const x = info 
  * it does not send arbitrary nested JSON objects. Expand only server-advertised fields. */
 function schemaInputs(def: Record<string, unknown> | undefined, inputs: Record<string, unknown>) {
     const fields: Record<string, unknown> = Object.create(null), required = new Set<string>(), selectors = new Set<string>();
+    const unresolvedSelectors = new Set<string>();
     let count = 0;
     const walk = (i: unknown, prefix: string, depth: number) => {
         if (!record(i) || depth > 6 || count > 2048)
@@ -206,19 +208,21 @@ function schemaInputs(def: Record<string, unknown> | undefined, inputs: Record<s
                 fields[k] = spec;
                 if (kind === 'required')
                     required.add(k);
-                if (!Array.isArray(spec) || spec[0] !== 'COMFY_DYNAMICCOMBO_V3')
+                if (!Array.isArray(spec) || spec[0] !== DYNAMIC_COMBO_V3)
                     continue;
                 selectors.add(k);
-                const choices = record(spec[1]) && Array.isArray(spec[1].options) ? spec[1].options.slice(0, 2048).filter((x: unknown) => record(x) && typeof x.key === 'string') : [];
-                fields[k] = ['COMBO', { options: choices.map((x: Record<string, unknown>) => x.key) }];
-                const chosen = choices.find((x: Record<string, unknown>) => x.key === inputs[k]);
-                if (chosen)
-                    walk(chosen.inputs, k, depth + 1);
+                const choices = (dynamicComboOptions(spec) ?? []).flatMap(x =>
+                    record(x) && typeof x.key === 'string' ? [x.key] : []);
+                fields[k] = ['COMBO', { options: choices }];
+                if (!own(inputs, k) || Array.isArray(inputs[k])) continue;
+                const branch = selectedDynamicComboInputs(spec, inputs[k]);
+                if (branch) walk(branch, k, depth + 1);
+                else unresolvedSelectors.add(k);
             }
         }
     };
     walk(def?.input, '', 0);
-    return { fields, required, selectors };
+    return { fields, required, selectors, unresolvedSelectors };
 }
 function getSpec(spec: unknown): {
     type: unknown;
@@ -427,7 +431,7 @@ export function applyOverrides(raw: unknown, overrides: unknown = {}, info?: Obj
     g = alignInstalledModelOptions(g, info);
     const finalByKey = new Map(normalizedParameters(g, info).map(p => [p.key, p]));
     for (const k of Object.keys(overrides)) {
-        const p = finalByKey.get(k) ?? byKey.get(k)!, n = g[p.nodeId]!, v=n.inputs[p.input], def = nodeSchema(info, n.class_type), { fields } = schemaInputs(def, n.inputs), receipt = managedMedia(n.class_type, p.input, v, options);
+        const p = finalByKey.get(k) ?? byKey.get(k)!, n = g[p.nodeId]!, v=n.inputs[p.input], def = nodeSchema(info, n.class_type), { fields, unresolvedSelectors } = schemaInputs(def, n.inputs), receipt = managedMedia(n.class_type, p.input, v, options);
         const err = checkParam(p, v);
         if (err)
             throw Error(p.key + '：' + err);
@@ -438,6 +442,8 @@ export function applyOverrides(raw: unknown, overrides: unknown = {}, info?: Obj
         const choices = getSpec(fields[p.input]).options;
         if (!receipt && choices && !choices.includes(v))
             throw Error(p.key + '：当前 ComfyUI 没有该选项或模型。');
+        if (unresolvedSelectors.has(p.input))
+            throw Error(p.key + '：当前本机未唯一声明所选的动态分支。');
     }
     return g;
 }
@@ -482,7 +488,7 @@ export function validateWorkflow(raw: unknown, info?: ObjectInfo, options: Valid
             if (def.output_node)
                 outputSeen = true;
         }
-        const { fields, required, selectors } = schemaInputs(def, n.inputs);
+        const { fields, required, selectors, unresolvedSelectors } = schemaInputs(def, n.inputs);
         const i = def?.input;
         for (const k of required)
             if (!own(n.inputs, k))
@@ -492,6 +498,10 @@ export function validateWorkflow(raw: unknown, info?: ObjectInfo, options: Valid
         for (const [k, v] of Object.entries(n.inputs)) {
             const loc = prefix + '.' + k;
             const { type, options: choice, meta } = getSpec(fields[k]);
+            if (unresolvedSelectors.has(k) && choice?.includes(v)) {
+                add(loc + '：当前本机未唯一声明所选的动态分支。');
+                continue;
+            }
             if (def && !own(fields, k) && record(i))
                 add(loc + '：当前本机节点未声明此输入。');
             else if (def && typeof type !== 'string' && !Array.isArray(type))

@@ -2,7 +2,7 @@ import { render } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { ComfyJob, MediaKind, WsStatusSnapshot } from "../shared/types.js";
 import { formatDuration } from "./i18n.js";
-import { callServerJson, connectStudioApp, createStudioApp, ServerToolError } from "./rpc.js";
+import { callServerJson, connectStudioApp, createStudioApp, retireStudioSizing, ServerToolError } from "./rpc.js";
 import { controlReadback, controlReceipt } from "./operator-readback.js";
 import { JobTextPreviews } from "./job-text-output.js";
 import { RetryJob, type RetryLedger } from "./job-tools.js";
@@ -198,6 +198,7 @@ function InlineJobCard() {
       window.removeEventListener("pagehide", close);
     };
     app.onteardown = async () => {
+      retireStudioSizing(app);
       close();
       return {};
     };
@@ -294,7 +295,7 @@ function InlineJobCard() {
   const imgSrc = progressOnly ? null : (visibleMedia?.kind === "image" ? visibleMedia.dataUrl : null) || job?.preview?.dataUrl;
 
   return (
-    <div class="inline-wrap">
+    <div class="inline-wrap" data-mcp-content="">
       <div class="card inline-card">
         <div class="job-card-head">
           <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0 }}>

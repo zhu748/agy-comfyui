@@ -22,7 +22,7 @@ import { findSubmission,replaySubmission,reserveSubmission } from '../merged/sub
 import { waitForStudioChange } from '../merged/ui-events.js';
 import { guardedUiAction } from '../merged/guarded-ui.js';
 import * as native from '../merged/receipts.js';
-import { summarizeJobForModel,compactDetailParams,submissionState,openLocalFolder, type ToolRuntimeContext } from './tools.js';
+import { summarizeJobForModel,compactDetailParams,submissionState,openLocalFolder,endpointMismatch,expectedComfyUrlSchema, type ToolRuntimeContext } from './tools.js';
 import { isTerminal } from '../jobs/job-manager.js';
 import type { ComfyJob } from '../shared/types.js';
 import { extractWorkflowTopology } from '../workflows/params.js';
@@ -397,6 +397,8 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
         const source=visibleNativeJob(jobId);
         if(!['failed','completed','canceled'].includes(source.status)||!source.promptGraph)throw Error('此任务尚未确认终态或没有可重跑的图；不会重提。');
         const endpoint=ctx.client.getBaseUrl(),serial=ctx.endpointEpoch?.value,selection=ctx.client.getEndpointSignal();
+        const mismatch=endpointMismatch(raw.expectedComfyUrl,endpoint);
+        if(mismatch)return text({ok:false,...mismatch},true);
         if(source.comfyUrl&&source.comfyUrl!==endpoint)throw Error('请先返回原设备端点；未提交。');
         const info=await ctx.client.getObjectInfo(undefined,AbortSignal.any([selection,e.signal]));
         await assertNativeNodePolicy(source.promptGraph,info,endpoint,{mediaInputs:ctx.client.recentInputMedia(scope.contextId)});
@@ -516,9 +518,9 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       }
       if(k==='bind_chat')return text(await checkNativeTicket(raw.ticket));
       if(k==='import_workflow'&&raw.graph){const{graph,...rest}=raw;return callback(k,{...rest,workflowJson:graph},e);}
-      if(k==='get_workflow'&&raw.id){
+      if(k==='get_workflow'&&(raw.id!==undefined||raw.includeGraph!==undefined)){
         const {id,includeGraph,...nativeArgs}=raw;
-        return callback(k,keep({...nativeArgs,workflowId:id,includePromptGraph:includeGraph??raw.includePromptGraph}),e);
+        return callback(k,keep({...nativeArgs,workflowId:nativeArgs.workflowId??id,includePromptGraph:includeGraph??raw.includePromptGraph}),e);
       }
       if(handlers.has(k))return callback(k,raw,e);
       if(has(k))return privateCall(k,raw);
@@ -671,14 +673,14 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
             else{
               const job=ctx.store.getJob(o.jobId);
               if(!job||!visibleJob(job))continue;
-              const verified=await native.readNativeCatalogImage(ctx.store,job,o.outputId??o.id,Math.min(remaining,320*1024));
+              const verified=await native.readNativeCatalogImage(ctx.store,job,o.outputId??o.id,Math.min(remaining,320*1024),e.signal);
               if(!verified)continue;
               media=verified;
             }
             if(media.nextOffset===undefined&&media.total>0&&media.total<=remaining&&typeof media.data==='string'&&String(media.mime).startsWith('image/')){
               result.content.push({type:'image',mimeType:media.mime,data:media.data});remaining-=media.total;
             }
-          }catch{/* Unavailable inline rendering does not hide record metadata. */}
+          }catch{/* Unavailable inline rendering does not hide record metadata. */e.signal.throwIfAborted();}
         }
         return result;
       }
@@ -717,7 +719,8 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       if(handlers.has(k)||k==='studio'||k==='side_panel')continue;
       const [schema,description,readOnlyHint]=definitions[k];
       const shape=k==='get_media'?(schema as Shape).extend({mediaRevision:z.string().regex(/^[0-9a-f]{64}$/).optional()
-        .describe('Native output only. Reuse the mediaRevision returned by the first chunk to pin subsequent reads.')}):schema as Shape;
+        .describe('Native output only. Reuse the mediaRevision returned by the first chunk to pin subsequent reads.')}):
+        k==='retry_job'?(schema as Shape).extend({expectedComfyUrl:expectedComfyUrlSchema}):schema as Shape;
       const snapshot=k==='snapshot'?handlers.get('ui_state')?.schema:undefined;
       const opt=snapshot?graft(snapshot,shape):shape.shape.sessionKey?shape.partial({sessionKey:true}):shape;
       const desc=k==='bind_chat'?'确认本机配置程序签发的票据；绑定工作由宿主 PostToolUse 处理。':k==='snapshot'?'读取当前 Studio 可见的统一队列、工作流和资产快照。':description;
@@ -726,6 +729,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       const purpose = k==='update_settings'?'更新可修改的地址/等待时长，或关闭通知。目录和通知路由由本机操作人单独授权。':
         k==='find_submission'?'按当前 Studio 的原幂等键查找原始提交。原生多项提交按预留顺序返回逐项本地记录，不核对实时队列。找不到也不要自动重新生成。':
         k==='get_media'?'按任务和输出 ID 读取小块媒体。原生输出返回 mediaRevision 时，后续片段应携带原值。':
+        k==='retry_job'?'重跑已结束的任务。原生任务可带 expectedComfyUrl 锁定设备；使用原幂等键查询已产生的任务，不要在结果不明时盲目重试。':
         k==='debug_log'?'读取当前上下文最近的任务时间、状态和 ID；没有提示词、路径或其他上下文。':desc.replace(/本工作室/g,'当前上下文');
       publish(k,{description:purpose,inputSchema:opt,annotations:{readOnlyHint,openWorldHint:false}},(a,e)=>route(k,a,e),k==='open_session',pub);
     }

@@ -161,7 +161,7 @@ export class PluginStore {
           "Unsupported or incomplete store.json (preserved without rewriting).",
         );
       const defaults = createDefaultSettings(this.paths);
-      this.state = {
+      const next: LocalStoreSnapshot = {
         ...raw,
         version: 1,
         settings: {
@@ -177,11 +177,12 @@ export class PluginStore {
           ? raw.pendingWakeups
           : [],
       };
-      for (const j of Object.values(this.state.jobs)) {
+      for (const j of Object.values(next.jobs)) {
+        if (!isMap(j)) throw Error("Invalid saved job record (preserved without rewriting).");
         // Historical entries can still be recovered using the saved endpoint,
         // but that default is not proof that a current queue row is theirs.
         if (j.comfyUrl == null) {
-          j.comfyUrl = this.state.settings.comfyUrl.replace(/\/+$/, "");
+          j.comfyUrl = next.settings.comfyUrl.replace(/\/+$/, "");
           j.comfyEndpointInferred = true;
         }
         // 0.2.0 recorded a lost HTTP acknowledgement as queued with a distinctive
@@ -195,6 +196,9 @@ export class PluginStore {
           j.status = "unresolved";
         }
       }
+      // Do not expose a partially validated external replacement to reads
+      // when sync correctly reports that its refresh did not succeed.
+      this.state = next;
       this.stamp = stamp;
       logger.setDebug(this.state.settings.debugLogging);
     } catch (err: any) {

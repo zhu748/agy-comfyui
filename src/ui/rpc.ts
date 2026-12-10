@@ -95,6 +95,14 @@ export interface StudioAppOptions {
 
 const appOptions = new WeakMap<App, StudioAppOptions>();
 const appSizeCleanup = new WeakMap<App, () => void>();
+const retiredSizing = new WeakSet<App>();
+
+/** Quiesce sizing while leaving the transport open to acknowledge host teardown. */
+export function retireStudioSizing(app:App):void {
+  retiredSizing.add(app);
+  appSizeCleanup.get(app)?.();
+  appSizeCleanup.delete(app);
+}
 
 function containerWidthFromContext(ctx?: McpUiHostContext): number | undefined {
   const dims = ctx?.containerDimensions;
@@ -129,7 +137,9 @@ function startBoundedSizeObserver(app: App, opts: StudioAppOptions): () => void 
       // wider dimensions from inside the iframe so chat & input keep comfortable width.
       const isInline = opts.surface === "inline" || ctx?.displayMode === "inline";
       if (!isInline) return;
-      const rootEl = opts.surface === "inline" ? document.body.firstElementChild ?? document.documentElement : document.documentElement;
+      // The generated HTML inserts its bootstrap script before the mounted
+      // app. Measuring body.firstElementChild would measure that script (0px).
+      const rootEl = document.querySelector("[data-mcp-content]") ?? document.body;
       const prevHeight = document.documentElement.style.height;
       document.documentElement.style.height = "max-content";
       const rawH = Math.ceil((rootEl as HTMLElement).getBoundingClientRect().height);
@@ -149,6 +159,8 @@ function startBoundedSizeObserver(app: App, opts: StudioAppOptions): () => void 
   const ro = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(measureAndNotify);
   ro?.observe(document.documentElement);
   ro?.observe(document.body);
+  const content = document.querySelector("[data-mcp-content]");
+  if(content)ro?.observe(content);
   window.addEventListener("resize", measureAndNotify);
   return () => {
     if(frame!==undefined)cancelAnimationFrame(frame);
@@ -195,8 +207,7 @@ export function createStudioApp(
 
   const origClose = app.close.bind(app);
   app.close = async () => {
-    appSizeCleanup.get(app)?.();
-    appSizeCleanup.delete(app);
+    retireStudioSizing(app);
     return origClose();
   };
 
@@ -211,6 +222,7 @@ export async function connectStudioApp(
   let pending=appConnections.get(app);
   if(!pending){pending=app.connect(studioTransport(window));appConnections.set(app,pending);}
   await pending;
+  if(retiredSizing.has(app))return;
   const ctx = app.getHostContext();
   if (ctx) {
     if (ctx.theme) {

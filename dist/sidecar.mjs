@@ -6732,6 +6732,9 @@ var fields = {
 function statsObject(value) {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
+function hasComfySystemStats(value) {
+  return statsObject(value) && statsObject(value.system) && Array.isArray(value.devices);
+}
 function selectFields(source, textKeys, numberKeys) {
   const entries = [];
   for (const key of textKeys) {
@@ -6745,18 +6748,18 @@ function selectFields(source, textKeys, numberKeys) {
   return Object.fromEntries(entries);
 }
 function projectComfySystemStats(raw) {
-  if (!statsObject(raw) || !statsObject(raw.system))
+  if (!hasComfySystemStats(raw))
     throw Error("Endpoint did not return ComfyUI system stats.");
   return {
     system: {
       ...selectFields(raw.system, fields.systemText, fields.systemNumbers),
       ...typeof raw.system.embedded_python === "boolean" ? { embedded_python: raw.system.embedded_python } : {}
     },
-    devices: Array.isArray(raw.devices) ? raw.devices.slice(0, 32).filter(statsObject).map((device) => ({
+    devices: raw.devices.slice(0, 32).filter(statsObject).map((device) => ({
       ...selectFields(device, [], fields.deviceNumbers),
       name: typeof device.name === "string" ? device.name.slice(0, 300) : "",
       type: typeof device.type === "string" ? device.type.slice(0, 300) : ""
-    })) : []
+    }))
   };
 }
 
@@ -6838,6 +6841,7 @@ var MAX_USERDATA_WORKFLOW_BYTES = 32 * 1024 * 1024;
 var MAX_USERDATA_WORKFLOWS = 200;
 var contentMime = (res) => res.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
 var isHtml = (mime) => mime === "text/html" || mime === "application/xhtml+xml";
+var isJson = (mime) => mime === "application/json" || !!mime?.endsWith("+json");
 var ComfyClient = class {
   baseUrl;
   allowRemote;
@@ -7135,6 +7139,8 @@ var ComfyClient = class {
     const history = await this.requestJson(route, { signal });
     if (!history || typeof history !== "object" || Array.isArray(history))
       throw new ComfyClientError("Endpoint did not return a valid ComfyUI history.");
+    if (promptId && !Object.hasOwn(history, promptId) && Object.keys(history).length)
+      throw new ComfyClientError("ComfyUI returned unrelated history; this prompt's absence is not verified.");
     return history;
   }
   async getJobs(limit = 50) {
@@ -7343,9 +7349,11 @@ var ComfyClient = class {
       subfolder: ref.subfolder || "",
       type: "output"
     });
+    const endpoint = this.getEndpointSignal();
+    const signal = options.signal ? AbortSignal.any([options.signal, endpoint]) : endpoint;
     const res = await this.requestRaw(
       "/view?" + p.toString(),
-      { headers: { Range: `bytes=${offset}-${offset + limit - 1}` }, signal: options.signal },
+      { headers: { Range: `bytes=${offset}-${offset + limit - 1}`, "Accept-Encoding": "identity" }, signal },
       15e3
     );
     const revision = (proof) => createHash2("sha256").update(JSON.stringify(["device-output", this.baseUrl, ref.subfolder || "", ref.filename])).update(proof).digest("hex");
@@ -7356,10 +7364,12 @@ var ComfyClient = class {
         throw Error("\u5A92\u4F53\u7248\u672C\u5DF2\u53D8\u5316\u6216\u65E0\u6CD5\u6838\u5B9E\uFF1B\u8BF7\u4ECE\u9996\u5757\u91CD\u65B0\u8BFB\u53D6\u3002");
       }
     };
-    if (isHtml(contentMime(res))) {
+    const mime = contentMime(res);
+    const encoding = res.headers.get("content-encoding")?.toLowerCase();
+    if (isHtml(mime) || isJson(mime) || encoding && encoding !== "identity") {
       await res.body?.cancel().catch(() => {
       });
-      throw Error("\u8BBE\u5907\u8FD4\u56DE\u4E86\u9875\u9762\uFF0C\u65E0\u6CD5\u8BFB\u53D6\u5A92\u4F53\u5206\u7247\u3002");
+      throw Error("\u8BBE\u5907\u8FD4\u56DE\u4E86\u6587\u6863\u6216\u975E\u539F\u59CB\u5A92\u4F53\u5B57\u8282\uFF0C\u65E0\u6CD5\u8BFB\u53D6\u5A92\u4F53\u5206\u7247\u3002");
     }
     if (res.status === 206) {
       const m = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(
@@ -7374,6 +7384,7 @@ var ComfyClient = class {
       const mediaRevision = etag && /^"[^"\r\n]+"$/.test(etag) ? revision(JSON.stringify([etag, total])) : void 0;
       await verifyRevision(mediaRevision);
       const b = await readBounded(res, end - start + 1);
+      signal.throwIfAborted();
       if (b.length !== end - start + 1)
         throw Error("\u8BBE\u5907\u8FD4\u56DE\u7684\u5A92\u4F53\u5206\u7247\u4E0D\u5B8C\u6574\u3002");
       return {
@@ -7386,8 +7397,9 @@ var ComfyClient = class {
         nextOffset: end + 1 < total ? end + 1 : void 0
       };
     }
-    if (res.status === 200) {
+    if (res.status === 200 && !res.headers.has("content-range")) {
       const b = await readBounded(res, 4 * 1024 * 1024);
+      signal.throwIfAborted();
       const mediaRevision = revision(b);
       await verifyRevision(mediaRevision);
       if (offset >= b.length) throw Error("\u5A92\u4F53\u5206\u7247\u8303\u56F4\u5DF2\u7ECF\u53D8\u5316\u3002");
@@ -7432,6 +7444,16 @@ var ComfyClient = class {
       });
       throw new ComfyClientError("ComfyUI returned a page instead of media.", res.status);
     }
+    if (isJson(headerMime)) {
+      await res.body?.cancel().catch(() => {
+      });
+      throw new ComfyClientError("ComfyUI returned a JSON document instead of media.", res.status);
+    }
+    if (res.status !== 200 || res.headers.has("content-range")) {
+      await res.body?.cancel().catch(() => {
+      });
+      throw new ComfyClientError("ComfyUI did not return a complete media response.", res.status);
+    }
     return {
       res,
       mimeType: headerMime && /^(?:image|audio|video)\/[a-zA-Z0-9.+-]+$/.test(headerMime) && headerMime !== "image/svg+xml" && headerMime.split("/")[0] === guessMimeType(ref.filename).split("/")[0] ? headerMime : guessMimeType(ref.filename)
@@ -7446,6 +7468,7 @@ var ComfyClient = class {
     const { res, mimeType } = await this.fetchMedia(ref, { signal: active2 });
     const buffer = await readBounded(res, Math.min(maxBytes, MAX_MEDIA_BYTES));
     active2.throwIfAborted();
+    if (!buffer.length) throw new ComfyClientError("ComfyUI returned empty media.", res.status);
     return { buffer, mimeType };
   }
   /** Backpressured full output transfer. Callers must not publish the sink until
@@ -7853,11 +7876,37 @@ function promptRoles(g) {
   return found;
 }
 
+// src/workflows/input-schema.ts
+var own = (value, key) => value !== null && typeof value === "object" && !Array.isArray(value) && Object.hasOwn(value, key) ? value[key] : void 0;
+var DYNAMIC_COMBO_V3 = "COMFY_DYNAMICCOMBO_V3";
+var MAX_BRANCHES = 2048;
+function dynamicComboOptions(spec) {
+  if (!Array.isArray(spec) || spec[0] !== DYNAMIC_COMBO_V3) return;
+  const options = own(spec[1], "options");
+  if (Array.isArray(options) && options.length <= MAX_BRANCHES) return options;
+}
+function selectedDynamicComboInputs(spec, value) {
+  if (typeof value !== "string") return;
+  const options = dynamicComboOptions(spec);
+  if (!options) return;
+  let branch;
+  for (const option of options) {
+    if (own(option, "key") !== value) continue;
+    if (branch !== void 0) return;
+    branch = option;
+  }
+  if (branch === void 0) return;
+  const inputs = own(branch, "inputs");
+  if (inputs === void 0) return {};
+  if (inputs !== null && typeof inputs === "object" && !Array.isArray(inputs))
+    return inputs;
+}
+
 // src/scoped/library/graph.ts
 var MAX_GRAPH_BYTES = 1024 * 1024;
 var danger = /* @__PURE__ */ new Set(["prototype", "__proto__", "constructor"]);
 var idRe = /^[a-zA-Z0-9_:-]{1,96}$/;
-var own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+var own2 = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 var record = (v) => v !== null && typeof v === "object" && !Array.isArray(v) && [Object.prototype, null].includes(Object.getPrototypeOf(v));
 var LOCAL_NODE_CLASSES = new Set(`
 CheckpointLoader CheckpointLoaderSimple unCLIPCheckpointLoader VAELoader UNETLoader CLIPLoader DualCLIPLoader TripleCLIPLoader QuadrupleCLIPLoader CLIPVisionLoader CLIPVisionEncode AudioEncoderLoader
@@ -8030,11 +8079,12 @@ function nodeTrustMetadata(def) {
   };
 }
 function nodeSchema(info, cls) {
-  const x = info && own(info, cls) ? info[cls] : void 0;
+  const x = info && own2(info, cls) ? info[cls] : void 0;
   return record(x) ? x : void 0;
 }
 function schemaInputs(def, inputs) {
   const fields2 = /* @__PURE__ */ Object.create(null), required = /* @__PURE__ */ new Set(), selectors = /* @__PURE__ */ new Set();
+  const unresolvedSelectors = /* @__PURE__ */ new Set();
   let count = 0;
   const walk = (i, prefix, depth) => {
     if (!record(i) || depth > 6 || count > 2048)
@@ -8052,19 +8102,20 @@ function schemaInputs(def, inputs) {
         fields2[k] = spec;
         if (kind === "required")
           required.add(k);
-        if (!Array.isArray(spec) || spec[0] !== "COMFY_DYNAMICCOMBO_V3")
+        if (!Array.isArray(spec) || spec[0] !== DYNAMIC_COMBO_V3)
           continue;
         selectors.add(k);
-        const choices = record(spec[1]) && Array.isArray(spec[1].options) ? spec[1].options.slice(0, 2048).filter((x) => record(x) && typeof x.key === "string") : [];
-        fields2[k] = ["COMBO", { options: choices.map((x) => x.key) }];
-        const chosen = choices.find((x) => x.key === inputs[k]);
-        if (chosen)
-          walk(chosen.inputs, k, depth + 1);
+        const choices = (dynamicComboOptions(spec) ?? []).flatMap((x) => record(x) && typeof x.key === "string" ? [x.key] : []);
+        fields2[k] = ["COMBO", { options: choices }];
+        if (!own2(inputs, k) || Array.isArray(inputs[k])) continue;
+        const branch = selectedDynamicComboInputs(spec, inputs[k]);
+        if (branch) walk(branch, k, depth + 1);
+        else unresolvedSelectors.add(k);
       }
     }
   };
   walk(def?.input, "", 0);
-  return { fields: fields2, required, selectors };
+  return { fields: fields2, required, selectors, unresolvedSelectors };
 }
 function getSpec(spec) {
   if (!Array.isArray(spec))
@@ -8120,11 +8171,11 @@ function classify(cls, k, val, role) {
   if (cls === "PrimitiveString" || cls === "PrimitiveStringMultiline") {
     if (k === "value" && typeof val === "string") return "prompt";
   }
-  const pc = own(pathClasses, cls) ? pathClasses[cls] : void 0;
-  if (pc && own(pc, k) && typeof val === "string")
+  const pc = own2(pathClasses, cls) ? pathClasses[cls] : void 0;
+  if (pc && own2(pc, k) && typeof val === "string")
     return pc[k];
-  if (isSeedInput(k) && (typeof val === "number" || typeof val === "string") && (own(numericNodeKeys, cls) ? numericNodeKeys[cls].includes(k) : false)) return "seed";
-  if (typeof val === "number" && ((own(numericNodeKeys, cls) ? numericNodeKeys[cls] : []).includes(k) || (cls.startsWith("Empty") || cls.startsWith("Wan")) && ["width", "height", "length", "batch_size"].includes(k))) {
+  if (isSeedInput(k) && (typeof val === "number" || typeof val === "string") && (own2(numericNodeKeys, cls) ? numericNodeKeys[cls].includes(k) : false)) return "seed";
+  if (typeof val === "number" && ((own2(numericNodeKeys, cls) ? numericNodeKeys[cls] : []).includes(k) || (cls.startsWith("Empty") || cls.startsWith("Wan")) && ["width", "height", "length", "batch_size"].includes(k))) {
     if (k === "seed" || k === "noise_seed")
       return "seed";
     if (k === "width" || k === "height" || k === "steps")
@@ -8156,7 +8207,7 @@ function normalizedParameters(g, info) {
       const sp = getSpec(fields2[k]);
       const p = { key: id + "." + k, nodeId: id, input: k, label: labels[kind] + " \xB7 " + (n._meta?.title || n.class_type) + " #" + id + " / " + k, kind, type: typeof v, value: v };
       const bound = k.split(".").at(-1);
-      if (kind !== "seed" && typeof v === "number" && own(specs, bound)) {
+      if (kind !== "seed" && typeof v === "number" && own2(specs, bound)) {
         const [min, max, int] = specs[bound];
         p.min = Math.max(min, typeof sp.meta.min === "number" ? sp.meta.min : min);
         p.max = Math.min(max, typeof sp.meta.max === "number" ? sp.meta.max : max);
@@ -8196,7 +8247,7 @@ function checkParam(p, v) {
   return void 0;
 }
 function managedMedia(cls, field, value, options) {
-  const kind = own(pathClasses, cls) && own(pathClasses[cls], field) ? pathClasses[cls][field] : void 0;
+  const kind = own2(pathClasses, cls) && own2(pathClasses[cls], field) ? pathClasses[cls][field] : void 0;
   if (!kind || !["image", "video", "audio"].includes(kind) || typeof value !== "string") return void 0;
   const managed = /^agy-comfyui[/\\]/i.test(value);
   if (!managed) return options.deviceInputMedia?.some((r) => safeComfyName(value) && r.relativePath === value && (r.mime.startsWith(kind + "/") || kind === "audio" && r.mime.startsWith("video/"))) ? true : void 0;
@@ -8224,7 +8275,7 @@ function alignInstalledModelOptions(graph, info) {
   if (!info) return graph;
   let result;
   for (const [id, n] of Object.entries(graph)) {
-    const known = own(pathClasses, n.class_type) ? pathClasses[n.class_type] : void 0;
+    const known = own2(pathClasses, n.class_type) ? pathClasses[n.class_type] : void 0;
     if (!known) continue;
     const { fields: fields2 } = schemaInputs(nodeSchema(info, n.class_type), n.inputs);
     let inputs;
@@ -8266,24 +8317,26 @@ function applyOverrides(raw, overrides = {}, info, options = {}) {
     const n = g[id], next = schemaInputs(nodeSchema(info, n.class_type), n.inputs);
     const changed = [...before.schema.selectors].filter((k) => before.inputs[k] !== n.inputs[k]);
     for (const k of Object.keys(before.inputs)) {
-      if (!own(overrides, id + "." + k) && own(before.schema.fields, k) && !own(next.fields, k) && changed.some((sel) => k.startsWith(sel + ".")))
+      if (!own2(overrides, id + "." + k) && own2(before.schema.fields, k) && !own2(next.fields, k) && changed.some((sel) => k.startsWith(sel + ".")))
         delete n.inputs[k];
     }
   }
   g = alignInstalledModelOptions(g, info);
   const finalByKey = new Map(normalizedParameters(g, info).map((p) => [p.key, p]));
   for (const k of Object.keys(overrides)) {
-    const p = finalByKey.get(k) ?? byKey.get(k), n = g[p.nodeId], v = n.inputs[p.input], def = nodeSchema(info, n.class_type), { fields: fields2 } = schemaInputs(def, n.inputs), receipt = managedMedia(n.class_type, p.input, v, options);
+    const p = finalByKey.get(k) ?? byKey.get(k), n = g[p.nodeId], v = n.inputs[p.input], def = nodeSchema(info, n.class_type), { fields: fields2, unresolvedSelectors } = schemaInputs(def, n.inputs), receipt = managedMedia(n.class_type, p.input, v, options);
     const err = checkParam(p, v);
     if (err)
       throw Error(p.key + "\uFF1A" + err);
     if (receipt === false)
       throw Error(p.key + "\uFF1A\u5F53\u524D\u5DE5\u4F5C\u5BA4\u6CA1\u6709\u8BE5\u5A92\u4F53\u7684\u6709\u6548\u4E0A\u4F20\u56DE\u6267\u3002");
-    if (def && !own(fields2, p.input))
+    if (def && !own2(fields2, p.input))
       throw Error(p.key + "\uFF1A\u5F53\u524D\u672C\u673A\u8282\u70B9\u6216\u6240\u9009\u5206\u652F\u672A\u58F0\u660E\u6B64\u8F93\u5165\u3002");
     const choices = getSpec(fields2[p.input]).options;
     if (!receipt && choices && !choices.includes(v))
       throw Error(p.key + "\uFF1A\u5F53\u524D ComfyUI \u6CA1\u6709\u8BE5\u9009\u9879\u6216\u6A21\u578B\u3002");
+    if (unresolvedSelectors.has(p.input))
+      throw Error(p.key + "\uFF1A\u5F53\u524D\u672C\u673A\u672A\u552F\u4E00\u58F0\u660E\u6240\u9009\u7684\u52A8\u6001\u5206\u652F\u3002");
   }
   return g;
 }
@@ -8329,21 +8382,25 @@ function validateWorkflow(raw, info, options = {}) {
       if (def.output_node)
         outputSeen = true;
     }
-    const { fields: fields2, required, selectors } = schemaInputs(def, n.inputs);
+    const { fields: fields2, required, selectors, unresolvedSelectors } = schemaInputs(def, n.inputs);
     const i = def?.input;
     for (const k of required)
-      if (!own(n.inputs, k))
+      if (!own2(n.inputs, k))
         add(prefix + " \u7F3A\u5C11\u5FC5\u586B " + k + "\u3002");
     const edges = [];
     hasEdges.set(id, edges);
     for (const [k, v] of Object.entries(n.inputs)) {
       const loc = prefix + "." + k;
       const { type, options: choice, meta } = getSpec(fields2[k]);
-      if (def && !own(fields2, k) && record(i))
+      if (unresolvedSelectors.has(k) && choice?.includes(v)) {
+        add(loc + "\uFF1A\u5F53\u524D\u672C\u673A\u672A\u552F\u4E00\u58F0\u660E\u6240\u9009\u7684\u52A8\u6001\u5206\u652F\u3002");
+        continue;
+      }
+      if (def && !own2(fields2, k) && record(i))
         add(loc + "\uFF1A\u5F53\u524D\u672C\u673A\u8282\u70B9\u672A\u58F0\u660E\u6B64\u8F93\u5165\u3002");
       else if (def && typeof type !== "string" && !Array.isArray(type))
         add(loc + "\uFF1A\u5F53\u524D\u672C\u673A\u6CA1\u6709\u53EF\u8BC6\u522B\u7684\u8F93\u5165\u7C7B\u578B\u58F0\u660E\u3002");
-      const fileSlot = own(pathClasses, cls) && own(pathClasses[cls], k) || k === "filename_prefix";
+      const fileSlot = own2(pathClasses, cls) && own2(pathClasses[cls], k) || k === "filename_prefix";
       if (Array.isArray(v)) {
         if (selectors.has(k)) {
           add(loc + "\uFF1A\u52A8\u6001\u5206\u652F\u9009\u62E9\u53EA\u80FD\u4E3A\u56FA\u5B9A\u503C\u3002");
@@ -8353,7 +8410,7 @@ function validateWorkflow(raw, info, options = {}) {
           add(loc + "\uFF1A\u6A21\u578B\u3001\u5A92\u4F53\u548C\u8F93\u51FA\u524D\u7F00\u53EA\u63A5\u53D7\u5DF2\u9A8C\u8BC1\u7684\u9759\u6001\u76F8\u5BF9\u540D\u79F0\uFF0C\u4E0D\u63A5\u53D7\u52A8\u6001\u8DEF\u5F84\u8FDE\u7EBF\u3002");
           continue;
         }
-        if (!isApiLink(v) || !own(g, v[0])) {
+        if (!isApiLink(v) || !own2(g, v[0])) {
           add(loc + "\uFF1A\u8FDE\u7EBF\u7684\u6E90\u8282\u70B9\u6216\u69FD\u4F4D\u683C\u5F0F\u65E0\u6548\u3002");
           continue;
         }
@@ -8910,11 +8967,26 @@ var JobManager = class _JobManager extends EventEmitter2 {
   waiters = /* @__PURE__ */ new Map();
   waitChecks = /* @__PURE__ */ new Map();
   activeReconcile;
+  unresolvedReconcile;
+  unresolvedCursor = 0;
   boundHandlers = false;
   completing = /* @__PURE__ */ new Map();
   archiving = /* @__PURE__ */ new Map();
   recoveries = /* @__PURE__ */ new Map();
   static historyWindowMs = 12e4;
+  static hasOpenAckWindow(job, now = Date.now()) {
+    return !!job.pendingPromptAck && !job.pendingAckSearchStoppedAt && !isTerminal(job.status) && now - Date.parse(job.createdAt) < _JobManager.historyWindowMs;
+  }
+  /** A peer may have written a prompt reservation after this monitor started,
+   * then exited before its POST acknowledgement or recovery timer. Adopt only
+   * the bounded read-only recovery for that reservation; never repeat a POST. */
+  resumePendingAcknowledgements() {
+    const now = Date.now();
+    for (const job of this.store.listJobs()) {
+      if (this.current(job) && _JobManager.hasOpenAckWindow(job, now))
+        this.watchMissingAck(job);
+    }
+  }
   clearRecovery(id) {
     const r = this.recoveries.get(id);
     if (r?.timer) clearTimeout(r.timer);
@@ -9129,26 +9201,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       if (!last || !this.current(last) || epoch !== this.identityEpoch || !last.pendingPromptAck || last.pendingAckSearchStoppedAt || isTerminal(last.status))
         return;
       if (!(Date.now() - Date.parse(last.createdAt) < _JobManager.historyWindowMs)) {
-        this.persistAndNotify(
-          {
-            ...last,
-            status: "unresolved",
-            pendingAckSearchStoppedAt: (/* @__PURE__ */ new Date()).toISOString(),
-            progress: {
-              ...last.progress,
-              isDeterminate: false,
-              percent: null,
-              label: "\u8BBE\u5907\u672A\u786E\u8BA4\u672C\u6B21\u63D0\u4EA4\uFF0C\u540E\u53F0\u67E5\u627E\u5DF2\u505C\u6B62\uFF1B\u8BF7\u5728\u539F\u8BBE\u5907\u6309\u6B64\u4EFB\u52A1 ID \u6838\u5B9E\uFF0C\u52FF\u91CD\u65B0\u63D0\u4EA4\u3002"
-            }
-          },
-          {
-            revision: last.revision ?? 0,
-            promptId: last.promptId,
-            comfyUrl: last.comfyUrl
-          }
-        );
-        const now = this.store.getJob(last.id);
-        if (now?.status === "unresolved") this.resolveWaiters(now);
+        this.expireMissingAck(last);
         return;
       }
       schedule(attempt + 1);
@@ -9156,14 +9209,34 @@ var JobManager = class _JobManager extends EventEmitter2 {
     const schedule = (n) => {
       const delay2 = [0, 150, 450, 1100, 2500, 5e3, 1e4][Math.min(n, 6)];
       const t = setTimeout(() => {
-        this.ackTimers.delete(job.id);
         void tick(n).catch(() => {
+        }).finally(() => {
+          if (this.ackTimers.get(job.id) === t) this.ackTimers.delete(job.id);
         });
       }, delay2);
       t.unref();
       this.ackTimers.set(job.id, t);
     };
     schedule(0);
+  }
+  expireMissingAck(last) {
+    if (!last.pendingPromptAck || last.pendingAckSearchStoppedAt || isTerminal(last.status)) return;
+    this.persistAndNotify(
+      {
+        ...last,
+        status: "unresolved",
+        pendingAckSearchStoppedAt: (/* @__PURE__ */ new Date()).toISOString(),
+        progress: {
+          ...last.progress,
+          isDeterminate: false,
+          percent: null,
+          label: "\u8BBE\u5907\u672A\u786E\u8BA4\u672C\u6B21\u63D0\u4EA4\uFF0C\u540E\u53F0\u67E5\u627E\u5DF2\u505C\u6B62\uFF1B\u8BF7\u5728\u539F\u8BBE\u5907\u6309\u6B64\u4EFB\u52A1 ID \u6838\u5B9E\uFF0C\u52FF\u91CD\u65B0\u63D0\u4EA4\u3002"
+        }
+      },
+      observation(last)
+    );
+    const now = this.store.getJob(last.id);
+    if (now?.status === "unresolved") this.resolveWaiters(now);
   }
   current(job) {
     return !job.comfyUrl || job.comfyUrl === this.client.getBaseUrl();
@@ -9361,6 +9434,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       for (const t of this.ackTimers.values()) clearTimeout(t);
       this.ackTimers.clear();
       this.matching.clear();
+      this.unresolvedCursor = 0;
       this.early.clear();
       this.externalExecution = null;
       this.identityEpoch++;
@@ -10154,27 +10228,54 @@ var JobManager = class _JobManager extends EventEmitter2 {
     const selection = this.client.getEndpointSignal?.();
     const epoch = this.identityEpoch;
     const sameTarget = () => !selection?.aborted && epoch === this.identityEpoch && this.client.getBaseUrl() === endpoint;
-    const previous = this.activeReconcile;
-    if (previous?.endpoint === endpoint && previous.selection === selection && previous.epoch === epoch) {
-      if (!options.includeUnresolved || previous.includesUnresolved)
-        return previous.task;
-      if (!previous.followUp) {
-        const followUp = async () => {
-          if (sameTarget()) await this.reconcileActiveJobs({ includeUnresolved: true });
+    const sameAttempt = (prior) => prior?.endpoint === endpoint && prior.selection === selection && prior.epoch === epoch;
+    const checkUnresolved = () => {
+      if (!sameTarget()) return;
+      const prior = this.unresolvedReconcile;
+      if (prior && sameAttempt(prior)) {
+        if (!options.includeUnresolved || prior.includesUnresolved) return prior.task;
+        const again = async () => {
+          await checkUnresolved();
         };
-        previous.followUp = previous.task.then(followUp, followUp);
+        return prior.followUp ??= prior.task.then(again, again);
       }
-      return previous.followUp;
+      this.store.syncIfModifiedExternally();
+      const now = Date.now();
+      const archive2 = this.store.listJobs().filter((job) => this.current(job) && !isTerminal(job.status) && (job.pendingPromptAck && !job.pendingAckSearchStoppedAt || options.includeUnresolved && job.status === "unresolved") && !_JobManager.hasOpenAckWindow(job, now));
+      if (!archive2.length) return;
+      const start = this.unresolvedCursor % archive2.length;
+      const count = Math.min(16, archive2.length);
+      this.unresolvedCursor = start + count;
+      const pending = Array.from({ length: count }, (_, i) => archive2[(start + i) % archive2.length].id);
+      const probe = async () => {
+        while (pending.length && sameTarget()) {
+          const id = pending.shift();
+          await this.reconcileSingleJob(id, true, false);
+          if (!sameTarget()) return;
+          this.store.syncIfModifiedExternally();
+          const live = this.store.getJob(id);
+          if (live && this.current(live) && !_JobManager.hasOpenAckWindow(live)) this.expireMissingAck(live);
+        }
+      };
+      const task2 = Promise.all([probe(), probe()]).then(() => {
+      }).finally(() => {
+        if (this.unresolvedReconcile?.task === task2) this.unresolvedReconcile = void 0;
+      });
+      this.unresolvedReconcile = { endpoint, selection, epoch, task: task2, includesUnresolved: options.includeUnresolved === true };
+      return task2;
+    };
+    const previous = this.activeReconcile;
+    if (previous && sameAttempt(previous)) {
+      if (!options.includeUnresolved) return previous.task;
+      return previous.task.then(checkUnresolved, checkUnresolved);
     }
     const task = (async () => {
       this.store.syncIfModifiedExternally();
       const jobs = this.store.listJobs().filter((j) => this.current(j));
       for (const job of jobs) {
         if (!sameTarget()) return;
-        if (job.pendingPromptAck && !isTerminal(job.status))
+        if (_JobManager.hasOpenAckWindow(job))
           this.watchMissingAck(job);
-        if (job.status === "unresolved" && options.includeUnresolved)
-          await this.reconcileSingleJob(job.id);
         else if (job.historySignalAt && !isTerminal(job.status))
           this.recoverEnd(job);
       }
@@ -10198,6 +10299,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       const index = (row, position) => located.set(row[1], located.has(row[1]) ? null : { row, position });
       for (const row of queue.queue_running) index(row, 0);
       pendingInExecutionOrder(queue).forEach((row, idx) => index(row, idx + 1));
+      const missing = [];
       for (const before of observed) {
         if (!sameTarget()) return;
         this.store.syncIfModifiedExternally();
@@ -10232,13 +10334,25 @@ var JobManager = class _JobManager extends EventEmitter2 {
           }
           continue;
         }
-        await this.reconcileSingleJob(job.id, false, false);
+        missing.push(job.id);
       }
+      let next = 0;
+      const probe = async () => {
+        while (next < missing.length && sameTarget())
+          await this.reconcileSingleJob(missing[next++], false, false);
+      };
+      await Promise.all(Array.from({ length: Math.min(4, missing.length) }, probe));
     })().finally(() => {
       if (this.activeReconcile?.task === task) this.activeReconcile = void 0;
     });
-    this.activeReconcile = { endpoint, selection, epoch, task, includesUnresolved: options.includeUnresolved === true };
-    return task;
+    this.activeReconcile = { endpoint, selection, epoch, task };
+    const archive = checkUnresolved();
+    if (options.includeUnresolved) await Promise.all([task, archive]);
+    else {
+      void archive?.catch(() => {
+      });
+      await task;
+    }
   }
   async reconcileSingleJob(jobId, ackAlreadyChecked = false, updateExternalQueue = true) {
     this.store.syncIfModifiedExternally();
@@ -11696,33 +11810,38 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
   }
   async connect(baseUrl) {
     this.enforceOpen();
-    if (baseUrl) {
-      const b = loopbackBase(baseUrl);
-      if (b !== this.base) {
-        if ([...this.jobs.values()].some(
-          (s) => s.server === this.base && active(s) && s.job.status !== "unknown"
-        ))
-          throw Error("An unfinished job is bound to the current ComfyUI server.");
-        const old = this.socket;
-        this.socket = void 0;
-        this.opening = void 0;
-        old?.terminate();
-        clearInterval(this.pulse);
-        if (this.reconnect) clearTimeout(this.reconnect);
-        this.reconnect = void 0;
-        this.recoveryAbort.abort();
-        this.recoveryAbort = new AbortController();
-        this.resetReconnectRecovery();
-        this.early.clear();
-        this.base = b;
-        this.nodeCache = void 0;
-        this.nodeFlight = void 0;
-        this.queueRemaining = void 0;
-      }
+    const before = this.base;
+    const selection = this.recoveryAbort.signal;
+    const target = baseUrl ? loopbackBase(baseUrl) : before;
+    const permitSwitch = () => {
+      if ([...this.jobs.values()].some(
+        (s) => s.server === this.base && active(s) && s.job.status !== "unknown"
+      ))
+        throw Error("An unfinished job is bound to the current ComfyUI server.");
+    };
+    if (target !== before) permitSwitch();
+    await this.systemInfoAt(target, selection);
+    this.enforceOpen();
+    if (selection.aborted || before !== this.base) throw Error("ComfyUI connection changed during verification.");
+    if (target !== before) {
+      permitSwitch();
+      const old = this.socket;
+      this.socket = void 0;
+      this.opening = void 0;
+      old?.terminate();
+      clearInterval(this.pulse);
+      if (this.reconnect) clearTimeout(this.reconnect);
+      this.reconnect = void 0;
+      this.recoveryAbort.abort();
+      this.recoveryAbort = new AbortController();
+      this.resetReconnectRecovery();
+      this.early.clear();
+      this.base = target;
+      this.nodeCache = void 0;
+      this.nodeFlight = void 0;
+      this.queueRemaining = void 0;
     }
-    const target = this.base, alreadyConnected = this.socket?.readyState === wrapper_default.OPEN;
-    await this.systemInfo();
-    if (target !== this.base) throw Error("ComfyUI connection changed during verification.");
+    const alreadyConnected = this.socket?.readyState === wrapper_default.OPEN;
     await this.ensureWs();
     if (alreadyConnected) await this.recover();
     return this.connection();
@@ -11736,14 +11855,17 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
       const b = "http://127.0.0.1:" + p;
       try {
         const x = await json(b, "/system_stats", {}, Math.min(1200, this.httpMs), 1024 * 1024);
-        if (isObj(x) && isObj(x.system)) return await this.connect(b);
+        if (hasComfySystemStats(x)) return await this.connect(b);
       } catch {
       }
     }
     throw Error("No local ComfyUI HTTP + WebSocket service found on the selected ports.");
   }
   async systemInfo() {
-    const x = await json(this.base, "/system_stats", {}, this.httpMs, 1024 * 1024);
+    return this.systemInfoAt(this.base);
+  }
+  async systemInfoAt(target, signal) {
+    const x = await json(target, "/system_stats", { signal }, this.httpMs, 1024 * 1024);
     return projectComfySystemStats(x);
   }
   async listNodes(className, signal) {
@@ -14995,7 +15117,7 @@ var PluginStore = class {
           "Unsupported or incomplete store.json (preserved without rewriting)."
         );
       const defaults2 = createDefaultSettings(this.paths);
-      this.state = {
+      const next = {
         ...raw,
         version: 1,
         settings: {
@@ -15008,9 +15130,10 @@ var PluginStore = class {
         assets: raw.assets || {},
         pendingWakeups: Array.isArray(raw.pendingWakeups) ? raw.pendingWakeups : []
       };
-      for (const j of Object.values(this.state.jobs)) {
+      for (const j of Object.values(next.jobs)) {
+        if (!isMap(j)) throw Error("Invalid saved job record (preserved without rewriting).");
         if (j.comfyUrl == null) {
-          j.comfyUrl = this.state.settings.comfyUrl.replace(/\/+$/, "");
+          j.comfyUrl = next.settings.comfyUrl.replace(/\/+$/, "");
           j.comfyEndpointInferred = true;
         }
         if (j.status === "queued" && j.pendingPromptAck === void 0 && j.progress?.label === "\u63D0\u4EA4\u56DE\u6267\u4E0D\u786E\u5B9A\uFF0C\u8BF7\u6309\u672C\u4EFB\u52A1 ID \u6062\u590D\uFF0C\u52FF\u91CD\u590D\u63D0\u4EA4") {
@@ -15018,6 +15141,7 @@ var PluginStore = class {
           j.status = "unresolved";
         }
       }
+      this.state = next;
       this.stamp = stamp;
       logger.setDebug(this.state.settings.debugLogging);
     } catch (err) {
@@ -15742,6 +15866,7 @@ var ComfySidecarDaemon = class {
         if (this.stopped) return;
         try {
           this.syncStore();
+          this.jobManager.resumePendingAcknowledgements();
           this.deliverPending();
         } catch {
         }
@@ -15783,7 +15908,7 @@ var ComfySidecarDaemon = class {
     this.ws.start();
     this.batches.start();
     this.watchStore();
-    await this.jobManager.reconcileActiveJobs({ includeUnresolved: true }).catch(() => {
+    void this.jobManager.reconcileActiveJobs({ includeUnresolved: true }).catch(() => {
     });
     if (run.signal.aborted) return;
     this.syncStore();
@@ -15795,6 +15920,7 @@ var ComfySidecarDaemon = class {
       this.syncStore();
       const changed = this.storeChanged;
       this.storeChanged = false;
+      if (changed || firstPass) this.jobManager.resumePendingAcknowledgements();
       const now = Date.now();
       let needsRecovery = false;
       const activeIds = /* @__PURE__ */ new Set();

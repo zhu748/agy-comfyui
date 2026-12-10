@@ -1,3 +1,33 @@
+# 第十九轮：全仓覆盖与真实视频回读
+
+基线 `5b664ca021f6c8cec521bbd7c19032a49b0232d0`：Git 共 305 项（93 个 `src/` 项含库说明、16 个 `scripts/` 文件、138 个测试／夹具项、7 个预构建文件）。按实际用户入口分为下列六组，区分静态复核、回环协议夹具和真实运行，表中专项数量不累加。没有把联网或通过某个测试当作逐行覆盖。
+
+| 控制面与文件 | 场景与证据 | 限制 |
+| --- | --- | --- |
+| `src/mcp/{server,tools,scoped-registry,scoped-calls,call-scope,ui-bridge}`、各目录/票据/文字助手，`src/merged/` | 编译 stdio 查公开 schema、两种应用资源、归属、旧会话分派和保留幂等。4 项新用例在基线全失败：设备/目录在页间或响应中途变化、不同检索和超长名称；原生与 Studio 重试；两种工作流 ID 的 includeGraph；同步与等待内联不得读错任务或媒体。修复后 MCP/作用域/回执等 58 项专项通过。 | 本机目录扫描有自己的截断报告，不支持上述设备版本令牌；设备文件可被外部程序改写。普通 stdio 不是原生 AGY。 |
+| `src/workflows/{graph,convert,analyze,outputs,params,conditioning,seed,input-schema,parameter-page,connection-view,edge-draft,node-dependencies,reference-name,skillpack,transfer}`、`src/scoped/library/{graph,index}`、`src/comfyui/discovery` | 核对画布与 API 转图、虚拟节点/子图、分支、输出依赖、精确大 Seed、条件追踪与模型目录；目录/技能往返、名称与授权边界。新回归沿 stdio 证明坏线／不唯一分支不保存、不上传、不派发。对照 10 个既有官方画布样本，4 个转换成功，6 个仍明确需在前端导出 API；没有凭空补值。 | 不能重建任意前端插件控件；未证明第三方 Python 节点、权重或 GPU 能运行。 |
+| `src/comfyui/{client,ws-monitor,system-stats,queue-readback}`、`src/jobs/`、`src/store/`、`src/shared/`、`src/scoped/engine/` | 查 HTTP/WS 归属、并发等待、分批调度、归档、存储快照和恢复。媒体拒绝 JSON、空／错误长度和不应出现的部分响应；精确取消不得以无关历史确认。旧未决历史每轮最多 16 个、最多 2 个同时读，当前队列缺席项最多 4 个同时核对；回执不明者不重投。兼容引擎先读候选设备系统信息，不因伪服务放弃原正常连接。 | 数量是插件侧读取上限，并非 GPU 吞吐，应答格式不能认证服务身份；未测试断电、硬盘损坏或云代理。 |
+| `src/sidecar/main`、`src/scoped/service/{broker,classic-route,common,gate,operator,runtime,watcher}`、`src/hooks/main`、`src/scoped/hook`、清单 | 审查 sidecar 生命周期、认领/去重、恢复未明确应答和撤销授权、异步消息边界。进程/回环测试证明新出现的同设备待确认任务有精确 ID/客户标记才找回，旧历史不阻塞 heartbeat；编译 Hooks 检查实际形状的匹配器、一次性票据及错误调用不绑定。 | 未向真实已登录原会话投递，旧正式 broker 缺失场景为条件跳过。 |
+| `src/ui/{studio,inline-card,rpc,job-tools,device-queue,media,job-text-output,workflow-*,node-candidate-review,batch-readback,submission-recovery,operator-readback,i18n,icons,styles}` | Chromium 实操范围含队列、模板/参数页、批次、选择输出、文字/媒体、设备与设置；4 项新跨页/关窗/歧义反馈/宿主拆除用例在旧构建均失败，修复后通过。实际调用经模拟宿主与编译 HTML，另测 hook/stdio 路由。 | 不将 Chromium 模拟的宿主、剪贴板或对话身份写成 AGY Desktop 实测。 |
+| `src/config/`、`src/scoped/{configure,contracts}`、Windows/PowerShell 入口、`scripts/{build,test,package*,validate-plugin,verify/*,windows/*}`、CI、清单、README、示例/规则/Skill/通知声明 | 同一固定更新输入：基线报告更新成功但管理器随后拒绝校验，新版本通过；模拟最终清单重命名失败后旧文件及清单同归位，未受管文件不被重新认可。检查 CLI 固定提交、防止重复/矛盾参数、两份 ZIP 的一致性、独立解包 MCP 启动、含/不含 watcher 的官方受管安装链和用户使用示例。 | 本轮 Linux，未运行原生 Windows/PowerShell 5.1；较早源码树通过了 [Windows 与两种 Node 的 CI](https://github.com/zhu748/agy-comfyui/actions/runs/48507996421)，不是本轮或真实桌面验收。历史原包和未受管上游夹具仍缺。 |
+
+### 哪一条链真正跑通了？
+
+1. **真实设备／SDK 调用者**：`tests/real/selected-outputs.mjs` 在独立目录启动[官方 ComfyUI 0.48.0](https://github.com/Comfy-Org/ComfyUI/tree/96489a738aa2b10cf8505d63348543d5d9e0595a)，CPU、禁用自定义节点。插件的 27 个模型分类跨页与 `/api/models` 完全一致；分类回执不能用于 checkpoint 名单；已有音频动态选项查验未排队。实际提交 PNG/FLAC 两个选定输出，排除未选分支，同键只产生原任务。另走 EmptyImage → CreateVideo → SaveVideo，设备记录 H.264 重新编码分支，PyAV 解码出 **3 帧、64×48、6 fps**。停掉后端，插件仍从本地归档按版本拼回 MP4 的 **2,123 字节／5 片**及 **683 字节 PNG、8,890 字节 FLAC**，分别与设备字节逐一比较。用设备声明、文件名或“完成”字样不能替代解码和比对。色卡核验器另核对随机器次／任务与全部像素，调用者仍是 SDK。
+2. **AGY 宿主门槛**：官方 Linux CLI 1.5.28 确实把候选发行包装入隔离 profile，清单显示已启用、具备 comfyui MCP。真实 CPU 后端在监听时，把已装包的 `host-proof prepare` 请求交给 `agy --print`。CLI 返回认证错误、0 回合，外层 20 秒限时结束，设备历史 **0 → 0**；没有宿主工具轨迹，不是联合成功。随后只把 SDK 程序指向这同一安装目录，独立完成第 1 项，最后用官方受管入口卸载。没有索取账号凭据。
+3. **复验**：带官方 AGY CLI、Chromium 和真实节点声明的 `npm run verify`：Linux Node 24.22.3、Chromium 158、官方 CLI 1.5.28，**608 项，599 通过、0 失败、9 条件跳过**。各入口使用同一生成产物，两个 ZIP 包中的共同文件逐字节相等、每项散列和分别解包握手通过。旧正式发行物、旧 Broker、未受管上游快照不足的检查不算通过。Node 22.15.0 和 GPU 本轮未实测。
+
+```bash
+AGY_CLI=/path/to/agy AGY_TEST_CLI=/path/to/agy AGY_REQUIRE_CLI=1 AGY_CHROMIUM=/path/to/chromium AGY_ROUND18_REAL_URL=http://127.0.0.1:PORT npm run verify
+AGY_BUNDLE_DIR=/path/to/installed/plugin node tests/real/selected-outputs.mjs /path/to/ComfyUI /path/to/ComfyUI/.venv/bin/python
+```
+
+首次整合发现旧待确认记录在重启后可能不再完成最后一次核对。保留原断言并修复生产逻辑；另把故意卡住首个 WS 握手的测试从 40 ms 调到 300 ms，避免满载下误超时健康的第二次握手，仍要求恰好两次。新撤销测试区分“没有证实取消”和“核对动作失败”的具体字段。修订后的隔离运行时 51/51 通过，其中 6 项新用例在重建的基线全部失败。
+
+认证后验收：在自己的已登录 AGY 原对话执行 [host-proof prepare / check](../host/WINDOWS.md#windows--本机真实环境验收)。需同一次对话中插件的连接、预检、提交、等待、取媒体记录，以及设备侧同一 nonce/jobId/promptId 和色卡像素；不需把密码、登录链接、令牌或完整历史交给他人。
+
+---
+
 # 第十八轮：发行包、设备和真实宿主分开验收
 
 基线 `eca280b640fe1d7e3cc89657bf02313bf1752183`。从 295 个跟踪条目盘点入口：92 个 `src/` 项（含库说明）、15 个 `scripts/` 文件、130 个测试／夹具条目、7 个预构建文件，另核对清单、工作流示例和文档。以下是**按调用链的分区审查，既有逐项实测，也有静态抽查**，不等于逐行证明所有分支。独立小组的测试选择重叠，不能将其通过数相加。

@@ -1,5 +1,5 @@
 import {
-  canvasLinkForInput,
+  checkCanvasLinks,
   identifyWorkflowSource,
   indexUiLinks,
   indexUiNodes,
@@ -11,6 +11,7 @@ import {
   type UiSubgraphDefinition,
   type UiWorkflowGraph,
 } from "./graph.js";
+import { DYNAMIC_COMBO_V3, selectedDynamicComboInputs } from "./input-schema.js";
 
 /**
  * Fallback widget lists for common built-in ComfyUI nodes when offline / without /object_info.
@@ -124,17 +125,10 @@ const BUILTIN_WIDGET_FALLBACKS: Record<string, string[]> = {
 
 const CONTROL_WIDGET_INPUTS = new Set(["seed", "noise_seed", "rand_seed"]);
 
-const DYNAMIC_COMBO_V3 = "COMFY_DYNAMICCOMBO_V3";
 const INPUT_SECTIONS = ["required", "optional"] as const;
 
 function isRecord(value: unknown): value is Record<string, any> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function selectedComboInputs(spec: unknown, value: unknown): Record<string, any> | undefined {
-  if (!Array.isArray(spec) || spec[0] !== DYNAMIC_COMBO_V3 || !Array.isArray(spec[1]?.options)) return undefined;
-  const input = spec[1].options.find((o: unknown) => isRecord(o) && o.key === value)?.inputs;
-  return isRecord(input) ? input : undefined;
 }
 
 function comboValue(value: unknown): { value: string; values: Record<string, any> } | undefined {
@@ -164,14 +158,14 @@ export function flattenDynamicComboInputs(
       const entry = wrapped?.value ?? candidate;
       if (prefix || wrapped) out[key] = entry;
       if (!wrapped) continue;
-      const branch = selectedComboInputs(spec, wrapped.value);
+      const branch = selectedDynamicComboInputs(spec, wrapped.value);
       if (branch) {
         expand(key, wrapped.values, branch, depth + 1);
       } else if (!schema) {
         for (const [child, value] of Object.entries(wrapped.values)) {
           if (!Object.hasOwn(out, child)) out[child] = value;
         }
-      }
+      } else throw Error(`Workflow input ${key}: unknown or ambiguous dynamic combo choice. Refresh the node catalog or export Workflow (API).`);
     }
   };
   expand("", inputs, inputSchema);
@@ -203,8 +197,8 @@ function positionalWidgetInputs(
         const options = isRecord(rawOptions) ? rawOptions : undefined;
         if (type === DYNAMIC_COMBO_V3) {
           const wrapped = comboValue(value);
-          const branch = selectedComboInputs(spec, wrapped?.value ?? value);
-          if (!branch) throw new Error(`Workflow node ${node.id} (${node.type}).${key}: unknown dynamic combo choice. Export the API workflow instead.`);
+          const branch = selectedDynamicComboInputs(spec, wrapped?.value ?? value);
+          if (!branch) throw new Error(`Workflow node ${node.id} (${node.type}).${key}: unknown or ambiguous dynamic combo choice. Export the API workflow or refresh the node catalog.`);
           if (!wrapped) read(branch, undefined, key, depth + 1);
           continue;
         }
@@ -277,13 +271,10 @@ function subgraphWidgets(node: UiNode, def: UiSubgraphDefinition): Map<number, s
 
 function flattenUiSubgraphs(
   rootGraph: UiWorkflowGraph,
-  subgraphsById = new Map(
-    (rootGraph.definitions?.subgraphs || []).map((sg) => [String(sg.id), sg] as const),
-  ),
+  subgraphsById: Map<string, UiSubgraphDefinition>,
   counters = { nextNode: 10000, nextLink: 10000, nodes: 0, links: 0 },
   ancestry = new Set<string>(),
 ): UiWorkflowGraph {
-  if (subgraphsById.size === 0) return rootGraph;
   counters.nodes += rootGraph.nodes?.length ?? 0;
   counters.links += rootGraph.links?.length ?? 0;
   if (counters.nodes > 5000 || counters.links > 50000)
@@ -293,33 +284,8 @@ function flattenUiSubgraphs(
   // in the flattened output while their links may be wired to the wrong node.
   const scopedNodes = indexUiNodes(rootGraph.nodes || []);
   const scopedLinks = indexUiLinks(rootGraph);
-  // Expansion rewrites socket pointers from the link table. Before doing so,
-  // check both representations so it cannot silently adopt an orphan cable or
-  // conceal a stale pointer. Subgraph boundary targets are not real UiNodes.
-  for (const node of scopedNodes.values()) {
-    for (let slot = 0; slot < (node.inputs?.length ?? 0); slot++) {
-      canvasLinkForInput(node, slot, scopedLinks);
-    }
-  }
-  const subgraphOutputSlots = new Set<number>();
-  for (const link of scopedLinks.values()) {
-    // The only non-node endpoints allowed inside a definition are the
-    // frontend's subgraph input and output boundary sentinels. Without
-    // this check the rewiring loop discards a dangling origin and clears a
-    // real inner socket, silently changing the converted execution graph.
-    if (!scopedNodes.has(link.originNodeId) && !(ancestry.size && link.originNodeId === "-10"))
-      throw Error(`Canvas link ${link.id} refers to missing node ${link.originNodeId}. Correct the connections in ComfyUI or export Workflow (API).`);
-    const target = scopedNodes.get(link.targetNodeId);
-    if (!target && !(ancestry.size && link.targetNodeId === "-20"))
-      throw Error(`Canvas link ${link.id} refers to missing target node ${link.targetNodeId}. Correct the connections in ComfyUI or export Workflow (API).`);
-    if (!target) {
-      if (subgraphOutputSlots.has(link.targetSlot))
-        throw Error(`Subgraph output slot ${link.targetSlot} has multiple source links. Correct the connections in ComfyUI or export Workflow (API).`);
-      subgraphOutputSlots.add(link.targetSlot);
-    }
-    if (target && canvasLinkForInput(target, link.targetSlot, scopedLinks)?.id !== link.id)
-      throw Error(`Canvas link ${link.id} has no matching socket at node ${target.id} input slot ${link.targetSlot}. Correct the connections in ComfyUI or export Workflow (API).`);
-  }
+  checkCanvasLinks(scopedNodes, scopedLinks, ancestry.size > 0);
+  if (!subgraphsById.size) return rootGraph;
 
   const nodes: UiNode[] = (rootGraph.nodes || []).map((n) => ({
     ...n,
@@ -353,17 +319,11 @@ function flattenUiSubgraphs(
       throw apiExportRequired(node, "recursive or deeply nested subgraph");
     const promoted = subgraphWidgets(node, sgDef);
 
-    const sgLinksRaw: UiLinkTuple[] = [];
-    for (const row of sgDef.links || []) {
-      const t = normalizeUiLink(row);
-      if (t) sgLinksRaw.push(t);
-    }
-
     // Recursively flatten nested subgraphs inside sgDef first
     const flatSg = flattenUiSubgraphs(
       {
         nodes: (sgDef.nodes || []).map((inner) => ({ ...inner })),
-        links: sgLinksRaw,
+        links: sgDef.links || [],
         definitions: rootGraph.definitions,
       },
       subgraphsById,
@@ -513,7 +473,14 @@ export function convertWorkflowToApi(
     return { format: "api", apiPrompt: cleaned };
   }
 
-  const graph = flattenUiSubgraphs(unwrapped as UiWorkflowGraph);
+  const subgraphsById = new Map<string, UiSubgraphDefinition>();
+  const canvas = unwrapped as UiWorkflowGraph;
+  for (const def of canvas.definitions?.subgraphs || []) {
+    if (typeof def?.id !== "string" || !def.id || subgraphsById.has(def.id))
+      throw Error("Invalid or duplicate canvas subgraph definition ID. Export Workflow (API) from ComfyUI to resolve the graph.");
+    subgraphsById.set(def.id, def);
+  }
+  const graph = flattenUiSubgraphs(canvas, subgraphsById);
   const nodeMap = indexUiNodes(graph.nodes || []);
   const setNodeMap = new Map<string, UiNode[]>();
 

@@ -264,10 +264,17 @@ export class JobManager extends EventEmitter {
     endpoint: string;
     selection?: AbortSignal;
     epoch: number;
-    includesUnresolved: boolean;
     task: Promise<void>;
+  };
+  private unresolvedReconcile?: {
+    selection?: AbortSignal;
+    epoch: number;
+    endpoint: string;
+    task: Promise<void>;
+    includesUnresolved: boolean;
     followUp?: Promise<void>;
   };
+  private unresolvedCursor = 0;
   private boundHandlers = false;
   private completing = new Map<string, Promise<void>>();
   private archiving = new Map<string, AbortController>();
@@ -276,6 +283,22 @@ export class JobManager extends EventEmitter {
     { timer?: NodeJS.Timeout; step: number }
   >();
   private static readonly historyWindowMs = 120_000;
+
+  private static hasOpenAckWindow(job: ComfyJob, now = Date.now()): boolean {
+    return !!job.pendingPromptAck && !job.pendingAckSearchStoppedAt &&
+      !isTerminal(job.status) && now - Date.parse(job.createdAt) < JobManager.historyWindowMs;
+  }
+
+  /** A peer may have written a prompt reservation after this monitor started,
+   * then exited before its POST acknowledgement or recovery timer. Adopt only
+   * the bounded read-only recovery for that reservation; never repeat a POST. */
+  resumePendingAcknowledgements(): void {
+    const now = Date.now();
+    for (const job of this.store.listJobs()) {
+      if (this.current(job) && JobManager.hasOpenAckWindow(job, now))
+        this.watchMissingAck(job);
+    }
+  }
 
   private clearRecovery(id: string) {
     const r = this.recoveries.get(id);
@@ -566,27 +589,7 @@ export class JobManager extends EventEmitter {
       if (
         !(Date.now() - Date.parse(last.createdAt) < JobManager.historyWindowMs)
       ) {
-        this.persistAndNotify(
-          {
-            ...last,
-            status: "unresolved",
-            pendingAckSearchStoppedAt: new Date().toISOString(),
-            progress: {
-              ...last.progress,
-              isDeterminate: false,
-              percent: null,
-              label:
-                "设备未确认本次提交，后台查找已停止；请在原设备按此任务 ID 核实，勿重新提交。",
-            },
-          },
-          {
-            revision: last.revision ?? 0,
-            promptId: last.promptId,
-            comfyUrl: last.comfyUrl,
-          },
-        );
-        const now = this.store.getJob(last.id);
-        if (now?.status === "unresolved") this.resolveWaiters(now);
+        this.expireMissingAck(last);
         return;
       }
       schedule(attempt + 1);
@@ -594,13 +597,36 @@ export class JobManager extends EventEmitter {
     const schedule = (n: number) => {
       const delay = [0, 150, 450, 1100, 2500, 5000, 10000][Math.min(n, 6)];
       const t = setTimeout(() => {
-        this.ackTimers.delete(job.id);
-        void tick(n).catch(() => {});
+        // Keep the slot during its HTTP read; a simultaneous peer-store
+        // event must not start a second recovery loop for this reservation.
+        void tick(n).catch(() => {}).finally(() => {
+          if (this.ackTimers.get(job.id) === t) this.ackTimers.delete(job.id);
+        });
       }, delay);
       t.unref();
       this.ackTimers.set(job.id, t);
     };
     schedule(0);
+  }
+
+  private expireMissingAck(last: ComfyJob) {
+    if (!last.pendingPromptAck || last.pendingAckSearchStoppedAt || isTerminal(last.status)) return;
+    this.persistAndNotify(
+      {
+        ...last,
+        status: "unresolved",
+        pendingAckSearchStoppedAt: new Date().toISOString(),
+        progress: {
+          ...last.progress,
+          isDeterminate: false,
+          percent: null,
+          label: "设备未确认本次提交，后台查找已停止；请在原设备按此任务 ID 核实，勿重新提交。",
+        },
+      },
+      observation(last),
+    );
+    const now = this.store.getJob(last.id);
+    if (now?.status === "unresolved") this.resolveWaiters(now);
   }
   private current(job: ComfyJob): boolean {
     return !job.comfyUrl || job.comfyUrl === this.client.getBaseUrl();
@@ -808,6 +834,7 @@ export class JobManager extends EventEmitter {
       for (const t of this.ackTimers.values()) clearTimeout(t);
       this.ackTimers.clear();
       this.matching.clear();
+      this.unresolvedCursor = 0;
       this.early.clear();
       this.externalExecution = null;
       this.identityEpoch++;
@@ -1728,32 +1755,66 @@ export class JobManager extends EventEmitter {
     const selection = this.client.getEndpointSignal?.();
     const epoch = this.identityEpoch;
     const sameTarget = () => !selection?.aborted && epoch === this.identityEpoch && this.client.getBaseUrl() === endpoint;
-    const previous = this.activeReconcile;
-    if (previous?.endpoint === endpoint && previous.selection === selection && previous.epoch === epoch) {
-      if (!options.includeUnresolved || previous.includesUnresolved)
-        return previous.task;
-      if (!previous.followUp) {
-        // A routine queue refresh can be in flight when reconnect asks for
-        // exact-history checks on unresolved jobs. Coalesce that stronger
-        // request into one follow-up instead of silently dropping it.
-        const followUp = async () => {
-          if (sameTarget()) await this.reconcileActiveJobs({ includeUnresolved: true });
-        };
-        previous.followUp = previous.task.then(followUp, followUp);
+    const sameAttempt = (prior?: {endpoint: string; selection?: AbortSignal; epoch: number}) =>
+      prior?.endpoint === endpoint && prior.selection === selection && prior.epoch === epoch;
+    const checkUnresolved = (): Promise<void> | undefined => {
+      if (!sameTarget()) return;
+      const prior = this.unresolvedReconcile;
+      if (prior && sameAttempt(prior)) {
+        if (!options.includeUnresolved || prior.includesUnresolved) return prior.task;
+        const again = async () => { await checkUnresolved(); };
+        return prior.followUp ??= prior.task.then(again, again);
       }
-      return previous.followUp;
+      this.store.syncIfModifiedExternally();
+      const now = Date.now();
+      const archive = this.store.listJobs().filter(job =>
+        this.current(job) && !isTerminal(job.status) &&
+        (job.pendingPromptAck && !job.pendingAckSearchStoppedAt ||
+          options.includeUnresolved && job.status === "unresolved") &&
+        !JobManager.hasOpenAckWindow(job, now));
+      if (!archive.length) return;
+      // A reconnect is an event, not a full archive scan. Rotate through
+      // old records on successive explicit sweeps, instead of letting a
+      // pile of unknown work delay the currently running/pending jobs.
+      const start = this.unresolvedCursor % archive.length;
+      const count = Math.min(16, archive.length);
+      this.unresolvedCursor = start + count;
+      const pending = Array.from({length: count}, (_, i) => archive[(start + i) % archive.length].id);
+      const probe = async () => {
+        while (pending.length && sameTarget()) {
+          const id = pending.shift()!;
+          // Exact history still requires the original client+reservation
+          // marker for uncertain IDs. Leave live legacy searches to waits
+          // and in-window watchers, not one queue read per archived record.
+          await this.reconcileSingleJob(id, true, false);
+          if (!sameTarget()) return;
+          this.store.syncIfModifiedExternally();
+          const live = this.store.getJob(id);
+          if (live && this.current(live) && !JobManager.hasOpenAckWindow(live)) this.expireMissingAck(live);
+        }
+      };
+      const task = Promise.all([probe(), probe()]).then(() => {}).finally(() => {
+        if (this.unresolvedReconcile?.task === task) this.unresolvedReconcile = undefined;
+      });
+      this.unresolvedReconcile = {endpoint, selection, epoch, task, includesUnresolved: options.includeUnresolved === true};
+      return task;
+    };
+    const previous = this.activeReconcile;
+    if (previous && sameAttempt(previous)) {
+      if (!options.includeUnresolved) return previous.task;
+      // Finish the previously requested queue refresh before starting extra
+      // archive work, but coalesce the archive independently from routine reads.
+      return previous.task.then(checkUnresolved, checkUnresolved);
     }
     const task = (async () => {
       this.store.syncIfModifiedExternally();
-      // Resume per-job watchers after process restart. An already expired/unresolved
-      // job receives at most one check on explicit recovery, never a new timer loop.
+      // Resume in-window per-job watchers after process restart; expired
+      // reservations rely on the bounded history sweep or explicit job reads.
       const jobs = this.store.listJobs().filter((j) => this.current(j));
       for (const job of jobs) {
         if (!sameTarget()) return;
-        if (job.pendingPromptAck && !isTerminal(job.status))
+        if (JobManager.hasOpenAckWindow(job))
           this.watchMissingAck(job);
-        if (job.status === "unresolved" && options.includeUnresolved)
-          await this.reconcileSingleJob(job.id);
         else if (job.historySignalAt && !isTerminal(job.status))
           this.recoverEnd(job);
       }
@@ -1790,6 +1851,7 @@ export class JobManager extends EventEmitter {
       for (const row of queue.queue_running) index(row, 0);
       pendingInExecutionOrder(queue).forEach((row, idx) => index(row, idx + 1));
 
+      const missing: string[] = [];
       for (const before of observed) {
         if (!sameTarget()) return;
         this.store.syncIfModifiedExternally();
@@ -1834,13 +1896,24 @@ export class JobManager extends EventEmitter {
         }
         // A bulk sweep already checked this prompt against the validated
         // queue snapshot. Only its exact history needs a follow-up read.
-        await this.reconcileSingleJob(job.id, false, false);
+        missing.push(job.id);
       }
+      let next = 0;
+      const probe = async () => {
+        while (next < missing.length && sameTarget())
+          await this.reconcileSingleJob(missing[next++], false, false);
+      };
+      await Promise.all(Array.from({length: Math.min(4, missing.length)}, probe));
     })().finally(() => {
       if (this.activeReconcile?.task === task) this.activeReconcile = undefined;
     });
-    this.activeReconcile = {endpoint, selection, epoch, task, includesUnresolved: options.includeUnresolved === true};
-    return task;
+    this.activeReconcile = {endpoint, selection, epoch, task};
+    const archive = checkUnresolved();
+    if (options.includeUnresolved) await Promise.all([task, archive]);
+    else {
+      void archive?.catch(() => {});
+      await task;
+    }
   }
 
   async reconcileSingleJob(

@@ -1,7 +1,7 @@
 // Opt-in acceptance against an installed, trusted ComfyUI checkout; does not use a running device.
 // node tests/real/selected-outputs.mjs /path/to/ComfyUI /path/to/its/python
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import net from 'node:net';
@@ -68,6 +68,19 @@ try {
   };
   const endpoint=url+'/api';
   assert.equal((await call('connect',{url:endpoint,autoDetect:false})).connected,true);
+  const expectedFolders=(await (await read('/api/models')).json()).sort();
+  assert.ok(expectedFolders.includes('checkpoints') && expectedFolders.length>2);
+  const catalog=await call('list_models',{expectedComfyUrl:endpoint,limit:2});
+  assert.equal(catalog.source,'live-comfyui'); assert.equal(catalog.comfyUrl,endpoint);
+  assert.equal(catalog.nextOffset,2); assert.match(catalog.revision,/^[0-9a-f]{64}$/);
+  const continuation=await call('list_models',{expectedComfyUrl:endpoint,expectedRevision:catalog.revision,
+    offset:catalog.nextOffset,limit:300});
+  assert.deepEqual([...catalog.folders,...continuation.folders],expectedFolders);
+  const {models}=await call('list_models',{type:'checkpoints',expectedComfyUrl:endpoint});
+  assert.deepEqual(models,(await (await read('/api/models/checkpoints')).json()).sort());
+  const wrong=await client.callTool({name:'comfyui_list_models',arguments:{type:'checkpoints',expectedRevision:catalog.revision}});
+  assert.equal(wrong.isError,true); assert.equal((wrong.structuredContent??JSON.parse(wrong.content[0].text)).code,'MODEL_CATALOG_CHANGED');
+  console.log('PASS live ComfyUI model catalog: '+expectedFolders.length+' folders match /api/models; a folder token cannot pin checkpoint names.');
   const graph={
     '1':{class_type:'EmptyImage',inputs:{width:80,height:72,batch_size:1,color:12345}},
     '2':{class_type:'SaveImage',inputs:{images:['1',0],filename_prefix:'selected/image'}},
@@ -133,22 +146,61 @@ try {
   const proof=await check(endpoint,nonce,checkerJob.id,checkerJob.promptId);
   assert.deepEqual([proof.width,proof.height],[128,96]);
   console.log('PASS device half of host-proof: exact job marker, selected graph and 128x96 stock RGB PNG, all pixels; not an AGY turn.');
+
+  // Unlike a catalog-only test, exercise the stock V3 encoder with the exact
+  // nested MP4/H.264 branch. No checkpoints, model downloads or trust grants.
+  const videoGraph={
+    '1':{class_type:'EmptyImage',inputs:{width:64,height:48,batch_size:3,color:2631980}},
+    '2':{class_type:'CreateVideo',inputs:{images:['1',0],fps:6}},
+    '3':{class_type:'SaveVideo',inputs:{video:['2',0],filename_prefix:'selected/clip',format:'mp4',
+      'format.codec':'h264','format.codec.encoding':'re-encode','format.codec.encoding.crf':24}},
+  };
+  const request={workflowJson:videoGraph,outputNodes:['3'],expectedComfyUrl:endpoint};
+  const vp=await call('validate_workflow',{...request,includePlan:true});
+  assert.equal(vp.valid,true,JSON.stringify(vp.errors)); assert.equal(vp.liveValidated,true);
+  assert.deepEqual(vp.executionPlan.outputSelection.outputIds,['3']);
+  const clip=(await call('run_workflow',{...request,mode:'async',idempotencyKey:'real-stock-mp4'})).job;
+  const done=(await call('wait_job',{jobId:clip.id,timeoutSec:45})).job;
+  assert.equal(done.status,'completed',JSON.stringify(done.error));
+  const vHistory=await (await read('/api/history/'+clip.promptId)).json();
+  const vRow=vHistory[clip.promptId]; assert.equal(vRow.prompt[3].agy_job_id,clip.id);
+  assert.deepEqual(vRow.prompt[2]['3'].inputs,videoGraph['3'].inputs);
+  // Stock PreviewVideo returns "images" even for MP4. Verify what was actually encoded.
+  const [vr]=vRow.outputs['3'].images; assert.match(vr.filename,/\.mp4$/);
+  const deviceVideo=Buffer.from(await (await read('/api/view?'+new URLSearchParams({
+    filename:vr.filename,subfolder:vr.subfolder,type:vr.type}))).arrayBuffer());
+  const decoded=spawnSync(python,['-c',[
+    'import av, io, json, sys',
+    'c=av.open(io.BytesIO(sys.stdin.buffer.read())); s=c.streams.video[0]',
+    'print(json.dumps([s.codec_context.name,s.width,s.height,s.average_rate.numerator,s.average_rate.denominator,sum(1 for _ in c.decode(s))]))',
+  ].join('\n')],{input:deviceVideo,encoding:'utf8',timeout:15000});
+  assert.equal(decoded.status,0,decoded.error?.message??decoded.stderr);
+  assert.deepEqual(JSON.parse(decoded.stdout),['h264',64,48,6,1,3]);
   await stopDevice(); // Range reads must now come from the archive, not an online device.
-  const {outputs}=await call('get_outputs',{jobId:job.id,includeImageBlocks:false});
-  assert.deepEqual(outputs.map(r=>r.kind).sort(),['audio','image']);
-  for(const row of outputs) {
-    assert.equal(row.jobId,job.id);
+  const {outputs:clips}=await call('get_outputs',{jobId:clip.id,includeImageBlocks:false});
+  assert.equal(clips.length,1); assert.equal(clips[0].kind,'video'); assert.equal(clips[0].jobId,clip.id);
+  async function assertArchived(row,expectedBytes){
     const chunks=[]; let offset=0,revision;
     while(offset!==undefined) {
       const chunk=await call('get_media',{jobId:row.jobId,outputId:row.outputId,offset,limit:512,
         ...(revision?{mediaRevision:revision}:{})});
-      assert.equal(chunk.offset,offset); assert.equal(chunk.total,expected[row.kind].length);
+      assert.equal(chunk.offset,offset); assert.equal(chunk.total,expectedBytes.length);
       assert.match(chunk.mediaRevision,/^[0-9a-f]{64}$/); revision??=chunk.mediaRevision; assert.equal(chunk.mediaRevision,revision);
-      const bytes=Buffer.from(chunk.data,'base64'); assert.ok(bytes.length>0);
+      const bytes=Buffer.from(chunk.data,'base64'); assert.ok(bytes.length>0 && bytes.length<=512);
       assert.equal(chunk.nextOffset,offset+bytes.length<chunk.total?offset+bytes.length:undefined);
       chunks.push(bytes); offset=chunk.nextOffset;
     }
-    assert.deepEqual(Buffer.concat(chunks),expected[row.kind]);
+    assert.deepEqual(Buffer.concat(chunks),expectedBytes);
+    return chunks.length;
+  }
+  const pieces=await assertArchived(clips[0],deviceVideo);
+  console.log('PASS SDK-driven stock MP4/H.264 re-encode: 3 decoded 64x48 frames at 6 fps; '+
+    deviceVideo.length+' B recovered offline in '+pieces+' revision-pinned chunks.');
+  const {outputs}=await call('get_outputs',{jobId:job.id,includeImageBlocks:false});
+  assert.deepEqual(outputs.map(r=>r.kind).sort(),['audio','image']);
+  for(const row of outputs) {
+    assert.equal(row.jobId,job.id);
+    await assertArchived(row,expected[row.kind]);
   }
   console.log('PASS isolated CPU /api: 2 selected outputs, 1 excluded; 1 history entry after replay; offline archive equals device PNG/FLAC ('+
     expected.image.length+'/'+expected.audio.length+' B).');

@@ -160,9 +160,9 @@ agy plugin install .
 在插件目录终端运行，可按需配置受限的本机权限或检查更新（无需重启代码构建）：
 
 ```bash
-# 1. 检测和更新所选分支，省略 --branch 时使用 main
-node dist/scoped/configure.mjs --check-update
-node dist/scoped/configure.mjs --update --branch main
+# 1. 先检查所选分支；确认更新后，用刚读到的完整 remoteCommitSha 替换下面的占位文字。
+node dist/scoped/configure.mjs --check-update --branch main
+node dist/scoped/configure.mjs --update --branch main --expected-commit "刚核对的完整提交号"
 
 # 2. 查看并显式信任本机自定义节点（避免未知自定义节点被拦截）
 node dist/scoped/configure.mjs --list-device-nodes --device-url http://127.0.0.1:8188

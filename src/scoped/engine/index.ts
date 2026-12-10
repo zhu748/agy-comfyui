@@ -5,7 +5,7 @@ import WebSocket, { type RawData } from 'ws';
 import { Store, type IndexedStoredJob } from './store.js';
 import { addScopedTextOutput, completeScopedTextOutputs, type ScopedTextArchive } from './text-output.js';
 import { readPortLocks } from '../../comfyui/discovery.js';
-import { projectComfySystemStats } from '../../comfyui/system-stats.js';
+import { hasComfySystemStats, projectComfySystemStats } from '../../comfyui/system-stats.js';
 import {
   fetchBytes,
   json,
@@ -500,36 +500,42 @@ export class JobEngine extends EventEmitter {
   }
   async connect(baseUrl?: string): Promise<Connection> {
     this.enforceOpen();
-    if (baseUrl) {
-      const b = loopbackBase(baseUrl);
-      if (b !== this.base) {
-        if (
-          [...this.jobs.values()].some(
-            (s) => s.server === this.base && active(s) && s.job.status !== 'unknown',
-          )
+    const before = this.base;
+    const selection = this.recoveryAbort.signal;
+    const target = baseUrl ? loopbackBase(baseUrl) : before;
+    const permitSwitch = () => {
+      if (
+        [...this.jobs.values()].some(
+          (s) => s.server === this.base && active(s) && s.job.status !== 'unknown',
         )
-          throw Error('An unfinished job is bound to the current ComfyUI server.');
-        const old = this.socket;
-        this.socket = undefined;
-        this.opening = undefined;
-        old?.terminate();
-        clearInterval(this.pulse);
-        if (this.reconnect) clearTimeout(this.reconnect);
-        this.reconnect = undefined;
-        this.recoveryAbort.abort();
-        this.recoveryAbort = new AbortController();
-        this.resetReconnectRecovery();
-        this.early.clear();
-        this.base = b;
-        this.nodeCache = undefined;
-        this.nodeFlight = undefined;
-        this.queueRemaining = undefined;
-      }
+      )
+        throw Error('An unfinished job is bound to the current ComfyUI server.');
+    };
+    if (target !== before) permitSwitch();
+    // Validate HTTP on the proposed device before breaking the current WS.
+    // A generic JSON page is not device evidence, even if /ws is present.
+    await this.systemInfoAt(target, selection);
+    this.enforceOpen();
+    if (selection.aborted || before !== this.base) throw Error('ComfyUI connection changed during verification.');
+    if (target !== before) {
+      permitSwitch();
+      const old = this.socket;
+      this.socket = undefined;
+      this.opening = undefined;
+      old?.terminate();
+      clearInterval(this.pulse);
+      if (this.reconnect) clearTimeout(this.reconnect);
+      this.reconnect = undefined;
+      this.recoveryAbort.abort();
+      this.recoveryAbort = new AbortController();
+      this.resetReconnectRecovery();
+      this.early.clear();
+      this.base = target;
+      this.nodeCache = undefined;
+      this.nodeFlight = undefined;
+      this.queueRemaining = undefined;
     }
-    const target = this.base,
-      alreadyConnected = this.socket?.readyState === WebSocket.OPEN;
-    await this.systemInfo();
-    if (target !== this.base) throw Error('ComfyUI connection changed during verification.');
+    const alreadyConnected = this.socket?.readyState === WebSocket.OPEN;
     await this.ensureWs();
     if (alreadyConnected) await this.recover();
     return this.connection();
@@ -550,13 +556,16 @@ export class JobEngine extends EventEmitter {
       const b = 'http://127.0.0.1:' + p;
       try {
         const x = await json(b, '/system_stats', {}, Math.min(1200, this.httpMs), 1024 * 1024);
-        if (isObj(x) && isObj(x.system)) return await this.connect(b);
+        if (hasComfySystemStats(x)) return await this.connect(b);
       } catch {}
     }
     throw Error('No local ComfyUI HTTP + WebSocket service found on the selected ports.');
   }
   async systemInfo() {
-    const x = await json(this.base, '/system_stats', {}, this.httpMs, 1024 * 1024);
+    return this.systemInfoAt(this.base);
+  }
+  private async systemInfoAt(target: string, signal?: AbortSignal) {
+    const x = await json(target, '/system_stats', { signal }, this.httpMs, 1024 * 1024);
     return projectComfySystemStats(x);
   }
   async listNodes(className?: string, signal?: AbortSignal): Promise<Record<string, any>> {

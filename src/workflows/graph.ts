@@ -145,9 +145,9 @@ export function normalizeUiLink(row: UiLinkRow): UiLinkTuple | null {
 
 export function indexUiLinks(graph: UiWorkflowGraph): Map<number, UiGraphLink> {
   const map = new Map<number, UiGraphLink>();
-  for (const row of graph.links || []) {
+  for (const [index, row] of (graph.links || []).entries()) {
     const link = normalizeUiLink(row);
-    if (!link) continue;
+    if (!link) throw Error(`Malformed canvas link at index ${index}. Correct the connections in ComfyUI or export Workflow (API).`);
     const [id, originId, originSlot, targetId, targetSlot, linkType] = link;
     if (map.has(id)) throw Error(`Duplicate canvas link ${id}. Export Workflow (API) from ComfyUI to resolve the graph.`);
     map.set(id, {
@@ -165,6 +165,10 @@ export function indexUiLinks(graph: UiWorkflowGraph): Map<number, UiGraphLink> {
 export function indexUiNodes(nodes: UiNode[]): Map<string, UiNode> {
   const map = new Map<string, UiNode>();
   for (const node of nodes) {
+    if (!node || !(typeof node.id === "string" && node.id.length > 0 ||
+        typeof node.id === "number" && Number.isSafeInteger(node.id)) ||
+        typeof node.type !== "string" || !node.type)
+      throw Error("Malformed canvas node identity. Export Workflow (API) from ComfyUI to resolve the graph.");
     const id = String(node.id);
     if (map.has(id)) throw Error(`Duplicate canvas node ${id}. Export Workflow (API) from ComfyUI to resolve the graph.`);
     map.set(id, node);
@@ -191,6 +195,37 @@ export function canvasLinkForInput(
   if (link.targetNodeId !== String(node.id) || link.targetSlot !== slot)
     throw Error(`Canvas link ${linkId} does not target node ${node.id} input slot ${slot}. Correct the connections in ComfyUI or export Workflow (API).`);
   return link;
+}
+
+/** Both ends of the canvas link table refer to real, identified sockets.
+ * Check inverse target pointers as well, so a stale row cannot be silently
+ * dropped or revived. Older exports may omit the source's output list. */
+export function checkCanvasLinks(
+  nodes: Map<string, UiNode>, links: Map<number, UiGraphLink>, inSubgraph: boolean,
+) {
+  for (const node of nodes.values()) {
+    for (let slot = 0; slot < (node.inputs?.length ?? 0); slot++)
+      canvasLinkForInput(node, slot, links);
+  }
+  const subgraphOutputSlots = new Set<number>();
+  const repair = "Correct the connections in ComfyUI or export Workflow (API).";
+  for (const link of links.values()) {
+    const source = nodes.get(link.originNodeId);
+    if (!source && !(inSubgraph && link.originNodeId === "-10"))
+      throw Error(`Canvas link ${link.id} refers to missing node ${link.originNodeId}. ${repair}`);
+    if (Array.isArray(source?.outputs) && !source.outputs[link.originSlot])
+      throw Error(`Canvas link ${link.id} refers to missing output slot ${link.originSlot} on node ${link.originNodeId}. ${repair}`);
+    const target = nodes.get(link.targetNodeId);
+    if (!target) {
+      if (!(inSubgraph && link.targetNodeId === "-20"))
+        throw Error(`Canvas link ${link.id} refers to missing target node ${link.targetNodeId}. ${repair}`);
+      if (subgraphOutputSlots.has(link.targetSlot))
+        throw Error(`Subgraph output slot ${link.targetSlot} has multiple source links. ${repair}`);
+      subgraphOutputSlots.add(link.targetSlot);
+    } else if (canvasLinkForInput(target, link.targetSlot, links)?.id !== link.id) {
+      throw Error(`Canvas link ${link.id} has no matching socket at node ${target.id} input slot ${link.targetSlot}. ${repair}`);
+    }
+  }
 }
 
 export function resolveUiInputOrigin(

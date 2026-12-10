@@ -118,6 +118,7 @@ export class ComfySidecarDaemon {
         if (this.stopped) return;
         try {
           this.syncStore();
+          this.jobManager.resumePendingAcknowledgements();
           this.deliverPending();
         } catch {
           /* the maintenance tick retries */
@@ -169,7 +170,9 @@ export class ComfySidecarDaemon {
     this.ws.start();
     this.batches.start();
     this.watchStore();
-    await this.jobManager.reconcileActiveJobs({ includeUnresolved: true }).catch(() => {});
+    // Recovery can be slow while an old device is unavailable. A blocked
+    // history request must not delay the heartbeat or foreign-job observer.
+    void this.jobManager.reconcileActiveJobs({ includeUnresolved: true }).catch(() => {});
     if (run.signal.aborted) return;
     this.syncStore();
     this.deliverPending();
@@ -182,6 +185,7 @@ export class ComfySidecarDaemon {
       this.syncStore();
       const changed = this.storeChanged;
       this.storeChanged = false;
+      if (changed || firstPass) this.jobManager.resumePendingAcknowledgements();
       // A submitting stdio client may have exited; its WS clientId then receives no events.
       // Reconcile only stale, active foreign work, never poll ComfyUI while idle/healthy.
       const now = Date.now();

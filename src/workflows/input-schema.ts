@@ -5,9 +5,34 @@ const own = (value: unknown, key: string): unknown =>
     ? (value as Record<string, unknown>)[key] : undefined;
 const field = (inputs: unknown, name: string) =>
   own(own(inputs, "required"), name) ?? own(own(inputs, "optional"), name);
-const DYNAMIC = "COMFY_DYNAMICCOMBO_V3";
+export const DYNAMIC_COMBO_V3 = "COMFY_DYNAMICCOMBO_V3";
 const MAX_BRANCHES = 2048;
 const MAX_DEPTH = 6;
+
+export function dynamicComboOptions(spec: unknown): readonly unknown[] | undefined {
+  if (!Array.isArray(spec) || spec[0] !== DYNAMIC_COMBO_V3) return;
+  const options = own(spec[1], "options");
+  if (Array.isArray(options) && options.length <= MAX_BRANCHES) return options;
+}
+
+/** A selector is usable only if the exact active key has one definition.
+ * Empty leaves may omit their input object. Never pick a first duplicate. */
+export function selectedDynamicComboInputs(spec: unknown, value: unknown): Record<string, unknown> | undefined {
+  if (typeof value !== "string") return;
+  const options = dynamicComboOptions(spec);
+  if (!options) return;
+  let branch: unknown;
+  for (const option of options) {
+    if (own(option, "key") !== value) continue;
+    if (branch !== undefined) return;
+    branch = option;
+  }
+  if (branch === undefined) return;
+  const inputs = own(branch, "inputs");
+  if (inputs === undefined) return {};
+  if (inputs !== null && typeof inputs === "object" && !Array.isArray(inputs))
+    return inputs as Record<string, unknown>;
+}
 
 /** Read the schema of one executable input. A dotted field under a dynamic
  * selector is only advertised by the uniquely selected branch of this graph.
@@ -26,18 +51,10 @@ export function resolveWorkflowInputSpec(definition: unknown, inputName: string,
     if (dot <= 0 || dot === remaining.length - 1) break;
     const name = remaining.slice(0, dot);
     const selector = field(schema, name);
-    if (!Array.isArray(selector) || selector[0] !== DYNAMIC) break;
+    if (!Array.isArray(selector) || selector[0] !== DYNAMIC_COMBO_V3) break;
     dynamicPath = true;
-    const selected = readInput(prefix + name);
-    const options = own(selector[1], "options");
-    if (typeof selected !== "string" || !Array.isArray(options) || options.length > MAX_BRANCHES) break;
-    let branch: unknown;
-    for (const option of options) {
-      if (own(option, "key") !== selected) continue;
-      if (branch !== undefined) return { dynamicPath };
-      branch = option;
-    }
-    schema = own(branch, "inputs");
+    schema = selectedDynamicComboInputs(selector, readInput(prefix + name));
+    if (!schema) break;
     prefix += name + ".";
     remaining = remaining.slice(dot + 1);
   }

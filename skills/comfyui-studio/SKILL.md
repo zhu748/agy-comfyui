@@ -22,6 +22,7 @@ description: 使用 agy-comfyui 插件操作本地 Windows ComfyUI Desktop 生�
    - 检测更新用 `comfyui_check_update`，可传 `branch` 选择官方仓库分支，默认 `main`。查看 `remoteBuildKind` 和 `remoteCommitSha`。目标是实验版时向用户说明「实验版本更新」，即使版本号相同也要按提交核对。用户确认后，将原 `branch` 和 `remoteCommitSha`（作为 `expectedCommitSha`）传给 `comfyui_update_plugin`，并设 `confirm:true`。
    - 若显存紧张、队列阻塞或需要双向同步工作流，调用 `comfyui_get_queue` 检查正在运行/排队任务，或调用 `comfyui_control`（支持 `free_memory_only` / `free_vram` / `unload_models` / `clear_pending_queue` / `clear_history` / `interrupt_current` / `reconnect_ws` / `sync_userdata_workflows` / `save_userdata_workflow`；破坏性操作须传 `confirm: true`）。
    - 按需使用 `comfyui_list_models(type, search)`、`comfyui_list_nodes(search)` 与 `comfyui_system_info({ includeLogs, includeEmbeddings, includeExtensions, includeQueueDetails })` 定向查询，不要一次性把全部 `/object_info` 塞入上下文。
+   - 查设备模型时，省略 `type` 可列分类，再指定单个分类读精确模型名。若有 `nextOffset`，保留原分类与搜索词，用 `offset:nextOffset`、`expectedRevision:revision`、`expectedComfyUrl:comfyUrl` 继续；遇到 `MODEL_CATALOG_CHANGED` 就丢弃旧页；若为 `COMFY_ENDPOINT_MISMATCH`，先核对设备。随后从正确设备的第一页重查。不要把分类页的标记用于模型名页。只有 `source:"live-comfyui"` 才能这样固定，显式指定 `fromDirectory:true` 的本机目录清单不代表设备已加载该模型。
 
 2. **选择、导入、修改与验证工作流**
    - 先调用 `comfyui_list_workflows` 查找已注册工作流（含同步自 ComfyUI `userdata` 子目录的图）；支持 `comfyui_import_workflow`（含 `definitions.subgraphs` 展开）、`comfyui_update_workflow`、`comfyui_delete_workflow({ workflowId, confirm: true })` 与 `save_userdata_workflow` 推回 ComfyUI。

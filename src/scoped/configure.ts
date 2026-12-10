@@ -7,9 +7,10 @@ import { withOperator, digest, newTicket, validHostId } from "./service/operator
 import { configureShared, createNativeBindTicket } from "./service/classic-route.js";
 import { fresh } from "./service/common.js";
 import { resolveDataDir } from "../config/paths.js";
-import { applyPluginUpdate, checkPluginUpdate } from "../config/updater.js";
+import { applyPluginUpdate, checkPluginUpdate, COMMIT_ID } from "../config/updater.js";
 const usage =
   "node dist/scoped/configure.mjs --session <会话键> [--bind-current | --new-project <宿主配置的项目ID> | --disable-notifications] [--output-dir <本地目录>] [--models-dir <本地目录>] [--workflows-dir <本地目录>] [--trust-node <审核过的本机自定义节点类> | --untrust-node <类名>] [--revoke-output-dir] [--revoke-models-dir] [--revoke-workflows-dir]；本机自定义节点：--list-device-nodes | --trust-device-node <类名>... | --untrust-device-node <类名>... [--device-url <本机端点>]；检测/更新主分支：--check-update | --update；创建本机视图恢复码：--new-view-code；默认 Studio 本机用途目录：不加 --session，使用相同的 --output-dir / --models-dir / --workflows-dir 或 --revoke-*-dir。默认 Studio 通知：不加 --session，使用 --bind-current | --new-project <项目ID> | --disable-notifications";
+const updateUsage = "node dist/scoped/configure.mjs --check-update [--branch <分支>] | --update [--branch <分支>] [--expected-commit <完整提交 SHA>]";
 async function main() {
   const argv = process.argv.slice(2);
   if (argv.length === 1 && argv[0] === "--new-view-code") {
@@ -19,13 +20,20 @@ async function main() {
     return;
   }
   if (argv[0] === "--check-update" || argv[0] === "--update") {
-    if (!(argv.length === 1 || (argv.length === 3 && argv[1] === "--branch" && argv[2]))) throw Error(usage);
+    let branch: string | undefined, expectedCommitSha: string | undefined;
+    for (let i = 1; i < argv.length; i += 2) {
+      const key = argv[i], value = argv[i + 1];
+      if (!value || value.startsWith("--")) throw Error(updateUsage);
+      if (key === "--branch" && branch === undefined) branch = value;
+      else if (argv[0] === "--update" && key === "--expected-commit" && expectedCommitSha === undefined && COMMIT_ID.test(value))
+        expectedCommitSha = value;
+      else throw Error(updateUsage);
+    }
     const dataDir = resolveDataDir();
-    const branch = argv[2];
     if (argv[0] === "--check-update") {
       console.log(JSON.stringify(await checkPluginUpdate({ dataDir,branch }), null, 2));
     } else {
-      const result = await applyPluginUpdate({ confirm: true, dataDir,branch });
+      const result = await applyPluginUpdate({ confirm: true, dataDir,branch,expectedCommitSha });
       console.log(JSON.stringify(result, null, 2));
       if (!result.ok) process.exitCode = 1;
     }
@@ -84,7 +92,7 @@ async function main() {
     return;
   }
   if (!argv.length || argv.includes("--help")) {
-    console.log(usage);
+    console.log(usage + "\n" + updateUsage);
     return;
   }
   if (

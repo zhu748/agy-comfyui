@@ -11,6 +11,13 @@ function statsObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
+export function hasComfySystemStats(value: unknown): value is Record<string, unknown> & {
+  system: Record<string, unknown>;
+  devices: unknown[];
+} {
+  return statsObject(value) && statsObject(value.system) && Array.isArray(value.devices);
+}
+
 function selectFields(source: Record<string, unknown>, textKeys: string[], numberKeys: string[]) {
   const entries: Array<[string, string | number]> = [];
   for (const key of textKeys) {
@@ -26,18 +33,18 @@ function selectFields(source: Record<string, unknown>, textKeys: string[], numbe
 
 /** Keep the telemetry contract separate from backend-local paths and launch arguments. */
 export function projectComfySystemStats(raw: unknown): ComfySystemStats {
-  if (!statsObject(raw) || !statsObject(raw.system))
+  if (!hasComfySystemStats(raw))
     throw Error("Endpoint did not return ComfyUI system stats.");
   return {
     system: {
       ...selectFields(raw.system, fields.systemText, fields.systemNumbers),
       ...(typeof raw.system.embedded_python === "boolean" ? { embedded_python: raw.system.embedded_python } : {}),
     },
-    devices: Array.isArray(raw.devices) ? raw.devices.slice(0, 32).filter(statsObject)
+    devices: raw.devices.slice(0, 32).filter(statsObject)
       .map(device => ({
         ...selectFields(device, [], fields.deviceNumbers),
         name: typeof device.name === "string" ? device.name.slice(0, 300) : "",
         type: typeof device.type === "string" ? device.type.slice(0, 300) : "",
-      })) : [],
+      })),
   };
 }

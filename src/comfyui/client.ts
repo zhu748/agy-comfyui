@@ -114,6 +114,7 @@ const MAX_USERDATA_WORKFLOW_BYTES = 32 * 1024 * 1024;
 const MAX_USERDATA_WORKFLOWS = 200;
 const contentMime = (res: Response) => res.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
 const isHtml = (mime?: string) => mime === "text/html" || mime === "application/xhtml+xml";
+const isJson = (mime?: string) => mime === "application/json" || !!mime?.endsWith("+json");
 
 export class ComfyClient {
   private baseUrl: string;
@@ -479,6 +480,8 @@ export class ComfyClient {
     const history = await this.requestJson<Record<string, any>>(route, {signal});
     if (!history || typeof history !== "object" || Array.isArray(history))
       throw new ComfyClientError("Endpoint did not return a valid ComfyUI history.");
+    if (promptId && !Object.hasOwn(history, promptId) && Object.keys(history).length)
+      throw new ComfyClientError("ComfyUI returned unrelated history; this prompt's absence is not verified.");
     return history;
   }
 
@@ -751,9 +754,11 @@ export class ComfyClient {
       subfolder: ref.subfolder || "",
       type: "output",
     });
+    const endpoint = this.getEndpointSignal();
+    const signal = options.signal ? AbortSignal.any([options.signal, endpoint]) : endpoint;
     const res = await this.requestRaw(
       "/view?" + p.toString(),
-      { headers: { Range: `bytes=${offset}-${offset + limit - 1}` }, signal: options.signal },
+      { headers: { Range: `bytes=${offset}-${offset + limit - 1}`, "Accept-Encoding": "identity" }, signal },
       15000,
     );
     const revision = (proof: string | Buffer) => createHash("sha256")
@@ -765,9 +770,11 @@ export class ComfyClient {
         throw Error("媒体版本已变化或无法核实；请从首块重新读取。");
       }
     };
-    if (isHtml(contentMime(res))) {
+    const mime = contentMime(res);
+    const encoding = res.headers.get("content-encoding")?.toLowerCase();
+    if (isHtml(mime) || isJson(mime) || (encoding && encoding !== "identity")) {
       await res.body?.cancel().catch(() => {});
-      throw Error("设备返回了页面，无法读取媒体分片。");
+      throw Error("设备返回了文档或非原始媒体字节，无法读取媒体分片。");
     }
     if (res.status === 206) {
       const m = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(
@@ -791,6 +798,7 @@ export class ComfyClient {
       const mediaRevision = etag && /^"[^"\r\n]+"$/.test(etag) ? revision(JSON.stringify([etag,total])) : undefined;
       await verifyRevision(mediaRevision);
       const b = await readBounded(res, end - start + 1);
+      signal.throwIfAborted();
       if (b.length !== end - start + 1)
         throw Error("设备返回的媒体分片不完整。");
       return {
@@ -803,9 +811,10 @@ export class ComfyClient {
         nextOffset: end + 1 < total ? end + 1 : undefined,
       };
     }
-    if (res.status === 200) {
+    if (res.status === 200 && !res.headers.has("content-range")) {
       // Older devices may ignore ranges. Permit a small complete response only.
       const b = await readBounded(res, 4 * 1024 * 1024);
+      signal.throwIfAborted();
       const mediaRevision = revision(b);
       await verifyRevision(mediaRevision);
       if (offset >= b.length) throw Error("媒体分片范围已经变化。");
@@ -855,6 +864,14 @@ export class ComfyClient {
       await res.body?.cancel().catch(() => {});
       throw new ComfyClientError("ComfyUI returned a page instead of media.", res.status);
     }
+    if (isJson(headerMime)) {
+      await res.body?.cancel().catch(() => {});
+      throw new ComfyClientError("ComfyUI returned a JSON document instead of media.", res.status);
+    }
+    if (res.status !== 200 || res.headers.has("content-range")) {
+      await res.body?.cancel().catch(() => {});
+      throw new ComfyClientError("ComfyUI did not return a complete media response.", res.status);
+    }
     return {
       res,
       mimeType:
@@ -880,6 +897,7 @@ export class ComfyClient {
     const { res, mimeType } = await this.fetchMedia(ref, { signal: active });
     const buffer = await readBounded(res, Math.min(maxBytes, MAX_MEDIA_BYTES));
     active.throwIfAborted();
+    if (!buffer.length) throw new ComfyClientError("ComfyUI returned empty media.", res.status);
     return { buffer, mimeType };
   }
 

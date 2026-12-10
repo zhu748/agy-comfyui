@@ -146,7 +146,7 @@ async function readArchive(
   store: PluginStore,
   j: ComfyJob,
   id: string,
-  opts: MediaReadOptions,
+  opts: MediaReadOptions & { requireWholeFile?: true },
 ) {
   opts.signal?.throwIfAborted();
   const { o, candidate } = rawOutput(store, j, id);
@@ -173,6 +173,8 @@ async function readArchive(
     const total = Number(st.size);
     if (!Number.isSafeInteger(total)) throw Error("无效归档媒体大小。");
     const { offset, end, nextOffset } = range(total, opts);
+    if (opts.requireWholeFile && (offset!==0 || nextOffset!==undefined))
+      throw Error("完整媒体超过内联大小上限。");
     const b = Buffer.alloc(end - offset);
     for (let pos = 0; pos < b.length; ) {
       const r = await handle.read(b, pos, b.length - pos, offset + pos);
@@ -203,7 +205,7 @@ async function inline(store: PluginStore, j: ComfyJob, outs: JobOutputMedia[]) {
     if (o.kind !== "image") continue;
     if (++attempts>4) break;
     try {
-      const b = await readArchive(store, j, o.id, { limit: INLINE });
+      const b = await readArchive(store, j, o.id, { limit: INLINE,requireWholeFile:true });
       if (
         b.total <= INLINE &&
         b.data &&
@@ -223,9 +225,10 @@ export async function readNativeCatalogImage(
   job:ComfyJob,
   outputId:string,
   limit:number,
+  signal?:AbortSignal,
 ) {
   if(!Number.isSafeInteger(limit)||limit<1||limit>INLINE)return;
-  const image=await readArchive(store, job, outputId, {limit});
+  const image=await readArchive(store, job, outputId, {limit,signal,requireWholeFile:true});
   if(image.nextOffset===undefined&&raster(Buffer.from(image.data,"base64"),image.mime))return image;
 }
 

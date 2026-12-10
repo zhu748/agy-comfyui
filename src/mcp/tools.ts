@@ -14,13 +14,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { listDirectoryModels,nativeUploadPath,readNativeUpload,readWorkflowFile } from "../merged/directory-policy.js";
-import { nativeOutputPath, readNativeDeviceInlineMedia } from "../merged/receipts.js";
+import { nativeOutputPath, readNativeCatalogImage, readNativeDeviceInlineMedia } from "../merged/receipts.js";
 import { waitForStudioChange } from '../merged/ui-events.js';
 import { studioWorkflowRow } from "./studio-workflow-summary.js";
 import { queueAttachPromptId, queueAttachReceipts } from "./queue-attach-receipt.js";
 import { edgeSaveProofs, isEdgeSaveProof } from "./edge-save-proof.js";
 import { leadingPendingQueue, projectedQueueNumber, QUEUE_READBACK_LIMITS, summarizeQueueGraph } from "../comfyui/queue-readback.js";
 import { readLocalNodeCandidates } from "./node-catalog-snapshot.js";
+import { modelCatalogChanged, modelCatalogPage, modelCatalogRevision } from "./model-catalog-page.js";
 import { callScope,visibleAsset,visibleJob } from "./call-scope.js";
 import { checkNativeNodePolicy } from "../merged/node-policy.js";
 import { findSubmission, replaySubmission, reserveSubmission } from "../merged/submissions.js";
@@ -91,10 +92,10 @@ const variantCountSchema = z.number().int().min(1).max(8).optional();
 const variantOverridesSchema = z.array(z.record(z.string(), z.unknown())).min(1).max(8).optional();
 const workflowRevisionSchema = z.iso.datetime({ precision: 3 }).optional()
   .describe("Native saved workflows only: exact canonical workflowId and its updatedAt value from get_workflow or executionPlan. A mismatch never starts new generation.");
-const expectedComfyUrlSchema = z.string().min(1).max(2048).optional()
+export const expectedComfyUrlSchema = z.string().min(1).max(2048).optional()
   .describe("Exact ComfyUI URL returned by connect, get_queue, or executionPlan.comfyUrl. Refuse the action if the selected device has changed.");
 
-function endpointMismatch(expected: string | undefined, actual: string) {
+export function endpointMismatch(expected: string | undefined, actual: string) {
   if (expected === undefined || expected === actual) return;
   return {
     code: "COMFY_ENDPOINT_MISMATCH",
@@ -430,23 +431,25 @@ function summarizeWorkflowForUi(wf: WorkflowRecord, skillFiles: string[]) {
   };
 }
 
-function buildImageContentBlocks(job: ComfyJob, allowedDirs: string[]): Array<{ type: "image"; data: string; mimeType: string }> {
+async function buildImageContentBlocks(store:PluginStore, job:ComfyJob, signal:AbortSignal) {
   const blocks: Array<{ type: "image"; data: string; mimeType: string }> = [];
+  let attempts=0, remaining=525*1024;
   for (const out of job.outputs) {
     if (out.kind !== "image" || !out.localPath) continue;
+    if(++attempts>12 || remaining<=0)break;
     try {
-      const safePath = assertPathAuthorized(out.localPath, allowedDirs);
-      const stat = fs.statSync(safePath);
-      if (stat.size > MAX_INLINE_IMAGE_BYTES) continue;
-      const buf = fs.readFileSync(safePath);
+      const media=await readNativeCatalogImage(store,job,out.id,Math.min(remaining,320*1024),signal);
+      if(!media)continue;
       blocks.push({
         type: "image",
-        data: buf.toString("base64"),
-        mimeType: out.mimeType || guessMimeType(out.filename),
+        data: media.data,
+        mimeType: media.mime,
       });
+      remaining-=media.total;
       if (blocks.length >= 2) break;
     } catch {
-      // skip unreadable image
+      // Keep completion metadata when an optional archive thumbnail is stale or unsupported.
+      signal.throwIfAborted();
     }
   }
   return blocks;
@@ -1496,34 +1499,44 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "List Local ComfyUI Models",
       description:
-        "List available model folders (when type omitted) or model filenames in a specific ComfyUI model folder (checkpoints, loras, vae, diffusion_models, text_encoders, etc.).",
+        "List model folders (omit type) or exact model names in one folder. Use nextOffset to continue; for live ComfyUI, send the previous revision as expectedRevision with the same type and search so you do not mix devices or changed model lists.",
+      annotations: { readOnlyHint: true, openWorldHint: false },
       inputSchema: z.strictObject({
         fromDirectory: z.boolean().optional().describe("Only on explicit request: list names in the operator-granted local models directory instead of querying ComfyUI (one level, never reads model binaries)"),
-        type: z.string().optional().describe("Model folder name, e.g. checkpoints, loras, vae, diffusion_models"),
-        search: z.string().optional().describe("Optional case-insensitive substring filter"),
+        type: z.string().min(1).max(256).refine(v=>v!=='.'&&v!=='..'&&!/[\\/\x00-\x1f\x7f]/.test(v)).optional().describe("One exact model folder name, e.g. checkpoints, loras, vae, diffusion_models"),
+        search: z.string().max(512).optional().describe("Optional case-insensitive substring filter"),
         offset:z.number().int().min(0).max(1000000).optional().default(0),
         limit: z.number().int().min(1).max(300).optional().default(80),
+        expectedRevision:z.string().regex(modelCatalogRevision).optional().describe("Live ComfyUI only: pass the previous revision when continuing the same type and search."),
+        expectedComfyUrl:expectedComfyUrlSchema,
       }),
     },
-    async ({ fromDirectory, type, search, offset,limit }) => {
-      if (fromDirectory) return jsonTextResult(listDirectoryModels(ctx.store,type,search,offset,limit));
-      if (!type) {
-        const folders = await ctx.client.getModelTypes();
-        const hits=folders.filter(f=>!search||f.toLowerCase().includes(search.toLowerCase()));
-        return jsonTextResult({ folders:hits.slice(offset,offset+limit),total:hits.length,offset });
+    async ({ fromDirectory, type, search, offset,limit,expectedRevision,expectedComfyUrl }, extra) => {
+      extra.signal.throwIfAborted();
+      if (fromDirectory) {
+        if(expectedRevision!==undefined||expectedComfyUrl!==undefined)
+          return jsonTextResult({code:'MODEL_CATALOG_OPTION_CONFLICT',
+            error:'Device and live catalog pins do not apply to an operator-granted directory.'},[],true);
+        ctx.store.syncIfModifiedExternally();
+        return jsonTextResult(listDirectoryModels(ctx.store,type,search,offset,limit));
       }
-      let items = await ctx.client.getModels(type);
-      if (search) {
-        const q = search.toLowerCase();
-        items = items.filter((m) => m.toLowerCase().includes(q));
+      const serial=epoch.value,endpoint=ctx.client.getBaseUrl(),selection=ctx.client.getEndpointSignal();
+      const mismatch=endpointMismatch(expectedComfyUrl,endpoint);
+      if(mismatch)return jsonTextResult(mismatch,[],true);
+      const changed=()=>selection.aborted || serial!==epoch.value || endpoint!==ctx.client.getBaseUrl();
+      const signal=AbortSignal.any([selection,extra.signal]);
+      let items:string[];
+      try{
+        items=type?await ctx.client.getModels(type,signal):await ctx.client.getModelTypes(signal);
+      }catch(error){
+        extra.signal.throwIfAborted();
+        if(changed())return jsonTextResult(modelCatalogChanged(),[],true);
+        throw error;
       }
-      const total = items.length;
-      return jsonTextResult({
-        type,
-        total,
-        showing: Math.min(Math.max(0,total-offset), limit),offset,
-        models: items.slice(offset,offset+limit),
-      });
+      extra.signal.throwIfAborted();
+      if(changed())return jsonTextResult(modelCatalogChanged(),[],true);
+      const page=modelCatalogPage(items,{type,search,offset,limit,expectedRevision},{key:editorRevisionKey,endpoint,epoch:serial});
+      return jsonTextResult(page,[],'error' in page);
     },
   );
 
@@ -2494,7 +2507,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
             ctx.store.consumeWakeup(finished.id);
           }
 
-          const imageBlocks = finished.status === "completed" ? buildImageContentBlocks(finished, [ctx.store.paths.outputsDir]) : [];
+          const imageBlocks = finished.status === "completed" ? await buildImageContentBlocks(ctx.store,finished,extra.signal) : [];
           return jsonTextResult(
             {
               mode: "sync",...revisionEvidence,
@@ -2576,7 +2589,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         ctx.store.consumeWakeup(done.id);
       }
 
-      const imageBlocks = done.status === "completed" ? buildImageContentBlocks(done, [ctx.store.paths.outputsDir]) : [];
+      const imageBlocks = done.status === "completed" ? await buildImageContentBlocks(ctx.store,done,extra.signal) : [];
       return jsonTextResult(
         {
           timedOut:false,job: summarizeJobForModel(done),

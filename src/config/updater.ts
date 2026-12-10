@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { unzipSync } from "fflate";
 import locks from "proper-lockfile";
 import { BUNDLE_TRANSACTION_DIR, recoverBundleSwap, swapBundleEntries } from "./bundle-update.js";
+import { BUNDLE_CHECKSUMS, stageBundleChecksums } from "./bundle-checksums.js";
 import { snapshotManagedInstall, managedHandoff } from "./managed-backup.js";
 import { atomicWriteJson, isWithinDir } from "./paths.js";
 import { VERSION } from "../scoped/service/common.js";
@@ -25,6 +26,7 @@ const FETCH_TIMEOUT_MS = 12000;
 const ARCHIVE_TIMEOUT_MS = 45000;
 const RELEASE_COMMITS_URL = `${DEFAULT_MANIFEST_URL.substring(0, DEFAULT_MANIFEST_URL.lastIndexOf("/"))}/release-commits.json`;
 const BUILD_ORIGIN = "dist/build-origin.json";
+const loopbackHost = (hostname: string) => ["127.0.0.1", "localhost", "[::1]"].includes(hostname);
 export const COMMIT_ID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
 export const UPDATE_BRANCH_NAME = /^(?!-)(?!.*(?:\.\.|\/\.|\.lock(?:\/|$)))[a-zA-Z0-9][a-zA-Z0-9._-]*(?:\/[a-zA-Z0-9][a-zA-Z0-9._-]*)*$/;
 export type BuildKind = "official" | "experimental" | "unknown";
@@ -271,16 +273,15 @@ export function resolvePluginRoot(startDir?: string): string {
 
 function assertTrustedUrl(rawUrl: string, allowLoopbackOverride: boolean): void {
   const u = new URL(rawUrl);
-  const trustedHttpsPrefixes = [
-    `https://raw.githubusercontent.com/${UPDATE_REPO_OWNER}/${UPDATE_REPO_NAME}/`,
-    `https://api.github.com/repos/${UPDATE_REPO_OWNER}/${UPDATE_REPO_NAME}/`,
-    `https://github.com/${UPDATE_REPO_OWNER}/${UPDATE_REPO_NAME}/`,
-  ];
-  if (trustedHttpsPrefixes.some((prefix) => rawUrl.startsWith(prefix))) return;
+  const repoPath = `/${UPDATE_REPO_OWNER}/${UPDATE_REPO_NAME}/`;
+  const trustedPath = u.origin === "https://api.github.com" ? `/repos${repoPath}`
+    : ["https://github.com", "https://raw.githubusercontent.com"].includes(u.origin) ? repoPath : undefined;
+  if (!u.username && !u.password && trustedPath && u.pathname.startsWith(trustedPath)) return;
   if (
     allowLoopbackOverride &&
+    !u.username && !u.password &&
     (u.protocol === "http:" || u.protocol === "https:") &&
-    ["127.0.0.1", "localhost", "::1"].includes(u.hostname)
+    loopbackHost(u.hostname)
   ) {
     return;
   }
@@ -453,7 +454,7 @@ async function fetchBoundedBuffer(url: string, maxBytes: number, timeoutMs: numb
     const from=new URL(current), target=new URL(location,from);
     const codeload=target.origin==="https://codeload.github.com" &&
       target.pathname.startsWith(`/${UPDATE_REPO_OWNER}/${UPDATE_REPO_NAME}/`);
-    const loopback=["127.0.0.1","localhost","[::1]"].includes(from.hostname);
+    const loopback=loopbackHost(from.hostname);
     if(target.username || target.password || (loopback && target.origin!==from.origin))
       throw Error("更新重定向不属于同一受信来源。");
     if(!codeload) assertTrustedUrl(target.href,loopback);
@@ -501,7 +502,9 @@ function isStandardManagedPath(root: string): boolean {
 
 function buildManualCommands(info: LocalInstallInfo, branch: string, commit?: string): string[] {
   if (info.installMode === "git") {
-    return [`node "${path.join(info.pluginRoot,"dist","scoped","configure.mjs")}" --update --branch "${branch}"`];
+    const configure = `node "${path.join(info.pluginRoot,"dist","scoped","configure.mjs")}"`;
+    return [commit ? `${configure} --update --branch "${branch}" --expected-commit "${commit}"`
+      : `${configure} --check-update --branch "${branch}"`];
   }
   if (info.installMode === "managed" && !isStandardManagedPath(info.pluginRoot))
     return ["当前目录不是本机配置中的标准受管安装；请从实际安装目录重新检测，不要在此副本执行受管卸载。"];
@@ -771,7 +774,7 @@ type UpdateOptions = {
   archiveUrl?: string;
   agyBin?: string;
 };
-const managedEntries = new Set([...MANAGED_SYNC_ENTRIES, "sidecars"]);
+const managedEntries = new Set([...MANAGED_SYNC_ENTRIES, "sidecars", BUNDLE_CHECKSUMS]);
 export async function applyPluginUpdate(options: UpdateOptions = {}): Promise<UpdateApplyResult> {
   if (options.confirm !== true) throw Error("执行插件更新会替换当前插件文件，请传 confirm: true 明确确认。");
   let root: string;
@@ -934,7 +937,7 @@ async function applyCheckedUpdate(options: UpdateOptions): Promise<UpdateApplyRe
     // the user. For production downloads select GitHub's immutable commit archive.
     const pinnedUrl = `${UPDATE_REPO_URL}/archive/${remoteCommitSha}.zip`;
     if (archiveUrl && archiveUrl !== DEFAULT_ARCHIVE_URL && archiveUrl !== pinnedUrl &&
-        !["127.0.0.1","localhost","[::1]"].includes(new URL(archiveUrl).hostname))
+        !loopbackHost(new URL(archiveUrl).hostname))
       throw Error("更新包地址必须指向已核对的提交。");
     const downloadUrl = archiveUrl && archiveUrl !== DEFAULT_ARCHIVE_URL ? archiveUrl : pinnedUrl;
     const zipBuf = await fetchBoundedBuffer(downloadUrl, MAX_ARCHIVE_BYTES, ARCHIVE_TIMEOUT_MS);
@@ -1069,6 +1072,7 @@ async function applyCheckedUpdate(options: UpdateOptions): Promise<UpdateApplyRe
     if (fs.existsSync(path.join(info.pluginRoot, "sidecars"))) {
       entriesToSync.push("sidecars");
     }
+    if (stageBundleChecksums(info.pluginRoot, stageDir, entriesToSync)) entriesToSync.push(BUNDLE_CHECKSUMS);
     swapBundleEntries(info.pluginRoot,stageDir,managedEntries,entriesToSync);
 
     const now = new Date().toISOString();

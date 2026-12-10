@@ -123,7 +123,9 @@ export function listDirectoryModels(store:PluginStore,type:string|undefined,sear
     hits.push(e.name);
   }}finally{fd.closeSync();}
   hits.sort();const result=hits.slice(offset,offset+limit);
-  return {source:"authorized-directory",offset,total:hits.length,truncatedScan:capped,...(type?{type,showing:result.length,models:result}:{folders:result})};
+  return {source:"authorized-directory",offset,total:hits.length,truncatedScan:capped,
+    ...(offset+result.length<hits.length?{nextOffset:offset+result.length}:{}),
+    ...(type?{type,showing:result.length,models:result}:{folders:result})};
 }
 export function deviceOutputFile(store:PluginStore,o:JobOutputMedia):string{
   if(o.type!=="output"||!safePart(o.filename)||!safeSub(o.subfolder??""))throw Error("没有已确认的正式输出。");

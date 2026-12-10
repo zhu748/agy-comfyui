@@ -15,7 +15,7 @@ import type {
   WsStatusSnapshot,
 } from "../shared/types.js";
 import { formatBytesGb, formatDuration, t } from "./i18n.js";
-import { callServerJson, connectStudioApp, createStudioApp, revealViewCode, resumeViewCode, ServerToolError } from "./rpc.js";
+import { callServerJson, connectStudioApp, createStudioApp, retireStudioSizing, revealViewCode, resumeViewCode, ServerToolError } from "./rpc.js";
 import { classifySubmission, jobSubmissionState, legacyBatchStop, workflowIntentIdentity, type LegacyBatchStop, type SubmissionLookup } from "./submission-recovery.js";
 import { batchReadback, type BatchView } from "./batch-readback.js";
 import { BatchPreview, draftReadback, type DraftReadback, type ValidationReply } from "./workflow-readback.js";
@@ -231,7 +231,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [state, setState] = useState<StudioStatePayload | null>(null);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [detailJob,setDetailJob]=useState<string|null>(null),[copyFallback,setCopyFallback]=useState(''),[assetAttach,setAssetAttach]=useState(false);
-  const lightboxIdentity=useRef(''),rerunLedger=useRef<RetryLedger>(new Map());
+  const lightboxIdentity=useRef(''),lightboxVisit=useRef(0),rerunLedger=useRef<RetryLedger>(new Map());
   const [attachJob,setAttachJob]=useState<string|null>(null), sending=useRef(false);
   const [supportsCurrentChatMessage, setSupportsCurrentChatMessage] = useState<boolean>(true);
 
@@ -336,7 +336,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     else if (!deviceAction && dialog.open) dialog.close();
   }, [deviceRequest, state]);
   const [forgetId,setForgetId]=useState('');
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<{id:string;visit:number}|null>(null);
 
   // Settings draft
   const legacyKey = useRef<HTMLInputElement>(null);
@@ -445,6 +445,18 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     ...(tab==='assets'&&assetOffset?{assetOffset}:{}),...(tab==='assets'&&assetFilter!=='all'?{assetKind:assetFilter}:{}),
     ...(tab==='assets'&&assetSearch.trim()?{assetSearch:assetSearch.trim().slice(0,256)}:{})};
   const desiredQueryKey=JSON.stringify(desiredQuery);
+  const pageVisit=useRef({query:desiredQueryKey,tab:visibleTab.current.revision,stamp:0});
+  if(pageVisit.current.query!==desiredQueryKey || pageVisit.current.tab!==visibleTab.current.revision)
+    pageVisit.current={query:desiredQueryKey,tab:visibleTab.current.revision,stamp:pageVisit.current.stamp+1};
+  const [listFailure,setListFailure]=useState<{query:string;message:string}|null>(null);
+  const listFailureMessage=listFailure?.query===desiredQueryKey?listFailure.message:undefined;
+  const pageStatus = () => listFailureMessage ? (
+    <div class="card empty-state" role="status">{listFailureMessage}{" "}
+      <button class="btn sm" onClick={()=>void loadSnapshot()}>{lang==="en"?"Retry list":"重新读取列表"}</button>
+    </div>
+  ) : (
+    <div class="card empty-state" role="status">{lang==="en"?"Reading the requested page…":"正在读取所选列表…"}</div>
+  );
   const wantedQuery=useRef(desiredQueryKey);
   wantedQuery.current=desiredQueryKey;
   const pageReady=acceptedQuery.current===desiredQueryKey;
@@ -454,14 +466,21 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const nextAssetOffset=pageContinuation(assetPageReady,state?.assetNextOffset,state?.assetTotal,assetOffset,state?.assets.length ?? 0,assetWindow.current);
   const requestState = async (app:ReturnType<typeof createStudioApp>, wait = false, signal?:AbortSignal) => {
     const n=++issued.current, queryKey=listQueryKey.current,revision=telemetry.current?.revision;
+    const fresh=()=>!signal?.aborted && appRef.current===app && n>=accepted.current &&
+      queryKey===listQueryKey.current && queryKey===wantedQuery.current;
     const next=await callServerJson<StudioStatePayload>(app, "comfyui_ui_state", {
       jobLimit:jobWindow.current, assetLimit:assetWindow.current, includePreviews:true,...listQuery.current,
       ...(wait && revision ? {afterRevision:revision,watchMs:18000} : {}),
-    },signal);
-    if(signal?.aborted || appRef.current!==app || n<accepted.current || queryKey!==listQueryKey.current || queryKey!==wantedQuery.current)return;
+    },signal).catch((error:unknown)=>{
+      if(fresh() && acceptedQuery.current!==queryKey)
+        setListFailure({query:queryKey,message:error instanceof Error?error.message:String(error)});
+      throw error;
+    });
+    if(!fresh())return;
+    setListFailure(null);
     if(telemetry.current && studioEndpoint(telemetry.current)!==studioEndpoint(next))deviceVisit.current++;
     if(telemetry.current?.linkedLegacy && !next.linkedLegacy){
-      scopeEpoch.current++;lightboxIdentity.current='';rerunLedger.current.clear(); setDetailJob(null);setAssetAttach(false);setCopyFallback('');applyAssetParams.current=null;retryIntent.current.clear();setLightboxAsset(null);setLightboxDataUrl(null);setThumbUrls({});setFlowDetail(null);
+      scopeEpoch.current++;lightboxVisit.current++;lightboxIdentity.current='';setConfirmDelete(null);rerunLedger.current.clear(); setDetailJob(null);setAssetAttach(false);setCopyFallback('');applyAssetParams.current=null;retryIntent.current.clear();setLightboxAsset(null);setLightboxDataUrl(null);setThumbUrls({});setFlowDetail(null);
       setSkillContent('');setSkillOpen(false);setSelectedWfId(null);setParamDraft({});attempt.current.clear();setTemplateReview(new Map());
       setJobPage(firstPage);setAssetPage(firstPage);
     }
@@ -546,7 +565,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       document.removeEventListener('visibilitychange', refresh);
       window.removeEventListener('pagehide', close);
     };
-    app.onteardown = async () => { close(); return {}; };
+    app.onteardown = async () => { retireStudioSizing(app); close(); return {}; };
     document.addEventListener('visibilitychange',refresh);
     window.addEventListener('pagehide',close);
     void connectStudioApp(app).then(() => {
@@ -563,13 +582,14 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     if(desiredQueryKey===listQueryKey.current)return;
     const key=desiredQueryKey;
     const searchChanged=tab==='assets' && desiredQuery.assetSearch!==listQuery.current.assetSearch;
+    const ac=new AbortController();
     const timer=window.setTimeout(()=>{
       const app=appRef.current;if(!app)return;
       listQuery.current=desiredQuery;listQueryKey.current=key;resetWatch.current(false);
-      void requestState(app).catch(e=>{if(appRef.current===app)setStatusBanner(String(e));})
-        .finally(()=>{if(appRef.current===app && listQueryKey.current===key)resetWatch.current(true);});
+      void requestState(app,false,ac.signal).catch(()=>{ /* requestState reports errors on the active page */ })
+        .finally(()=>{if(appRef.current===app && listQueryKey.current===key && !ac.signal.aborted)resetWatch.current(true);});
     },searchChanged?180:0);
-    return ()=>clearTimeout(timer);
+    return ()=>{clearTimeout(timer);ac.abort();};
   },[desiredQueryKey]);
 
   const listedWf = useMemo(
@@ -701,7 +721,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const thumbSeen=useRef(new Map<string,number>()), thumbBusy=useRef(new Set<string>());
   // Bounded lazy image fetches; a missing or oversized thumbnail is not polled at each progress update.
   useEffect(() => {
-    if (tab !== "assets" || !state?.assets || !appRef.current) return;
+    if (tab !== "assets" || !assetPageReady || !state?.assets || !appRef.current) return;
     for (const asset of state.assets.slice(0, 12)) {
       if (asset.kind !== "image" || thumbUrls[asset.id] || thumbBusy.current.has(asset.id) || Date.now()-(thumbSeen.current.get(asset.id)||0)<60000) continue;
       if(thumbBusy.current.size>=2)break;thumbBusy.current.add(asset.id);thumbSeen.current.set(asset.id,Date.now());
@@ -718,7 +738,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         })
         .catch(() => {}).finally(()=>thumbBusy.current.delete(asset.id));
     }
-  }, [tab, state?.assets,thumbUrls]);
+  }, [tab,assetPageReady,state?.assets,thumbUrls]);
 
   const filteredJobs = useMemo(() => {
     const jobs = state?.jobs || [];
@@ -822,8 +842,9 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     if(!/^[a-zA-Z0-9._:-]{1,128}$/.test(job.id))return;
     if(sending.current)return;sending.current=true;setAttachJob(null);
     const app=appRef.current;
-    const scope=scopeEpoch.current;
-    const permitted=()=>appRef.current===app && scopeEpoch.current===scope && (!selectedOutput || lightboxIdentity.current===selectedOutput);
+    const scope=scopeEpoch.current, visit=lightboxVisit.current;
+    const permitted=()=>appRef.current===app && scopeEpoch.current===scope &&
+      (!selectedOutput || lightboxIdentity.current===selectedOutput && lightboxVisit.current===visit);
     const useNew = forceNewThread || !supportsCurrentChatMessage;
     try {
       let text='ComfyUI 任务 '+job.id+' 已完成。请在原 Studio 中查看结果，不要重复生成。';
@@ -848,11 +869,11 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         ...(useNew ? { _meta: { "com.google.antigravity/message": { target: "new" } } } : {}),
       };
       const res = await app.sendMessage(params);
-      if (res?.isError) {
+      if (res?.isError && permitted()) {
         setStatusBanner("宿主拒绝了消息发送（请先复制文件路径或在对话中引用任务 ID）。");
       }
     } catch (err: any) {
-      setStatusBanner(`无法发送消息：${err?.message || err}`);
+      if(permitted())setStatusBanner(`无法发送消息：${err?.message || err}`);
     }finally{sending.current=false;}
   };
 
@@ -1039,18 +1060,20 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const clearLightboxMedia=()=>{mediaRead.current?.abort();currentBlob.current=null;setLightboxDataUrl(null);};
   const handleOpenLightbox = async (asset: AssetRecord) => {
     if(lightboxIdentity.current!==asset.id)clearLightboxMedia();
-    lightboxIdentity.current=asset.id;setLightboxAsset(asset);setCopyFallback('');setAssetAttach(false);setForgetId('');
+    lightboxVisit.current++;lightboxIdentity.current=asset.id;setLightboxAsset(asset);setCopyFallback('');setAssetAttach(false);setForgetId('');
   };
-  const closeLightbox=()=>{lightboxIdentity.current='';clearLightboxMedia();setLightboxAsset(null);setAssetAttach(false);setCopyFallback('');};
+  const closeLightbox=()=>{lightboxVisit.current++;lightboxIdentity.current='';clearLightboxMedia();setLightboxAsset(null);setAssetAttach(false);setCopyFallback('');};
   const copyAssetPath=async(asset:AssetRecord)=>{
-    if(!appRef.current)return;
+    const app=appRef.current,visit=lightboxVisit.current;
+    const fresh=()=>appRef.current===app && lightboxIdentity.current===asset.id && lightboxVisit.current===visit;
+    if(!app || !fresh())return;
     try{
-      const r=await callServerJson<{path?:string}>(appRef.current,'comfyui_output_path',{jobId:asset.jobId,outputId:(asset as AssetRecord&{outputId?:string}).outputId??asset.id,openDirectory:false});
-      if(lightboxIdentity.current!==asset.id || !appRef.current)return;
+      const r=await callServerJson<{path?:string}>(app,'comfyui_output_path',{jobId:asset.jobId,outputId:(asset as AssetRecord&{outputId?:string}).outputId??asset.id,openDirectory:false});
+      if(!fresh())return;
       if(!r.path)throw Error('服务未返回已授权的本地路径。');
-      try{await navigator.clipboard.writeText(r.path);if(lightboxIdentity.current===asset.id)setStatusBanner('已复制本地路径。');}
-      catch{if(lightboxIdentity.current===asset.id)setCopyFallback(r.path);}
-    }catch(e){if(lightboxIdentity.current===asset.id)setStatusBanner(String(e));}
+      try{await navigator.clipboard.writeText(r.path);if(fresh())setStatusBanner('已复制本地路径。');}
+      catch{if(fresh())setCopyFallback(r.path);}
+    }catch(e){if(fresh())setStatusBanner(String(e));}
   };
   useEffect(()=>{
     const app=appRef.current, asset=lightboxAsset;
@@ -1557,7 +1580,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   };
 
   return (
-    <div class="studio-shell">
+    <div class="studio-shell" data-mcp-content="">
       <dialog
         ref={deviceDialog}
         class="device-dialog"
@@ -2063,7 +2086,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
               )}
             </div>
 
-            {filteredJobs.length === 0 ? (
+            {!jobPageReady ? pageStatus() : filteredJobs.length === 0 ? (
               <div class="card empty-state">
                 <span class="empty-state-icon">
                   <IconQueue size={20} />
@@ -3312,7 +3335,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
               </nav>
             )}
 
-            {filteredAssets.length === 0 ? (
+            {!assetPageReady ? pageStatus() : filteredAssets.length === 0 ? (
               <div class="card empty-state">
                 <span class="empty-state-icon">
                   <IconAssets size={20} />
@@ -3374,18 +3397,18 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                           {t(lang, "reuseParams")}
                         </button>
                       )}
-                      {confirmDeleteId === a.id ? (
+                      {confirmDelete?.id===a.id && confirmDelete.visit===pageVisit.current.stamp ? (
                         <button
                           class="btn danger sm"
                           onClick={() => {
-                            setConfirmDeleteId(null);
+                            setConfirmDelete(null);
                             void runJobAction("delete_asset", { assetId: a.id, confirm: true });
                           }}
                         >
                           {t(lang, "confirmDelete")}
                         </button>
                       ) : (
-                        <button class="btn ghost danger-hover sm" onClick={() => setConfirmDeleteId(a.id)}>
+                        <button class="btn ghost danger-hover sm" onClick={() => setConfirmDelete({id:a.id,visit:pageVisit.current.stamp})}>
                           {t(lang, "delete")}
                         </button>
                       )}
@@ -4071,19 +4094,23 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                   <button
                     class="btn danger sm"
                     onClick={async () => {
-                      const a = lightboxAsset;
+                      const a = lightboxAsset, app=appRef.current, visit=lightboxVisit.current;
+                      if(!app || lightboxIdentity.current!==a.id)return;
+                      const current=()=>appRef.current===app && lightboxVisit.current===visit;
                       setForgetId("");
                       try {
-                        await callServerJson(appRef.current!, "comfyui_forget_asset", {
+                        await callServerJson(app, "comfyui_forget_asset", {
                           jobId: a.jobId,
                           outputId: (a as AssetRecord & { outputId?: string }).outputId ?? a.id,
                           confirm: true,
                         });
-                        if (lightboxIdentity.current === a.id) closeLightbox();
-                        await loadSnapshot();
-                        setStatusBanner("已移除索引；本机文件保留。");
+                        if(current()){
+                          closeLightbox();
+                          setStatusBanner("已移除索引；本机文件保留。");
+                        }
+                        if(appRef.current===app)await loadSnapshot();
                       } catch (e) {
-                        setStatusBanner(String(e));
+                        if(current())setStatusBanner(String(e));
                       }
                     }}
                   >

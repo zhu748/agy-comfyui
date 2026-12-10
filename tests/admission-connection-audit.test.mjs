@@ -193,7 +193,9 @@ test("WebSocket handshake timeout reconnects after a stalled TCP upgrade", async
     if (++attempts === 1) return;
     wss.handleUpgrade(req, socket, head, peer => wss.emit("connection", peer));
   });
-  const ws = new ComfyWsMonitor({ httpUrl: url, handshakeTimeoutMs: 40, maxReconnectDelayMs: 15 });
+  // The first socket never upgrades. Give the second (healthy) loopback
+  // upgrade enough scheduler time under the parallel browser/CPU suite.
+  const ws = new ComfyWsMonitor({ httpUrl: url, handshakeTimeoutMs: 300, maxReconnectDelayMs: 15 });
   t.after(() => ws.stop());
   await ws.ready(2000);
   assert.equal(attempts, 2);
