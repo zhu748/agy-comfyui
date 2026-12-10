@@ -50,17 +50,23 @@ async function fixture(t,{handler,initial={},file='studio.html',displayMode='inl
 }
 
 test('eager Studio writes only actual changes against the displayed revision; concurrent edits are not overwritten',opts,async t=>{
-  let workflow=row(v1,10,'original prompt');
+  let workflow=row(v1,10,'original prompt'), visibleWorkflow=workflow;
   const attempts=[];
   const {f,errors}=await fixture(t,{handler(name,args){
-    if(name==='comfyui_ui_state')return state(workflow);
+    // Keep unsolicited list reads on the displayed revision until the
+    // stale write is rejected. Otherwise the watcher can preempt this
+    // specific server-side revision-refusal branch on a busy browser.
+    if(name==='comfyui_ui_state')return state(visibleWorkflow);
     assert.equal(name,'comfyui_ui_workflow_action');
     assert.equal(args.action,'update_params');
     attempts.push(args);
-    if(args.expectedWorkflowUpdatedAt!==workflow.updatedAt)
+    if(args.expectedWorkflowUpdatedAt!==workflow.updatedAt) {
+      visibleWorkflow=workflow;
       return reply({code:'WORKFLOW_REVISION_MISMATCH',submitted:false,error:'stale',workflowId:'flow',
         expectedWorkflowUpdatedAt:args.expectedWorkflowUpdatedAt,currentWorkflowUpdatedAt:workflow.updatedAt},true);
+    }
     workflow=row(v3,args.params.steps,workflow.params[1].currentValue);
+    visibleWorkflow=workflow;
     return reply({ok:true,workflow:{id:'flow',updatedAt:v3}});
   }});
   await f.getByRole('button',{name:/工作流管理/}).click();

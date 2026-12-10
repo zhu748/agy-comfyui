@@ -11,6 +11,7 @@ import { imageMime } from "../scoped/engine/transport.js";
 const BINARY_PREVIEW_IMAGE = 1;
 const BINARY_TEXT = 3;
 const BINARY_PREVIEW_IMAGE_WITH_METADATA = 4;
+const SOCKET_CLOSE_GRACE_MS = 750;
 const MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024;
 const MAX_PREVIEW_METADATA_BYTES = 64 * 1024;
 // A UTF-16 unit needs at most three UTF-8 bytes; leave room to detect a
@@ -120,6 +121,7 @@ export class ComfyWsMonitor extends EventEmitter {
   private allowRemote: boolean;
   private apiWs = false;
   private ws: WebSocket | null = null;
+  private retiringSocket: WebSocket | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private pongTimeoutTimer: NodeJS.Timeout | null = null;
@@ -275,14 +277,14 @@ export class ComfyWsMonitor extends EventEmitter {
 
   start(): void {
     this.closedExplicitly = false;
-    if (this.ws || this.reconnectTimer) return;
+    if (this.ws || this.retiringSocket || this.reconnectTimer) return;
     this.openSocket();
   }
 
   reconnectNow(): void {
     this.closedExplicitly = false;
     this.clearReconnectTimer();
-    this.teardownSocket();
+    this.reconnecting = true;
     this.reconnectAttempt = 0;
     this.apiWs = false;
     this.openSocket();
@@ -352,26 +354,34 @@ export class ComfyWsMonitor extends EventEmitter {
     this.queueRemaining = 0;
     this.serverFeatures = undefined;
     this.lastEventAt = undefined;
-    if (this.ws) {
-      const sock = this.ws;
-      this.ws = null;
-      sock.removeAllListeners();
-      sock.on("error", () => {});
-      try {
-        if (sock.readyState === WebSocket.CONNECTING) {
-          sock.terminate();
-        } else {
-          sock.close();
-        }
-      } catch {
-        // ignore close errors
-      }
-    }
+    const sock = this.ws;
+    if (!sock) return;
+    this.ws = null;
+    sock.removeAllListeners();
+    sock.on("error", () => {});
+    if (sock.readyState === WebSocket.CLOSED) return;
+
+    // Stock ComfyUI keys its sockets by clientId. Opening the replacement
+    // before the old handler closes lets that handler delete the *new*
+    // routing entry. Retain the ID (in-flight jobs depend on it), but serialize
+    // retiring the old transport and joining again.
+    this.retiringSocket = sock;
+    const timer = setTimeout(() => sock.terminate(), SOCKET_CLOSE_GRACE_MS);
+    timer.unref();
+    sock.once("close", () => {
+      clearTimeout(timer);
+      if (this.retiringSocket !== sock) return;
+      this.retiringSocket = null;
+      this.openSocket(); // A newer endpoint/start/stop decision wins.
+    });
+    if (sock.readyState === WebSocket.CONNECTING) sock.terminate();
+    else sock.close();
   }
 
   private openSocket(): void {
-    if (this.closedExplicitly) return;
+    if (this.closedExplicitly || this.retiringSocket) return;
     this.teardownSocket();
+    if (this.retiringSocket) return;
 
     const wsUrl = this.buildWsUrl();
     logger.debug("ws-monitor", `Connecting to ${wsUrl}`);

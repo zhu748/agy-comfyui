@@ -26,6 +26,7 @@ import { useWorkflowSkillEditor } from "./workflow-skill-editor.js";
 import { parseAsset } from "../merged/projection.js";
 import { decodeWorkflowHandle } from "../merged/workflow-identity.js";
 import { JobTextPreviews } from "./job-text-output.js";
+import { jobReadbackFeedback } from "./job-readback.js";
 import { DeviceQueueDrawer, isQueueAttachReceipt, useDeviceQueuePeek, type QueueAttachSelection } from "./device-queue.js";
 import { NodeCandidateReview } from "./node-candidate-review.js";
 import { inlineMediaDataUrl, LiveFrame, readBlob, readLinkedAsset } from "./media.js";
@@ -288,7 +289,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [supportsCurrentChatMessage, setSupportsCurrentChatMessage] = useState<boolean>(true);
 
   // Queue filter
-  const pendingRechecks = useRef(new Set<string>());
+  const pendingRechecks = useRef(new Map<string,{abort:AbortController;sameView:()=>boolean}>());
   const [jobPage,setJobPage]=useState(firstPage),[assetPage,setAssetPage]=useState(firstPage);
   const jobOffset=jobPage.offset, assetOffset=assetPage.offset;
   const [jobFilter, setJobFilter] = useState<"all" | ComfyJob["status"]>("all");
@@ -996,17 +997,34 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     }
   };
 
-  const recheckResult = async (jobId: string) => {
-    const app = appRef.current;
-    if (!app || pendingRechecks.current.has(jobId)) return;
-    pendingRechecks.current.add(jobId);
+  useLayoutEffect(() => {
+    pendingRechecks.current.forEach((request,id) => {
+      if (request.sameView()) return;
+      request.abort.abort();
+      pendingRechecks.current.delete(id);
+    });
+  });
+  const recheckResult = async (jobId: string, exactTarget:()=>boolean) => {
+    const app = appRef.current, navigation=visibleTab.current.revision, page=pageVisit.current.stamp;
+    const scope=scopeEpoch.current, device=deviceVisit.current, linked=!!telemetry.current?.linkedLegacy;
+    const sameView = () => appRef.current===app && visibleTab.current.tab==="queue" && navigation===visibleTab.current.revision &&
+      page===pageVisit.current.stamp && scope===scopeEpoch.current && device===deviceVisit.current && linked===!!telemetry.current?.linkedLegacy;
+    if (!app || !sameView() || !exactTarget() || pendingRechecks.current.has(jobId)) return;
+    const request = {abort:new AbortController(),sameView};
+    pendingRechecks.current.set(jobId, request);
     try {
-      const result = await callServerJson<{job: ComfyJob}>(app, "comfyui_get_job", {jobId, reconcile: true});
+      const result = await callServerJson<{job: ComfyJob; readback?:unknown}>(app, "comfyui_get_job", {jobId, reconcile: true},
+        request.abort.signal, () => {
+          if (!sameView() || !exactTarget()) throw Error(lang === "en"
+            ? "The original job is no longer displayed. No recheck was sent."
+            : "原任务已不在当前视图；未发出核对请求。");
+        });
+      if (!sameView()) return;
       if (result.job?.id !== jobId) throw Error("Unexpected job ID");
+      setStatusBanner(jobReadbackFeedback(result.readback, result.job, false, lang));
       await loadSnapshot();
-      setStatusBanner(t(lang, result.job.status === "unresolved" ? "stillUnresolved" : "reconciled"));
-    } catch(e) { setStatusBanner(e instanceof Error ? e.message : String(e)); }
-    finally { pendingRechecks.current.delete(jobId); }
+    } catch(e) { if(sameView() && !request.abort.signal.aborted)setStatusBanner(e instanceof Error ? e.message : String(e)); }
+    finally { if (pendingRechecks.current.get(jobId)===request) pendingRechecks.current.delete(jobId); }
   };
 
   const queueImageCurrent = (approval: QueueImageApproval) => {
@@ -2549,7 +2567,12 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                                 {lang==="en" ? "Open original job" : "查看原任务"}
                               </button>
                               {readback.canRecheck && (
-                                <button class="btn sm" onClick={()=>void recheckResult(readback.blockingReadable!)}>
+                                <button class="btn sm" onClick={() => void recheckResult(readback.blockingReadable!, () => {
+                                  const live=currentBatch(batch.id);
+                                  if (!live || live.createdAt!==batch.createdAt) return false;
+                                  const current=batchReadback(live,lang);
+                                  return current.canRecheck && current.blockingReadable===readback.blockingReadable;
+                                })}>
                                   {lang==="en" ? "Recheck original job" : "核对原任务"}
                                 </button>
                               )}
@@ -2803,7 +2826,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                         {lang === "en" ? "Job details" : "任务详情"}
                       </button>
                       {job.status === "unresolved" && (
-                        <button class="btn sm" onClick={() => void recheckResult(job.id)}>
+                        <button class="btn sm" onClick={() => void recheckResult(job.id, () => queueJobCurrent(jobTarget))}>
                           {t(lang, "recheckResult")}
                         </button>
                       )}
@@ -4514,6 +4537,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
           app={appRef.current}
           id={detailJob}
           lang={lang}
+          deviceView={JSON.stringify([visibleTab.current.revision,deviceVisit.current,scopeEpoch.current,!!state?.linkedLegacy])}
           summary={state?.jobs.find((j) => j.id === detailJob)}
           onClose={() => setDetailJob(null)}
           onAsset={(a) => handleOpenLightbox(a)}

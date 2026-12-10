@@ -141,7 +141,9 @@ test("Job details reconciles only an explicitly selected unresolved job and neve
     assert.equal(args.jobId,job.id);
     if (!args.reconcile) return reply({job});
     checks++;
-    return reply({job:checks===1?{...job,id:"wrong-job"}:checks===2?job:{...job,status:"completed",revision:2}});
+    return reply({job:checks===1?{...job,id:"wrong-job"}:checks===2?job:{...job,status:"completed",revision:2},
+      readback:checks===2?{status:"inconclusive",reason:"prompt_not_observed"}:
+        {status:"observed",source:"device_history",observedStatus:"completed"}});
   });
   await button(f,"任务详情").click();
   const dialog=f.getByRole("dialog",{name:"任务详情"});

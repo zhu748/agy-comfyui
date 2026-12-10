@@ -145,7 +145,8 @@ test('release unverified result: no success, 100%, retry or auto-reconciliation;
     const {frame:f,page,calls,errors}=await fixture(t,file,async(name,args)=>{
       if(name==='comfyui_ui_state') return {ws:{connected:true},settings:{language:'zh-CN'},jobs:[unresolved],assets:[],logs:[],workflows:[]};
       if(name==='comfyui_watch_job') return {ws:{connected:true},job:unresolved};
-      if(name==='comfyui_get_job')return {job:unresolved};
+      if(name==='comfyui_get_job')return {job:unresolved,
+        readback:{status:'inconclusive',reason:'prompt_not_observed'}};
       throw Error('Unexpected '+name);
     });
     if(file==='inline-card.html') {

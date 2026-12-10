@@ -82,7 +82,7 @@ type Session = {
 const safeURL = loopbackBase;
 // Advance through inspected catalog rows, not returned rows, so callers can
 // continue even when a name cannot be represented within the reply budget.
-function catalogNames(rows: string[], offset: number, limit: number) {
+function catalogNames(rows: readonly string[], offset: number, limit: number) {
   // Keep the complete catalog page (rows and continuation) in MCP text,
   // not only structuredContent. Leave room for the surrounding metadata.
   const byteLimit = 16 * 1024;
@@ -864,11 +864,10 @@ export class Runtime {
       }
       case 'list_nodes': {
         this.pinnedHttp(s);
-        const n = await s.engine.listNodes(a.className, signal);
-        if (a.className) return { nodes: n };
-        const names = Object.keys(n || {})
-          .filter((n) => !a.query || n.toLowerCase().includes(a.query.toLowerCase()))
-          .sort();
+        if (a.className) return { nodes: await s.engine.listNodes(a.className, signal) };
+        const all = await s.engine.listNodeNames(signal);
+        const query = a.query?.toLowerCase();
+        const names = query ? all.filter((name) => name.toLowerCase().includes(query)) : all;
         const { names: nodes, ...page } = catalogNames(names, a.offset || 0, a.limit || 100);
         return { nodes, ...page };
       }

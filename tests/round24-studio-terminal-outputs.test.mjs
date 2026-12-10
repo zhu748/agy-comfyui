@@ -64,7 +64,9 @@ test('Studio partial-output readback is explicit, pins the job and outcome, and 
       assert.equal(args.jobId,terminal.id);
       if(!args.reconcile)return reply({job:terminal});
       readbacks++;
-      return reply({job:readbacks===1?terminal:readbacks===2?{...recovered,status:'completed'}:recovered});
+      return reply({job:readbacks===1?terminal:readbacks===2?{...recovered,status:'completed'}:recovered,
+        readback:readbacks===1 ? {status:'inconclusive',reason:'terminal_outputs_not_verified',endpoint:api}
+          : {status:'observed',source:'device_history',observedStatus:'failed',endpoint:api}});
     }
     if(name==='comfyui_get_outputs'){
       assert.equal(args.jobId,terminal.id);
@@ -116,7 +118,7 @@ test('inline card explicitly recovers one authorized partial image without marki
   const {f,calls,errors}=await fixture(t,{file:'inline-card.html',initial:{job:terminal},handler(name,args){
     if(name==='comfyui_get_job'){
       assert.deepEqual(args,{jobId:terminal.id,reconcile:true});
-      return reply({job:recovered});
+      return reply({job:recovered,readback:{status:'observed',source:'device_history',observedStatus:'failed',endpoint:api}});
     }
     if(name==='comfyui_ui_job_media'){
       assert.deepEqual(args,{jobId:terminal.id,assetId:output.id,mode:'asset'});
@@ -145,4 +147,48 @@ test('a progress-only inline result does not expose a partial-output probe or im
   assert.equal(await f.locator('.inline-media-stage').count(),0);
   assert.deepEqual(calls,[]);
   assert.deepEqual(errors,[]);
+});
+
+test('Studio Queue, Job Details, and inline card distinguish device history from cached and unavailable results',opts,async t=>{
+  const unresolved=job('unresolved',1,{workflowName:'Exact receipt fixture'});
+  const receipt=(result,readback)=>reply({job:result,readback});
+  const wrongDevice={status:'not_checked',reason:'original_device_not_selected',endpoint:api};
+  const unavailable={status:'unavailable',reason:'device_read_failed',endpoint:api};
+  const queue={status:'observed',source:'device_queue',observedStatus:'queued',endpoint:api};
+  const history={status:'observed',source:'device_history',observedStatus:'completed',endpoint:api};
+  for (const surface of ['queue','details','card']) {
+    const script=[
+      [wrongDevice,unresolved,'当前未连接原 ComfyUI 设备；未核对设备。请切回原设备，不要重新提交。'],
+      [unavailable,unresolved,'无法读取原 ComfyUI 设备；结果未核实，未重新提交。'],
+      [undefined,unresolved,'服务未返回可核实的设备回执。任务快照不等于设备核对；未重新提交。'],
+      // Even when the stored job has not absorbed a queue sample yet, that
+      // sample proves only the pending stage, never a terminal outcome.
+      [queue,unresolved,'设备队列显示原任务仍在等待；不是完成凭证，未重新提交。'],
+      [history,job('completed',2),'已核对原任务；未重新提交。结果来自设备历史。'],
+    ];
+    const fixtureResult=await fixture(t,{file:surface==='card'?'inline-card.html':'studio.html',
+      initial:surface==='card'?{job:unresolved}:undefined,
+      handler(name,args) {
+        if(name==='comfyui_ui_state')return state({},[unresolved]);
+        if(name==='comfyui_get_outputs')return reply({jobId:unresolved.id,assets:[]});
+        assert.equal(name,'comfyui_get_job');
+        assert.equal(args.jobId,unresolved.id);
+        if(!args.reconcile)return reply({job:unresolved});
+        const [readback,outcome]=script.shift();
+        return receipt(outcome,readback);
+      },
+    });
+    const {f,calls,errors}=fixtureResult;
+    if(surface==='details')await f.getByRole('button',{name:'任务详情',exact:true}).click();
+    const panel=surface==='details'?f.getByRole('dialog',{name:'任务详情'}):f;
+    const probe=panel.getByRole('button',{name:'核对原任务结果',exact:true});
+    for (const [, , message] of [...script]) {
+      await probe.click();
+      await panel.getByText(message,{exact:true}).waitFor({timeout:3500});
+    }
+    assert.ok(calls.filter(c=>c.args.reconcile).length===5, surface);
+    assert.ok(!calls.some(c=>c.args.idempotencyKey), surface);
+    assert.deepEqual(errors,[], surface);
+    await fixtureResult.page.close();
+  }
 });

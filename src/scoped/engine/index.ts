@@ -59,6 +59,7 @@ const RECOVERY_HISTORY_LIMIT = 4;
 const ARCHIVE_HISTORY_LIMIT = 2;
 const ARCHIVE_BATCH = 16;
 const ARCHIVE_RECHECK_MS = 30000;
+const QUEUE_DRAIN_RETRY_MS = 140;
 type RecoveryOptions = { target?: IndexedStoredJob; offline?: boolean; explicit?: boolean; scope?: string };
 type HistoryObservation = 'terminal' | 'present' | 'absent' | 'unverified';
 // Internal coordinator hook: hold the local operator's grant lock through the
@@ -198,8 +199,8 @@ export class JobEngine extends EventEmitter {
   private queueDrainRevision = 0;
   private queueDrainReads = new WeakMap<IndexedStoredJob, { revision: number; signal: AbortSignal }>();
   private lastEventAt?: number;
-  private nodeCache?: { base: string; at: number; value: Record<string, any> };
-  private nodeFlight?: Promise<Record<string, any>>;
+  private nodeCache?: { base: string; at: number; names: readonly string[] };
+  private nodeFlight?: Promise<readonly string[]>;
   private readonly maxPreview: number;
   private readonly httpMs: number;
   private readonly wsMs: number;
@@ -686,28 +687,35 @@ export class JobEngine extends EventEmitter {
     const x = await json(target, '/system_stats', { signal }, this.httpMs, 1024 * 1024);
     return projectComfySystemStats(x);
   }
-  async listNodes(className?: string, signal?: AbortSignal): Promise<Record<string, any>> {
+  async listNodes(className: string, signal?: AbortSignal): Promise<Record<string, any>> {
     this.enforceOpen();
     signal?.throwIfAborted();
-    if (className !== undefined && !classOk(className)) throw Error('Invalid node class name.');
-    if (className)
-      return await json(
-        this.base,
-        '/object_info/' + encodeURIComponent(className),
-        { signal },
-        this.httpMs,
-        4 * 1024 * 1024,
-      );
+    if (!classOk(className)) throw Error('Invalid node class name.');
+    const selection = this.recoveryAbort.signal;
+    return await json(
+      this.base,
+      '/object_info/' + encodeURIComponent(className),
+      { signal: signal ? AbortSignal.any([signal, selection]) : selection },
+      this.httpMs,
+      4 * 1024 * 1024,
+    );
+  }
+  async listNodeNames(signal?: AbortSignal): Promise<readonly string[]> {
+    this.enforceOpen();
+    signal?.throwIfAborted();
     if (this.nodeCache?.base === this.base && Date.now() - this.nodeCache.at < 120000)
-      return clone(this.nodeCache.value);
+      return this.nodeCache.names;
     if (!this.nodeFlight) {
       const b = this.base;
       const endpoint = this.recoveryAbort.signal;
       const p = json(b, '/object_info', { signal: endpoint }, Math.max(this.httpMs, 20000), 40 * 1024 * 1024).then((x) => {
         endpoint.throwIfAborted();
         if (!isObj(x)) throw Error('Invalid node catalog.');
-        if (this.base === b) this.nodeCache = { base: b, at: Date.now(), value: x };
-        return x;
+        // The name page never uses node definitions. Project once before
+        // caching/coalescing so several studios need not hold entire schemas.
+        const names = Object.freeze(Object.keys(x).sort());
+        this.nodeCache = { base: b, at: Date.now(), names };
+        return names;
       });
       this.nodeFlight = p;
       p.finally(() => {
@@ -715,11 +723,10 @@ export class JobEngine extends EventEmitter {
       }).catch(() => {});
     }
     // A caller that drops its read must release the endpoint gate even if a
-    // different caller still needs the coalesced catalog. Tie the actual HTTP
-    // fetch to the endpoint lifetime, not to its first requesting caller.
-    const catalog = await waitForCaller(this.nodeFlight, signal);
+    // different caller still needs the coalesced catalog.
+    const names = await waitForCaller(this.nodeFlight, signal);
     signal?.throwIfAborted();
-    return clone(catalog);
+    return names;
   }
   async listModels(folder?: string, signal?: AbortSignal): Promise<string[]> {
     if (folder !== undefined && !safePart(folder)) throw Error('Invalid model folder.');
@@ -1201,9 +1208,21 @@ export class JobEngine extends EventEmitter {
     // Do not infer completion from a global count, nor query history at idle.
     const observation = { revision: this.queueDrainRevision, signal };
     this.queueDrainReads.set(s, observation);
-    void this.recoveryHistory(false, async () => {
-      if (eligible()) await this.history(s, false, this.httpMs, signal, true);
-    }, signal).catch(() => {}).finally(() => {
+    const currentDrain = () => eligible() && this.queueRemaining === 0 &&
+      this.queueDrainRevision === observation.revision;
+    const read = () => this.recoveryHistory(false, () => currentDrain()
+      ? this.history(s, false, this.httpMs, signal, true)
+      : Promise.resolve('unverified' as const), signal);
+    const observe = async () => {
+      const first = await read();
+      // A quiet device/proxy can publish history just after the idle status.
+      // Only an exact empty response gets one more chance. Never hold a
+      // recovery slot during the grace period, and don't trust missing rows.
+      if (first !== 'absent' || !currentDrain()) return;
+      await pause(QUEUE_DRAIN_RETRY_MS, undefined, { signal });
+      if (currentDrain()) await read();
+    };
+    void observe().catch(() => {}).finally(() => {
       if (this.queueDrainReads.get(s) !== observation) return;
       this.queueDrainReads.delete(s);
       // Coalesce bursts to the most recent actual transition, not a retry loop.

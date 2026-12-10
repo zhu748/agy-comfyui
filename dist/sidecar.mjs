@@ -7524,15 +7524,38 @@ var ComfyClient = class {
   async interruptActive(promptId, beforeDispatch, signal) {
     await this.queueMutation("/interrupt", promptId ? { prompt_id: promptId } : {}, false, beforeDispatch, signal);
   }
-  async freeMemory(unloadModels = true, freeMemory = true) {
-    await this.requestJson("/free", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        unload_models: unloadModels,
-        free_memory: freeMemory
-      })
-    });
+  async freeMemory(unloadModels = true, freeMemory = true, guard = {}) {
+    let dispatched = false, httpStatus;
+    try {
+      const response = await this.requestRaw("/free", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ unload_models: unloadModels, free_memory: freeMemory })
+      }, 15e3, false, () => {
+        guard.signal?.throwIfAborted();
+        guard.beforeDispatch?.();
+        dispatched = true;
+      }, guard.signal);
+      httpStatus = response.status;
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {
+        });
+        if ([400, 401, 403, 404, 405, 409, 413, 415, 422, 501].includes(httpStatus))
+          return { requestStatus: "rejected", reason: "device_rejected", httpStatus };
+        return { requestStatus: "unconfirmed", reason: "transport_failed", httpStatus };
+      }
+      if (isHtml(contentMime(response)) || ![200, 204].includes(httpStatus)) {
+        await response.body?.cancel().catch(() => {
+        });
+        return { requestStatus: "unconfirmed", reason: "unexpected_ack", httpStatus };
+      }
+      const body = (await readBounded(response, 4096)).toString("utf8").trim();
+      if (body && !/^\{\s*\}$/.test(body))
+        return { requestStatus: "unconfirmed", reason: "unexpected_ack", httpStatus };
+      return { requestStatus: "acknowledged", reason: "device_ack", httpStatus };
+    } catch {
+      return dispatched ? { requestStatus: "unconfirmed", reason: "transport_failed", httpStatus } : { requestStatus: "not_sent", reason: "preflight_failed" };
+    }
   }
   async uploadMedia(buffer, filename, options = {}) {
     const endpoint = this.baseUrl;
@@ -8151,7 +8174,9 @@ var conditioningRoutes = new Map([
     "FluxGuidance",
     "ControlNetApply",
     "StyleModelApply",
-    "ReferenceLatent"
+    "ReferenceLatent",
+    "FluxKontextMultiReferenceLatentMethod",
+    "ConditioningSetAreaPercentageVideo"
   ].map((name) => [name, [["conditioning"]]]),
   ["ConditioningSetProperties", [["cond_NEW"]]],
   ["ConditioningSetPropertiesAndCombine", [["cond", "cond_NEW"]]],
@@ -8160,12 +8185,18 @@ var conditioningRoutes = new Map([
   ["PairConditioningSetPropertiesAndCombine", [["positive", "positive_NEW"], ["negative", "negative_NEW"]]],
   ["PairConditioningCombine", [["positive_A", "positive_B"], ["negative_A", "negative_B"]]],
   ["PairConditioningSetDefaultCombine", [["positive", "positive_DEFAULT"], ["negative", "negative_DEFAULT"]]],
+  // The negative output of ReferenceMultiLatent falls back to positive when its optional input is absent.
+  ["ReferenceMultiLatent", [["positive"], ["negative"]]],
   ...[
     "ControlNetApplyAdvanced",
+    "ControlNetApplySD3",
     "InpaintModelConditioning",
     "InstructPixToPixConditioning",
     "SD_4XUpscale_Conditioning",
     "LTXVConditioning",
+    "LTXVAddGuide",
+    "LTXVAddLatentGuide",
+    "LTXVCropGuides",
     "WanImageToVideo",
     "WanFirstLastFrameToVideo",
     "WanVaceToVideo",
@@ -8276,7 +8307,8 @@ function promptRoleEvidence(g, info) {
           addRole(link[0]);
       }
     } else {
-      for (const field2 of conditioningRoutes.get(n.class_type)?.[slot] ?? []) {
+      const fields2 = n.class_type === "ReferenceMultiLatent" && slot === 1 && !Object.hasOwn(n.inputs, "negative") ? ["positive"] : conditioningRoutes.get(n.class_type)?.[slot] ?? [];
+      for (const field2 of fields2) {
         const link = n.inputs[field2];
         if (isApiLink(link)) stack.push([link[0], link[1], n.class_type === ZERO_CONDITIONING ? "zeroed" : role]);
       }
@@ -10443,6 +10475,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
     if (!studioScope || !/^[A-Za-z0-9_-]{8,128}$/.test(promptId)) throw Error("\u9700\u8981\u5F53\u524D\u4F1A\u8BDD\u4EE5\u53CA\u6709\u6548\u7684 ComfyUI prompt_id\u3002");
     const endpoint = this.client.getBaseUrl();
     const connection = this.client.getEndpointSignal?.();
+    const signal = options.signal && connection ? AbortSignal.any([options.signal, connection]) : options.signal ?? connection;
     let associatedJobId;
     const assertEndpoint = () => {
       options.signal?.throwIfAborted();
@@ -10474,19 +10507,19 @@ var JobManager = class _JobManager extends EventEmitter2 {
       if (options.stillSelected && known.comfyEndpointInferred)
         throw Error("\u65E0\u6CD5\u6838\u5BF9\u5DF2\u5173\u8054\u4EFB\u52A1\u7684\u5F53\u524D\u8EAB\u4EFD\u3002");
       associatedJobId = known.id;
-      await readOnSelection(() => this.reconcileSingleJob(known.id));
+      await readOnSelection(() => this.reconcileSingleJob(known.id, false, "external", signal));
       const latest2 = readOwned(known.id);
       assertEndpoint();
       return latest2;
     }
-    const queue = await readOnSelection(() => this.client.getQueue());
+    const queue = await readOnSelection(() => this.client.getQueue(signal));
     const runningMatches = queue.queue_running.filter((row2) => row2[1] === promptId);
     const pending = pendingQueueOrder(queue.queue_pending);
     const rank = pending.rows.findIndex((row2) => row2[1] === promptId);
     if (runningMatches.length + pending.rows.filter((row2) => row2[1] === promptId).length > 1)
       throw Error("\u5F53\u524D\u8BBE\u5907\u8FD4\u56DE\u4E86\u91CD\u590D\u7684 prompt_id\uFF0C\u65E0\u6CD5\u552F\u4E00\u5173\u8054\u4EFB\u52A1\u3002");
     const running = runningMatches[0];
-    const response = running || rank >= 0 ? void 0 : await readOnSelection(() => this.client.getHistory(promptId));
+    const response = running || rank >= 0 ? void 0 : await readOnSelection(() => this.client.getHistory(promptId, void 0, signal));
     const history = response && Object.hasOwn(response, promptId) ? response[promptId] : void 0;
     if (!running && rank < 0 && !history) throw Error("\u5728\u5F53\u524D\u8BBE\u5907\u961F\u5217\u548C\u5386\u53F2\u4E2D\u627E\u4E0D\u5230\u6B64 prompt_id\u3002");
     const row = running || pending.rows[rank] || history?.prompt;
@@ -12088,6 +12121,7 @@ var RECOVERY_HISTORY_LIMIT = 4;
 var ARCHIVE_HISTORY_LIMIT = 2;
 var ARCHIVE_BATCH = 16;
 var ARCHIVE_RECHECK_MS = 3e4;
+var QUEUE_DRAIN_RETRY_MS = 140;
 var idOk = (x) => typeof x === "string" && /^[a-zA-Z0-9._-]{1,160}$/.test(x) && x !== "." && x !== "..";
 var validQueueRows = (value) => Array.isArray(value) && value.every((row) => Array.isArray(row) && idOk(row[1]));
 var nodeOk = (x) => typeof x === "string" && /^[a-zA-Z0-9._:-]{1,240}$/.test(x) && ![".", "..", "__proto__", "prototype", "constructor"].includes(x);
@@ -12633,25 +12667,30 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
   async listNodes(className, signal) {
     this.enforceOpen();
     signal?.throwIfAborted();
-    if (className !== void 0 && !classOk(className)) throw Error("Invalid node class name.");
-    if (className)
-      return await json(
-        this.base,
-        "/object_info/" + encodeURIComponent(className),
-        { signal },
-        this.httpMs,
-        4 * 1024 * 1024
-      );
+    if (!classOk(className)) throw Error("Invalid node class name.");
+    const selection = this.recoveryAbort.signal;
+    return await json(
+      this.base,
+      "/object_info/" + encodeURIComponent(className),
+      { signal: signal ? AbortSignal.any([signal, selection]) : selection },
+      this.httpMs,
+      4 * 1024 * 1024
+    );
+  }
+  async listNodeNames(signal) {
+    this.enforceOpen();
+    signal?.throwIfAborted();
     if (this.nodeCache?.base === this.base && Date.now() - this.nodeCache.at < 12e4)
-      return clone(this.nodeCache.value);
+      return this.nodeCache.names;
     if (!this.nodeFlight) {
       const b = this.base;
       const endpoint = this.recoveryAbort.signal;
       const p = json(b, "/object_info", { signal: endpoint }, Math.max(this.httpMs, 2e4), 40 * 1024 * 1024).then((x) => {
         endpoint.throwIfAborted();
         if (!isObj(x)) throw Error("Invalid node catalog.");
-        if (this.base === b) this.nodeCache = { base: b, at: Date.now(), value: x };
-        return x;
+        const names2 = Object.freeze(Object.keys(x).sort());
+        this.nodeCache = { base: b, at: Date.now(), names: names2 };
+        return names2;
       });
       this.nodeFlight = p;
       p.finally(() => {
@@ -12659,9 +12698,9 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
       }).catch(() => {
       });
     }
-    const catalog = await waitForCaller(this.nodeFlight, signal);
+    const names = await waitForCaller(this.nodeFlight, signal);
     signal?.throwIfAborted();
-    return clone(catalog);
+    return names;
   }
   async listModels(folder, signal) {
     if (folder !== void 0 && !safePart(folder)) throw Error("Invalid model folder.");
@@ -13055,9 +13094,15 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     if (!eligible() || this.queueDrainReads.get(s)?.signal === signal) return;
     const observation2 = { revision: this.queueDrainRevision, signal };
     this.queueDrainReads.set(s, observation2);
-    void this.recoveryHistory(false, async () => {
-      if (eligible()) await this.history(s, false, this.httpMs, signal, true);
-    }, signal).catch(() => {
+    const currentDrain = () => eligible() && this.queueRemaining === 0 && this.queueDrainRevision === observation2.revision;
+    const read = () => this.recoveryHistory(false, () => currentDrain() ? this.history(s, false, this.httpMs, signal, true) : Promise.resolve("unverified"), signal);
+    const observe = async () => {
+      const first = await read();
+      if (first !== "absent" || !currentDrain()) return;
+      await pause(QUEUE_DRAIN_RETRY_MS, void 0, { signal });
+      if (currentDrain()) await read();
+    };
+    void observe().catch(() => {
     }).finally(() => {
       if (this.queueDrainReads.get(s) !== observation2) return;
       this.queueDrainReads.delete(s);
@@ -14704,9 +14749,10 @@ var Runtime = class {
       }
       case "list_nodes": {
         this.pinnedHttp(s);
-        const n = await s.engine.listNodes(a.className, signal);
-        if (a.className) return { nodes: n };
-        const names = Object.keys(n || {}).filter((n2) => !a.query || n2.toLowerCase().includes(a.query.toLowerCase())).sort();
+        if (a.className) return { nodes: await s.engine.listNodes(a.className, signal) };
+        const all = await s.engine.listNodeNames(signal);
+        const query = a.query?.toLowerCase();
+        const names = query ? all.filter((name) => name.toLowerCase().includes(query)) : all;
         const { names: nodes, ...page } = catalogNames(names, a.offset || 0, a.limit || 100);
         return { nodes, ...page };
       }
@@ -15481,6 +15527,7 @@ import { EventEmitter as EventEmitter5 } from "node:events";
 var BINARY_PREVIEW_IMAGE = 1;
 var BINARY_TEXT = 3;
 var BINARY_PREVIEW_IMAGE_WITH_METADATA = 4;
+var SOCKET_CLOSE_GRACE_MS = 750;
 var MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024;
 var MAX_PREVIEW_METADATA_BYTES = 64 * 1024;
 var MAX_BINARY_TEXT_READ_BYTES = TEXT_OUTPUT_LIMITS.maxUnits * 3 + 4;
@@ -15515,6 +15562,7 @@ var ComfyWsMonitor = class extends EventEmitter5 {
   allowRemote;
   apiWs = false;
   ws = null;
+  retiringSocket = null;
   reconnectTimer = null;
   heartbeatTimer = null;
   pongTimeoutTimer = null;
@@ -15648,13 +15696,13 @@ var ComfyWsMonitor = class extends EventEmitter5 {
   }
   start() {
     this.closedExplicitly = false;
-    if (this.ws || this.reconnectTimer) return;
+    if (this.ws || this.retiringSocket || this.reconnectTimer) return;
     this.openSocket();
   }
   reconnectNow() {
     this.closedExplicitly = false;
     this.clearReconnectTimer();
-    this.teardownSocket();
+    this.reconnecting = true;
     this.reconnectAttempt = 0;
     this.apiWs = false;
     this.openSocket();
@@ -15715,25 +15763,29 @@ var ComfyWsMonitor = class extends EventEmitter5 {
     this.queueRemaining = 0;
     this.serverFeatures = void 0;
     this.lastEventAt = void 0;
-    if (this.ws) {
-      const sock = this.ws;
-      this.ws = null;
-      sock.removeAllListeners();
-      sock.on("error", () => {
-      });
-      try {
-        if (sock.readyState === wrapper_default.CONNECTING) {
-          sock.terminate();
-        } else {
-          sock.close();
-        }
-      } catch {
-      }
-    }
+    const sock = this.ws;
+    if (!sock) return;
+    this.ws = null;
+    sock.removeAllListeners();
+    sock.on("error", () => {
+    });
+    if (sock.readyState === wrapper_default.CLOSED) return;
+    this.retiringSocket = sock;
+    const timer = setTimeout(() => sock.terminate(), SOCKET_CLOSE_GRACE_MS);
+    timer.unref();
+    sock.once("close", () => {
+      clearTimeout(timer);
+      if (this.retiringSocket !== sock) return;
+      this.retiringSocket = null;
+      this.openSocket();
+    });
+    if (sock.readyState === wrapper_default.CONNECTING) sock.terminate();
+    else sock.close();
   }
   openSocket() {
-    if (this.closedExplicitly) return;
+    if (this.closedExplicitly || this.retiringSocket) return;
     this.teardownSocket();
+    if (this.retiringSocket) return;
     const wsUrl = this.buildWsUrl();
     logger.debug("ws-monitor", `Connecting to ${wsUrl}`);
     let sock;

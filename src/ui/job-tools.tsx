@@ -7,6 +7,7 @@ import { classifySubmission, jobSubmissionState, recordedRejection, type Submiss
 import { t, formatDuration } from "./i18n.js";
 import { IconRefresh, IconAssets } from "./icons.js";
 import { JobTextPreviews, JobTextReader } from "./job-text-output.js";
+import { jobReadbackFeedback } from "./job-readback.js";
 
 type App = ReturnType<typeof createStudioApp>;
 type RetryStage = "ready" | "confirm" | "pending" | "unknown" | "unrecorded";
@@ -145,7 +146,7 @@ export function RetryJob({
   );
 }
 
-type JobResponse = { job: ComfyJob; notificationDelivery?: string };
+type JobResponse = { job: ComfyJob; notificationDelivery?: string; readback?:unknown };
 export const partialTerminal = (job?: ComfyJob | null) => job?.status === "failed" || job?.status === "canceled";
 export const completedLinkedJob = (job?: (ComfyJob & {guarded?:boolean}) | null) =>
   job?.guarded === true && job.status === "completed";
@@ -166,16 +167,20 @@ type DetailProps = {
   app: App;
   id: string;
   summary?: ComfyJob;
+  deviceView: string;
   lang: UiLanguage;
   onClose: () => void;
   onAsset: (a: AssetRecord) => void;
 };
 
-export function JobDetails({ app, id, summary, lang, onClose, onAsset }: DetailProps) {
+export function JobDetails({ app, id, summary, deviceView, lang, onClose, onAsset }: DetailProps) {
   const [reply, setReply] = useState<JobResponse | null>(null);
   const [assets, setAssets] = useState<AssetRecord[]>([]);
   const [error, setError] = useState("");
-  const [deviceRead, setDeviceRead] = useState<"busy" | "pending" | "checked" | "still-unresolved" | "reconciled">();
+  const [checking, setChecking] = useState(false);
+  const [deviceRead, setDeviceRead] = useState<string>();
+  const liveDeviceView = useRef(deviceView);
+  liveDeviceView.current = deviceView;
   const [revision, setRevision] = useState(0);
   const [n, setN] = useState(30);
   const close = useRef<HTMLButtonElement>(null);
@@ -183,25 +188,37 @@ export function JobDetails({ app, id, summary, lang, onClose, onAsset }: DetailP
   useEffect(() => {
     close.current?.focus();
   }, []);
+  useLayoutEffect(() => {
+    if (request.current?.reconcile) {
+      request.current.controller.abort();
+      request.current = undefined;
+    }
+    setChecking(false);
+    setDeviceRead(undefined);
+  }, [deviceView]);
   const read = async (observedStatus?: ComfyJob["status"]) => {
     if (request.current?.reconcile) return;
     request.current?.controller.abort();
     const current = {controller: new AbortController(), reconcile: observedStatus !== undefined};
     request.current = current;
     const {signal} = current.controller;
+    const fresh = () => !signal.aborted && (!current.reconcile || liveDeviceView.current === deviceView);
     setError("");
-    if (current.reconcile) setDeviceRead("busy");
-    else setDeviceRead(undefined);
+    setChecking(current.reconcile);
+    if (current.reconcile) setDeviceRead(undefined);
     try {
       const r = await callServerJson<JobResponse>(app, "comfyui_get_job",
-        { jobId: id, ...(current.reconcile ? {reconcile: true} : {}) }, signal);
+        { jobId: id, ...(current.reconcile ? {reconcile: true} : {}) }, signal, () => {
+          if (!fresh()) throw Error(t(lang, "readbackDeviceChanged"));
+        });
       if (current.reconcile && (r.job?.id !== id ||
         observedStatus !== "unresolved" && r.job.status !== observedStatus))
         throw Error(t(lang, "terminalOutputMismatch"));
       if (r.job?.id !== id) throw Error("返回任务与所选任务不符。");
-      if (signal.aborted) return;
+      if (!fresh()) return;
       setReply(r);
       setAssets([]);
+      if (current.reconcile) setDeviceRead(jobReadbackFeedback(r.readback, r.job, observedStatus !== "unresolved", lang));
       if (r.job.status === "completed" || r.job.outputs?.length) {
         const x = await callServerJson<{ jobId?: string; assets?: AssetRecord[] }>(
           app,
@@ -209,21 +226,17 @@ export function JobDetails({ app, id, summary, lang, onClose, onAsset }: DetailP
           { jobId: id, includeImage: false, limit: 50 },
           signal,
         );
-        if (!signal.aborted && (!x.jobId || x.jobId === id)) {
+        if (fresh() && (!x.jobId || x.jobId === id)) {
           setAssets((x.assets ?? []).filter((a) => a.jobId === id));
         }
       }
-      if (!signal.aborted && current.reconcile)
-        setDeviceRead(observedStatus === "unresolved"
-          ? (r.job.status === "unresolved" ? "still-unresolved" : "reconciled")
-          : (r.job.pendingTerminalOutputs ? "pending" : "checked"));
     } catch (e) {
-      if (!signal.aborted) {
-        setDeviceRead(undefined);
-        setError(e instanceof Error ? e.message : String(e));
-      }
+      if (fresh()) setError(e instanceof Error ? e.message : String(e));
     } finally {
-      if (current === request.current) request.current = undefined;
+      if (current === request.current) {
+        request.current = undefined;
+        if (fresh()) setChecking(false);
+      }
     }
   };
   useEffect(() => () => {
@@ -425,28 +438,23 @@ export function JobDetails({ app, id, summary, lang, onClose, onAsset }: DetailP
             )}
 
             <div class="modal-footer">
-              <button class="btn sm" disabled={deviceRead === "busy"} onClick={() => setRevision((x) => x + 1)}>
+              <button class="btn sm" disabled={checking} onClick={() => {setDeviceRead(undefined);setRevision((x) => x + 1);}}>
                 <IconRefresh size={12} />
                 {show ? "Refresh outputs and delivery status" : "重新读取输出及投递状态"}
               </button>
               {readbackJob?.pendingTerminalOutputs === true && (
-                <button class="btn sm" disabled={deviceRead === "busy"}
+                <button class="btn sm" disabled={checking}
                   onClick={() => void read(readbackJob.status)}>
-                  {t(lang, deviceRead === "busy" ? "checkingPartialOutputs" : "checkPartialOutputs")}
+                  {t(lang, checking ? "checkingPartialOutputs" : "checkPartialOutputs")}
                 </button>
               )}
               {reply?.job?.id === id && reply.job.status === "unresolved" && job.status === "unresolved" && (
-                <button class="btn sm" disabled={deviceRead === "busy"} onClick={() => void read("unresolved")}>
+                <button class="btn sm" disabled={checking} onClick={() => void read("unresolved")}>
                   {t(lang, "recheckResult")}
                 </button>
               )}
             </div>
-            {(deviceRead === "pending" || deviceRead === "checked") && (
-              <p role="status">{t(lang, deviceRead === "pending" ? "partialOutputsPending" : "partialOutputsChecked")}</p>
-            )}
-            {(deviceRead === "still-unresolved" || deviceRead === "reconciled") && (
-              <p role="status">{t(lang, deviceRead === "still-unresolved" ? "stillUnresolved" : "reconciled")}</p>
-            )}
+            {deviceRead && <p role="status">{deviceRead}</p>}
           </>
         )}
       </section>

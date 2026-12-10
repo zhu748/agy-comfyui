@@ -520,7 +520,10 @@ describe("GitHub main-branch update detection & self-updater", () => {
         'import fs from "node:fs";',
         'const [cmd] = process.argv.slice(2);',
         `fs.appendFileSync(${JSON.stringify(cwdLog)}, cmd + ":" + process.cwd() + "\\n");`,
-        'if (cmd === "inspect") { console.log(JSON.stringify({ installed: true, version: "0.2.3-beta.1", integrity: "verified", pluginEnabled: true, canRequireEnabledForUninstall: true })); }',
+        `if (cmd === "inspect") { const version=JSON.parse(fs.readFileSync(${JSON.stringify(path.join(pluginDir,"plugin.json"))}, "utf8")).version;
+          console.log(JSON.stringify({ installed: true, version, integrity: "verified", hostRegistration: "recognized",
+            sidecarDefinition: fs.existsSync(${JSON.stringify(path.join(pluginDir,"sidecars/comfyui-watcher/sidecar.json"))}),
+            pluginEnabled: true, canRequireEnabledForUninstall: true })); }`,
         `else if (cmd === "uninstall") { if (!process.argv.includes("--require-enabled")) process.exit(42); fs.rmSync(${JSON.stringify(pluginDir)}, { recursive: true, force: true }); }`,
       ].join("\n");
       fs.mkdirSync(path.join(pluginDir, "scripts/windows"), { recursive: true });
@@ -555,6 +558,8 @@ describe("GitHub main-branch update detection & self-updater", () => {
           "agy-comfyui-main/dist/scoped/configure.mjs": enc("// configure\n"),
           "agy-comfyui-main/dist/scoped/hook.mjs": enc("// scoped-hook\n"),
           "agy-comfyui-main/skills/comfyui-studio/SKILL.md": enc("---\nname: comfyui-studio\ndescription: test\n---\n"),
+          "agy-comfyui-main/rules/AGENTS.md": enc("Use the plugin for ComfyUI jobs."),
+          "agy-comfyui-main/sidecars/comfyui-watcher/sidecar.json": fs.readFileSync(path.join(pluginDir,"sidecars/comfyui-watcher/sidecar.json")),
           "agy-comfyui-main/scripts/windows/manage.mjs": enc(newManageScript),
         }),
       );
@@ -589,7 +594,7 @@ describe("GitHub main-branch update detection & self-updater", () => {
         assert.equal(managedRes.updated, true);
         assert.equal(managedRes.method, "agy_managed_reinstall");
         const recordedCwds = fs.readFileSync(cwdLog, "utf8").trim().split("\n");
-        assert.equal(recordedCwds.length, 2);
+        assert.deepEqual(recordedCwds.map(row => row.split(":")[0]), ["inspect", "uninstall", "inspect"]);
         for (const line of recordedCwds) {
           assert.ok(!line.endsWith(":" + pluginDir), `Child manage.mjs must not lock pluginRoot as CWD: ${line}`);
         }

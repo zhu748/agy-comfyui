@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1061,20 +1062,42 @@ async function applyCheckedUpdate(options: UpdateOptions, root: string): Promise
         if (checked.canRequireEnabledForUninstall !== true)
           throw Error("当前管理脚本不能在卸载时复核插件是否仍启用，未卸载或更新。请保留现有安装。");
         const updatesRoot = path.join(options.dataDir || path.join(os.homedir(), ".gemini", "agy-comfyui"), "updates");
-        const backup = snapshotManagedInstall(info.pluginRoot, updatesRoot);
         const common = { env: extraEnv, encoding: "utf8" as const, timeout: 120000, windowsHide: true };
+        // A managed installer can exit successfully even when it didn't install
+        // the intended build. Equal manifest versions are common on this branch.
+        // Capture the candidate before handing it to another process; compare the
+        // installed runtime and host readback before discarding the old backup.
+        const fingerprint = (dir:string, rel:string) => {
+          const file = path.join(dir, rel);
+          if (!fs.lstatSync(file, {throwIfNoEntry:false})?.isFile()) throw Error("未找到预期的安装文件：" + rel);
+          return createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+        };
+        const expectedRuntime = [...REQUIRED_RUNTIME_FILES, BUILD_ORIGIN, "rules/AGENTS.md", "scripts/windows/manage.mjs",
+          ...(info.receiptSidecar ? ["sidecars/comfyui-watcher/sidecar.json"] : [])]
+          .map(rel => [rel, fingerprint(stageDir, rel)] as const);
+        const backup = snapshotManagedInstall(info.pluginRoot, updatesRoot);
+        const backupInspect = () => JSON.parse(execFileSync(process.execPath,
+          [path.join(backup, "scripts", "windows", "manage.mjs"), "inspect"], { ...common, cwd: stageDir }));
         const cleanupWarning = managedHandoff(backup, () => {
           execFileSync(process.execPath, [oldManage, "uninstall", "--require-enabled"], { ...common, cwd: stageDir });
           execFileSync(process.execPath, [newManage, "install", ...sidecarFlag], { ...common, cwd: stageDir });
+          const actual = backupInspect();
+          if (actual.installed !== true || actual.integrity !== "verified" || actual.version !== stagedVersion ||
+              actual.hostRegistration !== "recognized" || actual.pluginEnabled !== true ||
+              actual.sidecarDefinition !== info.receiptSidecar ||
+              expectedRuntime.some(([rel, hash]) => fingerprint(info.pluginRoot, rel) !== hash))
+            throw Error("受管安装的宿主登记、启用状态或运行文件与目标提交不一致。");
         }, () => {
           const rows = JSON.parse(execFileSync(agyCli, ["plugin", "list", "--json"], { ...common, cwd: stageDir }));
           return Array.isArray(rows) && !rows.some((row) => String(row?.name).toLowerCase() === UPDATE_REPO_NAME)
             && !fs.lstatSync(info.pluginRoot, { throwIfNoEntry: false });
         }, () => {
           execFileSync(agyCli, ["plugin", "install", backup], { ...common, cwd: stageDir });
-          const restored = JSON.parse(execFileSync(process.execPath,
-            [path.join(backup, "scripts", "windows", "manage.mjs"), "inspect"], { ...common, cwd: stageDir }));
-          if (restored.version !== info.currentVersion || restored.installed !== true || restored.integrity !== "verified") {
+          const restored = backupInspect();
+          const receipt = "agy-comfyui.install-receipt.json";
+          if (restored.version !== info.currentVersion || restored.installed !== true || restored.integrity !== "verified" ||
+              restored.pluginEnabled !== true || restored.sidecarDefinition !== info.receiptSidecar ||
+              fingerprint(info.pluginRoot, receipt) !== fingerprint(backup, receipt)) {
             throw Error("没有原版恢复成功的收据。");
           }
         });

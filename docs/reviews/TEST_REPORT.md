@@ -1,3 +1,38 @@
+# 第三十七轮：按分支改图，按原设备核对管理操作
+
+连续审查第 23 轮。从干净提交 `7fd18346b5e9e41426794ed17b8072abe9e40bb3` 的 **445 个跟踪路径**独立划分范围：103 个 `src/`、23 个 `scripts/`、261 个 `tests/`（含测试夹具和手工验收脚本）、7 个已构建入口、19 个文档，另有 32 个根配置、CI、示例、规则、技能与资源路径。下面区分审阅、基线反例、真实设备和宿主证据；测试总数不能代替覆盖率。
+
+| 分区和复查入口 | 发现及验证 |
+| --- | --- |
+| MCP/AI：`src/mcp/{server,tools,scoped-registry,scoped-calls,call-scope,catalog-page,workflow-catalog,retry-source,queue-attach-receipt,*-catalog*,ui-bridge}`；`src/merged/{context,projection,guarded-ui,legacy-media,receipts,submissions,ui-events,node-policy,directory-policy,workflow-identity}`。入口是构建后的 stdio、`comfyui_control`、`ui_job_action`、合并输出查询 | 基线三个新 stdio 反例分别把代理 HTML 误报为释放成功、撤回请求后仍留着选路请求、并发隐藏时仍交付旧目录。修后 POST 之前再次固定设备/取消令牌；按 HTTP 状态、有限应答和发送边界区分四种结果，不报告释放字节数。目录图片读完复核分页、可见性和关联工作室；过期结果不交付。不是跨进程永久一致快照，也不能撤销已发字节。见 `fresh23-mcp-control-evidence`。 |
+| 工作流：`src/workflows/{analyze,conditioning,connection-view,convert,edge-draft,graph,input-schema,node-dependencies,outputs,parameter-page,params,reference-name,seed,skillpack,transfer}`；`src/scoped/library/{graph,index,README}`；五份 API 示例及说明。入口是 import/get/validate/run、Studio 导入和另存 | 顺着画布/API 优先级、子图与控件、精确 Seed、裁剪输出、动态输入、参数映射和 ZIP 引用审阅。两个可执行分支时，基线仅选一个输出也因另一支的文本误判歧义。新版本仅在实况核实的保留图中消歧，双支仍拒绝，定向旧名不漂移，原图不变。增加七类内置条件路由，包括 ReferenceMultiLatent 缺少可选负向输入时的实际回退；按输出槽而不是遍历所有输入。三个专项在基线上失败，修后 stdio 查询、预演和受控派发核对到确切图。没有给这些类增加执行授权。 |
+| 原生传输/任务：全部 `src/comfyui/`、`src/jobs/`、`src/store/store.ts`，`src/{sidecar,hooks}/main.ts`、共享作业类型/终态/文本及日志，`hooks.json`、watcher 清单。入口是 `attach_job`、`reconnect_ws`、队列、指定历史、Sidecar 与 Hook | 对照 ComfyUI 服务端 `/ws` 按 clientId 登记与清理时机。原来旧连接关闭可能清除新连接登记，插件看起来已连通却收不到进度。修后同一客户端串行交接，合并重复请求，停止可覆盖前一意图；不为重连换作业标识。另一基线反例：撤回 attach 已返回取消，但设备 GET 仍被挂住；现在新关联及原有关联的队列或指定历史可撤回，不创建新归属、不写设备。见 `fresh23-native-reconnect`、`jobs-queue-attach-r11`。 |
+| 兼容引擎：`src/scoped/{configure,hook,contracts}`、`engine/{index,store,transport,types,text-output}`、`service/{runtime,broker,gate,common,classic-route,operator,watcher}`。入口包括显式旧会话的 list_nodes、run、被动 get_job、wait/取消及通知同意门 | 功能性反例是忙→闲后首次指定历史尚空且此后设备沉默，任务一直显示排队。修后只在该次空闲仍有效、且首次真为空表时再查一次；新忙状态会撤销后续读取。两次均无历史仍不猜，重复空闲帧不引发轮询。性能反例是两次节点名查询两次深拷贝大定义；现在只缓存已排序只读名称，按类读详细定义不变。见 `scoped/review/fresh23-scoped-quiet-history`。 |
+| Studio 和内联卡：`src/ui/{studio,inline-card,rpc,job-tools,job-text-output,device-queue,operator-readback,batch-readback,archive-thumbnails,media,submission-recovery,workflow-editor,workflow-readback,workflow-revision,workflow-skill-editor,node-candidate-review,i18n,icons,styles}` 及新 `job-readback.ts`。覆盖队列/详情/批次、画廊、工作流/技能、设置与迁移 | 在实际 Chromium 的 MCP Apps 测试父页观察基线：离开队列后仍为原任务和批次阻塞项各发一次 RPC，且把只读本地状态当作设备核实。修后两个过期调用均不发；新访问可发，旧访问中的读可撤回，接收等待/运行/设备失败等不同回执展示不同信息。编译后的 Studio、详情与卡均测试，另有真实 stdio + 浏览器与协议设备联测。既有版本冲突测试固定观察时机，让回归确实走服务端拒绝旧版本的分支，不删原断言。不是 AGY Desktop 的界面验收。 |
+| 配置、安装、发布及材料：`src/config/{paths,updater,bundle-update,bundle-checksums,managed-backup}`、PowerShell/CMD 启动器、所有 `scripts/{windows,verify}/`、build/test/validate/package、布局/快照、CI、package/锁文件、清单、文档与技能。入口是 `configure --update`、`manage validate/install/inspect/uninstall`、严格验包与两次独立握手 | 在正式 CLI 的临时配置中，让候选管理脚本返回正常退出，但一例未安装，另一例安装的同版本缺构建记录。两个基线都返回更新成功。修后保留旧备份到最后，用独立的备份管理脚本回读宿主及收据，并比较实际安装的核心运行文件与交接前摘要；空目标恢复收据字节相同的旧版，已占用但版本身份不明则留下备份，不改写现状。正常升级、旧版管理器拒绝无条件卸载和停用偏好仍有独立测试。通过 `fresh23-managed-handoff` 复跑。此机制不是发布者签名或断电时的宿主事务。 |
+
+
+**真实设备与宿主是分开的。** 在临时 HOME 中，从安装 ZIP 解包，经正式 Linux AGY CLI 1.5.28 安装。实际 `plugin list --json` 列出一项启用的 `agy-comfyui`，唯一 MCP `comfyui`、Hook `comfyui-events`、规则 `AGENTS.md`、技能 `comfyui-studio`；管理器 `inspect` 的完整性为 `verified`、登记为 `recognized`，默认没有可选 Sidecar。随后从已安装目录**独立**启动 MCP 或 Sidecar 对隔离的真实 ComfyUI 0.48.0 CPU（禁自定义节点）核对以下事实；未在 AGY 登录、提问或经其调用插件。卸载后该配置不再列出插件。
+
+- 三种内存控制分别收到原版 ComfyUI 的空 HTTP 200，回执是 `acknowledged/device_ack/not_checked`。验证了请求和响应语义，不是 GPU/VRAM 释放量测量。
+- 同一客户端 ID 连续四次显式重连，每次都重复发起意图；随后两个并发作业收到各自的启动事件。一个确实生成 64×48 PNG 且本地归档与设备字节相同，另一个确实在 LoadImage 失败。历史恰有两条，队列为空。没有用回读轮询冒充收到了 WebSocket 失败事件。
+- 从设备核对七类内置节点的条件端口；仅选输出 8 的预演将提示词定位在节点 5，保留所有输出时继续报歧义，不产生设备历史。这张说明用图刻意没有模型，不声称可执行。另一张模型无关图只提交 3→4，确切一条新增历史，读回 34×16 PNG。嵌套取反图、指定输出、离线 PNG/FLAC/MP4 也通过独立 CPU 脚本。
+- 兼容工作室用真实设备生成 57×43 PNG；代理扣住 HTTP 回执、屏蔽终态 WS 事件并让首次指定历史返回空表。只被动读取本地任务后，第二次精确设备历史核实成功，只有一次 POST。正常对照无需第二次历史读。超出限次时间窗口仍可能需要显式核对，不把它宣传成无限恢复。
+
+**复跑与未测边界。** 常规回归运行 `npm run verify`；需安装 Chromium 并设置 `AGY_CHROMIUM`。正式 CLI 试验用 `AGY_TEST_CLI` 指向二进制，临时配置与日常配置分开。启动**专用的空闲 CPU 实例**才可在 Linux 运行以下三条（其中第一条要求空历史，按列出顺序执行）；`URL` 和 `INSTALL` 分别替换为确切回环地址和已安装插件路径。这些探针会向测试设备发真实请求，勿指向正在工作的设备。
+
+```sh
+AGY_TEST_NATIVE_RECONNECT=1 node tests/real/fresh19-native-execution.mjs URL INSTALL
+AGY_TEST_MEMORY_CONTROL=1 node tests/real/fresh23-workflow-prompt-scope.mjs URL INSTALL
+AGY_SCOPED_DRAIN_FIRST_HISTORY_EMPTY=1 node tests/real/fresh21-scoped-queue-drain.mjs URL INSTALL
+```
+
+没有验证 Windows Desktop/PowerShell 5.1、GPU、实际扩散权重、第三方节点、实际聊天/通知投递、长时间断连或进程断电；没有 push、tag 或发布。正式 CLI 的本地插件管理证明不了已登录模型的调用链。名为安装器的本机故障夹具只改变测试安装过程，不代表普通官方 CLI 本身会返回假成功。
+
+**整套回归与交付。** 两个独立 Linux 工作目录分别用 Node **22.15.0 / 24.22.3**、Chromium **158.0.8127.0**、正式 AGY CLI **1.5.28** 和隔离的回环 CPU 设备运行 `npm run verify`。每条线 **993 项：985 通过、0 失败、0 取消、8 条件跳过**，含类型检查、构建、实际浏览器、正式清单严格校验、安装/源码 ZIP 的成员与 SHA/输入对比，以及各自解包并发现 MCP 与两个 UI 资源。八项需要未提供的原始历史发行 ZIP 或已发布旧运行目录；未用临时重建包顶替。首次整合两线各有一项既有管理器夹具失败：它未提供实际部署所需的规则、Sidecar 定义和第二次安装回读。修好夹具，保留原来的安装、工作目录和 PowerShell 参数断言，重新运行全套才计入通过。
+
+最终 ZIP 依据干净提交重打并核对构建标记，不使用该轮开发中的脏包。由源码 ZIP 独立解出的文件用两种 Node 分别重建，七个运行文件逐字节比对；另按两条线运行当轮专项。依赖目录链接会改变 esbuild 的依赖路径注释，故还用普通依赖目录比较交付字节。工具库存仍为 **45 个工具、2 个 UI 资源**。这些结果不能替代上述未测试的平台和宿主路径。
+
 # 第三十六轮：逐项核对设备证据、停机恢复和交付物
 
 连续审查第 22 轮，干净基线 `bb7675c46077a77f4d29bc402b434cff561e9e45`。以 `git ls-files` 枚举 **435 项**：102 个 src、22 个 scripts、253 个 tests、7 个 dist、19 个 docs、17 个根文件；另有 CI、资产、规则、Sidecar、技能、示例 15 项。按功能分工审阅，分别在独立副本构造反例，再合并到同一检出。这是文件清单和入口覆盖，不宣称每个分支都在真机上执行。

@@ -2,6 +2,7 @@
  * Optional real native sidecar test using an isolated, stock CPU ComfyUI.
  * node tests/real/fresh19-native-execution.mjs http://127.0.0.1:PORT /path/to/bundle
  */
+import { once } from 'node:events';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -34,6 +35,16 @@ try {
   daemon.store.updateSettings({ autoDetect: false, notifyMode: 'none', comfyUrl: endpoint.origin });
   await daemon.start();
   await daemon.ws.ready();
+  if (process.env.AGY_TEST_NATIVE_RECONNECT === '1') {
+    const sid = daemon.ws.getClientId();
+    for (let i = 0; i < 4; i++) {
+      const status = once(daemon.ws, 'status', {signal:AbortSignal.timeout(6000)});
+      daemon.ws.reconnectNow();
+      daemon.ws.reconnectNow();
+      assert.equal((await status)[0].sid, sid);
+    }
+    console.log('Verified four native reconnects with stable clientId; checking actual event routing next.');
+  }
   const exactFailures = [], exactStarts = [];
   daemon.ws.on('execution_error', data => exactFailures.push(data));
   daemon.ws.on('execution_start', data => exactStarts.push(data.promptId));

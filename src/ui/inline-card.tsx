@@ -5,6 +5,7 @@ import { formatDuration, t } from "./i18n.js";
 import { callServerJson, connectStudioApp, createStudioApp, retireStudioApp, ServerToolError } from "./rpc.js";
 import { inlineMediaDataUrl } from "./media.js";
 import { controlReadback, controlReceipt } from "./operator-readback.js";
+import { jobReadbackFeedback } from "./job-readback.js";
 import { JobTextPreviews } from "./job-text-output.js";
 import { completedLinkedJob, partialTerminal, RetryJob, type RetryLedger } from "./job-tools.js";
 import { IconStudio, IconStop, IconSend } from "./icons.js";
@@ -298,7 +299,7 @@ function InlineJobCard() {
     try {
       const res =
         action === "recheck"
-          ? await callServerJson<{ job: ComfyJob }>(app, "comfyui_get_job", {
+          ? await callServerJson<{ job: ComfyJob; readback?:unknown }>(app, "comfyui_get_job", {
               jobId: target,
               reconcile: true,
             }, undefined, beforeDispatch)
@@ -325,9 +326,8 @@ function InlineJobCard() {
       if (terminalStatus && res.job.status !== terminalStatus)
         throw Error(t("zh-CN", "terminalOutputMismatch"));
       if (action === "recheck") {
-        setErrorMsg(res.job.status === "unresolved" ? t("zh-CN", "stillUnresolved") : null);
-        if (terminalStatus)
-          setActionMessage(t("zh-CN", res.job.pendingTerminalOutputs ? "partialOutputsPending" : "partialOutputsChecked"));
+        setErrorMsg(null);
+        setActionMessage(jobReadbackFeedback("readback" in res ? res.readback : undefined, res.job, !!terminalStatus, "zh-CN"));
       }
       selectRef.current(target, res.job);
     } catch (err: any) {

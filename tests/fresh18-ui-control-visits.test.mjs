@@ -557,3 +557,76 @@ test("Studio does not turn a linked batch's exact pre-dispatch key refusal into 
   assert.equal(calls.filter(c=>c.args.action==="run").length,1);
   assert.deepEqual(errors,[]);
 });
+
+test("Studio retires queued row and batch rechecks after navigation and a new view can recheck",options,async t=>{
+  const staleJob={id:"uncertain-row",workflowName:"Uncertain native row",status:"unresolved",origin:"native",
+    progress:{label:"History not verified",percent:null},outputs:[],createdAt:workflowStamp};
+  const staleBatch={id:"some-batch",name:"Uncertain batch",paused:true,canceled:false,waitingForDevice:false,
+    createdAt:workflowStamp,entries:[{jobId:"batch-original-job",status:"unresolved"}]};
+  let heldWatch=false,congested=false,held=latch(t),maintenance=0;
+  const {f,calls,errors}=await scene(t,async(name,args)=>{
+    if(name==="comfyui_ui_state"){
+      if(congested && args.watchMs){heldWatch=true;await held.promise;}
+      return state(A,{revision:"active",jobs:[staleJob],batches:[staleBatch]});
+    }
+    if(name==="comfyui_ui_job_action"){maintenance++;await held.promise;return reply({});}
+    assert.equal(name,"comfyui_get_job");
+    assert.equal(args.reconcile,true);
+    return reply({job:{...staleJob,id:args.jobId},readback:{status:"inconclusive",reason:"prompt_not_observed",endpoint:A}});
+  });
+  const row=en(f,"Check original result"), batch=en(f,"Recheck original job");
+  await row.waitFor();
+  await batch.waitFor();
+  congested=true;
+  await en(f,"GC Cache").click();
+  await en(f,"Free VRAM").click();
+  await t.waitFor(()=>assert.ok(heldWatch && maintenance===2));
+  await row.click();
+  await batch.click();
+  // Leaving the tab cancels the in-flight long poll and starts releasing the
+  // queue before these old handlers may issue their network requests.
+  await en(f,"Settings").click();
+  await f.getByRole("button",{name:/^Queue/}).click();
+  congested=false;
+  held.resolve();
+  // Obtain a telemetry round trip after the queued work drained.
+  await en(f,"GC Cache").click();
+  await t.waitFor(()=>assert.equal(maintenance,3));
+  const probes=()=>calls.filter(call=>call.args.reconcile).map(call=>call.args.jobId);
+  assert.deepEqual(probes(),[]);
+  await row.click();
+  await t.waitFor(()=>assert.deepEqual(probes(),[staleJob.id]));
+  await batch.click();
+  await t.waitFor(()=>assert.deepEqual(probes(),[staleJob.id,"batch-original-job"]));
+  assert.deepEqual(errors,[]);
+});
+
+test("an in-flight job recheck is withdrawn on leaving Queue and cannot report into a later visit",options,async t=>{
+  const held=latch(t);
+  const original={id:"in-flight-job",workflowName:"An unresolved job",status:"unresolved",origin:"native",
+    progress:{label:"Awaiting device evidence",percent:null},outputs:[],createdAt:workflowStamp};
+  let reads=0;
+  const {f,calls,errors,aborts}=await scene(t,async(name,args)=>{
+    if(name==="comfyui_ui_state")return state(A,{revision:"live",jobs:[original]});
+    assert.equal(name,"comfyui_get_job");
+    assert.deepEqual(args,{jobId:original.id,reconcile:true});
+    if(++reads===1){
+      await held.promise;
+      return reply({job:{...original,status:"completed"},readback:{status:"observed",source:"device_history",observedStatus:"completed",endpoint:A}});
+    }
+    return reply({job:original,readback:{status:"unavailable",reason:"device_read_failed",endpoint:A}});
+  });
+  const probe=en(f,"Check original result");
+  await probe.click();
+  await t.waitFor(()=>assert.equal(reads,1));
+  const old=calls.find(call=>call.args.reconcile);
+  await en(f,"Settings").click();
+  await t.waitFor(()=>assert.ok(aborts.includes(old.id)));
+  await f.getByRole("button",{name:/^Queue/}).click();
+  await probe.click();
+  const fresh=f.getByText("Could not read the original ComfyUI device. The result was not verified and nothing was resubmitted.",{exact:true});
+  await fresh.waitFor();
+  held.resolve();
+  assert.equal(reads,2);
+  assert.deepEqual(errors,[]);
+});

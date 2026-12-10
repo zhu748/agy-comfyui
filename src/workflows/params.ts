@@ -94,7 +94,7 @@ function activePromptBindings(graph: Record<string, any>, roles: ReturnType<type
  * never be silently redirected. Explicit node/input edits are unaffected. */
 function resolvePromptAliases(
   graph: Record<string, any>, specs: readonly WorkflowParamSpec[], overrides: Record<string, unknown>,
-  objectInfo?: Record<string, unknown>,
+  objectInfo?: Record<string, unknown>, scopedToOutput = false,
 ): Record<string, unknown> {
   const requested = Object.keys(overrides).filter(isWorkflowPromptAlias);
   if (!requested.length) return overrides;
@@ -106,6 +106,9 @@ function resolvePromptAliases(
     const storedAlias = specs.find(spec => spec.key === key) ??
       (key === "prompt" ? specs.find(spec => spec.key === "positive_prompt") : undefined);
     if (!candidates?.length) {
+      // An explicit, live output selection may narrow aliases, but must not
+      // pick an unclassified text socket based on its title or saved default.
+      if (scopedToOutput) throw Error("所选输出没有可确认的对应提示词输入。请核对连线，或使用确切的节点 ID.输入名。");
       // Fallback is for genuinely unclassified roles (e.g. snippets), not a
       // known detached encoder or an old alias for the opposite proven role.
       const fallback = storedAlias ?? (key === "prompt" ? specs.find(spec => spec.kind === "positive_prompt") : undefined);
@@ -949,6 +952,8 @@ export function applyWorkflowParams(
     randomSeed?: (target: SeedTarget, inputs: Readonly<Record<string, unknown>>) => number | string;
     additionalOverrideLayers?: readonly Record<string, unknown>[];
     promptRoleCatalog?: Record<string, unknown>;
+    /** Internally selected, live-proven output subgraph; not an argument supplied by callers. */
+    promptRoleGraph?: Record<string, any>;
   } = {},
 ): { prompt: Record<string, any>; resolvedParams: Record<string, unknown> } {
   const prompt = structuredClone(baseApiPrompt);
@@ -973,9 +978,10 @@ export function applyWorkflowParams(
 
   type Write = { nodeId: string; inputName: string; value: unknown; keys: Set<string> };
   const pending = new Map<string, Write>();
+  const roleGraph = options.promptRoleGraph ?? baseApiPrompt;
   for (const layer of [overrides, ...(options.additionalOverrideLayers ?? [])]) {
     const writes = new Map<string, Write>();
-    for (const [rawKey, rawVal] of Object.entries(resolvePromptAliases(baseApiPrompt, paramSpecs, layer, options.promptRoleCatalog))) {
+    for (const [rawKey, rawVal] of Object.entries(resolvePromptAliases(roleGraph, paramSpecs, layer, options.promptRoleCatalog, options.promptRoleGraph !== undefined))) {
       if (rawVal === undefined) continue;
 
       const direct = /^([^.]+)\.(.+)$/.exec(rawKey);

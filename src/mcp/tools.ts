@@ -660,7 +660,7 @@ function prepareWorkflowVariants(base: Record<string, any>, specs: WorkflowRecor
     const overrideLayers=[args.paramOverrides?.[index],media].filter((layer): layer is Record<string,unknown> => layer !== undefined);
     const redactedSeeds=new Set<string>();
     try {
-      return {index,redactedSeeds,configured:configuredPrompt(base,specs,args.params,{additionalOverrideLayers:overrideLayers,promptRoleCatalog:catalog,randomSeed: ({nodeId,nodeType,inputName},inputs) => {
+      return {index,redactedSeeds,configured:configuredPrompt(base,specs,args.params,{additionalOverrideLayers:overrideLayers,promptRoleCatalog:catalog,promptRoleGraph:retained,randomSeed: ({nodeId,nodeType,inputName},inputs) => {
         redactedSeeds.add(seedEffectKey(nodeId,inputName));
         if(retained&&!Object.hasOwn(retained,nodeId))return seedValue(seedInteger(base[nodeId]?.inputs?.[inputName])??0n);
         try {
@@ -859,11 +859,33 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
   function requestWebSocketReconnect(target: ReturnType<typeof readbackSelection>, signal: AbortSignal) {
     signal.throwIfAborted();
     if(target.changed())return target.staleReply();
-    // The socket restart is synchronous. JobManager's socket-open listeners
+    // Reconnect intent is recorded synchronously. JobManager's socket-open listeners
     // handle readback independently, so a canceled caller does not keep a
     // foreground HTTP sweep alive or turn reconnect intent into an online claim.
     ctx.ws.reconnectNow();
     return jsonTextResult({ok:true,action:'reconnect_ws',reconnectRequested:true,comfyUrl:target.endpoint,ws:ctx.ws.getStatus()});
+  }
+
+  async function requestMemoryControl(
+    action: string, unload: boolean, free: boolean,
+    target: ReturnType<typeof readbackSelection>, signal: AbortSignal,
+  ) {
+    const receipt = await ctx.client.freeMemory(unload, free, {
+      signal,
+      beforeDispatch: () => {
+        if (target.changed()) throw Error("The original ComfyUI device is no longer selected.");
+      },
+    });
+    signal.throwIfAborted();
+    const ok = receipt.requestStatus === "acknowledged";
+    const message = ok ? "ComfyUI 已响应内存操作请求；未验证显存或内存实际释放。"
+      : receipt.requestStatus === "not_sent" ? "内存操作尚未发送；请核对当前设备。"
+      : receipt.requestStatus === "rejected" ? "设备拒绝了内存操作请求。"
+      : "设备是否收到内存操作尚未确认。请核对原设备，不要直接重发。";
+    const payload = { ok, action, comfyUrl: target.endpoint, message,
+      receipt: { ...receipt, verificationStatus: "not_checked" },
+      ...(!ok ? { error: message } : {}) };
+    return { ...jsonTextResult(payload, [], !ok), structuredContent: payload };
   }
 
   const pinUploadDevice = (expected?: string) => {
@@ -2403,7 +2425,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Control Local ComfyUI Engine & Queue",
       description:
-        "Control the local ComfyUI device and sync or save Desktop workflows. Pin the inspected device with expectedComfyUrl. Global clear/interrupt/history/save actions require confirm:true. Only clear_history accepts promptId: omit it only to clear device-wide history, or provide an exact nonblank ID to remove one item. Use comfyui_cancel_job for a specific running or queued job. Review its write/readback receipt before taking another action. For save_userdata_workflow choose original (imported JSON) or api (current API graph).",
+        "Control the local ComfyUI device and sync or save Desktop workflows. Pin the inspected device with expectedComfyUrl. Global clear/interrupt/history/save actions require confirm:true. Only clear_history accepts promptId: omit it only to clear device-wide history, or provide an exact nonblank ID to remove one item. Use comfyui_cancel_job for a specific running or queued job. Review the receipt before taking another action. For memory controls, acknowledged confirms receipt only, not actual memory release; never repeat solely to resolve an unconfirmed result. For save_userdata_workflow choose original (imported JSON) or api (current API graph).",
       inputSchema: z.strictObject({
         action: z.enum([
           "free_vram",
@@ -2441,17 +2463,8 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       const target=readbackSelection();
       const mismatch = endpointMismatch(expectedComfyUrl, target.endpoint);
       if (mismatch) return jsonTextResult({ ok: false, action, ...mismatch }, [], true);
-      if (action === "free_vram") {
-        await ctx.client.freeMemory(true, true);
-        return jsonTextResult({ ok: true, action, message: "Requested ComfyUI to unload models and free VRAM/RAM." });
-      }
-      if (action === "free_memory_only") {
-        await ctx.client.freeMemory(false, true);
-        return jsonTextResult({ ok: true, action, message: "Requested ComfyUI to run GC / empty CUDA cache without unloading models." });
-      }
-      if (action === "unload_models") {
-        await ctx.client.freeMemory(true, false);
-        return jsonTextResult({ ok: true, action, message: "Requested ComfyUI to unload cached models." });
+      if (action === "free_vram" || action === "free_memory_only" || action === "unload_models") {
+        return requestMemoryControl(action, action !== "free_memory_only", action !== "unload_models", target, extra.signal);
       }
       if (action === "clear_pending_queue") {
         const { receipt, ...res } = await ctx.jobManager.clearPendingQueueWithReceipt(extra.signal);
@@ -3612,15 +3625,10 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         await openLocalFolder(safeDir);
         return jsonTextResult({ ok: true, openedDir: safeDir });
       }
-      if (action === "free_memory") {
-        await ctx.client.freeMemory(true, true);
-        refreshSystemStatsAsync(true);
-        return jsonTextResult({ ok: true });
-      }
-      if (action === "free_memory_only") {
-        await ctx.client.freeMemory(false, true);
-        refreshSystemStatsAsync(true);
-        return jsonTextResult({ ok: true });
+      if (action === "free_memory" || action === "free_memory_only") {
+        const reply = await requestMemoryControl(action, action === "free_memory", true, target, extra.signal);
+        if (!reply.isError && !target.changed()) refreshSystemStatsAsync(true);
+        return reply;
       }
       if (action === "clear_logs") {
         logger.clear();

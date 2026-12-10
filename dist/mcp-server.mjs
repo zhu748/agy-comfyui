@@ -11100,7 +11100,7 @@ var require_websocket = __commonJS({
     var net = __require("net");
     var querystring = __require("querystring");
     var tls = __require("tls");
-    var { randomBytes: randomBytes12, createHash: createHash19 } = __require("crypto");
+    var { randomBytes: randomBytes12, createHash: createHash20 } = __require("crypto");
     var { Duplex, Readable } = __require("stream");
     var { URL: URL2 } = __require("url");
     var PerMessageDeflate2 = require_permessage_deflate();
@@ -11797,7 +11797,7 @@ var require_websocket = __commonJS({
           abortHandshake(websocket, socket, "Invalid Upgrade header");
           return;
         }
-        const digest2 = createHash19("sha1").update(key2 + GUID).digest("base64");
+        const digest2 = createHash20("sha1").update(key2 + GUID).digest("base64");
         if (res.headers["sec-websocket-accept"] !== digest2) {
           abortHandshake(websocket, socket, "Invalid Sec-WebSocket-Accept header");
           return;
@@ -12182,7 +12182,7 @@ var require_websocket_server = __commonJS({
     var EventEmitter6 = __require("events");
     var http2 = __require("http");
     var { Duplex } = __require("stream");
-    var { createHash: createHash19 } = __require("crypto");
+    var { createHash: createHash20 } = __require("crypto");
     var extension2 = require_extension();
     var PerMessageDeflate2 = require_permessage_deflate();
     var subprotocol2 = require_subprotocol();
@@ -12492,7 +12492,7 @@ var require_websocket_server = __commonJS({
           );
         }
         if (this._state > RUNNING) return abortHandshake(socket, 503);
-        const digest2 = createHash19("sha1").update(key2 + GUID).digest("base64");
+        const digest2 = createHash20("sha1").update(key2 + GUID).digest("base64");
         const headers = [
           "HTTP/1.1 101 Switching Protocols",
           "Upgrade: websocket",
@@ -44279,15 +44279,38 @@ var ComfyClient = class {
   async interruptActive(promptId, beforeDispatch, signal) {
     await this.queueMutation("/interrupt", promptId ? { prompt_id: promptId } : {}, false, beforeDispatch, signal);
   }
-  async freeMemory(unloadModels = true, freeMemory = true) {
-    await this.requestJson("/free", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        unload_models: unloadModels,
-        free_memory: freeMemory
-      })
-    });
+  async freeMemory(unloadModels = true, freeMemory = true, guard = {}) {
+    let dispatched = false, httpStatus;
+    try {
+      const response = await this.requestRaw("/free", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ unload_models: unloadModels, free_memory: freeMemory })
+      }, 15e3, false, () => {
+        guard.signal?.throwIfAborted();
+        guard.beforeDispatch?.();
+        dispatched = true;
+      }, guard.signal);
+      httpStatus = response.status;
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {
+        });
+        if ([400, 401, 403, 404, 405, 409, 413, 415, 422, 501].includes(httpStatus))
+          return { requestStatus: "rejected", reason: "device_rejected", httpStatus };
+        return { requestStatus: "unconfirmed", reason: "transport_failed", httpStatus };
+      }
+      if (isHtml(contentMime(response)) || ![200, 204].includes(httpStatus)) {
+        await response.body?.cancel().catch(() => {
+        });
+        return { requestStatus: "unconfirmed", reason: "unexpected_ack", httpStatus };
+      }
+      const body = (await readBounded(response, 4096)).toString("utf8").trim();
+      if (body && !/^\{\s*\}$/.test(body))
+        return { requestStatus: "unconfirmed", reason: "unexpected_ack", httpStatus };
+      return { requestStatus: "acknowledged", reason: "device_ack", httpStatus };
+    } catch {
+      return dispatched ? { requestStatus: "unconfirmed", reason: "transport_failed", httpStatus } : { requestStatus: "not_sent", reason: "preflight_failed" };
+    }
   }
   async uploadMedia(buffer, filename, options2 = {}) {
     const endpoint = this.baseUrl;
@@ -44843,6 +44866,7 @@ function readTextOutputChunk(jobId, entries, nodeId, options2 = {}) {
 var BINARY_PREVIEW_IMAGE = 1;
 var BINARY_TEXT = 3;
 var BINARY_PREVIEW_IMAGE_WITH_METADATA = 4;
+var SOCKET_CLOSE_GRACE_MS = 750;
 var MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024;
 var MAX_PREVIEW_METADATA_BYTES = 64 * 1024;
 var MAX_BINARY_TEXT_READ_BYTES = TEXT_OUTPUT_LIMITS.maxUnits * 3 + 4;
@@ -44877,6 +44901,7 @@ var ComfyWsMonitor = class extends EventEmitter2 {
   allowRemote;
   apiWs = false;
   ws = null;
+  retiringSocket = null;
   reconnectTimer = null;
   heartbeatTimer = null;
   pongTimeoutTimer = null;
@@ -45010,13 +45035,13 @@ var ComfyWsMonitor = class extends EventEmitter2 {
   }
   start() {
     this.closedExplicitly = false;
-    if (this.ws || this.reconnectTimer) return;
+    if (this.ws || this.retiringSocket || this.reconnectTimer) return;
     this.openSocket();
   }
   reconnectNow() {
     this.closedExplicitly = false;
     this.clearReconnectTimer();
-    this.teardownSocket();
+    this.reconnecting = true;
     this.reconnectAttempt = 0;
     this.apiWs = false;
     this.openSocket();
@@ -45077,25 +45102,29 @@ var ComfyWsMonitor = class extends EventEmitter2 {
     this.queueRemaining = 0;
     this.serverFeatures = void 0;
     this.lastEventAt = void 0;
-    if (this.ws) {
-      const sock = this.ws;
-      this.ws = null;
-      sock.removeAllListeners();
-      sock.on("error", () => {
-      });
-      try {
-        if (sock.readyState === wrapper_default.CONNECTING) {
-          sock.terminate();
-        } else {
-          sock.close();
-        }
-      } catch {
-      }
-    }
+    const sock = this.ws;
+    if (!sock) return;
+    this.ws = null;
+    sock.removeAllListeners();
+    sock.on("error", () => {
+    });
+    if (sock.readyState === wrapper_default.CLOSED) return;
+    this.retiringSocket = sock;
+    const timer = setTimeout(() => sock.terminate(), SOCKET_CLOSE_GRACE_MS);
+    timer.unref();
+    sock.once("close", () => {
+      clearTimeout(timer);
+      if (this.retiringSocket !== sock) return;
+      this.retiringSocket = null;
+      this.openSocket();
+    });
+    if (sock.readyState === wrapper_default.CONNECTING) sock.terminate();
+    else sock.close();
   }
   openSocket() {
-    if (this.closedExplicitly) return;
+    if (this.closedExplicitly || this.retiringSocket) return;
     this.teardownSocket();
+    if (this.retiringSocket) return;
     const wsUrl = this.buildWsUrl();
     logger.debug("ws-monitor", `Connecting to ${wsUrl}`);
     let sock;
@@ -45950,7 +45979,9 @@ var conditioningRoutes = new Map([
     "FluxGuidance",
     "ControlNetApply",
     "StyleModelApply",
-    "ReferenceLatent"
+    "ReferenceLatent",
+    "FluxKontextMultiReferenceLatentMethod",
+    "ConditioningSetAreaPercentageVideo"
   ].map((name) => [name, [["conditioning"]]]),
   ["ConditioningSetProperties", [["cond_NEW"]]],
   ["ConditioningSetPropertiesAndCombine", [["cond", "cond_NEW"]]],
@@ -45959,12 +45990,18 @@ var conditioningRoutes = new Map([
   ["PairConditioningSetPropertiesAndCombine", [["positive", "positive_NEW"], ["negative", "negative_NEW"]]],
   ["PairConditioningCombine", [["positive_A", "positive_B"], ["negative_A", "negative_B"]]],
   ["PairConditioningSetDefaultCombine", [["positive", "positive_DEFAULT"], ["negative", "negative_DEFAULT"]]],
+  // The negative output of ReferenceMultiLatent falls back to positive when its optional input is absent.
+  ["ReferenceMultiLatent", [["positive"], ["negative"]]],
   ...[
     "ControlNetApplyAdvanced",
+    "ControlNetApplySD3",
     "InpaintModelConditioning",
     "InstructPixToPixConditioning",
     "SD_4XUpscale_Conditioning",
     "LTXVConditioning",
+    "LTXVAddGuide",
+    "LTXVAddLatentGuide",
+    "LTXVCropGuides",
     "WanImageToVideo",
     "WanFirstLastFrameToVideo",
     "WanVaceToVideo",
@@ -46075,7 +46112,8 @@ function promptRoleEvidence(g, info) {
           addRole(link2[0]);
       }
     } else {
-      for (const field2 of conditioningRoutes.get(n.class_type)?.[slot] ?? []) {
+      const fields2 = n.class_type === "ReferenceMultiLatent" && slot === 1 && !Object.hasOwn(n.inputs, "negative") ? ["positive"] : conditioningRoutes.get(n.class_type)?.[slot] ?? [];
+      for (const field2 of fields2) {
         const link2 = n.inputs[field2];
         if (isApiLink(link2)) stack.push([link2[0], link2[1], n.class_type === ZERO_CONDITIONING ? "zeroed" : role]);
       }
@@ -48202,6 +48240,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
     if (!studioScope || !/^[A-Za-z0-9_-]{8,128}$/.test(promptId)) throw Error("\u9700\u8981\u5F53\u524D\u4F1A\u8BDD\u4EE5\u53CA\u6709\u6548\u7684 ComfyUI prompt_id\u3002");
     const endpoint = this.client.getBaseUrl();
     const connection = this.client.getEndpointSignal?.();
+    const signal = options2.signal && connection ? AbortSignal.any([options2.signal, connection]) : options2.signal ?? connection;
     let associatedJobId;
     const assertEndpoint = () => {
       options2.signal?.throwIfAborted();
@@ -48233,19 +48272,19 @@ var JobManager = class _JobManager extends EventEmitter3 {
       if (options2.stillSelected && known.comfyEndpointInferred)
         throw Error("\u65E0\u6CD5\u6838\u5BF9\u5DF2\u5173\u8054\u4EFB\u52A1\u7684\u5F53\u524D\u8EAB\u4EFD\u3002");
       associatedJobId = known.id;
-      await readOnSelection(() => this.reconcileSingleJob(known.id));
+      await readOnSelection(() => this.reconcileSingleJob(known.id, false, "external", signal));
       const latest2 = readOwned(known.id);
       assertEndpoint();
       return latest2;
     }
-    const queue = await readOnSelection(() => this.client.getQueue());
+    const queue = await readOnSelection(() => this.client.getQueue(signal));
     const runningMatches = queue.queue_running.filter((row2) => row2[1] === promptId);
     const pending = pendingQueueOrder(queue.queue_pending);
     const rank = pending.rows.findIndex((row2) => row2[1] === promptId);
     if (runningMatches.length + pending.rows.filter((row2) => row2[1] === promptId).length > 1)
       throw Error("\u5F53\u524D\u8BBE\u5907\u8FD4\u56DE\u4E86\u91CD\u590D\u7684 prompt_id\uFF0C\u65E0\u6CD5\u552F\u4E00\u5173\u8054\u4EFB\u52A1\u3002");
     const running = runningMatches[0];
-    const response = running || rank >= 0 ? void 0 : await readOnSelection(() => this.client.getHistory(promptId));
+    const response = running || rank >= 0 ? void 0 : await readOnSelection(() => this.client.getHistory(promptId, void 0, signal));
     const history = response && Object.hasOwn(response, promptId) ? response[promptId] : void 0;
     if (!running && rank < 0 && !history) throw Error("\u5728\u5F53\u524D\u8BBE\u5907\u961F\u5217\u548C\u5386\u53F2\u4E2D\u627E\u4E0D\u5230\u6B64 prompt_id\u3002");
     const row = running || pending.rows[rank] || history?.prompt;
@@ -50742,6 +50781,7 @@ var RECOVERY_HISTORY_LIMIT = 4;
 var ARCHIVE_HISTORY_LIMIT = 2;
 var ARCHIVE_BATCH = 16;
 var ARCHIVE_RECHECK_MS = 3e4;
+var QUEUE_DRAIN_RETRY_MS = 140;
 var idOk = (x) => typeof x === "string" && /^[a-zA-Z0-9._-]{1,160}$/.test(x) && x !== "." && x !== "..";
 var validQueueRows = (value) => Array.isArray(value) && value.every((row) => Array.isArray(row) && idOk(row[1]));
 var nodeOk = (x) => typeof x === "string" && /^[a-zA-Z0-9._:-]{1,240}$/.test(x) && ![".", "..", "__proto__", "prototype", "constructor"].includes(x);
@@ -51287,25 +51327,30 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
   async listNodes(className, signal) {
     this.enforceOpen();
     signal?.throwIfAborted();
-    if (className !== void 0 && !classOk(className)) throw Error("Invalid node class name.");
-    if (className)
-      return await json(
-        this.base,
-        "/object_info/" + encodeURIComponent(className),
-        { signal },
-        this.httpMs,
-        4 * 1024 * 1024
-      );
+    if (!classOk(className)) throw Error("Invalid node class name.");
+    const selection = this.recoveryAbort.signal;
+    return await json(
+      this.base,
+      "/object_info/" + encodeURIComponent(className),
+      { signal: signal ? AbortSignal.any([signal, selection]) : selection },
+      this.httpMs,
+      4 * 1024 * 1024
+    );
+  }
+  async listNodeNames(signal) {
+    this.enforceOpen();
+    signal?.throwIfAborted();
     if (this.nodeCache?.base === this.base && Date.now() - this.nodeCache.at < 12e4)
-      return clone2(this.nodeCache.value);
+      return this.nodeCache.names;
     if (!this.nodeFlight) {
       const b = this.base;
       const endpoint = this.recoveryAbort.signal;
       const p = json(b, "/object_info", { signal: endpoint }, Math.max(this.httpMs, 2e4), 40 * 1024 * 1024).then((x) => {
         endpoint.throwIfAborted();
         if (!isObj(x)) throw Error("Invalid node catalog.");
-        if (this.base === b) this.nodeCache = { base: b, at: Date.now(), value: x };
-        return x;
+        const names2 = Object.freeze(Object.keys(x).sort());
+        this.nodeCache = { base: b, at: Date.now(), names: names2 };
+        return names2;
       });
       this.nodeFlight = p;
       p.finally(() => {
@@ -51313,9 +51358,9 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
       }).catch(() => {
       });
     }
-    const catalog = await waitForCaller(this.nodeFlight, signal);
+    const names = await waitForCaller(this.nodeFlight, signal);
     signal?.throwIfAborted();
-    return clone2(catalog);
+    return names;
   }
   async listModels(folder, signal) {
     if (folder !== void 0 && !safePart(folder)) throw Error("Invalid model folder.");
@@ -51709,9 +51754,15 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
     if (!eligible() || this.queueDrainReads.get(s)?.signal === signal) return;
     const observation2 = { revision: this.queueDrainRevision, signal };
     this.queueDrainReads.set(s, observation2);
-    void this.recoveryHistory(false, async () => {
-      if (eligible()) await this.history(s, false, this.httpMs, signal, true);
-    }, signal).catch(() => {
+    const currentDrain = () => eligible() && this.queueRemaining === 0 && this.queueDrainRevision === observation2.revision;
+    const read2 = () => this.recoveryHistory(false, () => currentDrain() ? this.history(s, false, this.httpMs, signal, true) : Promise.resolve("unverified"), signal);
+    const observe = async () => {
+      const first = await read2();
+      if (first !== "absent" || !currentDrain()) return;
+      await pause(QUEUE_DRAIN_RETRY_MS, void 0, { signal });
+      if (currentDrain()) await read2();
+    };
+    void observe().catch(() => {
     }).finally(() => {
       if (this.queueDrainReads.get(s) !== observation2) return;
       this.queueDrainReads.delete(s);
@@ -53358,9 +53409,10 @@ var Runtime = class {
       }
       case "list_nodes": {
         this.pinnedHttp(s);
-        const n = await s.engine.listNodes(a.className, signal);
-        if (a.className) return { nodes: n };
-        const names = Object.keys(n || {}).filter((n2) => !a.query || n2.toLowerCase().includes(a.query.toLowerCase())).sort();
+        if (a.className) return { nodes: await s.engine.listNodes(a.className, signal) };
+        const all = await s.engine.listNodeNames(signal);
+        const query = a.query?.toLowerCase();
+        const names = query ? all.filter((name) => name.toLowerCase().includes(query)) : all;
         const { names: nodes, ...page2 } = catalogNames(names, a.offset || 0, a.limit || 100);
         return { nodes, ...page2 };
       }
@@ -54114,7 +54166,7 @@ function qualifyWorkflowReply(out2, collisions) {
 }
 
 // src/mcp/scoped-registry.ts
-import { createHash as createHash18, randomBytes as randomBytes11, randomUUID as randomUUID13 } from "node:crypto";
+import { createHash as createHash19, randomBytes as randomBytes11, randomUUID as randomUUID13 } from "node:crypto";
 import fs25 from "node:fs";
 import path27 from "node:path";
 
@@ -57808,7 +57860,7 @@ function activePromptBindings(graph2, roles) {
   }
   return bindings;
 }
-function resolvePromptAliases(graph2, specs2, overrides2, objectInfo) {
+function resolvePromptAliases(graph2, specs2, overrides2, objectInfo, scopedToOutput = false) {
   const requested = Object.keys(overrides2).filter(isWorkflowPromptAlias);
   if (!requested.length) return overrides2;
   const { roles, outputReachable, suppressed } = promptRoleEvidence(graph2, objectInfo);
@@ -57818,6 +57870,7 @@ function resolvePromptAliases(graph2, specs2, overrides2, objectInfo) {
     const candidates = bindings.get(key2);
     const storedAlias = specs2.find((spec) => spec.key === key2) ?? (key2 === "prompt" ? specs2.find((spec) => spec.key === "positive_prompt") : void 0);
     if (!candidates?.length) {
+      if (scopedToOutput) throw Error("\u6240\u9009\u8F93\u51FA\u6CA1\u6709\u53EF\u786E\u8BA4\u7684\u5BF9\u5E94\u63D0\u793A\u8BCD\u8F93\u5165\u3002\u8BF7\u6838\u5BF9\u8FDE\u7EBF\uFF0C\u6216\u4F7F\u7528\u786E\u5207\u7684\u8282\u70B9 ID.\u8F93\u5165\u540D\u3002");
       const fallback = storedAlias ?? (key2 === "prompt" ? specs2.find((spec) => spec.kind === "positive_prompt") : void 0);
       const expectedRole = key2.startsWith("negative_") ? "negative" : "positive";
       const traced = fallback && roles.get(fallback.nodeId);
@@ -58576,9 +58629,10 @@ function applyWorkflowParams(baseApiPrompt, paramSpecs, overrides2 = {}, options
     specsByLocation.set(location2, related);
   }
   const pending = /* @__PURE__ */ new Map();
+  const roleGraph = options2.promptRoleGraph ?? baseApiPrompt;
   for (const layer of [overrides2, ...options2.additionalOverrideLayers ?? []]) {
     const writes = /* @__PURE__ */ new Map();
-    for (const [rawKey, rawVal] of Object.entries(resolvePromptAliases(baseApiPrompt, paramSpecs, layer, options2.promptRoleCatalog))) {
+    for (const [rawKey, rawVal] of Object.entries(resolvePromptAliases(roleGraph, paramSpecs, layer, options2.promptRoleCatalog, options2.promptRoleGraph !== void 0))) {
       if (rawVal === void 0) continue;
       const direct = /^([^.]+)\.(.+)$/.exec(rawKey);
       let nodeId, inputName, value = rawVal;
@@ -60005,6 +60059,7 @@ function loadUiHtml(filename) {
 // src/config/updater.ts
 import { execFileSync } from "node:child_process";
 import fs23 from "node:fs";
+import { createHash as createHash18 } from "node:crypto";
 import os4 from "node:os";
 import path25 from "node:path";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
@@ -61220,22 +61275,39 @@ async function applyCheckedUpdate(options2, root) {
         if (checked.canRequireEnabledForUninstall !== true)
           throw Error("\u5F53\u524D\u7BA1\u7406\u811A\u672C\u4E0D\u80FD\u5728\u5378\u8F7D\u65F6\u590D\u6838\u63D2\u4EF6\u662F\u5426\u4ECD\u542F\u7528\uFF0C\u672A\u5378\u8F7D\u6216\u66F4\u65B0\u3002\u8BF7\u4FDD\u7559\u73B0\u6709\u5B89\u88C5\u3002");
         const updatesRoot = path25.join(options2.dataDir || path25.join(os4.homedir(), ".gemini", "agy-comfyui"), "updates");
-        const backup = snapshotManagedInstall(info.pluginRoot, updatesRoot);
         const common = { env: extraEnv, encoding: "utf8", timeout: 12e4, windowsHide: true };
+        const fingerprint2 = (dir, rel) => {
+          const file3 = path25.join(dir, rel);
+          if (!fs23.lstatSync(file3, { throwIfNoEntry: false })?.isFile()) throw Error("\u672A\u627E\u5230\u9884\u671F\u7684\u5B89\u88C5\u6587\u4EF6\uFF1A" + rel);
+          return createHash18("sha256").update(fs23.readFileSync(file3)).digest("hex");
+        };
+        const expectedRuntime = [
+          ...REQUIRED_RUNTIME_FILES,
+          BUILD_ORIGIN,
+          "rules/AGENTS.md",
+          "scripts/windows/manage.mjs",
+          ...info.receiptSidecar ? ["sidecars/comfyui-watcher/sidecar.json"] : []
+        ].map((rel) => [rel, fingerprint2(stageDir, rel)]);
+        const backup = snapshotManagedInstall(info.pluginRoot, updatesRoot);
+        const backupInspect = () => JSON.parse(execFileSync(
+          process.execPath,
+          [path25.join(backup, "scripts", "windows", "manage.mjs"), "inspect"],
+          { ...common, cwd: stageDir }
+        ));
         const cleanupWarning = managedHandoff(backup, () => {
           execFileSync(process.execPath, [oldManage, "uninstall", "--require-enabled"], { ...common, cwd: stageDir });
           execFileSync(process.execPath, [newManage, "install", ...sidecarFlag], { ...common, cwd: stageDir });
+          const actual = backupInspect();
+          if (actual.installed !== true || actual.integrity !== "verified" || actual.version !== stagedVersion || actual.hostRegistration !== "recognized" || actual.pluginEnabled !== true || actual.sidecarDefinition !== info.receiptSidecar || expectedRuntime.some(([rel, hash2]) => fingerprint2(info.pluginRoot, rel) !== hash2))
+            throw Error("\u53D7\u7BA1\u5B89\u88C5\u7684\u5BBF\u4E3B\u767B\u8BB0\u3001\u542F\u7528\u72B6\u6001\u6216\u8FD0\u884C\u6587\u4EF6\u4E0E\u76EE\u6807\u63D0\u4EA4\u4E0D\u4E00\u81F4\u3002");
         }, () => {
           const rows = JSON.parse(execFileSync(agyCli, ["plugin", "list", "--json"], { ...common, cwd: stageDir }));
           return Array.isArray(rows) && !rows.some((row) => String(row?.name).toLowerCase() === UPDATE_REPO_NAME) && !fs23.lstatSync(info.pluginRoot, { throwIfNoEntry: false });
         }, () => {
           execFileSync(agyCli, ["plugin", "install", backup], { ...common, cwd: stageDir });
-          const restored = JSON.parse(execFileSync(
-            process.execPath,
-            [path25.join(backup, "scripts", "windows", "manage.mjs"), "inspect"],
-            { ...common, cwd: stageDir }
-          ));
-          if (restored.version !== info.currentVersion || restored.installed !== true || restored.integrity !== "verified") {
+          const restored = backupInspect();
+          const receipt = "agy-comfyui.install-receipt.json";
+          if (restored.version !== info.currentVersion || restored.installed !== true || restored.integrity !== "verified" || restored.pluginEnabled !== true || restored.sidecarDefinition !== info.receiptSidecar || fingerprint2(info.pluginRoot, receipt) !== fingerprint2(backup, receipt)) {
             throw Error("\u6CA1\u6709\u539F\u7248\u6062\u590D\u6210\u529F\u7684\u6536\u636E\u3002");
           }
         });
@@ -61814,7 +61886,7 @@ function prepareWorkflowVariants(base, specs2, args, catalog, media) {
     const overrideLayers = [args.paramOverrides?.[index], media].filter((layer) => layer !== void 0);
     const redactedSeeds = /* @__PURE__ */ new Set();
     try {
-      return { index, redactedSeeds, configured: configuredPrompt(base, specs2, args.params, { additionalOverrideLayers: overrideLayers, promptRoleCatalog: catalog, randomSeed: ({ nodeId, nodeType, inputName }, inputs) => {
+      return { index, redactedSeeds, configured: configuredPrompt(base, specs2, args.params, { additionalOverrideLayers: overrideLayers, promptRoleCatalog: catalog, promptRoleGraph: retained, randomSeed: ({ nodeId, nodeType, inputName }, inputs) => {
         redactedSeeds.add(seedEffectKey(nodeId, inputName));
         if (retained && !Object.hasOwn(retained, nodeId)) return seedValue(seedInteger(base[nodeId]?.inputs?.[inputName]) ?? 0n);
         try {
@@ -62033,6 +62105,26 @@ function registerComfyTools(server, ctx) {
     if (target.changed()) return target.staleReply();
     ctx.ws.reconnectNow();
     return jsonTextResult({ ok: true, action: "reconnect_ws", reconnectRequested: true, comfyUrl: target.endpoint, ws: ctx.ws.getStatus() });
+  }
+  async function requestMemoryControl(action, unload, free, target, signal) {
+    const receipt = await ctx.client.freeMemory(unload, free, {
+      signal,
+      beforeDispatch: () => {
+        if (target.changed()) throw Error("The original ComfyUI device is no longer selected.");
+      }
+    });
+    signal.throwIfAborted();
+    const ok = receipt.requestStatus === "acknowledged";
+    const message = ok ? "ComfyUI \u5DF2\u54CD\u5E94\u5185\u5B58\u64CD\u4F5C\u8BF7\u6C42\uFF1B\u672A\u9A8C\u8BC1\u663E\u5B58\u6216\u5185\u5B58\u5B9E\u9645\u91CA\u653E\u3002" : receipt.requestStatus === "not_sent" ? "\u5185\u5B58\u64CD\u4F5C\u5C1A\u672A\u53D1\u9001\uFF1B\u8BF7\u6838\u5BF9\u5F53\u524D\u8BBE\u5907\u3002" : receipt.requestStatus === "rejected" ? "\u8BBE\u5907\u62D2\u7EDD\u4E86\u5185\u5B58\u64CD\u4F5C\u8BF7\u6C42\u3002" : "\u8BBE\u5907\u662F\u5426\u6536\u5230\u5185\u5B58\u64CD\u4F5C\u5C1A\u672A\u786E\u8BA4\u3002\u8BF7\u6838\u5BF9\u539F\u8BBE\u5907\uFF0C\u4E0D\u8981\u76F4\u63A5\u91CD\u53D1\u3002";
+    const payload = {
+      ok,
+      action,
+      comfyUrl: target.endpoint,
+      message,
+      receipt: { ...receipt, verificationStatus: "not_checked" },
+      ...!ok ? { error: message } : {}
+    };
+    return { ...jsonTextResult(payload, [], !ok), structuredContent: payload };
   }
   const pinUploadDevice = (expected) => {
     const endpoint = ctx.client.getBaseUrl(), selection = ctx.client.getEndpointSignal(), serial = epoch.value;
@@ -63595,7 +63687,7 @@ function registerComfyTools(server, ctx) {
     "comfyui_control",
     {
       title: "Control Local ComfyUI Engine & Queue",
-      description: "Control the local ComfyUI device and sync or save Desktop workflows. Pin the inspected device with expectedComfyUrl. Global clear/interrupt/history/save actions require confirm:true. Only clear_history accepts promptId: omit it only to clear device-wide history, or provide an exact nonblank ID to remove one item. Use comfyui_cancel_job for a specific running or queued job. Review its write/readback receipt before taking another action. For save_userdata_workflow choose original (imported JSON) or api (current API graph).",
+      description: "Control the local ComfyUI device and sync or save Desktop workflows. Pin the inspected device with expectedComfyUrl. Global clear/interrupt/history/save actions require confirm:true. Only clear_history accepts promptId: omit it only to clear device-wide history, or provide an exact nonblank ID to remove one item. Use comfyui_cancel_job for a specific running or queued job. Review the receipt before taking another action. For memory controls, acknowledged confirms receipt only, not actual memory release; never repeat solely to resolve an unconfirmed result. For save_userdata_workflow choose original (imported JSON) or api (current API graph).",
       inputSchema: external_exports.strictObject({
         action: external_exports.enum([
           "free_vram",
@@ -63634,17 +63726,8 @@ function registerComfyTools(server, ctx) {
       const target = readbackSelection();
       const mismatch = endpointMismatch(expectedComfyUrl, target.endpoint);
       if (mismatch) return jsonTextResult({ ok: false, action, ...mismatch }, [], true);
-      if (action === "free_vram") {
-        await ctx.client.freeMemory(true, true);
-        return jsonTextResult({ ok: true, action, message: "Requested ComfyUI to unload models and free VRAM/RAM." });
-      }
-      if (action === "free_memory_only") {
-        await ctx.client.freeMemory(false, true);
-        return jsonTextResult({ ok: true, action, message: "Requested ComfyUI to run GC / empty CUDA cache without unloading models." });
-      }
-      if (action === "unload_models") {
-        await ctx.client.freeMemory(true, false);
-        return jsonTextResult({ ok: true, action, message: "Requested ComfyUI to unload cached models." });
+      if (action === "free_vram" || action === "free_memory_only" || action === "unload_models") {
+        return requestMemoryControl(action, action !== "free_memory_only", action !== "unload_models", target, extra.signal);
       }
       if (action === "clear_pending_queue") {
         const { receipt, ...res } = await ctx.jobManager.clearPendingQueueWithReceipt(extra.signal);
@@ -64834,15 +64917,10 @@ function registerComfyTools(server, ctx) {
         await openLocalFolder(safeDir);
         return jsonTextResult({ ok: true, openedDir: safeDir });
       }
-      if (action === "free_memory") {
-        await ctx.client.freeMemory(true, true);
-        refreshSystemStatsAsync(true);
-        return jsonTextResult({ ok: true });
-      }
-      if (action === "free_memory_only") {
-        await ctx.client.freeMemory(false, true);
-        refreshSystemStatsAsync(true);
-        return jsonTextResult({ ok: true });
+      if (action === "free_memory" || action === "free_memory_only") {
+        const reply = await requestMemoryControl(action, action === "free_memory", true, target, extra.signal);
+        if (!reply.isError && !target.changed()) refreshSystemStatsAsync(true);
+        return reply;
       }
       if (action === "clear_logs") {
         logger.clear();
@@ -66088,7 +66166,7 @@ function combinedRegistry(server, broker, ctx) {
         return batchStamp;
       }
     }
-    const hash2 = (prev) => createHash18("sha256").update([instance, scopeId, key2 ?? "", nativeStamp(), JSON.stringify(ctx.ws.getStatus()), prev?.serverInstanceId, prev?.revision].join("|")).digest("hex");
+    const hash2 = (prev) => createHash19("sha256").update([instance, scopeId, key2 ?? "", nativeStamp(), JSON.stringify(ctx.ws.getStatus()), prev?.serverInstanceId, prev?.revision].join("|")).digest("hex");
     if (app && afterRevision && watchMs && afterRevision === hash2(old2)) {
       const before = old2;
       await waitForStudioChange({
@@ -66253,29 +66331,37 @@ function combinedRegistry(server, broker, ctx) {
     }
     if (app || isOutputs) {
       const kind = app ? a.assetKind : a.kind, search = app ? a.assetSearch : a.search, offset = app ? a.assetOffset ?? 0 : a.offset ?? 0, limit = app ? a.assetLimit ?? 60 : a.limit ?? 12;
-      const candidates = ctx.store.listAssets({ kind, search }).filter((a2) => visibleAsset(a2, ctx.store.getJob(a2.jobId))).filter((row) => !a.jobId || a.jobId === row.jobId);
-      const p = await mergeCatalogPage(candidates, !a.jobId || legacyJob(a.jobId) ? read2("assets", { kind, search, jobId: a.jobId }) : void 0, offset, limit);
+      const loadAssetPage = () => {
+        ctx.store.syncIfModifiedExternally();
+        const candidates = ctx.store.listAssets({ kind, search }).filter((asset) => visibleAsset(asset, ctx.store.getJob(asset.jobId))).filter((row) => !a.jobId || a.jobId === row.jobId);
+        return mergeCatalogPage(candidates, !a.jobId || legacyJob(a.jobId) ? read2("assets", { kind, search, jobId: a.jobId }) : void 0, offset, limit);
+      };
+      const p = await loadAssetPage();
       s.assets = p.rows;
       s.assetTotal = p.total;
       s.assetOffset = offset;
       if (isOutputs) {
         s.total = p.total;
         s.offset = offset;
-        let metadataBytes = 0;
-        const light = [];
-        for (const row of p.rows) {
-          const { studioScope: _owner, paramsSummary, ...fields2 } = row;
-          const slim = {
-            ...fields2,
-            filename: String(row.filename ?? "").slice(0, 1024),
-            workflowName: String(row.workflowName ?? "").slice(0, 256),
-            paramsSummary: Object.fromEntries(Object.entries(compactDetailParams(paramsSummary)).slice(0, 12).map(([k2, v]) => [k2, typeof v === "string" ? v.slice(0, 256) : v]))
-          };
-          const size = Buffer.byteLength(JSON.stringify(slim), "utf8");
-          if (light.length && metadataBytes + size > 180 * 1024) break;
-          light.push(slim);
-          metadataBytes += size;
-        }
+        const compactAssets = (rows) => {
+          let metadataBytes = 0;
+          const light2 = [];
+          for (const row of rows) {
+            const { studioScope: _owner, paramsSummary, ...fields2 } = row;
+            const slim = {
+              ...fields2,
+              filename: String(row.filename ?? "").slice(0, 1024),
+              workflowName: String(row.workflowName ?? "").slice(0, 256),
+              paramsSummary: Object.fromEntries(Object.entries(compactDetailParams(paramsSummary)).slice(0, 12).map(([k2, v]) => [k2, typeof v === "string" ? v.slice(0, 256) : v]))
+            };
+            const size = Buffer.byteLength(JSON.stringify(slim), "utf8");
+            if (light2.length && metadataBytes + size > 180 * 1024) break;
+            light2.push(slim);
+            metadataBytes += size;
+          }
+          return light2;
+        };
+        const light = compactAssets(p.rows);
         s.assets = light;
         s.returned = light.length;
         s.nextOffset = offset + light.length < p.total ? offset + light.length : void 0;
@@ -66289,7 +66375,7 @@ function combinedRegistry(server, broker, ctx) {
           sizeBytes: o.sizeBytes
         }));
         const result3 = text2(s);
-        let remaining = 525 * 1024;
+        let remaining = 525 * 1024, attemptedInline = false;
         if (a.includeImage ?? a.includeImageBlocks ?? true) for (const o of light) {
           if (o.kind !== "image" || result3.content.length >= 3) continue;
           try {
@@ -66297,6 +66383,7 @@ function combinedRegistry(server, broker, ctx) {
             if (o.guarded) {
               const limit2 = Math.min(remaining, 320 * 1024);
               if (limit2 < 1) break;
+              attemptedInline = true;
               const response = await broker.call("get_media", { sessionKey: key2, jobId: o.jobId, outputId: o.outputId, limit: limit2 }, e.signal);
               const checked = wholeLegacyMedia(response, limit2);
               if (checked.kind !== "complete") continue;
@@ -66304,6 +66391,7 @@ function combinedRegistry(server, broker, ctx) {
             } else {
               const job2 = ctx.store.getJob(o.jobId);
               if (!job2 || !visibleJob(job2)) continue;
+              attemptedInline = true;
               const verified = await readNativeCatalogImage(ctx.store, job2, o.outputId ?? o.id, Math.min(remaining, 320 * 1024), e.signal);
               if (!verified) continue;
               media = verified;
@@ -66314,6 +66402,27 @@ function combinedRegistry(server, broker, ctx) {
             }
           } catch {
             e.signal.throwIfAborted();
+          }
+        }
+        if (attemptedInline) {
+          const changed = () => text2({
+            code: "OUTPUT_CATALOG_CHANGED",
+            error: "\u8F93\u51FA\u7D22\u5F15\u5728\u8BFB\u53D6\u5A92\u4F53\u65F6\u5DF2\u53D8\u5316\u6216\u65E0\u6CD5\u590D\u6838\u3002\u672A\u8FD4\u56DE\u8D44\u4EA7\u5143\u6570\u636E\u6216\u56FE\u50CF\uFF1B\u8BF7\u4ECE offset:0 \u91CD\u65B0\u8BFB\u53D6\u3002"
+          }, true);
+          try {
+            const fresh2 = await loadAssetPage();
+            e.signal.throwIfAborted();
+            if (key2 && (await contexts.resolve(e)).sessionKey !== key2 || p.total !== fresh2.total || JSON.stringify(light) !== JSON.stringify(compactAssets(fresh2.rows))) return changed();
+            e.signal.throwIfAborted();
+            ctx.store.syncIfModifiedExternally();
+            for (const row of light) {
+              if (row.guarded) continue;
+              const current = ctx.store.getAsset(row.id);
+              if (!visibleAsset(current, ctx.store.getJob(row.jobId)) || JSON.stringify(row) !== JSON.stringify(compactAssets([current])[0])) return changed();
+            }
+          } catch {
+            e.signal.throwIfAborted();
+            return changed();
           }
         }
         return result3;

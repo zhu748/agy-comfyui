@@ -15,7 +15,7 @@ const conditioningRoutes = new Map<string, readonly (readonly string[])[]>([
     ['ConditioningAverage', [['conditioning_to', 'conditioning_from']]],
     ...['ConditioningMultiply', 'ConditioningSetArea', 'ConditioningSetAreaPercentage', 'ConditioningSetAreaStrength',
         'ConditioningSetMask', 'ConditioningSetTimestepRange', 'FluxGuidance', 'ControlNetApply', 'StyleModelApply',
-        'ReferenceLatent'].map(name => [name, [['conditioning']]] as const),
+        'ReferenceLatent', 'FluxKontextMultiReferenceLatentMethod', 'ConditioningSetAreaPercentageVideo'].map(name => [name, [['conditioning']]] as const),
     ['ConditioningSetProperties', [['cond_NEW']]],
     ['ConditioningSetPropertiesAndCombine', [['cond', 'cond_NEW']]],
     ['ConditioningSetDefaultCombine', [['cond', 'cond_DEFAULT']]],
@@ -23,8 +23,10 @@ const conditioningRoutes = new Map<string, readonly (readonly string[])[]>([
     ['PairConditioningSetPropertiesAndCombine', [['positive', 'positive_NEW'], ['negative', 'negative_NEW']]],
     ['PairConditioningCombine', [['positive_A', 'positive_B'], ['negative_A', 'negative_B']]],
     ['PairConditioningSetDefaultCombine', [['positive', 'positive_DEFAULT'], ['negative', 'negative_DEFAULT']]],
-    ...['ControlNetApplyAdvanced', 'InpaintModelConditioning', 'InstructPixToPixConditioning', 'SD_4XUpscale_Conditioning',
-        'LTXVConditioning', 'WanImageToVideo', 'WanFirstLastFrameToVideo', 'WanVaceToVideo', 'WanCameraImageToVideo',
+    // The negative output of ReferenceMultiLatent falls back to positive when its optional input is absent.
+    ['ReferenceMultiLatent', [['positive'], ['negative']]],
+    ...['ControlNetApplyAdvanced', 'ControlNetApplySD3', 'InpaintModelConditioning', 'InstructPixToPixConditioning', 'SD_4XUpscale_Conditioning',
+        'LTXVConditioning', 'LTXVAddGuide', 'LTXVAddLatentGuide', 'LTXVCropGuides', 'WanImageToVideo', 'WanFirstLastFrameToVideo', 'WanVaceToVideo', 'WanCameraImageToVideo',
         'ConditioningStableAudio', 'ConditioningStableAudioSeconds'].map(name => [name, [['positive'], ['negative']]] as const),
     ['WanPhantomSubjectToVideo', [['positive'], ['negative'], ['negative']]],
 ]);
@@ -135,7 +137,9 @@ export function promptRoleEvidence(g: WorkflowInputs, info?: Record<string, unkn
                     addRole(link[0]);
             }
         } else {
-            for (const field of conditioningRoutes.get(n.class_type)?.[slot] ?? []) {
+            const fields = n.class_type === 'ReferenceMultiLatent' && slot === 1 && !Object.hasOwn(n.inputs, 'negative')
+                ? ['positive'] : conditioningRoutes.get(n.class_type)?.[slot] ?? [];
+            for (const field of fields) {
                 const link = n.inputs[field];
                 if (isApiLink(link)) stack.push([link[0], link[1], n.class_type === ZERO_CONDITIONING ? 'zeroed' : role]);
             }

@@ -663,15 +663,48 @@ export class ComfyClient {
     await this.queueMutation("/interrupt", promptId ? { prompt_id: promptId } : {}, false, beforeDispatch, signal);
   }
 
-  async freeMemory(unloadModels = true, freeMemory = true): Promise<void> {
-    await this.requestJson("/free", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        unload_models: unloadModels,
-        free_memory: freeMemory,
-      }),
-    });
+  async freeMemory(unloadModels = true, freeMemory = true, guard: {
+    beforeDispatch?: () => void;
+    signal?: AbortSignal;
+  } = {}): Promise<{
+    requestStatus: "acknowledged" | "not_sent" | "unconfirmed" | "rejected";
+    reason: "device_ack" | "preflight_failed" | "transport_failed" | "unexpected_ack" | "device_rejected";
+    httpStatus?: number;
+  }> {
+    let dispatched = false, httpStatus: number | undefined;
+    try {
+      const response = await this.requestRaw("/free", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ unload_models: unloadModels, free_memory: freeMemory }),
+      }, 15000, false, () => {
+        guard.signal?.throwIfAborted();
+        guard.beforeDispatch?.();
+        dispatched = true;
+      }, guard.signal);
+      httpStatus = response.status;
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        if ([400, 401, 403, 404, 405, 409, 413, 415, 422, 501].includes(httpStatus))
+          return { requestStatus: "rejected", reason: "device_rejected", httpStatus };
+        return { requestStatus: "unconfirmed", reason: "transport_failed", httpStatus };
+      }
+      // Stock ComfyUI only acknowledges setting worker flags, with an empty
+      // 200. Also allow 204 and wrappers returning an empty JSON object. A
+      // reverse-proxy login/landing page (even when mislabeled) is not an ACK.
+      if (isHtml(contentMime(response)) || ![200, 204].includes(httpStatus)) {
+        await response.body?.cancel().catch(() => {});
+        return { requestStatus: "unconfirmed", reason: "unexpected_ack", httpStatus };
+      }
+      const body = (await readBounded(response, 4096)).toString("utf8").trim();
+      if (body && !/^\{\s*\}$/.test(body))
+        return { requestStatus: "unconfirmed", reason: "unexpected_ack", httpStatus };
+      return { requestStatus: "acknowledged", reason: "device_ack", httpStatus };
+    } catch {
+      return dispatched
+        ? { requestStatus: "unconfirmed", reason: "transport_failed", httpStatus }
+        : { requestStatus: "not_sent", reason: "preflight_failed" };
+    }
   }
 
   async uploadMedia(

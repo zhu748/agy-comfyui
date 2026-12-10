@@ -1560,6 +1560,9 @@ export class JobManager extends EventEmitter {
     if (!studioScope || !/^[A-Za-z0-9_-]{8,128}$/.test(promptId)) throw Error("需要当前会话以及有效的 ComfyUI prompt_id。");
     const endpoint = this.client.getBaseUrl();
     const connection = this.client.getEndpointSignal?.();
+    // Client-side transport withdrawal should close the original device's
+    // outstanding read, not merely discard its eventual response.
+    const signal = options.signal && connection ? AbortSignal.any([options.signal, connection]) : options.signal ?? connection;
     let associatedJobId: string | undefined;
     const assertEndpoint = () => {
       options.signal?.throwIfAborted();
@@ -1596,20 +1599,20 @@ export class JobManager extends EventEmitter {
       if (options.stillSelected && known.comfyEndpointInferred)
         throw Error("无法核对已关联任务的当前身份。");
       associatedJobId = known.id;
-      await readOnSelection(() => this.reconcileSingleJob(known.id));
+      await readOnSelection(() => this.reconcileSingleJob(known.id, false, "external", signal));
       const latest = readOwned(known.id);
       assertEndpoint();
       return latest;
     }
 
-    const queue = await readOnSelection(() => this.client.getQueue());
+    const queue = await readOnSelection(() => this.client.getQueue(signal));
     const runningMatches = queue.queue_running.filter(row => row[1] === promptId);
     const pending = pendingQueueOrder(queue.queue_pending);
     const rank = pending.rows.findIndex(row => row[1] === promptId);
     if (runningMatches.length + pending.rows.filter(row => row[1] === promptId).length > 1)
       throw Error("当前设备返回了重复的 prompt_id，无法唯一关联任务。");
     const running = runningMatches[0];
-    const response = running || rank >= 0 ? undefined : await readOnSelection(() => this.client.getHistory(promptId));
+    const response = running || rank >= 0 ? undefined : await readOnSelection(() => this.client.getHistory(promptId, undefined, signal));
     const history = response && Object.hasOwn(response, promptId) ? response[promptId] : undefined;
     if (!running && rank < 0 && !history) throw Error("在当前设备队列和历史中找不到此 prompt_id。");
     const row = running || pending.rows[rank] || history?.prompt;

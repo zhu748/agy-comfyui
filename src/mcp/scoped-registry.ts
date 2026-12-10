@@ -847,29 +847,37 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     }
     if(app||isOutputs){
       const kind=app?a.assetKind:a.kind,search=app?a.assetSearch:a.search,offset=app?a.assetOffset??0:a.offset??0,limit=app?a.assetLimit??60:a.limit??12;
-      const candidates=ctx.store.listAssets({kind,search}).filter(a=>visibleAsset(a,ctx.store.getJob(a.jobId)))
-        .filter(row=>!a.jobId||a.jobId===row.jobId);
-      const p=await mergeCatalogPage(candidates,!a.jobId||legacyJob(a.jobId)?read('assets',{kind,search,jobId:a.jobId}):undefined,offset,limit);
+      const loadAssetPage=()=>{
+        ctx.store.syncIfModifiedExternally();
+        const candidates=ctx.store.listAssets({kind,search}).filter(asset=>visibleAsset(asset,ctx.store.getJob(asset.jobId)))
+          .filter(row=>!a.jobId||a.jobId===row.jobId);
+        return mergeCatalogPage(candidates,!a.jobId||legacyJob(a.jobId)?read('assets',{kind,search,jobId:a.jobId}):undefined,offset,limit);
+      };
+      const p=await loadAssetPage();
       s.assets=p.rows;s.assetTotal=p.total;s.assetOffset=offset;
       if(isOutputs){
         s.total=p.total;s.offset=offset;
-        let metadataBytes=0;
-        const light:Obj[]=[];
-        for(const row of p.rows){
-          const {studioScope:_owner,paramsSummary,...fields}=row;
-          const slim={...fields,filename:String(row.filename??'').slice(0,1024),workflowName:String(row.workflowName??'').slice(0,256),
-            paramsSummary:Object.fromEntries(Object.entries(compactDetailParams(paramsSummary)).slice(0,12).map(([k,v])=>[k,typeof v==='string'?v.slice(0,256):v]))};
-          const size=Buffer.byteLength(JSON.stringify(slim),'utf8');
-          if(light.length&&metadataBytes+size>180*1024)break;
-          light.push(slim);metadataBytes+=size;
-        }
+        const compactAssets=(rows:Obj[])=>{
+          let metadataBytes=0;
+          const light:Obj[]=[];
+          for(const row of rows){
+            const {studioScope:_owner,paramsSummary,...fields}=row;
+            const slim={...fields,filename:String(row.filename??'').slice(0,1024),workflowName:String(row.workflowName??'').slice(0,256),
+              paramsSummary:Object.fromEntries(Object.entries(compactDetailParams(paramsSummary)).slice(0,12).map(([k,v])=>[k,typeof v==='string'?v.slice(0,256):v]))};
+            const size=Buffer.byteLength(JSON.stringify(slim),'utf8');
+            if(light.length&&metadataBytes+size>180*1024)break;
+            light.push(slim);metadataBytes+=size;
+          }
+          return light;
+        };
+        const light=compactAssets(p.rows);
         s.assets=light;s.returned=light.length;s.nextOffset=offset+light.length<p.total?offset+light.length:undefined;
         s.outputs=light.map(o=>({
           id:o.outputId??o.id,jobId:o.jobId,outputId:o.outputId??o.id,
           kind:o.kind,filename:o.filename,mime:o.mimeType,sizeBytes:o.sizeBytes,
         }));
         const result=text(s);
-        let remaining=525*1024;
+        let remaining=525*1024, attemptedInline=false;
         if(a.includeImage??a.includeImageBlocks??true)for(const o of light){
           if(o.kind!=='image'||result.content.length>=3)continue;
           try{
@@ -877,6 +885,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
             if(o.guarded){
               const limit=Math.min(remaining,320*1024);
               if(limit<1)break;
+              attemptedInline=true;
               const response=await broker.call('get_media',{sessionKey:key,jobId:o.jobId,outputId:o.outputId,limit},e.signal);
               const checked=wholeLegacyMedia(response,limit);
               if(checked.kind!=='complete')continue;
@@ -885,6 +894,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
             else{
               const job=ctx.store.getJob(o.jobId);
               if(!job||!visibleJob(job))continue;
+              attemptedInline=true;
               const verified=await native.readNativeCatalogImage(ctx.store,job,o.outputId??o.id,Math.min(remaining,320*1024),e.signal);
               if(!verified)continue;
               media=verified;
@@ -892,7 +902,31 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
             if(media.nextOffset===undefined&&media.total>0&&media.total<=remaining&&typeof media.data==='string'&&String(media.mime).startsWith('image/')){
               result.content.push({type:'image',mimeType:media.mime,data:media.data});remaining-=media.total;
             }
-          }catch{/* Unavailable inline rendering does not hide record metadata. */e.signal.throwIfAborted();}
+          }catch{/* The final page check below handles a concurrent hide. */e.signal.throwIfAborted();}
+        }
+        if(attemptedInline){
+          const changed=()=>text({code:'OUTPUT_CATALOG_CHANGED',
+            error:'输出索引在读取媒体时已变化或无法复核。未返回资产元数据或图像；请从 offset:0 重新读取。'},true);
+          try{
+            // Inline I/O may take long enough for a confirmed hide (or a
+            // workspace relink) to finish. Never return the original page or
+            // any bytes selected by it without checking its current visibility.
+            const fresh=await loadAssetPage();
+            e.signal.throwIfAborted();
+            if((key && (await contexts.resolve(e)).sessionKey!==key) ||
+              p.total!==fresh.total || JSON.stringify(light)!==JSON.stringify(compactAssets(fresh.rows)))return changed();
+            e.signal.throwIfAborted();
+            // Merging can await the legacy coordinator after sampling native
+            // rows. Check those exact records again synchronously so a native
+            // hide during *that* wait also cannot publish the older snapshot.
+            ctx.store.syncIfModifiedExternally();
+            for(const row of light){
+              if(row.guarded)continue;
+              const current=ctx.store.getAsset(row.id);
+              if(!visibleAsset(current,ctx.store.getJob(row.jobId)) ||
+                JSON.stringify(row)!==JSON.stringify(compactAssets([current!])[0]))return changed();
+            }
+          }catch{e.signal.throwIfAborted();return changed();}
         }
         return result;
       }

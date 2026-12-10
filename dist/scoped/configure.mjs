@@ -2053,7 +2053,9 @@ var ZERO_CONDITIONING = "ConditioningZeroOut", conditioningRoutes = new Map([
     "FluxGuidance",
     "ControlNetApply",
     "StyleModelApply",
-    "ReferenceLatent"
+    "ReferenceLatent",
+    "FluxKontextMultiReferenceLatentMethod",
+    "ConditioningSetAreaPercentageVideo"
   ].map((name) => [name, [["conditioning"]]]),
   ["ConditioningSetProperties", [["cond_NEW"]]],
   ["ConditioningSetPropertiesAndCombine", [["cond", "cond_NEW"]]],
@@ -2062,12 +2064,18 @@ var ZERO_CONDITIONING = "ConditioningZeroOut", conditioningRoutes = new Map([
   ["PairConditioningSetPropertiesAndCombine", [["positive", "positive_NEW"], ["negative", "negative_NEW"]]],
   ["PairConditioningCombine", [["positive_A", "positive_B"], ["negative_A", "negative_B"]]],
   ["PairConditioningSetDefaultCombine", [["positive", "positive_DEFAULT"], ["negative", "negative_DEFAULT"]]],
+  // The negative output of ReferenceMultiLatent falls back to positive when its optional input is absent.
+  ["ReferenceMultiLatent", [["positive"], ["negative"]]],
   ...[
     "ControlNetApplyAdvanced",
+    "ControlNetApplySD3",
     "InpaintModelConditioning",
     "InstructPixToPixConditioning",
     "SD_4XUpscale_Conditioning",
     "LTXVConditioning",
+    "LTXVAddGuide",
+    "LTXVAddLatentGuide",
+    "LTXVCropGuides",
     "WanImageToVideo",
     "WanFirstLastFrameToVideo",
     "WanVaceToVideo",
@@ -2343,6 +2351,7 @@ async function createNativeBindTicket() {
 // src/config/updater.ts
 import { execFileSync } from "node:child_process";
 import fs12 from "node:fs";
+import { createHash as createHash4 } from "node:crypto";
 import os3 from "node:os";
 import path12 from "node:path";
 import { fileURLToPath } from "node:url";
@@ -3671,19 +3680,32 @@ async function applyCheckedUpdate(options, root) {
           throw Error("\u5F53\u524D\u63D2\u4EF6\u5DF2\u505C\u7528\u6216\u65E0\u6CD5\u786E\u8BA4\u542F\u7528\u72B6\u6001\uFF1B\u91CD\u88C5\u53EF\u80FD\u81EA\u52A8\u542F\u7528\uFF0C\u672A\u5378\u8F7D\u6216\u66F4\u65B0\u3002\u8981\u4FDD\u6301\u505C\u7528\u8BF7\u4FDD\u7559\u73B0\u6709\u5B89\u88C5\u3002");
         if (checked.canRequireEnabledForUninstall !== !0)
           throw Error("\u5F53\u524D\u7BA1\u7406\u811A\u672C\u4E0D\u80FD\u5728\u5378\u8F7D\u65F6\u590D\u6838\u63D2\u4EF6\u662F\u5426\u4ECD\u542F\u7528\uFF0C\u672A\u5378\u8F7D\u6216\u66F4\u65B0\u3002\u8BF7\u4FDD\u7559\u73B0\u6709\u5B89\u88C5\u3002");
-        let updatesRoot = path12.join(options.dataDir || path12.join(os3.homedir(), ".gemini", "agy-comfyui"), "updates"), backup = snapshotManagedInstall(info.pluginRoot, updatesRoot), common = { env: extraEnv, encoding: "utf8", timeout: 12e4, windowsHide: !0 }, cleanupWarning = managedHandoff(backup, () => {
+        let updatesRoot = path12.join(options.dataDir || path12.join(os3.homedir(), ".gemini", "agy-comfyui"), "updates"), common = { env: extraEnv, encoding: "utf8", timeout: 12e4, windowsHide: !0 }, fingerprint = (dir, rel) => {
+          let file2 = path12.join(dir, rel);
+          if (!fs12.lstatSync(file2, { throwIfNoEntry: !1 })?.isFile()) throw Error("\u672A\u627E\u5230\u9884\u671F\u7684\u5B89\u88C5\u6587\u4EF6\uFF1A" + rel);
+          return createHash4("sha256").update(fs12.readFileSync(file2)).digest("hex");
+        }, expectedRuntime = [
+          ...REQUIRED_RUNTIME_FILES,
+          BUILD_ORIGIN,
+          "rules/AGENTS.md",
+          "scripts/windows/manage.mjs",
+          ...info.receiptSidecar ? ["sidecars/comfyui-watcher/sidecar.json"] : []
+        ].map((rel) => [rel, fingerprint(stageDir, rel)]), backup = snapshotManagedInstall(info.pluginRoot, updatesRoot), backupInspect = () => JSON.parse(execFileSync(
+          process.execPath,
+          [path12.join(backup, "scripts", "windows", "manage.mjs"), "inspect"],
+          { ...common, cwd: stageDir }
+        )), cleanupWarning = managedHandoff(backup, () => {
           execFileSync(process.execPath, [oldManage, "uninstall", "--require-enabled"], { ...common, cwd: stageDir }), execFileSync(process.execPath, [newManage, "install", ...sidecarFlag], { ...common, cwd: stageDir });
+          let actual = backupInspect();
+          if (actual.installed !== !0 || actual.integrity !== "verified" || actual.version !== stagedVersion || actual.hostRegistration !== "recognized" || actual.pluginEnabled !== !0 || actual.sidecarDefinition !== info.receiptSidecar || expectedRuntime.some(([rel, hash]) => fingerprint(info.pluginRoot, rel) !== hash))
+            throw Error("\u53D7\u7BA1\u5B89\u88C5\u7684\u5BBF\u4E3B\u767B\u8BB0\u3001\u542F\u7528\u72B6\u6001\u6216\u8FD0\u884C\u6587\u4EF6\u4E0E\u76EE\u6807\u63D0\u4EA4\u4E0D\u4E00\u81F4\u3002");
         }, () => {
           let rows = JSON.parse(execFileSync(agyCli, ["plugin", "list", "--json"], { ...common, cwd: stageDir }));
           return Array.isArray(rows) && !rows.some((row) => String(row?.name).toLowerCase() === UPDATE_REPO_NAME) && !fs12.lstatSync(info.pluginRoot, { throwIfNoEntry: !1 });
         }, () => {
           execFileSync(agyCli, ["plugin", "install", backup], { ...common, cwd: stageDir });
-          let restored = JSON.parse(execFileSync(
-            process.execPath,
-            [path12.join(backup, "scripts", "windows", "manage.mjs"), "inspect"],
-            { ...common, cwd: stageDir }
-          ));
-          if (restored.version !== info.currentVersion || restored.installed !== !0 || restored.integrity !== "verified")
+          let restored = backupInspect(), receipt = "agy-comfyui.install-receipt.json";
+          if (restored.version !== info.currentVersion || restored.installed !== !0 || restored.integrity !== "verified" || restored.pluginEnabled !== !0 || restored.sidecarDefinition !== info.receiptSidecar || fingerprint(info.pluginRoot, receipt) !== fingerprint(backup, receipt))
             throw Error("\u6CA1\u6709\u539F\u7248\u6062\u590D\u6210\u529F\u7684\u6536\u636E\u3002");
         }), now2 = (/* @__PURE__ */ new Date()).toISOString();
         return writeUpdateState(options.dataDir, {

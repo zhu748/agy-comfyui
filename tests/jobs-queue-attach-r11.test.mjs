@@ -36,6 +36,7 @@ async function device(t,label) {
     if(block?.route===route) {
       const gate=block;
       block=undefined;
+      res.once("close",gate.closed.resolve);
       gate.entered.resolve();
       await gate.release.promise;
     }
@@ -68,9 +69,9 @@ async function device(t,label) {
     reads:()=>requests.filter(r=>r==="GET /queue" || r.startsWith("GET /history")),
     writes:()=>requests.filter(r=>r.startsWith("POST ")),
     hold(route){
-      block={route,entered:Promise.withResolvers(),release:Promise.withResolvers()};
+      block={route,entered:Promise.withResolvers(),release:Promise.withResolvers(),closed:Promise.withResolvers()};
       const gate=block;gates.push(gate);
-      return {started:gate.entered.promise,finish:gate.release.resolve};
+      return {started:gate.entered.promise,finish:gate.release.resolve,closed:gate.closed.promise};
     },
   };
 }
@@ -93,8 +94,8 @@ async function fixture(t) {
         AGY_COMFYUI_NATIVE_HOST:"1",AGY_COMFYUI_NO_POINTER:"1",AGY_COMFYUI_PREFLIGHT:"1"}});
     transport.stderr?.resume();
     await client.connect(transport);
-    const raw=(name,args,scope=owner)=>client.callTool({name:"comfyui_"+name,arguments:args,
-      ...(scope===null?{}:{_meta:{"antigravity.google/root_conversation_id":scope}})},undefined,{timeout:5000});
+    const raw=(name,args,scope=owner,options={})=>client.callTool({name:"comfyui_"+name,arguments:args,
+      ...(scope===null?{}:{_meta:{"antigravity.google/root_conversation_id":scope}})},undefined,{timeout:5000,...options});
     const call=async(name,args,scope=owner)=>{const result=await raw(name,args,scope);
       assert.ok(!result.isError,result.content[0]?.text);return unpack(result);};
     return {raw,call,client,connect:(endpoint)=>call("connect",{url:endpoint,autoDetect:false})};
@@ -257,4 +258,32 @@ test("manual exact prompt IDs pin the reviewed device and refuse an in-flight re
   assert.equal(ok.job.promptId,historyId);
   assert.equal(f.jobs()[0].comfyUrl,f.b.endpoint);
   assert.deepEqual([...f.a.writes(),...f.b.writes()],[]);
+});
+
+test("canceling a native stdio attachment aborts its in-flight queue or exact-history read", {timeout:16000}, async t=>{
+  const f=await fixture(t), c=await f.start();
+  const seeded=await c.call("attach_job",{promptId:other});
+  assert.equal(seeded.job.promptId,other);
+  const cases=[["/queue",shared],["/history/"+historyId,historyId],["/history/"+other,other]];
+  for(const [route,id] of cases){
+    const gate=f.a.hold(route);
+    const ctrl=new AbortController();
+    const requested=c.raw("attach_job",{promptId:id},owner,{signal:ctrl.signal});
+    const canceled=assert.rejects(requested,/cancel attachment/);
+    await gate.started;
+    ctrl.abort(new Error("cancel attachment"));
+    await canceled;
+    let deadline;
+    try {
+      await Promise.race([
+        gate.closed,
+        new Promise((_,reject)=>{deadline=setTimeout(()=>reject(Error("abandoned device read stayed open: "+route)),1500);}),
+      ]);
+    } finally {
+      clearTimeout(deadline);
+      gate.finish();
+    }
+    assert.deepEqual(f.jobs().map(job=>job.id),[seeded.job.id]);
+  }
+  assert.deepEqual(f.a.writes(),[]);
 });

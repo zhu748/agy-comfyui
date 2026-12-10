@@ -1,4 +1,6 @@
-/** Optional real CPU: node tests/real/fresh21-scoped-queue-drain.mjs http://127.0.0.1:PORT [bundle] */
+/** Optional real CPU: node tests/real/fresh21-scoped-queue-drain.mjs http://127.0.0.1:PORT [bundle]
+ * Set AGY_SCOPED_DRAIN_FIRST_HISTORY_EMPTY=1 to simulate delayed history visibility at the proxy.
+ */
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -22,12 +24,17 @@ async function getJSON(route) {
 }
 const drain = Promise.withResolvers();
 const requests = [], counts = [], dropped = [];
-let connections = 0;
+const delayHistory = process.env.AGY_SCOPED_DRAIN_FIRST_HISTORY_EMPTY === '1';
+let connections = 0, historyReads = 0;
 const upstreamSockets = new Set();
 const proxy = createServer((req, res) => {
   const u = new URL(req.url, backend);
   requests.push([req.method, u.pathname]);
   if (u.origin !== backend.origin) return res.writeHead(400).end();
+  if (req.method === 'GET' && u.pathname.startsWith('/history/')) {
+    if (++historyReads === 1 && delayHistory)
+      return res.writeHead(200, { 'content-type': 'application/json' }).end('{}');
+  }
   const upstream = request(u, { method: req.method, headers: req.headers }, reply => {
     const forward = () => { if (!res.destroyed) { res.writeHead(reply.statusCode, reply.headers); reply.pipe(res); } };
     if (req.method === 'POST' && u.pathname === '/prompt' && reply.statusCode === 200)
@@ -86,14 +93,18 @@ try {
   const { sessionKey } = await ok('open_session', {});
   const scoped = (name, args = {}) => ok(name, { sessionKey, ...args });
   const { connection } = await scoped('connect', { url: 'http://127.0.0.1:' + proxy.address().port });
+  const catalog = await scoped('list_nodes', { query: 'SaveImage' });
+  assert.ok(catalog.nodes.includes('SaveImage'));
+  const definition = await scoped('list_nodes', { className: 'SaveImage' });
+  assert.ok(definition.nodes.SaveImage.input.required.filename_prefix);
   const graph = {
     1: { class_type: 'EmptyImage', inputs: { width: 57, height: 43, batch_size: 1, color: 0x327db9 } },
     2: { class_type: 'SaveImage', inputs: { images: ['1', 0], filename_prefix: 'fresh21-scoped/drained' } },
   };
   const { workflow } = await scoped('import_workflow', { name: 'Scoped queue drain CPU', graph });
   const { job: initial } = await scoped('run_workflow', { workflowId: workflow.id, idempotencyKey: 'drained-cpu' });
-  // wait_job can independently reconcile HTTP. Only use the passive reading
-  // entry point, so the one device history read proves event-driven recovery.
+  // Use passive get_job, so the exact history reads below belong to the
+  // event-driven fallback, not to a separate outputs or reconnect request.
   let job;
   const deadline = Date.now() + 4000;
   do {
@@ -112,7 +123,7 @@ try {
   assert.equal(meta.agy_comfyui_job_id, job.id);
   assert.deepEqual(requests.filter(([method]) => method === 'POST'), [['POST', '/prompt']]);
   assert.deepEqual(requests.filter(([method, route]) => method === 'GET' && route.startsWith('/history')),
-    [['GET', '/history/' + job.promptId]]);
+    Array.from({ length: delayHistory ? 2 : 1 }, () => ['GET', '/history/' + job.promptId]));
   const { outputs } = await scoped('get_outputs', { jobId: job.id });
   assert.equal(outputs.length, 1);
   const media = await scoped('get_media', { jobId: job.id, outputId: outputs[0].id, limit: 65536 });
@@ -121,7 +132,7 @@ try {
   assert.equal(png.readUInt32BE(20), 43);
   assert.deepEqual(await getJSON('/queue'), { queue_running: [], queue_pending: [] });
   console.log(JSON.stringify({ cpuComfyVersion: stats.system.comfyui_version, counts, dropped, singleSocket: true,
-    delayedHttpAck: true, historyReads: 1, postRequests: 1, result: job.status, png: '57x43' }));
+    delayedHttpAck: true, delayHistory, historyReads, postRequests: 1, result: job.status, png: '57x43' }));
 } finally {
   drain.resolve();
   await c.close();
