@@ -58,6 +58,7 @@ export async function mock(opts = {}) {
       state.requests.push(req.method + ' ' + route);
       if (route === '/system_stats') {
         if (opts.failStats) return req.socket.destroy();
+        if (opts.onStats) await opts.onStats();
         return send(res, {
           system: { os: 'mock', comfyui_version: 'fixture', argv: ['--secret=do-not-expose'] },
           devices: [{ name: 'mock CPU' }],
@@ -184,6 +185,7 @@ export async function mock(opts = {}) {
         state.uploads.push(text);
         const sub = /name="subfolder"\r\n\r\n([^\r]+)/.exec(text)?.[1];
         const name = /filename="([^"]+)"/.exec(text)?.[1];
+        if (opts.onUpload) await opts.onUpload(name);
         return send(res, { type: 'input', name: opts.uploadName ?? name, subfolder: sub });
       }
       return send(res, { error: 'unsupported' }, 404);

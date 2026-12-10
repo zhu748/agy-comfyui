@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { atomicWriteFile } from "./paths.js";
-import { assertReleasePath, releasePathRegistry } from "../../scripts/windows/release-paths.mjs";
+import { assertReleasePath, parseReleaseChecksums, releasePathRegistry } from "../../scripts/windows/release-paths.mjs";
 
 export const BUNDLE_CHECKSUMS = "SHA256SUMS.txt";
 const maxManifestBytes = 16 * 1024 * 1024;
@@ -17,16 +17,9 @@ export function stageBundleChecksums(root: string, stage: string, swap: readonly
   if (!previous) return false; // Raw source archives have no generated inventory.
   const invalid = "当前安装包的 SHA256SUMS.txt 无法核验，未更新。请从完整发行包重新解压。";
   if (!previous.isFile() || previous.size > maxManifestBytes) throw Error(invalid);
-  const baseline = new Map<string, string>();
-  const baselinePaths = releasePathRegistry();
-  baselinePaths(BUNDLE_CHECKSUMS);
-  for (const line of fs.readFileSync(current, "utf8").split(/\r?\n/)) {
-    if (!line) continue;
-    const row = /^([a-f0-9]{64})  (.+)$/.exec(line);
-    if (!row || row[2].toUpperCase() === BUNDLE_CHECKSUMS || baseline.has(row[2])) throw Error(invalid);
-    try { baselinePaths(row[2]); } catch { throw Error(invalid); }
-    baseline.set(row[2], row[1]);
-  }
+  let baseline: Map<string, string>;
+  try { baseline = parseReleaseChecksums(fs.readFileSync(current, "utf8")); }
+  catch { throw Error(invalid); }
   if (!baseline.has("plugin.json")) throw Error(invalid);
 
   const selected = new Set(swap.filter(rel => fileStat(path.join(stage, rel))));

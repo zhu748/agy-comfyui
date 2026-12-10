@@ -281,6 +281,11 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [batchConfirm,setBatchConfirm] = useState("");
   const batchKeys = useRef(new Map<string,string>());
   const [importModalOpen, setImportModalOpen] = useState(false);
+  const importLock = useRef(false);
+  const [importing, setImporting] = useState(false);
+  useEffect(() => {
+    if (tab !== "workflows") setImportModalOpen(false);
+  }, [tab]);
   const [importCategory,setImportCategory]=useState(''),[importTags,setImportTags]=useState(''),[importNotes,setImportNotes]=useState('');
   const applyAssetParams=useRef<{id:string;values:Record<string,unknown>}|null>(null);
   const [assetParamEpoch,setAssetParamEpoch]=useState(0);
@@ -492,6 +497,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     if(telemetry.current?.linkedLegacy && !next.linkedLegacy){
       scopeEpoch.current++;lightboxVisit.current++;lightboxIdentity.current='';setConfirmDelete(null);rerunLedger.current.clear(); setDetailJob(null);setAssetAttach(false);setCopyFallback('');applyAssetParams.current=null;retryIntent.current.clear();setLightboxAsset(null);setLightboxDataUrl(null);setThumbUrls({});setFlowDetail(null);
       setSkillContent('');setSkillOpen(false);setSelectedWfId(null);setParamDraft({});attempt.current.clear();setTemplateReview(new Map());
+      setImportModalOpen(false);setImportJsonText("");setImportName("");setImportCategory("");setImportTags("");setImportNotes("");
       setJobPage(firstPage);setAssetPage(firstPage);
     }
     acceptedQuery.current=queryKey;accepted.current=n;telemetry.current=next;setState(next);
@@ -926,28 +932,58 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     }
   };
 
-  const handleImportJson = async () => {
-    if (!appRef.current || !importJsonText.trim()) return;
+  type ImportRequest =
+    | { action:"import_json"; name:string; jsonText:string; category?:string; tags?:string[]; description?:string }
+    | { action:"import_zip"; zipBase64:string };
+  const importWorkflow = async (prepare:()=>ImportRequest|Promise<ImportRequest>, fromDialog=false) => {
+    const app=appRef.current, scope=scopeEpoch.current, navigation=visibleTab.current.revision;
+    const workflow=selectedWorkflowRef.current;
+    if (!app || importLock.current || visibleTab.current.tab!=="workflows") return;
+    const sameScope=()=>appRef.current===app && scope===scopeEpoch.current;
+    const current=()=>sameScope() && visibleTab.current.revision===navigation && selectedWorkflowRef.current===workflow;
+    // JSON and ZIP imports are not idempotent. A second in-flight import can
+    // create a second saved template under a newly allocated ID.
+    importLock.current=true;setImporting(true);
+    let dispatched=false;
     try {
-      const res = await callServerJson<{ workflow: UiWorkflowSummary }>(
-        appRef.current,
-        "comfyui_ui_workflow_action",
-        {
-          action: "import_json",
-          name: importName.trim() || "Imported Workflow",
-          jsonText: importJsonText, category:importCategory.trim()||undefined,
-          tags:[...new Set(importTags.split(/[,，]/).map(x=>x.trim()).filter(Boolean))].slice(0,24),
-          description:importNotes.trim()||undefined, overwrite:false,
-        },
+      const args=await prepare();
+      if (!current()) return;
+      dispatched=true;
+      const res=await callServerJson<{ok?:boolean;workflow?:{id?:string}}>(
+        app,"comfyui_ui_workflow_action",{...args,overwrite:false},
       );
-      setImportModalOpen(false);
-      setImportJsonText("");
-      setImportName("");setImportCategory('');setImportTags('');setImportNotes('');
-      if (res.workflow?.id) setSelectedWfId(res.workflow.id);
+      if (!sameScope()) return;
+      const id=res.workflow?.id;
+      if(res.ok===false || typeof id!=="string" || !id.trim() || id.length>256)
+        throw Error(lang==="en"?"The service did not confirm a workflow ID.":"服务未确认导入的工作流编号。");
+      if (current()) {
+        if (fromDialog) {
+          setImportModalOpen(false);
+          setImportJsonText("");
+          setImportName("");setImportCategory("");setImportTags("");setImportNotes("");
+        }
+        setSelectedWfId(id);
+      }
       await loadSnapshot();
-    } catch (err: any) {
-      setStatusBanner(err?.message || String(err));
-    }
+    } catch (error) {
+      if(current()) {
+        const message=error instanceof Error?error.message:String(error);
+        setStatusBanner(dispatched ? message+" "+(lang==="en"
+          ?"Check the workflow library before importing again."
+          :"请先检查工作流库，再决定是否重新导入。") : message);
+      }
+      if(dispatched && sameScope())await loadSnapshot();
+    } finally {importLock.current=false;setImporting(false);}
+  };
+
+  const handleImportJson = () => {
+    if (!importJsonText.trim()) return;
+    return importWorkflow(()=>({
+      action:"import_json", name:importName.trim()||"Imported Workflow",
+      jsonText:importJsonText,category:importCategory.trim()||undefined,
+      tags:[...new Set(importTags.split(/[,，]/).map(x=>x.trim()).filter(Boolean))].slice(0,24),
+      description:importNotes.trim()||undefined,
+    }),true);
   };
 
   const handleSyncFromComfy = async () => {
@@ -989,29 +1025,15 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const handleFileImport = async (e: Event) => {
     const input = e.target as HTMLInputElement;
     const file = input.files?.[0];
-    if (!file || !appRef.current) return;
-    try {
+    input.value="";
+    if (!file) return;
+    await importWorkflow(async()=>{
       if(!file.size || file.size>12*1024*1024)throw Error("文件为空或超过 12 MiB。");
-      if (file.name.toLowerCase().endsWith(".zip")) {
-        const bytes = new Uint8Array(await file.arrayBuffer());
-        await callServerJson(appRef.current, "comfyui_ui_workflow_action", {
-          action: "import_zip",
-          zipBase64: toBase64(bytes),
-        });
-      } else {
-        const text = await file.text();
-        await callServerJson(appRef.current, "comfyui_ui_workflow_action", {
-          action: "import_json",
-          name: file.name.replace(/\.json$/i, ""),
-          jsonText: text,
-        });
-      }
-      await loadSnapshot();
-    } catch (err: any) {
-      setStatusBanner(err?.message || String(err));
-    } finally {
-      input.value = "";
-    }
+      if(file.name.toLowerCase().endsWith(".zip"))return {
+        action:"import_zip",zipBase64:toBase64(new Uint8Array(await file.arrayBuffer())),
+      };
+      return {action:"import_json",name:file.name.replace(/\.json$/i,""),jsonText:await file.text()};
+    });
   };
 
   const setFieldValue = (p:WorkflowParamSpec,value:unknown) => {
@@ -1354,6 +1376,9 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     const key = retry?.key ?? crypto.randomUUID();
     const scope = scopeEpoch.current;
     const endpoint = studioEndpoint(telemetry.current);
+    const sameScope = () => appRef.current===app && scope===scopeEpoch.current;
+    const sameView = () => sameScope() &&
+      navigation===visibleTab.current.revision && visit===deviceVisit.current && showWorkflowFeedback(w.id);
     let inFlight: WorkflowAttempt | undefined;
     let expected: string | undefined;
     try {
@@ -1373,9 +1398,9 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         throw Error(lang === "en" ? "ComfyUI changed during validation. Review the selected device."
           : "校验期间 ComfyUI 已切换。请核对当前设备后再运行。");
       if(expected && observed && expected!==observed){
-        if(scope===scopeEpoch.current && showWorkflowFeedback(w.id)){
+        if(sameScope()){
           noteTemplateReview(w.id,expected);
-          setStatusBanner(oldRevisionStopped);
+          if(sameView())setStatusBanner(oldRevisionStopped);
           await loadSnapshot();
         }
         return;
@@ -1397,7 +1422,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       if(attempt.current.get(w.id)!==inFlight)return;
       if(classifySubmission(r).state!=="recorded")throw Error('没有收到可确认的任务或批次 ID');
       updateAttempt(w.id);
-      if (showWorkflowFeedback(w.id)) {
+      if (sameView()) {
         setTab('queue');
         const outcome = jobSubmissionState(r);
         setStatusBanner(r.batch ? '已创建本地批次。'
@@ -1410,7 +1435,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         const stoppedBatch=legacyBatchStop(e.data,inFlight.key,inFlight.legacyBatchCount);
         if(stoppedBatch){
           updateAttempt(w.id,{...inFlight,stage:"unknown",stoppedBatch});
-          if(showWorkflowFeedback(w.id))setStatusBanner(lang==="en"
+          if(sameView())setStatusBanner(lang==="en"
             ? "The restored batch stopped. Check the original entry before starting another run."
             : "恢复的旧版批次已停止。请先核对原条目，不要重跑整个批次。");
           return;
@@ -1421,8 +1446,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         "submitted" in e.data && e.data.submitted === false) {
         if(inFlight && attempt.current.get(w.id)===inFlight)
           updateAttempt(w.id,retry?{...inFlight,stage:"unknown"}:undefined);
-        if(scope===scopeEpoch.current && showWorkflowFeedback(w.id)){
-          setStatusBanner(e.message);
+        if(sameScope()){
+          if(sameView())setStatusBanner(e.message);
           await loadSnapshot();
         }
         return;
@@ -1431,9 +1456,9 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         // Fresh typed refusal is pre-write. A retry may still have an earlier
         // unresolved outcome; keep its exact key available for read-only lookup.
         if(inFlight && attempt.current.get(w.id)===inFlight)updateAttempt(w.id,retry?{...inFlight,stage:"unknown"}:undefined);
-        if(scope===scopeEpoch.current && showWorkflowFeedback(w.id)){
+        if(sameScope()){
           noteTemplateReview(w.id,expected);
-          setStatusBanner(retry ? (lang==="en"
+          if(sameView())setStatusBanner(retry ? (lang==="en"
             ? "This retry did not submit. Find the earlier attempt by its original key before doing anything else."
             : "本次重试未提交。请先用原提交键核对此前结果。") : oldRevisionStopped);
           await loadSnapshot();
@@ -1442,11 +1467,11 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       }
       if(inFlight && attempt.current.get(w.id)===inFlight) {
         updateAttempt(w.id,{...inFlight,stage:"unknown"});
-        if (showWorkflowFeedback(w.id)) setStatusBanner(inFlight.legacyBatchCount
+        if (sameView()) setStatusBanner(inFlight.legacyBatchCount
           ? (lang==="en" ? "The restored batch has no confirmed stop point. Check the original device; do not rerun the batch."
             : "未确认旧版批次的停止位置。请核对原设备，不要重跑整个批次。")
           : '提交结果待确认，请按原提交键找回，不要重复生成。');
-      } else if (!inFlight && scope===scopeEpoch.current && showWorkflowFeedback(w.id)) {
+      } else if (!inFlight && sameView()) {
         setStatusBanner(e instanceof Error?e.message:String(e));
       }
     }finally{runLock.current=false;setWorking(false);}
@@ -1454,6 +1479,9 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const recoverWorkflowSubmission = async (id: string) => {
     const app=appRef.current, old=attempt.current.get(id);
     if (!app || !old || old.stage==="checking" || old.stage==="sending" || (old.legacyBatchCount && !old.stoppedBatch)) return;
+    const scope=scopeEpoch.current, navigation=visibleTab.current.revision, visit=deviceVisit.current;
+    const sameView=()=>appRef.current===app && scope===scopeEpoch.current && navigation===visibleTab.current.revision &&
+      visit===deviceVisit.current && showWorkflowFeedback(id);
     const checking: WorkflowAttempt = {...old,stage:"checking"};
     updateAttempt(id,checking);
     try {
@@ -1465,14 +1493,14 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
           (stopped.stoppedJobId!==undefined && result.jobId!==stopped.stoppedJobId) ||
           jobSubmissionState(r)==="unconfirmed")) {
         updateAttempt(id,{...checking,stage:"unknown"});
-        if(showWorkflowFeedback(id))setStatusBanner(lang==="en"
+        if(sameView())setStatusBanner(lang==="en"
           ? "The stopped batch entry is still unverified. Check the original device; no jobs were resubmitted."
           : "仍未核实停止的批次条目。请检查原设备；未重新提交任何任务。");
         return;
       }
       if (result.state==="recorded") {
         updateAttempt(id);
-        if (showWorkflowFeedback(id)) {
+        if (sameView()) {
           if ("jobId" in result) setDetailJob(result.jobId);
           setTab("queue");
           const outcome = jobSubmissionState(r);
@@ -1486,7 +1514,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         await loadSnapshot();
       } else {
         updateAttempt(id,{...checking,stage: result.state==="unrecorded"?"unrecorded":"unknown"});
-        if (showWorkflowFeedback(id)) setStatusBanner(
+        if (sameView()) setStatusBanner(
           result.state==="unrecorded" ? "没有找到登记记录；这不代表 ComfyUI 未接收，先核对原队列。"
           : result.state==="ambiguous" ? "两份已授权记录使用同一个提交键；请按具体的任务 ID 核对。"
           : "找到了登记信息，但尚未发现实际任务或批次。请保留原键，稍后再核对。"
@@ -1495,7 +1523,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     } catch (e) {
       if (attempt.current.get(id)!==checking) return;
       updateAttempt(id,{...checking,stage:"unknown"});
-      if (showWorkflowFeedback(id)) setStatusBanner(String(e));
+      if (sameView()) setStatusBanner(String(e));
     }
   };
   const workflowReads = useRef({ liveChoices:0, includeOutputNodes:0, includeTopology:0 });
@@ -2426,7 +2454,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                   <IconRefresh size={12} />
                   {t(lang, "syncComfyWf")}
                 </button>
-                <button class="btn sm" onClick={() => setImportModalOpen(true)}>
+                <button class="btn sm" disabled={importing} onClick={() => setImportModalOpen(true)}>
                   <IconUpload size={12} />
                   {t(lang, "importJson")}
                 </button>
@@ -2436,6 +2464,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                   <input
                     type="file"
                     accept=".json,.zip"
+                    disabled={importing}
                     style={{ display: "none" }}
                     onChange={(e) => void handleFileImport(e)}
                   />
@@ -3995,9 +4024,10 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       </main>
 
       {/* Import Workflow Modal */}
-      {importModalOpen && (
+      {importModalOpen && tab==="workflows" && (
         <div class="modal-backdrop" onClick={() => setImportModalOpen(false)}>
-          <div class="modal-card" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+          <div class="modal-card" role="dialog" aria-modal="true" aria-label="导入 ComfyUI 工作流 JSON"
+            aria-busy={importing} onClick={(e) => e.stopPropagation()}>
             <div class="modal-header">
               <strong style={{ fontSize: "15px" }}>导入 ComfyUI 工作流 JSON</strong>
               <button class="btn ghost sm icon-only" onClick={() => setImportModalOpen(false)}>
@@ -4009,6 +4039,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                 <input
                   class="input"
                   placeholder="工作流名称 (例如 FLUX 产品摄影)"
+                  disabled={importing}
                   value={importName}
                   onInput={(e) => setImportName((e.target as HTMLInputElement).value)}
                 />
@@ -4019,6 +4050,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                   <input
                     class="input"
                     maxLength={100}
+                    disabled={importing}
                     value={importCategory}
                     onInput={(e) => setImportCategory(e.currentTarget.value)}
                   />
@@ -4028,6 +4060,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                   <input
                     class="input"
                     maxLength={600}
+                    disabled={importing}
                     value={importTags}
                     onInput={(e) => setImportTags(e.currentTarget.value)}
                   />
@@ -4038,6 +4071,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                 <textarea
                   class="textarea"
                   maxLength={3000}
+                  disabled={importing}
                   value={importNotes}
                   onInput={(e) => setImportNotes(e.currentTarget.value)}
                 />
@@ -4045,6 +4079,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
               <textarea
                 class="textarea"
                 style={{ minHeight: "180px" }}
+                disabled={importing}
                 placeholder="粘贴 ComfyUI UI 导出 JSON 或 API Prompt JSON..."
                 value={importJsonText}
                 onInput={(e) => setImportJsonText((e.target as HTMLTextAreaElement).value)}
@@ -4054,7 +4089,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
               <button class="btn sm" onClick={() => setImportModalOpen(false)}>
                 {lang === "en" ? "Cancel" : "取消"}
               </button>
-              <button class="btn primary sm" onClick={() => void handleImportJson()}>
+              <button class="btn primary sm" disabled={importing || !importJsonText.trim()} onClick={() => void handleImportJson()}>
                 <IconUpload size={12} />
                 导入并提取参数
               </button>

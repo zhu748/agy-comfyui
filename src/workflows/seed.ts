@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { resolveWorkflowInputSpec } from "./input-schema.js";
 
 export const MAX_SEED = (1n << 64n) - 1n;
 const extendedJSON = JSON as typeof JSON & {
@@ -7,7 +8,15 @@ const extendedJSON = JSON as typeof JSON & {
 };
 
 export function isSeedInput(name: string) {
-  return /^(?:seed|noise_seed|random_seed)$/.test(name);
+  return /(?:^|\.)(?:seed|noise_seed|random_seed)$/.test(name);
+}
+
+// Official TextGenerateV2 stores the seed in the active "on" dynamic
+// combo branch. This narrow fallback also serves the guarded executor,
+// whose persisted job contains a graph but not the complete live catalog.
+export function isTextSamplingSeed(nodeType: string, inputName: string, inputs: Record<string, unknown>) {
+  return nodeType === "TextGenerateV2" && inputName === "sampling_mode.seed" &&
+    Object.hasOwn(inputs, "sampling_mode") && inputs.sampling_mode === "on";
 }
 
 export function seedInteger(value: unknown): bigint | undefined {
@@ -85,12 +94,13 @@ export function validateSeedForInputSpec(value: unknown, spec: unknown): boolean
 }
 
 /** Only the selected device's integer input may determine an automatic seed. */
-export function deviceSeedRange(catalog: Record<string, unknown>, nodeType: string, inputName: string): SeedRange {
-  const def = Object.hasOwn(catalog, nodeType) ? catalog[nodeType] as {
-    input?: { required?: Record<string, unknown>; optional?: Record<string, unknown> };
-  } | undefined : undefined;
-  const spec = [def?.input?.required, def?.input?.optional]
-    .find(group => group && Object.hasOwn(group, inputName))?.[inputName];
+function liveSeedSpec(catalog: Record<string, unknown>, nodeType: string, inputName: string, inputs: Readonly<Record<string, unknown>>) {
+  const def = Object.hasOwn(catalog, nodeType) ? catalog[nodeType] : undefined;
+  return resolveWorkflowInputSpec(def, inputName, key => Object.hasOwn(inputs, key) ? inputs[key] : undefined);
+}
+
+export function deviceSeedRange(catalog: Record<string, unknown>, nodeType: string, inputName: string, inputs: Readonly<Record<string, unknown>> = {}): SeedRange {
+  const { spec } = liveSeedSpec(catalog, nodeType, inputName, inputs);
   return seedRangeFromInputSpec(spec);
 }
 
@@ -138,14 +148,15 @@ export function wirePromptSeeds(
   return Object.fromEntries(Object.entries(graph).map(([id, value]) => {
     const node = value as { class_type?: string; inputs?: Record<string, unknown> };
     if (!node?.inputs || !node.class_type) return [id, value];
-    const info = catalog?.[node.class_type] as {
-      input?: { required?: Record<string, unknown[]>; optional?: Record<string, unknown[]> };
-    } | undefined;
     let inputs: Record<string, unknown> | undefined;
     for (const [name, input] of Object.entries(node.inputs)) {
       if (!isSeedInput(name) || Array.isArray(input)) continue;
-      const type = (info?.input?.required?.[name] || info?.input?.optional?.[name])?.[0];
-      if (type !== "INT" && (type !== undefined || !/^(?:KSampler|RandomNoise|SamplerCustom)/.test(node.class_type))) continue;
+      const live = catalog && liveSeedSpec(catalog, node.class_type, name, node.inputs);
+      const type = Array.isArray(live?.spec) ? live.spec[0] : undefined;
+      if (type !== "INT" && !(type === undefined && (
+        (!name.includes(".") && /^(?:KSampler|RandomNoise|SamplerCustom)/.test(node.class_type)) ||
+        (!catalog && isTextSamplingSeed(node.class_type, name, node.inputs))
+      ))) continue;
       const seed = seedInteger(input);
       if (seed === undefined) throw Error(`Seed ${id}.${name} 须是精确的 64 位无符号整数。`);
       if (typeof input === "string") {

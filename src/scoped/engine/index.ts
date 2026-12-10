@@ -9,6 +9,7 @@ import { readPortLocks } from '../../comfyui/discovery.js';
 import { hasComfySystemStats, projectComfySystemStats } from '../../comfyui/system-stats.js';
 import {
   fetchBytes,
+  coherentMediaFields,
   json,
   postJson,
   HttpError,
@@ -616,7 +617,9 @@ export class JobEngine extends EventEmitter {
     // length here; the service emits only a bounded page.
     return v;
   }
-  async uploadMedia(input: { filename: string; bytes: Uint8Array; mime?: string; kind?: string }) {
+  async uploadMedia(input: { filename: string; bytes: Uint8Array; mime?: string; kind?: string }, signal?: AbortSignal) {
+    this.enforceOpen();
+    signal?.throwIfAborted();
     if (
       !safePart(input.filename) ||
       !(input.bytes instanceof Uint8Array) ||
@@ -636,6 +639,9 @@ export class JobEngine extends EventEmitter {
     form.append('subfolder', subfolder);
     form.append('type', 'input');
     form.append('overwrite', 'false');
+    // A caller may stop before dispatch, but stopping after the POST cannot undo it.
+    // Keep observing the device acknowledgement so the coordinator can record it.
+    signal?.throwIfAborted();
     const result = await json(
       this.base,
       '/upload/image',
@@ -1062,7 +1068,7 @@ export class JobEngine extends EventEmitter {
     // when partial WS text is no longer in memory. Preserve those earlier
     // observations if the newly materialized history omits a text node.
     const previousText = enrich && s.textCaptureVersion === 1 &&
-      isObj(entry?.outputs) && this.ownsTextHistory(s, pid, entry)
+      isObj(entry?.outputs) && this.ownsOutputHistory(s, pid, entry)
       ? s.localText ?? await this.store.readText(s.job.id) : undefined;
     if (signal?.aborted) return done(s.job.status) ? 'terminal' : 'unverified';
     return this.applyHistory(
@@ -1073,7 +1079,7 @@ export class JobEngine extends EventEmitter {
       previousText,
     ) ? 'terminal' : 'present';
   }
-  private ownsTextHistory(s: IndexedStoredJob, pid: string, h: unknown): boolean {
+  private ownsOutputHistory(s: IndexedStoredJob, pid: string, h: unknown): boolean {
     if (!isObj(h) || !Array.isArray(h.prompt)) return false;
     return h.prompt[1] === pid &&
       h.prompt[3]?.client_id === this.store.clientId && h.prompt[3]?.agy_comfyui_job_id === s.job.id;
@@ -1099,10 +1105,13 @@ export class JobEngine extends EventEmitter {
     if (!evidence) return false;
     const historyStatus = evidence.outcome === 'completed' ? 'succeeded' :
       evidence.outcome === 'canceled' ? 'cancelled' : evidence.outcome;
-    if (done(s.job.status) && enrich && (historyStatus !== s.job.status ||
-        historyStatus !== 'succeeded' && !this.ownsTextHistory(s, pid, h))) return false;
+    // A legacy status can still resolve the local job, but output attribution
+    // needs the exact submitted request and client, even on successful jobs.
+    // An unmarked empty map must not permanently suppress later verified media.
+    const owned = this.ownsOutputHistory(s, pid, h);
+    if (done(s.job.status) && enrich && (historyStatus !== s.job.status || !owned)) return false;
     const count = s.job.outputs.length;
-    const observedOutputs = isObj(h.outputs) ? Object.entries(h.outputs) : undefined;
+    const observedOutputs = owned && isObj(h.outputs) ? Object.entries(h.outputs) : undefined;
     const missingKnownMedia = new Set(s.job.outputs.map(o => o.id));
     for (const [n, v] of observedOutputs ?? []) {
       if (!nodeOk(n)) continue;
@@ -1110,7 +1119,8 @@ export class JobEngine extends EventEmitter {
       if (missingKnownMedia.size) for (const ref of refs) missingKnownMedia.delete(ref.id);
       this.mergeOutputs(s, refs);
     }
-    const verifiedOutputMap = !!observedOutputs && observedOutputs.every(([n, v]) => nodeOk(n) && isObj(v)) &&
+    const verifiedOutputMap = !!observedOutputs &&
+      observedOutputs.every(([n, v]) => nodeOk(n) && isObj(v) && coherentMediaFields(v)) &&
       // Previously attributed WS media cannot be erased by a shorter
       // snapshot which claims success but omits those known outputs.
       missingKnownMedia.size === 0;
@@ -1122,8 +1132,7 @@ export class JobEngine extends EventEmitter {
           s.historyComplete = true;
           delete s.pendingTerminalOutputs;
           const priorText = s.localText ?? previousText;
-          if (s.textCaptureVersion === 1 &&
-              priorText?.evidence !== 'authoritative_terminal_history' && this.ownsTextHistory(s, pid, h)) {
+          if (s.textCaptureVersion === 1 && priorText?.evidence !== 'authoritative_terminal_history') {
             s.localText = completeScopedTextOutputs(priorText, h.outputs);
           }
         }
@@ -1138,15 +1147,12 @@ export class JobEngine extends EventEmitter {
       }
       return true;
     }
-    // An ordinary status/history match allows older metadata/media, but
-    // text capture requires *both* original markers and an exact prompt ID.
-    if (s.textCaptureVersion === 1 && historyStatus &&
-      observedOutputs && this.ownsTextHistory(s, pid, h)) {
+    if (s.textCaptureVersion === 1 && observedOutputs) {
       if (verifiedOutputMap) s.localText = completeScopedTextOutputs(s.localText, h.outputs);
       else for (const [n, v] of observedOutputs) s.localText = addScopedTextOutput(s.localText, n, v);
     }
     if (historyStatus === 'failed' || historyStatus === 'cancelled') {
-      if (verifiedOutputMap && this.ownsTextHistory(s, pid, h)) s.historyComplete = true;
+      if (verifiedOutputMap) s.historyComplete = true;
       else s.pendingTerminalOutputs = true;
     }
     if (historyStatus === 'cancelled') this.setTerminal(s, 'cancelled', 'Execution interrupted.');

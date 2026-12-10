@@ -1,7 +1,7 @@
 import { primitiveTextNodes, promptRoles, textNodes } from "../../workflows/conditioning.js";
 import { identifyWorkflowSource, isApiLink } from "../../workflows/graph.js";
 import { DYNAMIC_COMBO_V3, dynamicComboChoiceSlots, dynamicComboOptions, selectedDynamicComboInputs } from "../../workflows/input-schema.js";
-import { isSeedInput, parseWorkflowJson, seedInteger, validateSeedForInputSpec } from "../../workflows/seed.js";
+import { isSeedInput, isTextSamplingSeed, parseWorkflowJson, seedInteger, validateSeedForInputSpec } from "../../workflows/seed.js";
 /** Plain JSON API prompts, never executable files or Comfy frontend widget guesses. */
 export type Primitive = string | number | boolean;
 export type WorkflowGraph = Record<string, {
@@ -287,7 +287,8 @@ export function normalizedParameters(g: WorkflowGraph, info?: ObjectInfo): Workf
         for (const [k, v] of Object.entries(n.inputs)) {
             if (typeof v !== 'number' && typeof v !== 'string' && typeof v !== 'boolean')
                 continue;
-            const kind = classify(n.class_type, k, v, roles.get(id));
+            const kind = isTextSamplingSeed(n.class_type, k, n.inputs) && (typeof v === 'string' || typeof v === 'number')
+                ? 'seed' : classify(n.class_type, k, v, roles.get(id));
             if (!kind)
                 continue;
             const sp = getSpec(fields[k]);

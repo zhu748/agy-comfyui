@@ -59,6 +59,21 @@ const mimes: Record<string, string> = {
 };
 export const mediaMime = (n: string) =>
   mimes[n.toLowerCase().split('.').pop() ?? ''] ?? 'application/octet-stream';
+function normalizedOutputFolder(v: unknown) {
+  // Windows Desktop may serialize os.path.dirname() with backslashes.
+  return typeof v === 'string' ? v.replaceAll('\\', '/') : (v ?? '');
+}
+/** A malformed known media field cannot prove that terminal history is complete.
+ * Other keys may be third-party UI/text data; do not invent a media schema for them. */
+export function coherentMediaFields(ui: Record<string, unknown>): boolean {
+  return ['images', 'gifs', 'audio', 'videos'].every(key => {
+    if (!Object.hasOwn(ui, key)) return true;
+    const descriptors = ui[key];
+    return Array.isArray(descriptors) && descriptors.length <= 256 && descriptors.every((v: unknown) =>
+      isObj(v) && safePart(v.filename) && safeSub(normalizedOutputFolder(v.subfolder)) &&
+      ['output', 'temp', 'input'].includes(v.type));
+  });
+}
 export function outputs(nodeId: string, data: unknown): OutputRef[] {
   if (!isObj(data)) return [];
   const out: OutputRef[] = [];
@@ -68,8 +83,7 @@ export function outputs(nodeId: string, data: unknown): OutputRef[] {
       if (!isObj(v) || !safePart(v.filename) || (v.type !== 'output' && v.type !== 'temp')) continue;
       // Windows Desktop may serialize os.path.dirname() with backslashes. Canonicalize first,
       // then check every component; UNC, drive names and either form of traversal stay invalid.
-      const subfolder =
-        typeof v.subfolder === 'string' ? v.subfolder.replaceAll('\\', '/') : (v.subfolder ?? '');
+      const subfolder = normalizedOutputFolder(v.subfolder);
       if (!safeSub(subfolder)) continue;
       const mime = mediaMime(v.filename);
       if (mime === 'application/octet-stream') continue;

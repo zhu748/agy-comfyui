@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { lstat, readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { deflateRawSync } from 'node:zlib';
-import { assertReleasePath } from './windows/release-paths.mjs';
+import { parseReleaseChecksums } from './windows/release-paths.mjs';
 
 const table = Array.from({ length: 256 }, (_, x) => {
   for (let i = 0; i < 8; i++) x = x & 1 ? 0xedb88320 ^ (x >>> 1) : x >>> 1;
@@ -24,22 +24,39 @@ export function preparePackageEntry(bytes) {
 // Reject unknown entries *before reading their contents*. Do not silently omit
 // a new module: staging it is the explicit decision to ship that path.
 export async function gitPackagePaths(root) {
-  try { await lstat(path.join(root,'.git')); }
-  catch(e) { if(e.code==='ENOENT') return; throw e; } // e.g. a clean extracted source archive
-  const paths=new Set();
-  for(const name of execFileSync('git',['-C',root,'ls-files','--cached','-z'],{encoding:'utf8'}).split('\0')){
-    if(!name) continue;
-    let prefix='';
-    for(const part of name.split('/')) { prefix=prefix?prefix+'/'+part:part;paths.add(prefix); }
+  let index;
+  try { index = await lstat(path.join(root,'.git')); }
+  catch(e) { if(e.code!=='ENOENT') throw e; }
+  let names;
+  if (index) {
+    names=execFileSync('git',['-C',root,'ls-files','--cached','-z'],{encoding:'utf8'}).split('\0').filter(Boolean);
+  } else {
+    // An extracted source release has no index but *does* have a path list.
+    // Do not include personal files added beside its build inputs. This list
+    // limits path membership; edited known files may still be rebuilt.
+    const sums=path.join(root,'SHA256SUMS.txt');
+    let stat;
+    try { stat=await lstat(sums); }
+    catch(e) { if(e.code==='ENOENT') return; throw e; } // raw upstream source without any inventory
+    if(!stat.isFile() || stat.size>16*1024*1024) throw Error('Invalid release checksum inventory.');
+    names=parseReleaseChecksums(await readFile(sums,'utf8')).keys();
+  }
+  const paths=new Map();
+  for(const name of names){
+    paths.set(name,'file');
+    let at=name.indexOf('/');
+    while(at!==-1) { paths.set(name.slice(0,at),'directory'); at=name.indexOf('/',at+1); }
   }
   return paths;
 }
 export async function gatherPackageEntries(root,relative,snapshot,allowed) {
   if(allowed && !allowed.has(relative))
-    throw Error('Untracked release input: '+JSON.stringify(relative)+'. Move it out of the package roots, or stage it if it is intended for release.');
+    throw Error('Untracked release input: '+JSON.stringify(relative)+'. Move local files out of package roots; use a Git checkout and stage new release files intentionally.');
   if (snapshot.has(relative)) return;
   const full=path.join(root,relative), st=await lstat(full);
   if (st.isSymbolicLink()) throw Error('Refusing symlink '+relative);
+  if (allowed && (st.isDirectory() ? 'directory' : 'file') !== allowed.get(relative))
+    throw Error('Release input changed file type: '+JSON.stringify(relative));
   if (st.isDirectory()) {
     for (const e of await readdir(full)) await gatherPackageEntries(root,relative+'/'+e,snapshot,allowed);
   } else if (st.isFile()) snapshot.set(relative,preparePackageEntry(await readFile(full)));

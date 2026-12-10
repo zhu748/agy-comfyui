@@ -1,7 +1,7 @@
 import { conditioningTextFields, primitiveTextNodes, promptRoles, textNodes } from "./conditioning.js";
 import { DYNAMIC_COMBO_V3, dynamicComboChoiceSlots, parameterInputLookup } from "./input-schema.js";
 import { isApiLink } from "./graph.js";
-import { isSeedInput, seedInteger, seedValue, type SeedTarget } from "./seed.js";
+import { isSeedInput, isTextSamplingSeed, seedInteger, seedValue, type SeedTarget } from "./seed.js";
 import { randomInt } from "node:crypto";
 import type { ParamKind, WorkflowLoadAreaSlot, WorkflowParamSpec } from "../shared/types.js";
 
@@ -149,6 +149,16 @@ export function extractWorkflowParams(apiPrompt: Record<string, any>): {
     const classType = String(node.class_type || "");
     const title = typeof node._meta?.title === "string" ? node._meta.title : undefined;
     const inputs = (node.inputs || {}) as Record<string, any>;
+
+    const samplingSeed = "sampling_mode.seed";
+    if (isTextSamplingSeed(classType, samplingSeed, inputs) && seedInteger(inputs[samplingSeed]) !== undefined) {
+      params.push({
+        key: claimKey("text_sampling_seed", nodeId, samplingSeed),
+        label: "Text Sampling Seed", labelZh: "文本采样种子 (Seed)",
+        kind: "seed", valueType: "integer", nodeId, nodeType: classType, nodeTitle: title,
+        inputName: samplingSeed, defaultValue: inputs[samplingSeed], currentValue: inputs[samplingSeed],
+      });
+    }
 
     // 1. Prompt text & standalone guidance nodes
     if (classType === "FluxGuidance" && typeof inputs.guidance === "number") {
@@ -913,7 +923,7 @@ export function applyWorkflowParams(
   paramSpecs: WorkflowParamSpec[],
   overrides: Record<string, unknown> = {},
   options: {
-    randomSeed?: (target: SeedTarget) => number | string;
+    randomSeed?: (target: SeedTarget, inputs: Readonly<Record<string, unknown>>) => number | string;
     additionalOverrideLayers?: readonly Record<string, unknown>[];
   } = {},
 ): { prompt: Record<string, any>; resolvedParams: Record<string, unknown> } {
@@ -949,7 +959,9 @@ export function applyWorkflowParams(
         const related = specsByLocation.get(locationKey(nodeId, inputName)) ?? [];
         keys.add(rawKey);
         for (const spec of related) keys.add(spec.key);
-        if (isSeedInput(inputName)) value = normalizeSeed(rawVal);
+        if (related.some(s => s.kind === "seed") ||
+          (!inputName.includes(".") && isSeedInput(inputName)) ||
+          isTextSamplingSeed(prompt[nodeId].class_type, inputName, prompt[nodeId].inputs)) value = normalizeSeed(rawVal);
         else if (related.some(s => s.valueType === "integer") && typeof rawVal === "number" && Number.isFinite(rawVal))
           value = Math.round(rawVal);
       } else {
@@ -995,10 +1007,15 @@ export function applyWorkflowParams(
       pending.set(location, write);
     }
   }
+  // Resolve random seeds only after all fixed values are applied. Dynamic
+  // branch inference must see the final selector, not object-key order.
+  for (const { nodeId, inputName, value } of pending.values()) {
+    if (value !== randomSeedRequest) prompt[nodeId].inputs[inputName] = value;
+  }
   for (const { nodeId, inputName, value, keys } of pending.values()) {
     const resolved = value === randomSeedRequest
       ? options.randomSeed
-        ? options.randomSeed({ nodeId, nodeType: prompt[nodeId].class_type, inputName })
+        ? options.randomSeed({ nodeId, nodeType: prompt[nodeId].class_type, inputName }, prompt[nodeId].inputs)
         : generateRandomSeed()
       : value;
     prompt[nodeId].inputs[inputName] = resolved;

@@ -175,6 +175,13 @@ export interface WaitJobOptions {
   onProgress?: (job: ComfyJob) => void;
 }
 
+export class JobWaitTimeoutError extends Error {
+  constructor(jobId: string, timeoutMs: number) {
+    super(`Timed out waiting ${timeoutMs < 1000 ? timeoutMs + "ms" : Math.round(timeoutMs / 1000) + "s"} for job ${jobId}; task continues in background.`);
+    this.name = "JobWaitTimeoutError";
+  }
+}
+
 export class ExternalAttachSelectionError extends Error {
   constructor(readonly associatedJobId?: string) {
     super(associatedJobId ? "ComfyUI 连接已切换，已在原设备关联该任务；请回原设备核对。"
@@ -1402,11 +1409,7 @@ export class JobManager extends EventEmitter {
           if (settled) return;
           settled = true;
           cleanup();
-          reject(
-            new Error(
-              `Timed out waiting ${timeoutMs < 1000 ? timeoutMs + "ms" : Math.round(timeoutMs / 1000) + "s"} for job ${jobId}; task continues in background.`,
-            ),
-          );
+          reject(new JobWaitTimeoutError(jobId, timeoutMs));
         }, timeoutMs);
       }
 
@@ -1586,12 +1589,12 @@ export class JobManager extends EventEmitter {
     return result.job;
   }
 
-  async cancelJobWithReceipt(jobId: string, confirmExternal = false): Promise<{ job: ComfyJob; receipt: QueueMutationReceipt }> {
-    const { job, receipt } = await this.cancelJobResult(jobId, confirmExternal);
+  async cancelJobWithReceipt(jobId: string, confirmExternal = false, signal?: AbortSignal): Promise<{ job: ComfyJob; receipt: QueueMutationReceipt }> {
+    const { job, receipt } = await this.cancelJobResult(jobId, confirmExternal, signal);
     return { job, receipt };
   }
 
-  private async cancelJobResult(jobId: string, confirmExternal: boolean): Promise<{ job: ComfyJob; receipt: QueueMutationReceipt; error?: unknown }> {
+  private async cancelJobResult(jobId: string, confirmExternal: boolean, signal?: AbortSignal): Promise<{ job: ComfyJob; receipt: QueueMutationReceipt; error?: unknown }> {
     this.store.syncIfModifiedExternally();
     const job = this.store.getJob(jobId);
     if (!job) {
@@ -1627,6 +1630,7 @@ export class JobManager extends EventEmitter {
         throw Error("ComfyUI endpoint or prompt identity changed before cancel readback.");
     };
     const beforeDispatch = () => {
+      signal?.throwIfAborted();
       assertSame();
       const live = readLive();
       if (isTerminal(live.status) || live.pendingPromptAck)
@@ -1638,6 +1642,7 @@ export class JobManager extends EventEmitter {
       result = await this.client.cancelPrompt(job.promptId, {
         matchesRow: row => matchesNativePrompt(job, row),
         beforeDispatch,
+        readSignal: signal,
       });
     } catch (error) {
       const receipt = mutationWriteFailure(target, error);
@@ -1693,6 +1698,9 @@ export class JobManager extends EventEmitter {
         if (active === "running" && !hasHistory) {
           // The pending-only deletion raced the start. This is a separate
           // state-checked request for the same prompt, on the per-ID endpoint.
+          // Keep the first ACK and readback, but a withdrawn request cannot
+          // trigger a second write, even to the same exact target.
+          if (signal?.aborted) return observe("still_active", "target_still_active");
           const current = await verifyQueue();
           if (current !== "running") return current ? observe("still_active", "target_still_active")
             : observe("inconclusive", "target_not_verified");
@@ -1701,6 +1709,8 @@ export class JobManager extends EventEmitter {
             result = {action:canceled?"interrupted_running":"not_found",requestStatus:"acknowledged"};
           } catch (error) {
             const receipt = mutationWriteFailure(target,error);
+            if (receipt.requestStatus === "not_sent" && signal?.aborted)
+              return observe("still_active", "target_still_active");
             if (receipt.requestStatus === "rejected" && [404,405,501].includes(receipt.diagnostic?.httpStatus ?? 0))
               return observe("still_active", "target_still_active");
             if (receipt.requestStatus === "not_sent" && !sameEndpoint()) receipt.reason = "endpoint_changed";
@@ -1900,38 +1910,16 @@ export class JobManager extends EventEmitter {
           live.comfyUrl !== before.comfyUrl
         )
           continue;
-        // Clone before mutation; stale observations must not even alter an in-memory object.
-        const job = { ...live };
-        const entry = located.get(job.promptId);
-        if (entry && matchesNativePrompt(job, entry.row) && entry.position === 0) {
-          if (job.status !== "running") {
-            job.status = "running";
-            job.startedAt = job.startedAt || new Date().toISOString();
-            job.progress = {
-              ...job.progress,
-              queuePosition: 0,
-              label: "执行恢复中...",
-            };
-            this.persistAndNotify(job, before);
-          }
-          continue;
-        }
-        if (entry && matchesNativePrompt(job, entry.row) && entry.position > 0) {
-          const pos = pending.exact ? entry.position : undefined;
-          if (job.status !== "queued" || job.progress.queuePosition !== pos) {
-            job.status = "queued";
-            job.progress = {
-              ...job.progress,
-              queuePosition: pos,
-              label: pos === undefined ? "排队中（设备排序未核实）" : `排队中 (第 ${pos} 位)`,
-            };
-            this.persistAndNotify(job, before);
-          }
+        const entry = located.get(live.promptId);
+        if (entry && matchesQueueReadback(live, entry.row)) {
+          const running = entry.position === 0;
+          this.recordQueueReadback(live, running ? "running" : "queued",
+            running || pending.exact ? entry.position : undefined, before);
           continue;
         }
         // A bulk sweep already checked this prompt against the validated
         // queue snapshot. Only its exact history needs a follow-up read.
-        missing.push(job.id);
+        missing.push(live.id);
       }
       let next = 0;
       const probe = async () => {
@@ -1954,7 +1942,7 @@ export class JobManager extends EventEmitter {
   async reconcileSingleJob(
     jobId: string,
     ackAlreadyChecked = false,
-    updateExternalQueue = true,
+    queueReadback: "external" | "all" | false = "external",
   ): Promise<void> {
     this.store.syncIfModifiedExternally();
     const before = this.store.getJob(jobId);
@@ -1980,8 +1968,9 @@ export class JobManager extends EventEmitter {
       if (endpoint?.aborted || epoch !== this.identityEpoch || !this.current(job)) return;
       const entry = history && Object.hasOwn(history, job.promptId) ? history[job.promptId] : undefined;
       if (!entry) {
-        if (updateExternalQueue && job.origin === "external") {
-          const observed = {revision: job.revision ?? 0, promptId: job.promptId, comfyUrl: job.comfyUrl};
+        if ((queueReadback === "all" || queueReadback === "external" && job.origin === "external") &&
+            !job.pendingPromptAck && !job.historySignalAt) {
+          const observed = observation(job);
           const queue = await this.client.getQueue();
           if (endpoint?.aborted || epoch !== this.identityEpoch || !this.current(job)) return;
           const running = queue.queue_running.filter(row => row[1] === job.promptId);
@@ -1989,13 +1978,8 @@ export class JobManager extends EventEmitter {
           const rank = pending.rows.findIndex(row => row[1] === job.promptId);
           const pos = pending.exact && rank >= 0 ? rank + 1 : undefined;
           const matches = running.length + pending.rows.filter(row => row[1] === job.promptId).length;
-          if (matches !== 1 || !matchesNativePrompt(job, running[0] ?? pending.rows[rank])) return;
-          if (running.length && job.status !== "running") {
-            this.persistAndNotify({...job, status:"running", startedAt:job.startedAt || new Date().toISOString(),
-              progress:{...job.progress, queuePosition:0, label:"外部任务正在运行"}}, observed);
-          } else if (!running.length && rank >= 0 && (job.status !== "queued" || job.progress.queuePosition !== pos)) {
-              this.persistAndNotify({...job, status:"queued", progress:{...job.progress, queuePosition:pos, label:"外部任务排队中"}}, observed);
-          }
+          if (matches !== 1 || !matchesQueueReadback(job, running[0] ?? pending.rows[rank])) return;
+          this.recordQueueReadback(job, running.length ? "running" : "queued", running.length ? 0 : pos, observed);
         }
         return;
       }
@@ -2005,12 +1989,36 @@ export class JobManager extends EventEmitter {
     }
   }
 
+  /** Queue snapshots can confirm a stage and rank, never terminal outcome or
+   * step percent. The store rejects observations overtaken by WS/peer writes. */
+  private recordQueueReadback(job: ComfyJob, status: "running" | "queued", queuePosition: number | undefined,
+    observed: JobObservation) {
+    if (job.status === status && job.progress.queuePosition === queuePosition) return;
+    const stageChanged = job.status !== status;
+    this.persistAndNotify({
+      ...job, status,
+      ...(status === "running" ? { startedAt: job.startedAt || new Date().toISOString() } : {}),
+      ...(stageChanged && status === "queued" ? { preview: undefined } : {}),
+      progress: {
+        ...job.progress,
+        ...(stageChanged ? {
+          currentNodeId: undefined, currentNodeTitle: undefined, currentNodeType: undefined,
+          step: undefined, maxSteps: undefined, nodeStates: undefined, executedNodeCount: undefined,
+          cachedNodeCount: undefined, percent: null, isDeterminate: false,
+        } : {}),
+        queuePosition,
+        label: status === "running" ? stageChanged ? "执行恢复中..." : job.progress.label :
+          queuePosition === undefined ? "排队中（设备排序未核实）" : `排队中 (第 ${queuePosition} 位)`,
+      },
+    }, observed);
+  }
+
   /** Explicitly requested by a caller that has already checked ownership.
    * Ordinary waiters, Studio snapshots and sidecars never poll terminal jobs. */
   async reconcileJobReadback(jobId: string): Promise<void> {
     this.store.syncIfModifiedExternally();
     const job = this.store.getJob(jobId);
-    if (!job || !isTerminal(job.status)) return this.reconcileSingleJob(jobId);
+    if (!job || !isTerminal(job.status)) return this.reconcileSingleJob(jobId, false, "all");
     if (!job.pendingTerminalOutputs || !canRecoverTerminalOutputs(job) || !this.current(job)) return;
     const selection = this.client.getEndpointSignal?.(), epoch = this.identityEpoch;
     const existing = this.terminalReads.get(jobId);
@@ -2471,6 +2479,11 @@ function matchesNativePrompt(job: ComfyJob, row: unknown): boolean {
 function provesNativePrompt(job: ComfyJob, row: unknown, pid: string): boolean {
   return Array.isArray(row) && typeof pid === "string" && row[1] === pid &&
     !!job.clientId && row[3]?.client_id === job.clientId && row[3]?.agy_job_id === job.id;
+}
+
+function matchesQueueReadback(job: ComfyJob, row: ComfyQueueResponse["queue_pending"][number]): boolean {
+  // For old records, the store's current/default URL is not device evidence.
+  return job.comfyEndpointInferred ? provesNativePrompt(job, row, job.promptId) : matchesNativePrompt(job, row);
 }
 
 function coversObservedMedia(job: ComfyJob, refs: ComfyMediaRef[]): boolean {

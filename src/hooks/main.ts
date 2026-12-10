@@ -57,7 +57,7 @@ export function evaluateHookPayload(input: HookInput, dataDir = resolveDataDir()
   if (active.length)
     parts.push(`本会话有 ${active.length} 个任务正在运行或排队：${active.slice(0, 5).map(j => j.id).join(", ")}。可用 comfyui_wait_job 等待。`);
   if (unresolved.length)
-    parts.push(`本会话有 ${unresolved.length} 个任务结果待核实：${unresolved.slice(0, 5).map(j => j.id).join(", ")}。请用 comfyui_get_job 核对原任务 ID，不要重新提交。`);
+    parts.push(`本会话有 ${unresolved.length} 个任务结果待核实：${unresolved.slice(0, 5).map(j => j.id).join(", ")}。请对选定的原任务调用 comfyui_get_job（jobId 为原任务 ID，reconcile: true）核对设备结果，不要重新提交。`);
   const message = "[ComfyUI Studio] " + parts.join(" ");
   const receipt = path.join(files.dataDir, "hook-receipts", sha(input.conversationId) + ".json"),
     // Include identities outside the bounded cue as well. Equal job counts do not
@@ -65,6 +65,8 @@ export function evaluateHookPayload(input: HookInput, dataDir = resolveDataDir()
     hash = sha(JSON.stringify([
       matching.map(w => [w.jobId, w.status]).sort(),
       [...active, ...unresolved].map(j => [j.id, j.status]).sort(),
+      // Reissue the corrected cue once after an upgrade from the local-read hint.
+      ...(unresolved.length ? ["device-reconcile-v1"] : []),
     ]));
   try {
     if (JSON.parse(fs.readFileSync(receipt, "utf8")).hash === hash) return {};

@@ -5399,6 +5399,16 @@ var mimes = {
   aac: "audio/aac"
 };
 var mediaMime = (n) => mimes[n.toLowerCase().split(".").pop() ?? ""] ?? "application/octet-stream";
+function normalizedOutputFolder(v) {
+  return typeof v === "string" ? v.replaceAll("\\", "/") : v ?? "";
+}
+function coherentMediaFields(ui) {
+  return ["images", "gifs", "audio", "videos"].every((key) => {
+    if (!Object.hasOwn(ui, key)) return true;
+    const descriptors = ui[key];
+    return Array.isArray(descriptors) && descriptors.length <= 256 && descriptors.every((v) => isObj(v) && safePart(v.filename) && safeSub(normalizedOutputFolder(v.subfolder)) && ["output", "temp", "input"].includes(v.type));
+  });
+}
 function outputs(nodeId, data) {
   if (!isObj(data)) return [];
   const out = [];
@@ -5406,7 +5416,7 @@ function outputs(nodeId, data) {
     if (!Array.isArray(vals)) continue;
     for (const v of vals.slice(0, 256)) {
       if (!isObj(v) || !safePart(v.filename) || v.type !== "output" && v.type !== "temp") continue;
-      const subfolder = typeof v.subfolder === "string" ? v.subfolder.replaceAll("\\", "/") : v.subfolder ?? "";
+      const subfolder = normalizedOutputFolder(v.subfolder);
       if (!safeSub(subfolder)) continue;
       const mime = mediaMime(v.filename);
       if (mime === "application/octet-stream") continue;
@@ -6408,11 +6418,79 @@ var ManagedBatches = class extends EventEmitter {
   }
 };
 
+// src/workflows/input-schema.ts
+var own = (value, key) => value !== null && typeof value === "object" && !Array.isArray(value) && Object.hasOwn(value, key) ? value[key] : void 0;
+var field = (inputs, name) => own(own(inputs, "required"), name) ?? own(own(inputs, "optional"), name);
+var DYNAMIC_COMBO_V3 = "COMFY_DYNAMICCOMBO_V3";
+var MAX_BRANCHES = 2048;
+var MAX_DEPTH = 6;
+function dynamicComboOptions(spec) {
+  if (!Array.isArray(spec) || spec[0] !== DYNAMIC_COMBO_V3) return;
+  const options = own(spec[1], "options");
+  if (Array.isArray(options) && options.length <= MAX_BRANCHES) return options;
+}
+function branchInputs(branch) {
+  const inputs = own(branch, "inputs");
+  if (inputs === void 0) return {};
+  if (inputs !== null && typeof inputs === "object" && !Array.isArray(inputs))
+    return inputs;
+}
+function dynamicComboChoiceSlots(spec) {
+  const options = dynamicComboOptions(spec);
+  if (!options) return;
+  const counts = /* @__PURE__ */ new Map();
+  const rows = options.map((option) => {
+    const key = own(option, "key");
+    if (typeof key !== "string") return;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+    return { key, option };
+  });
+  return rows.map((row) => row && counts.get(row.key) === 1 && branchInputs(row.option) ? row.key : void 0);
+}
+function selectedDynamicComboInputs(spec, value) {
+  if (typeof value !== "string") return;
+  const options = dynamicComboOptions(spec);
+  if (!options) return;
+  let branch;
+  for (const option of options) {
+    if (own(option, "key") !== value) continue;
+    if (branch !== void 0) return;
+    branch = option;
+  }
+  if (branch === void 0) return;
+  return branchInputs(branch);
+}
+function resolveWorkflowInputSpec(definition, inputName, readInput) {
+  let schema = own(definition, "input");
+  let remaining = inputName;
+  let prefix = "";
+  let dynamicPath = false;
+  if (inputName.length > 256) return { dynamicPath };
+  for (let depth = 0; depth <= MAX_DEPTH; depth++) {
+    const spec = field(schema, remaining);
+    if (spec !== void 0) return { spec, dynamicPath };
+    const dot = remaining.indexOf(".");
+    if (dot <= 0 || dot === remaining.length - 1) break;
+    const name = remaining.slice(0, dot);
+    const selector = field(schema, name);
+    if (!Array.isArray(selector) || selector[0] !== DYNAMIC_COMBO_V3) break;
+    dynamicPath = true;
+    schema = selectedDynamicComboInputs(selector, readInput(prefix + name));
+    if (!schema) break;
+    prefix += name + ".";
+    remaining = remaining.slice(dot + 1);
+  }
+  return { dynamicPath };
+}
+
 // src/workflows/seed.ts
 var MAX_SEED = (1n << 64n) - 1n;
 var extendedJSON = JSON;
 function isSeedInput(name) {
-  return /^(?:seed|noise_seed|random_seed)$/.test(name);
+  return /(?:^|\.)(?:seed|noise_seed|random_seed)$/.test(name);
+}
+function isTextSamplingSeed(nodeType, inputName, inputs) {
+  return nodeType === "TextGenerateV2" && inputName === "sampling_mode.seed" && Object.hasOwn(inputs, "sampling_mode") && inputs.sampling_mode === "on";
 }
 function seedInteger(value) {
   if (typeof value === "number") {
@@ -6456,6 +6534,10 @@ function validateSeedForInputSpec(value, spec) {
     return false;
   }
 }
+function liveSeedSpec(catalog, nodeType, inputName, inputs) {
+  const def = Object.hasOwn(catalog, nodeType) ? catalog[nodeType] : void 0;
+  return resolveWorkflowInputSpec(def, inputName, (key) => Object.hasOwn(inputs, key) ? inputs[key] : void 0);
+}
 function parseObjectInfoJson(text) {
   if (!/"(?:min|max)"\s*:\s*-?\d{16}/u.test(text)) return JSON.parse(text);
   const exactBounds = /* @__PURE__ */ new WeakMap();
@@ -6484,12 +6566,12 @@ function wirePromptSeeds(graph, catalog) {
   return Object.fromEntries(Object.entries(graph).map(([id, value]) => {
     const node = value;
     if (!node?.inputs || !node.class_type) return [id, value];
-    const info = catalog?.[node.class_type];
     let inputs;
     for (const [name, input] of Object.entries(node.inputs)) {
       if (!isSeedInput(name) || Array.isArray(input)) continue;
-      const type = (info?.input?.required?.[name] || info?.input?.optional?.[name])?.[0];
-      if (type !== "INT" && (type !== void 0 || !/^(?:KSampler|RandomNoise|SamplerCustom)/.test(node.class_type))) continue;
+      const live = catalog && liveSeedSpec(catalog, node.class_type, name, node.inputs);
+      const type = Array.isArray(live?.spec) ? live.spec[0] : void 0;
+      if (type !== "INT" && !(type === void 0 && (!name.includes(".") && /^(?:KSampler|RandomNoise|SamplerCustom)/.test(node.class_type) || !catalog && isTextSamplingSeed(node.class_type, name, node.inputs)))) continue;
       const seed = seedInteger(input);
       if (seed === void 0) throw Error(`Seed ${id}.${name} \u987B\u662F\u7CBE\u786E\u7684 64 \u4F4D\u65E0\u7B26\u53F7\u6574\u6570\u3002`);
       if (typeof input === "string") {
@@ -7067,7 +7149,7 @@ var ComfyClient = class {
         redirect: "error",
         credentials: "omit"
       });
-      if (isRead && res.status === 404 && allowApiPrefixFallback && !this.apiPrefix && !selectedBase.endsWith("/api") && !route.startsWith("/api/")) {
+      if (isRead && (res.status === 404 || res.status === 405) && allowApiPrefixFallback && !this.apiPrefix && !selectedBase.endsWith("/api") && !route.startsWith("/api/")) {
         const altUrl = `${selectedBase}/api${route.startsWith("/") ? route : `/${route}`}`;
         const altRes = await fetch(altUrl, {
           ...init,
@@ -7267,7 +7349,8 @@ var ComfyClient = class {
     const revision = this.endpointRevision;
     let queue;
     try {
-      queue = await this.getQueue();
+      queue = await this.getQueue(guard.readSignal);
+      guard.readSignal?.throwIfAborted();
     } catch (cause) {
       throw new ComfyQueueMutationError("not_sent", "ComfyUI queue lookup failed; no cancel was sent.", void 0, cause);
     }
@@ -7328,7 +7411,7 @@ var ComfyClient = class {
       if (!targeted) {
         await response.body?.cancel().catch(() => {
         });
-        if (response.headers.get("content-type")?.toLowerCase().includes("text/html"))
+        if (isHtml(contentMime(response)))
           throw new ComfyQueueMutationError("unconfirmed", "Unexpected HTML response to ComfyUI queue operation.", status);
         return true;
       }
@@ -7965,62 +8048,21 @@ function promptRoles(g) {
     };
     if (textNodes.has(n.class_type) && slot === 0) {
       addRole(id);
-      for (const field of conditioningTextFields(n.class_type)) {
-        const link = n.inputs[field];
+      for (const field2 of conditioningTextFields(n.class_type)) {
+        const link = n.inputs[field2];
         if (!isApiLink(link) || link[1] !== 0 || !Object.hasOwn(g, link[0])) continue;
         const source = g[link[0]];
         if (primitiveTextNodes.has(source.class_type) && typeof source.inputs?.value === "string")
           addRole(link[0]);
       }
     } else {
-      for (const field of conditioningRoutes.get(n.class_type)?.[slot] ?? []) {
-        const link = n.inputs[field];
+      for (const field2 of conditioningRoutes.get(n.class_type)?.[slot] ?? []) {
+        const link = n.inputs[field2];
         if (isApiLink(link)) stack.push([link[0], link[1], role]);
       }
     }
   }
   return found;
-}
-
-// src/workflows/input-schema.ts
-var own = (value, key) => value !== null && typeof value === "object" && !Array.isArray(value) && Object.hasOwn(value, key) ? value[key] : void 0;
-var DYNAMIC_COMBO_V3 = "COMFY_DYNAMICCOMBO_V3";
-var MAX_BRANCHES = 2048;
-function dynamicComboOptions(spec) {
-  if (!Array.isArray(spec) || spec[0] !== DYNAMIC_COMBO_V3) return;
-  const options = own(spec[1], "options");
-  if (Array.isArray(options) && options.length <= MAX_BRANCHES) return options;
-}
-function branchInputs(branch) {
-  const inputs = own(branch, "inputs");
-  if (inputs === void 0) return {};
-  if (inputs !== null && typeof inputs === "object" && !Array.isArray(inputs))
-    return inputs;
-}
-function dynamicComboChoiceSlots(spec) {
-  const options = dynamicComboOptions(spec);
-  if (!options) return;
-  const counts = /* @__PURE__ */ new Map();
-  const rows = options.map((option) => {
-    const key = own(option, "key");
-    if (typeof key !== "string") return;
-    counts.set(key, (counts.get(key) ?? 0) + 1);
-    return { key, option };
-  });
-  return rows.map((row) => row && counts.get(row.key) === 1 && branchInputs(row.option) ? row.key : void 0);
-}
-function selectedDynamicComboInputs(spec, value) {
-  if (typeof value !== "string") return;
-  const options = dynamicComboOptions(spec);
-  if (!options) return;
-  let branch;
-  for (const option of options) {
-    if (own(option, "key") !== value) continue;
-    if (branch !== void 0) return;
-    branch = option;
-  }
-  if (branch === void 0) return;
-  return branchInputs(branch);
 }
 
 // src/scoped/library/graph.ts
@@ -8320,7 +8362,7 @@ function normalizedParameters(g, info) {
     for (const [k, v] of Object.entries(n.inputs)) {
       if (typeof v !== "number" && typeof v !== "string" && typeof v !== "boolean")
         continue;
-      const kind = classify(n.class_type, k, v, roles.get(id));
+      const kind = isTextSamplingSeed(n.class_type, k, n.inputs) && (typeof v === "string" || typeof v === "number") ? "seed" : classify(n.class_type, k, v, roles.get(id));
       if (!kind)
         continue;
       const sp = getSpec(fields2[k]);
@@ -8365,8 +8407,8 @@ function checkParam(p, v) {
   }
   return void 0;
 }
-function managedMedia(cls, field, value, options) {
-  const kind = own2(pathClasses, cls) && own2(pathClasses[cls], field) ? pathClasses[cls][field] : void 0;
+function managedMedia(cls, field2, value, options) {
+  const kind = own2(pathClasses, cls) && own2(pathClasses[cls], field2) ? pathClasses[cls][field2] : void 0;
   if (!kind || !["image", "video", "audio"].includes(kind) || typeof value !== "string") return void 0;
   const managed = /^agy-comfyui[/\\]/i.test(value);
   if (!managed) return options.deviceInputMedia?.some((r) => safeComfyName(value) && r.relativePath === value && (r.mime.startsWith(kind + "/") || kind === "audio" && r.mime.startsWith("video/"))) ? true : void 0;
@@ -9075,6 +9117,12 @@ var ArchiveStage = class {
         fs10.rmSync(this.work, { recursive: true, force: true });
     } catch {
     }
+  }
+};
+var JobWaitTimeoutError = class extends Error {
+  constructor(jobId, timeoutMs) {
+    super(`Timed out waiting ${timeoutMs < 1e3 ? timeoutMs + "ms" : Math.round(timeoutMs / 1e3) + "s"} for job ${jobId}; task continues in background.`);
+    this.name = "JobWaitTimeoutError";
   }
 };
 var ExternalAttachSelectionError = class extends Error {
@@ -10087,11 +10135,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
           if (settled) return;
           settled = true;
           cleanup();
-          reject(
-            new Error(
-              `Timed out waiting ${timeoutMs < 1e3 ? timeoutMs + "ms" : Math.round(timeoutMs / 1e3) + "s"} for job ${jobId}; task continues in background.`
-            )
-          );
+          reject(new JobWaitTimeoutError(jobId, timeoutMs));
         }, timeoutMs);
       }
       try {
@@ -10253,11 +10297,11 @@ var JobManager = class _JobManager extends EventEmitter2 {
       throw result.error;
     return result.job;
   }
-  async cancelJobWithReceipt(jobId, confirmExternal = false) {
-    const { job, receipt } = await this.cancelJobResult(jobId, confirmExternal);
+  async cancelJobWithReceipt(jobId, confirmExternal = false, signal) {
+    const { job, receipt } = await this.cancelJobResult(jobId, confirmExternal, signal);
     return { job, receipt };
   }
-  async cancelJobResult(jobId, confirmExternal) {
+  async cancelJobResult(jobId, confirmExternal, signal) {
     this.store.syncIfModifiedExternally();
     const job = this.store.getJob(jobId);
     if (!job) {
@@ -10299,6 +10343,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
         throw Error("ComfyUI endpoint or prompt identity changed before cancel readback.");
     };
     const beforeDispatch = () => {
+      signal?.throwIfAborted();
       assertSame();
       const live = readLive();
       if (isTerminal(live.status) || live.pendingPromptAck)
@@ -10309,7 +10354,8 @@ var JobManager = class _JobManager extends EventEmitter2 {
     try {
       result = await this.client.cancelPrompt(job.promptId, {
         matchesRow: (row) => matchesNativePrompt(job, row),
-        beforeDispatch
+        beforeDispatch,
+        readSignal: signal
       });
     } catch (error) {
       const receipt = mutationWriteFailure(target, error);
@@ -10356,6 +10402,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
         if (isTerminal(readLive().status)) return observe("confirmed", "target_terminal");
         const live = readLive();
         if (active2 === "running" && !hasHistory) {
+          if (signal?.aborted) return observe("still_active", "target_still_active");
           const current = await verifyQueue();
           if (current !== "running") return current ? observe("still_active", "target_still_active") : observe("inconclusive", "target_not_verified");
           try {
@@ -10363,6 +10410,8 @@ var JobManager = class _JobManager extends EventEmitter2 {
             result = { action: canceled ? "interrupted_running" : "not_found", requestStatus: "acknowledged" };
           } catch (error) {
             const receipt = mutationWriteFailure(target, error);
+            if (receipt.requestStatus === "not_sent" && signal?.aborted)
+              return observe("still_active", "target_still_active");
             if (receipt.requestStatus === "rejected" && [404, 405, 501].includes(receipt.diagnostic?.httpStatus ?? 0))
               return observe("still_active", "target_still_active");
             if (receipt.requestStatus === "not_sent" && !sameEndpoint()) receipt.reason = "endpoint_changed";
@@ -10516,35 +10565,18 @@ var JobManager = class _JobManager extends EventEmitter2 {
         const live = this.store.getJob(before.id);
         if (!live || !this.current(live) || isTerminal(live.status) || (live.revision ?? 0) !== before.revision || live.promptId !== before.promptId || live.comfyUrl !== before.comfyUrl)
           continue;
-        const job = { ...live };
-        const entry = located.get(job.promptId);
-        if (entry && matchesNativePrompt(job, entry.row) && entry.position === 0) {
-          if (job.status !== "running") {
-            job.status = "running";
-            job.startedAt = job.startedAt || (/* @__PURE__ */ new Date()).toISOString();
-            job.progress = {
-              ...job.progress,
-              queuePosition: 0,
-              label: "\u6267\u884C\u6062\u590D\u4E2D..."
-            };
-            this.persistAndNotify(job, before);
-          }
+        const entry = located.get(live.promptId);
+        if (entry && matchesQueueReadback(live, entry.row)) {
+          const running = entry.position === 0;
+          this.recordQueueReadback(
+            live,
+            running ? "running" : "queued",
+            running || pending.exact ? entry.position : void 0,
+            before
+          );
           continue;
         }
-        if (entry && matchesNativePrompt(job, entry.row) && entry.position > 0) {
-          const pos = pending.exact ? entry.position : void 0;
-          if (job.status !== "queued" || job.progress.queuePosition !== pos) {
-            job.status = "queued";
-            job.progress = {
-              ...job.progress,
-              queuePosition: pos,
-              label: pos === void 0 ? "\u6392\u961F\u4E2D\uFF08\u8BBE\u5907\u6392\u5E8F\u672A\u6838\u5B9E\uFF09" : `\u6392\u961F\u4E2D (\u7B2C ${pos} \u4F4D)`
-            };
-            this.persistAndNotify(job, before);
-          }
-          continue;
-        }
-        missing.push(job.id);
+        missing.push(live.id);
       }
       let next = 0;
       const probe = async () => {
@@ -10564,7 +10596,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       await task;
     }
   }
-  async reconcileSingleJob(jobId, ackAlreadyChecked = false, updateExternalQueue = true) {
+  async reconcileSingleJob(jobId, ackAlreadyChecked = false, queueReadback = "external") {
     this.store.syncIfModifiedExternally();
     const before = this.store.getJob(jobId);
     const epoch = this.identityEpoch;
@@ -10584,8 +10616,8 @@ var JobManager = class _JobManager extends EventEmitter2 {
       if (endpoint?.aborted || epoch !== this.identityEpoch || !this.current(job)) return;
       const entry = history && Object.hasOwn(history, job.promptId) ? history[job.promptId] : void 0;
       if (!entry) {
-        if (updateExternalQueue && job.origin === "external") {
-          const observed = { revision: job.revision ?? 0, promptId: job.promptId, comfyUrl: job.comfyUrl };
+        if ((queueReadback === "all" || queueReadback === "external" && job.origin === "external") && !job.pendingPromptAck && !job.historySignalAt) {
+          const observed = observation(job);
           const queue = await this.client.getQueue();
           if (endpoint?.aborted || epoch !== this.identityEpoch || !this.current(job)) return;
           const running = queue.queue_running.filter((row) => row[1] === job.promptId);
@@ -10593,17 +10625,8 @@ var JobManager = class _JobManager extends EventEmitter2 {
           const rank = pending.rows.findIndex((row) => row[1] === job.promptId);
           const pos = pending.exact && rank >= 0 ? rank + 1 : void 0;
           const matches = running.length + pending.rows.filter((row) => row[1] === job.promptId).length;
-          if (matches !== 1 || !matchesNativePrompt(job, running[0] ?? pending.rows[rank])) return;
-          if (running.length && job.status !== "running") {
-            this.persistAndNotify({
-              ...job,
-              status: "running",
-              startedAt: job.startedAt || (/* @__PURE__ */ new Date()).toISOString(),
-              progress: { ...job.progress, queuePosition: 0, label: "\u5916\u90E8\u4EFB\u52A1\u6B63\u5728\u8FD0\u884C" }
-            }, observed);
-          } else if (!running.length && rank >= 0 && (job.status !== "queued" || job.progress.queuePosition !== pos)) {
-            this.persistAndNotify({ ...job, status: "queued", progress: { ...job.progress, queuePosition: pos, label: "\u5916\u90E8\u4EFB\u52A1\u6392\u961F\u4E2D" } }, observed);
-          }
+          if (matches !== 1 || !matchesQueueReadback(job, running[0] ?? pending.rows[rank])) return;
+          this.recordQueueReadback(job, running.length ? "running" : "queued", running.length ? 0 : pos, observed);
         }
         return;
       }
@@ -10611,12 +10634,41 @@ var JobManager = class _JobManager extends EventEmitter2 {
     } catch {
     }
   }
+  /** Queue snapshots can confirm a stage and rank, never terminal outcome or
+   * step percent. The store rejects observations overtaken by WS/peer writes. */
+  recordQueueReadback(job, status, queuePosition, observed) {
+    if (job.status === status && job.progress.queuePosition === queuePosition) return;
+    const stageChanged = job.status !== status;
+    this.persistAndNotify({
+      ...job,
+      status,
+      ...status === "running" ? { startedAt: job.startedAt || (/* @__PURE__ */ new Date()).toISOString() } : {},
+      ...stageChanged && status === "queued" ? { preview: void 0 } : {},
+      progress: {
+        ...job.progress,
+        ...stageChanged ? {
+          currentNodeId: void 0,
+          currentNodeTitle: void 0,
+          currentNodeType: void 0,
+          step: void 0,
+          maxSteps: void 0,
+          nodeStates: void 0,
+          executedNodeCount: void 0,
+          cachedNodeCount: void 0,
+          percent: null,
+          isDeterminate: false
+        } : {},
+        queuePosition,
+        label: status === "running" ? stageChanged ? "\u6267\u884C\u6062\u590D\u4E2D..." : job.progress.label : queuePosition === void 0 ? "\u6392\u961F\u4E2D\uFF08\u8BBE\u5907\u6392\u5E8F\u672A\u6838\u5B9E\uFF09" : `\u6392\u961F\u4E2D (\u7B2C ${queuePosition} \u4F4D)`
+      }
+    }, observed);
+  }
   /** Explicitly requested by a caller that has already checked ownership.
    * Ordinary waiters, Studio snapshots and sidecars never poll terminal jobs. */
   async reconcileJobReadback(jobId) {
     this.store.syncIfModifiedExternally();
     const job = this.store.getJob(jobId);
-    if (!job || !isTerminal(job.status)) return this.reconcileSingleJob(jobId);
+    if (!job || !isTerminal(job.status)) return this.reconcileSingleJob(jobId, false, "all");
     if (!job.pendingTerminalOutputs || !canRecoverTerminalOutputs(job) || !this.current(job)) return;
     const selection = this.client.getEndpointSignal?.(), epoch = this.identityEpoch;
     const existing = this.terminalReads.get(jobId);
@@ -10686,12 +10738,12 @@ var JobManager = class _JobManager extends EventEmitter2 {
       } else {
         const errPayload = history.error ?? {};
         const rawTraceback = Array.isArray(errPayload.traceback) ? errPayload.traceback.slice(-24).filter((line2) => typeof line2 === "string").map((line2) => line2.slice(0, 400)) : void 0;
-        const field = (value, limit) => typeof value === "string" && value ? value.slice(0, limit) : void 0;
+        const field2 = (value, limit) => typeof value === "string" && value ? value.slice(0, limit) : void 0;
         this.finalizeError(terminal4, {
-          message: field(errPayload.exception_message, 1600) || "Execution failed (from history)",
-          nodeId: typeof errPayload.node_id === "number" && Number.isSafeInteger(errPayload.node_id) ? String(errPayload.node_id) : field(errPayload.node_id, 240),
-          nodeType: field(errPayload.node_type, 160),
-          exceptionType: field(errPayload.exception_type, 160),
+          message: field2(errPayload.exception_message, 1600) || "Execution failed (from history)",
+          nodeId: typeof errPayload.node_id === "number" && Number.isSafeInteger(errPayload.node_id) ? String(errPayload.node_id) : field2(errPayload.node_id, 240),
+          nodeType: field2(errPayload.node_type, 160),
+          exceptionType: field2(errPayload.exception_type, 160),
           ...rawTraceback && rawTraceback.length > 0 ? { traceback: rawTraceback } : {}
         }, job.origin === "external" ? history.outputMap : void 0);
       }
@@ -11020,6 +11072,9 @@ function matchesNativePrompt(job, row) {
 function provesNativePrompt(job, row, pid) {
   return Array.isArray(row) && typeof pid === "string" && row[1] === pid && !!job.clientId && row[3]?.client_id === job.clientId && row[3]?.agy_job_id === job.id;
 }
+function matchesQueueReadback(job, row) {
+  return job.comfyEndpointInferred ? provesNativePrompt(job, row, job.promptId) : matchesNativePrompt(job, row);
+}
 function coversObservedMedia(job, refs) {
   if (!job.observedMediaNodes?.length) return true;
   const matched = new Set(refs.flatMap((ref) => ref.nodeIds ?? [ref.nodeId]));
@@ -11056,11 +11111,11 @@ function extractMediaRefsFromOutputMap(outputs2, limit = Infinity) {
   for (const [nodeId, nodeOut] of Object.entries(outputs2 || {})) {
     if (!nodeOut || typeof nodeOut !== "object") continue;
     const first = ["images", "gifs", "videos", "audio", "audios"];
-    for (const field of [
+    for (const field2 of [
       ...first,
       ...Object.keys(nodeOut).filter((k) => k !== "text" && !first.includes(k))
     ]) {
-      const items = nodeOut[field];
+      const items = nodeOut[field2];
       if (!Array.isArray(items)) continue;
       for (const item of items) {
         if (!item || typeof item !== "object" || typeof item.filename !== "string")
@@ -11284,9 +11339,9 @@ function parseJobTextView(value) {
   const request = {};
   for (const key of Reflect.ownKeys(value)) {
     if (typeof key !== "string") return invalid();
-    const field = Object.getOwnPropertyDescriptor(value, key);
-    if (!field?.enumerable || !("value" in field)) return invalid();
-    const candidate = field.value;
+    const field2 = Object.getOwnPropertyDescriptor(value, key);
+    if (!field2?.enumerable || !("value" in field2)) return invalid();
+    const candidate = field2.value;
     switch (key) {
       case "kind":
         if (candidate !== void 0 && candidate !== "catalog" && candidate !== "chunk") return invalid();
@@ -12204,7 +12259,9 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     if (!Array.isArray(v) || v.some((x) => typeof x !== "string")) throw Error("Invalid model list.");
     return v;
   }
-  async uploadMedia(input) {
+  async uploadMedia(input, signal) {
+    this.enforceOpen();
+    signal?.throwIfAborted();
     if (!safePart(input.filename) || !(input.bytes instanceof Uint8Array) || input.bytes.length < 1 || input.bytes.length > 64 * 1024 * 1024)
       throw Error("Invalid upload filename or size (limit 64 MiB).");
     const mime = mediaMime(input.filename);
@@ -12219,6 +12276,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     form.append("subfolder", subfolder);
     form.append("type", "input");
     form.append("overwrite", "false");
+    signal?.throwIfAborted();
     const result = await json(
       this.base,
       "/upload/image",
@@ -12563,7 +12621,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     if (!isObj(result)) return "unverified";
     if (!Object.hasOwn(result, pid)) return Object.keys(result).length ? "unverified" : "absent";
     const entry = result[pid];
-    const previousText = enrich && s.textCaptureVersion === 1 && isObj(entry?.outputs) && this.ownsTextHistory(s, pid, entry) ? s.localText ?? await this.store.readText(s.job.id) : void 0;
+    const previousText = enrich && s.textCaptureVersion === 1 && isObj(entry?.outputs) && this.ownsOutputHistory(s, pid, entry) ? s.localText ?? await this.store.readText(s.job.id) : void 0;
     if (signal?.aborted) return done(s.job.status) ? "terminal" : "unverified";
     return this.applyHistory(
       s,
@@ -12573,7 +12631,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
       previousText
     ) ? "terminal" : "present";
   }
-  ownsTextHistory(s, pid, h2) {
+  ownsOutputHistory(s, pid, h2) {
     if (!isObj(h2) || !Array.isArray(h2.prompt)) return false;
     return h2.prompt[1] === pid && h2.prompt[3]?.client_id === this.store.clientId && h2.prompt[3]?.agy_comfyui_job_id === s.job.id;
   }
@@ -12585,9 +12643,10 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     const evidence = terminalEvidence(h2.status, pid);
     if (!evidence) return false;
     const historyStatus = evidence.outcome === "completed" ? "succeeded" : evidence.outcome === "canceled" ? "cancelled" : evidence.outcome;
-    if (done(s.job.status) && enrich && (historyStatus !== s.job.status || historyStatus !== "succeeded" && !this.ownsTextHistory(s, pid, h2))) return false;
+    const owned = this.ownsOutputHistory(s, pid, h2);
+    if (done(s.job.status) && enrich && (historyStatus !== s.job.status || !owned)) return false;
     const count = s.job.outputs.length;
-    const observedOutputs = isObj(h2.outputs) ? Object.entries(h2.outputs) : void 0;
+    const observedOutputs = owned && isObj(h2.outputs) ? Object.entries(h2.outputs) : void 0;
     const missingKnownMedia = new Set(s.job.outputs.map((o) => o.id));
     for (const [n, v] of observedOutputs ?? []) {
       if (!nodeOk(n)) continue;
@@ -12595,7 +12654,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
       if (missingKnownMedia.size) for (const ref of refs) missingKnownMedia.delete(ref.id);
       this.mergeOutputs(s, refs);
     }
-    const verifiedOutputMap = !!observedOutputs && observedOutputs.every(([n, v]) => nodeOk(n) && isObj(v)) && // Previously attributed WS media cannot be erased by a shorter
+    const verifiedOutputMap = !!observedOutputs && observedOutputs.every(([n, v]) => nodeOk(n) && isObj(v) && coherentMediaFields(v)) && // Previously attributed WS media cannot be erased by a shorter
     // snapshot which claims success but omits those known outputs.
     missingKnownMedia.size === 0;
     if (done(s.job.status)) {
@@ -12606,7 +12665,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
           s.historyComplete = true;
           delete s.pendingTerminalOutputs;
           const priorText = s.localText ?? previousText;
-          if (s.textCaptureVersion === 1 && priorText?.evidence !== "authoritative_terminal_history" && this.ownsTextHistory(s, pid, h2)) {
+          if (s.textCaptureVersion === 1 && priorText?.evidence !== "authoritative_terminal_history") {
             s.localText = completeScopedTextOutputs(priorText, h2.outputs);
           }
         }
@@ -12620,12 +12679,12 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
       }
       return true;
     }
-    if (s.textCaptureVersion === 1 && historyStatus && observedOutputs && this.ownsTextHistory(s, pid, h2)) {
+    if (s.textCaptureVersion === 1 && observedOutputs) {
       if (verifiedOutputMap) s.localText = completeScopedTextOutputs(s.localText, h2.outputs);
       else for (const [n, v] of observedOutputs) s.localText = addScopedTextOutput(s.localText, n, v);
     }
     if (historyStatus === "failed" || historyStatus === "cancelled") {
-      if (verifiedOutputMap && this.ownsTextHistory(s, pid, h2)) s.historyComplete = true;
+      if (verifiedOutputMap) s.historyComplete = true;
       else s.pendingTerminalOutputs = true;
     }
     if (historyStatus === "cancelled") this.setTerminal(s, "cancelled", "Execution interrupted.");
@@ -13461,13 +13520,15 @@ var Runtime = class {
   serial = Promise.resolve();
   frames = /* @__PURE__ */ new Map();
   fallbackMedia;
+  uploads = /* @__PURE__ */ new Set();
   closing = false;
   shutdown;
   lastSidecar = 0;
   scanAt = 0;
-  async persist(s, patch) {
+  async persist(s, update) {
     s.saving = s.saving.catch(() => {
     }).then(async () => {
+      const patch = typeof update === "function" ? update(s.state) : update;
       await atomic(path12.join(s.dir, "state.json"), patch ? { ...s.state, ...patch } : s.state);
       if (patch) Object.assign(s.state, patch);
     });
@@ -14316,18 +14377,33 @@ var Runtime = class {
         };
       }
       case "upload_media": {
-        await this.live(s);
         if (typeof a.data !== "string" || a.data.length > 12 * 1024 * 1024 || a.data.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(a.data))
           fail("\u4E0A\u4F20\u5185\u5BB9\u8FC7\u5927\u6216\u5E76\u975E\u6709\u6548 base64");
         const b = Buffer.from(a.data, "base64");
         if (!b.length || b.length > 8 * 1024 * 1024) fail("\u6587\u4EF6\u5FC5\u987B\u5927\u4E8E\u96F6\u4E14\u4E0D\u8D85\u8FC7 8 MiB");
-        const uploaded = await s.engine.uploadMedia({ filename: a.filename, bytes: b, mime: a.mime });
-        s.state.uploaded = [
-          ...(s.state.uploaded || []).filter((x) => x.relativePath !== uploaded.relativePath),
-          { relativePath: uploaded.relativePath, mime: a.mime, baseUrl: s.state.settings.baseUrl }
-        ].slice(-1e3);
-        await this.persist(s);
-        return uploaded;
+        await this.live(s);
+        if (this.closing || signal?.aborted) fail("\u4E0A\u4F20\u5728\u53D1\u9001\u524D\u5DF2\u505C\u6B62\uFF1B\u672A\u4E0A\u4F20\u6587\u4EF6\u3002");
+        const baseUrl = s.state.settings.baseUrl;
+        const sent = (async () => {
+          const uploaded = await s.engine.uploadMedia({ filename: a.filename, bytes: b, mime: a.mime }, signal);
+          try {
+            await this.persist(s, (current) => ({
+              uploaded: [
+                ...(current.uploaded || []).filter((x) => x.relativePath !== uploaded.relativePath),
+                { relativePath: uploaded.relativePath, mime: a.mime, baseUrl }
+              ].slice(-1e3)
+            }));
+          } catch {
+            fail("\u8BBE\u5907\u5DF2\u786E\u8BA4\u4E0A\u4F20\uFF0C\u4F46\u5DE5\u4F5C\u5BA4\u672A\u80FD\u4FDD\u5B58\u4E0A\u4F20\u8BB0\u5F55\u3002\u8BF7\u68C0\u67E5\u5199\u5165\u6743\u9650\uFF1B\u4E0D\u8981\u76F2\u76EE\u91CD\u590D\u4E0A\u4F20\u3002");
+          }
+          return uploaded;
+        })();
+        this.uploads.add(sent);
+        try {
+          return await sent;
+        } finally {
+          this.uploads.delete(sent);
+        }
       }
       case "forget_asset": {
         if (a.confirm !== true) fail("\u5FC5\u987B\u660E\u786E\u786E\u8BA4\u79FB\u9664\u6B64\u8BB0\u5F55\u3002");
@@ -14426,6 +14502,7 @@ var Runtime = class {
   }
   async closeSessions() {
     this.bus.emit("wake");
+    await Promise.allSettled(this.uploads);
     for (const v of this.sessions.values()) {
       const s = await v.catch(() => null);
       if (s) {

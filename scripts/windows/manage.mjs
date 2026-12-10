@@ -11,7 +11,7 @@ import { join, dirname, resolve, relative, isAbsolute, delimiter } from "node:pa
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { verifyRuntime } from "./verify-runtime.mjs";
-import { releasePathRegistry } from "./release-paths.mjs";
+import { parseReleaseChecksums, releasePathRegistry } from "./release-paths.mjs";
 
 const id = "agy-comfyui";
 const source = fileURLToPath(new URL("../../", import.meta.url));
@@ -311,22 +311,9 @@ async function checkReleasedFiles(inputs, actual) {
   }
   if (!s.isFile() || s.isSymbolicLink() || s.size > 16 * 1024 * 1024)
     fail("Invalid release SHA256SUMS.txt");
-  const expected = Object.create(null), register = releasePathRegistry();
-  register("SHA256SUMS.txt");
-  for (const row of (await readFile(sums, "utf8")).split(/\r?\n/)) {
-    if (!row) continue;
-    const m = /^([a-f0-9]{64})  (.+)$/.exec(row);
-    if (
-      !m ||
-      m[2] === "SHA256SUMS.txt" ||
-      Object.hasOwn(expected, m[2])
-    )
-      fail("Invalid or duplicate release checksum entry.");
-    register(m[2]);
-    expected[m[2]] = m[1];
-  }
+  const expected = parseReleaseChecksums(await readFile(sums, "utf8"));
   const selected = Object.create(null);
-  for (const [k, v] of Object.entries(expected)) {
+  for (const [k, v] of expected) {
     if (inputs.some((p) => k === p || k.startsWith(p + "/"))) selected[k] = v;
   }
   const regular = Object.fromEntries(Object.entries(actual).filter(([k]) => !k.endsWith("/"))),

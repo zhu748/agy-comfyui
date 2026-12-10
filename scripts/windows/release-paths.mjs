@@ -29,3 +29,19 @@ export function releasePathRegistry() {
     }
   };
 }
+
+// Shared grammar for generated release inventories. SHA256SUMS.txt is not
+// itself a payload row; its hash cannot describe its own bytes.
+export function parseReleaseChecksums(text) {
+  const entries = new Map(), register = releasePathRegistry();
+  register("SHA256SUMS.txt");
+  for (const row of text.split(/\r?\n/)) {
+    if (!row) continue;
+    const match = /^([a-f0-9]{64})  (.+)$/.exec(row);
+    if (!match || match[2] === "SHA256SUMS.txt" || entries.has(match[2]))
+      throw Error("Invalid or duplicate release checksum entry.");
+    register(match[2]);
+    entries.set(match[2], match[1]);
+  }
+  return entries;
+}

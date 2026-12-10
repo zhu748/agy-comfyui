@@ -34,7 +34,7 @@ import { assertAllowedComfyUrl, selectBestComfyEndpoint } from "../comfyui/disco
 import type { ComfyWsMonitor } from "../comfyui/ws-monitor.js";
 import { assertPathAuthorized, guessMimeType } from "../config/paths.js";
 import type { JobManager } from "../jobs/job-manager.js";
-import { ExternalAttachSelectionError, extractMediaRefsFromOutputMap, isTerminal } from "../jobs/job-manager.js";
+import { ExternalAttachSelectionError, JobWaitTimeoutError, extractMediaRefsFromOutputMap, isTerminal } from "../jobs/job-manager.js";
 import { logger } from "../shared/logger.js";
 import { formatJobTextView } from "../shared/job-text-view.js";
 import { nodeChoicePage, projectNodeSchema } from "./node-choice-page.js";
@@ -291,7 +291,7 @@ function planBatchSeeds(
   const perTargetValues: Array<{ key: string; values: Array<number | string> }> = [];
   for (const selected of targets) {
     const node = prompt[selected.nodeId];
-    const { min, max } = deviceSeedRange(catalog, node.class_type, selected.inputName);
+    const { min, max } = deviceSeedRange(catalog, node.class_type, selected.inputName, node.inputs);
     let values: bigint[];
     if (strategy === "random") values = distinctSeeds(min, max, count);
     else {
@@ -466,6 +466,25 @@ async function buildImageContentBlocks(store:PluginStore, job:ComfyJob, signal:A
   return blocks;
 }
 
+async function foregroundJobReply(store:PluginStore, job:ComfyJob, fields:Record<string,unknown>, signal:AbortSignal) {
+  if (!visibleJob(job)) throw Error("当前上下文没有此任务。");
+  const imageBlocks=job.status==="completed" ? await buildImageContentBlocks(store,job,signal) : [];
+  const reply=jsonTextResult({...fields,job:summarizeJobForModel(job)},imageBlocks,job.status==="failed");
+  // A canceled caller cannot receive this output. Leave its separate Sidecar
+  // notice eligible if the caller vanished during optional media readback.
+  signal.throwIfAborted();
+  if(isTerminal(job.status)){
+    try {
+      store.saveJob({...job,notifiedAgent:true});
+      store.consumeWakeup(job.id);
+    } catch (error) {
+      // Bookkeeping failure is not a wait timeout or a failed generation.
+      logger.warn("wait-job","Could not record foreground completion", {jobId:job.id,error:String(error)});
+    }
+  }
+  return reply;
+}
+
 function jsonTextResult(payload: unknown, extraBlocks: Array<any> = [], isError = false) {
   return {
     content: [
@@ -632,12 +651,12 @@ function prepareWorkflowVariants(base: Record<string, any>, specs: WorkflowRecor
     const overrideLayers=[args.paramOverrides?.[index],media].filter((layer): layer is Record<string,unknown> => layer !== undefined);
     const redactedSeeds=new Set<string>();
     try {
-      return {index,redactedSeeds,configured:configuredPrompt(base,specs,args.params,{additionalOverrideLayers:overrideLayers,randomSeed: ({nodeId,nodeType,inputName}) => {
+      return {index,redactedSeeds,configured:configuredPrompt(base,specs,args.params,{additionalOverrideLayers:overrideLayers,randomSeed: ({nodeId,nodeType,inputName},inputs) => {
         redactedSeeds.add(seedEffectKey(nodeId,inputName));
         if(retained&&!Object.hasOwn(retained,nodeId))return seedValue(seedInteger(base[nodeId]?.inputs?.[inputName])??0n);
         try {
           if(catalog){
-            const value=randomSeedInRange(deviceSeedRange(catalog,nodeType,inputName));
+            const value=randomSeedInRange(deviceSeedRange(catalog,nodeType,inputName,inputs));
             seedChecked(); return value;
           }
           // A static preview cannot choose or validate a device-specific seed.
@@ -684,7 +703,7 @@ function prepareWorkflowVariants(base: Record<string, any>, specs: WorkflowRecor
       if (!Object.hasOwn(selected.effective!,primarySeed.nodeId)) continue;
       seedChecked();
       try {
-        const value=randomSeedInRange(deviceSeedRange(catalog,primarySeed.nodeType,primarySeed.inputName));
+        const value=randomSeedInRange(deviceSeedRange(catalog,primarySeed.nodeType,primarySeed.inputName,selected.effective![primarySeed.nodeId].inputs));
         row.redactedSeeds?.add(seedEffectKey(primarySeed.nodeId,primarySeed.inputName));
         rows[row.index]=extendVariant(row,specs,{[primarySeed.key]:value});
       } catch(error) {
@@ -2651,37 +2670,33 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           }, [], anyRejected && !submitted && !pendingConfirmation);
         }
 
+        let finished:ComfyJob;
         try {
-          const finished = await ctx.jobManager.waitForJob(primaryJob.id, {
+          finished = await ctx.jobManager.waitForJob(primaryJob.id, {
             timeoutMs: (waitTimeoutSec??ctx.store.getSettings().defaultTimeoutSec) * 1000,
             signal: extra.signal,
             onProgress: progressReporter(extra),
           });
-          if (isTerminal(finished.status)) {
-            finished.notifiedAgent = true;
-            ctx.store.saveJob(finished);
-            ctx.store.consumeWakeup(finished.id);
-          }
-
-          const imageBlocks = finished.status === "completed" ? await buildImageContentBlocks(ctx.store,finished,extra.signal) : [];
-          return jsonTextResult(
-            {
-              mode: "sync",...revisionEvidence,
-              job: summarizeJobForModel(finished),
-            },
-            imageBlocks,
-            finished.status === "failed",
-          );
-        } catch (err: any) {
-          // Timeout or aborted wait — report live state cleanly without losing background job
-          const latest = ctx.store.getJob(primaryJob.id) || primaryJob;
+        } catch (error) {
+          extra.signal.throwIfAborted();
+          ctx.store.syncIfModifiedExternally();
+          const current = ctx.store.getJob(primaryJob.id);
+          if(current&&!visibleJob(current))throw Error("当前上下文没有此任务。");
+          const latest = current ?? primaryJob;
+          const timedOut=error instanceof JobWaitTimeoutError;
+          if(isTerminal(latest.status))
+            return foregroundJobReply(ctx.store,latest,{mode:"sync",timedOut,...revisionEvidence},extra.signal);
           return jsonTextResult({
-            mode: latest.status === "unresolved" ? "sync_status_unconfirmed" : "sync_timed_out_still_running",...revisionEvidence,
-            message: err?.message || "Sync wait timed out; generation continues in background.",
+            mode: latest.status === "unresolved" ? "sync_status_unconfirmed"
+              : timedOut ? "sync_timed_out_still_running" : "sync_wait_unavailable",
+            timedOut,...revisionEvidence,
+            ...(!timedOut?{code:"JOB_WAIT_UNAVAILABLE"}:{}),
+            message: timedOut ? "等待超时；原任务未取消。" : "无法继续等待；不能据此判断原任务失败。",
             job: summarizeJobForModel(latest),
-            nextStep: "Call comfyui_wait_job({ jobId }) to resume waiting over WebSocket.",
-          });
+            nextStep: "保留原任务 ID，调用 comfyui_get_job 或 comfyui_wait_job；不要重新提交。",
+          },[],!timedOut);
         }
+        return foregroundJobReply(ctx.store,finished,{mode:"sync",timedOut:false,...revisionEvidence},extra.signal);
       } catch(error) {
         if (error instanceof WorkflowPreflightError) {
           return jsonTextResult({
@@ -2734,25 +2749,13 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         timeoutMs:(timeoutSec??ctx.store.getSettings().defaultTimeoutSec)*1000,
         signal:extra.signal,onProgress:progressReporter(extra),
       });}catch(error){
-        if(extra.signal.aborted||!(error instanceof Error)||!/^Timed out waiting /i.test(error.message))throw error;
+        if(extra.signal.aborted||!(error instanceof JobWaitTimeoutError))throw error;
         ctx.store.syncIfModifiedExternally();const latest=ctx.store.getJob(jobId);
-        if(!latest)throw error;
+        if(!latest||!visibleJob(latest))throw error;
+        if(isTerminal(latest.status))return foregroundJobReply(ctx.store,latest,{timedOut:true},extra.signal);
         return jsonTextResult({timedOut:true,job:summarizeJobForModel(latest),nextStep:"保留原任务 ID，继续等候或核对；不要再次提交。"});
       }
-      if (isTerminal(done.status)) {
-        done.notifiedAgent = true;
-        ctx.store.saveJob(done);
-        ctx.store.consumeWakeup(done.id);
-      }
-
-      const imageBlocks = done.status === "completed" ? await buildImageContentBlocks(ctx.store,done,extra.signal) : [];
-      return jsonTextResult(
-        {
-          timedOut:false,job: summarizeJobForModel(done),
-        },
-        imageBlocks,
-        done.status === "failed",
-      );
+      return foregroundJobReply(ctx.store,done,{timedOut:false},extra.signal);
     },
   );
 
@@ -2971,8 +2974,8 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         jobId: z.string(), confirmExternal: z.literal(true).optional(),
       }),
     },
-    async ({ jobId, confirmExternal }) => {
-      const { job, receipt } = await ctx.jobManager.cancelJobWithReceipt(jobId, confirmExternal);
+    async ({ jobId, confirmExternal }, extra) => {
+      const { job, receipt } = await ctx.jobManager.cancelJobWithReceipt(jobId, confirmExternal, extra.signal);
       return queueControlResult({ job: summarizeJobForModel(job) }, receipt);
     },
   );
@@ -3462,7 +3465,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       const mismatch = endpointMismatch(expectedComfyUrl, target.endpoint);
       if (mismatch) return jsonTextResult({ ok: false, action, ...mismatch }, [], true);
       if (action === "cancel" && jobId) {
-        const { job, receipt } = await ctx.jobManager.cancelJobWithReceipt(jobId, confirm);
+        const { job, receipt } = await ctx.jobManager.cancelJobWithReceipt(jobId, confirm, extra.signal);
         return queueControlResult({ job: summarizeJobForModel(job) }, receipt);
       }
       if (action === "retry" && jobId) {

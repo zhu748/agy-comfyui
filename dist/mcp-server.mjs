@@ -12625,6 +12625,16 @@ var mimes = {
   aac: "audio/aac"
 };
 var mediaMime = (n) => mimes[n.toLowerCase().split(".").pop() ?? ""] ?? "application/octet-stream";
+function normalizedOutputFolder(v) {
+  return typeof v === "string" ? v.replaceAll("\\", "/") : v ?? "";
+}
+function coherentMediaFields(ui) {
+  return ["images", "gifs", "audio", "videos"].every((key2) => {
+    if (!Object.hasOwn(ui, key2)) return true;
+    const descriptors = ui[key2];
+    return Array.isArray(descriptors) && descriptors.length <= 256 && descriptors.every((v) => isObj(v) && safePart(v.filename) && safeSub(normalizedOutputFolder(v.subfolder)) && ["output", "temp", "input"].includes(v.type));
+  });
+}
 function outputs(nodeId, data) {
   if (!isObj(data)) return [];
   const out2 = [];
@@ -12632,7 +12642,7 @@ function outputs(nodeId, data) {
     if (!Array.isArray(vals)) continue;
     for (const v of vals.slice(0, 256)) {
       if (!isObj(v) || !safePart(v.filename) || v.type !== "output" && v.type !== "temp") continue;
-      const subfolder = typeof v.subfolder === "string" ? v.subfolder.replaceAll("\\", "/") : v.subfolder ?? "";
+      const subfolder = normalizedOutputFolder(v.subfolder);
       if (!safeSub(subfolder)) continue;
       const mime = mediaMime(v.filename);
       if (mime === "application/octet-stream") continue;
@@ -43073,10 +43083,103 @@ import path28 from "node:path";
 
 // src/workflows/seed.ts
 import { randomBytes as randomBytes2 } from "node:crypto";
+
+// src/workflows/input-schema.ts
+var own2 = (value, key2) => value !== null && typeof value === "object" && !Array.isArray(value) && Object.hasOwn(value, key2) ? value[key2] : void 0;
+var field = (inputs, name) => own2(own2(inputs, "required"), name) ?? own2(own2(inputs, "optional"), name);
+var DYNAMIC_COMBO_V3 = "COMFY_DYNAMICCOMBO_V3";
+var MAX_BRANCHES = 2048;
+var MAX_DEPTH = 6;
+function dynamicComboOptions(spec) {
+  if (!Array.isArray(spec) || spec[0] !== DYNAMIC_COMBO_V3) return;
+  const options2 = own2(spec[1], "options");
+  if (Array.isArray(options2) && options2.length <= MAX_BRANCHES) return options2;
+}
+function branchInputs(branch) {
+  const inputs = own2(branch, "inputs");
+  if (inputs === void 0) return {};
+  if (inputs !== null && typeof inputs === "object" && !Array.isArray(inputs))
+    return inputs;
+}
+function dynamicComboChoiceSlots(spec) {
+  const options2 = dynamicComboOptions(spec);
+  if (!options2) return;
+  const counts = /* @__PURE__ */ new Map();
+  const rows = options2.map((option) => {
+    const key2 = own2(option, "key");
+    if (typeof key2 !== "string") return;
+    counts.set(key2, (counts.get(key2) ?? 0) + 1);
+    return { key: key2, option };
+  });
+  return rows.map((row) => row && counts.get(row.key) === 1 && branchInputs(row.option) ? row.key : void 0);
+}
+function selectedDynamicComboInputs(spec, value) {
+  if (typeof value !== "string") return;
+  const options2 = dynamicComboOptions(spec);
+  if (!options2) return;
+  let branch;
+  for (const option of options2) {
+    if (own2(option, "key") !== value) continue;
+    if (branch !== void 0) return;
+    branch = option;
+  }
+  if (branch === void 0) return;
+  return branchInputs(branch);
+}
+function resolveWorkflowInputSpec(definition, inputName, readInput) {
+  let schema = own2(definition, "input");
+  let remaining = inputName;
+  let prefix = "";
+  let dynamicPath = false;
+  if (inputName.length > 256) return { dynamicPath };
+  for (let depth = 0; depth <= MAX_DEPTH; depth++) {
+    const spec = field(schema, remaining);
+    if (spec !== void 0) return { spec, dynamicPath };
+    const dot = remaining.indexOf(".");
+    if (dot <= 0 || dot === remaining.length - 1) break;
+    const name = remaining.slice(0, dot);
+    const selector = field(schema, name);
+    if (!Array.isArray(selector) || selector[0] !== DYNAMIC_COMBO_V3) break;
+    dynamicPath = true;
+    schema = selectedDynamicComboInputs(selector, readInput(prefix + name));
+    if (!schema) break;
+    prefix += name + ".";
+    remaining = remaining.slice(dot + 1);
+  }
+  return { dynamicPath };
+}
+function parameterInputLookup(params, catalog, apiPrompt) {
+  let savedByNode;
+  return (param) => {
+    const definition = own2(catalog, param.nodeType);
+    if (typeof param.inputName !== "string" || definition === void 0) return { dynamicPath: false };
+    return resolveWorkflowInputSpec(definition, param.inputName, (name) => {
+      if (apiPrompt) {
+        const node2 = own2(apiPrompt, param.nodeId);
+        return own2(node2, "class_type") === param.nodeType ? own2(own2(node2, "inputs"), name) : void 0;
+      }
+      if (!savedByNode) {
+        savedByNode = /* @__PURE__ */ new Map();
+        for (const candidate of params) {
+          if (!candidate || typeof candidate !== "object") continue;
+          const row = savedByNode.get(candidate.nodeId) ?? /* @__PURE__ */ new Map();
+          if (!row.has(candidate.inputName)) row.set(candidate.inputName, candidate.currentValue);
+          savedByNode.set(candidate.nodeId, row);
+        }
+      }
+      return savedByNode.get(param.nodeId)?.get(name);
+    });
+  };
+}
+
+// src/workflows/seed.ts
 var MAX_SEED = (1n << 64n) - 1n;
 var extendedJSON = JSON;
 function isSeedInput(name) {
-  return /^(?:seed|noise_seed|random_seed)$/.test(name);
+  return /(?:^|\.)(?:seed|noise_seed|random_seed)$/.test(name);
+}
+function isTextSamplingSeed(nodeType, inputName, inputs) {
+  return nodeType === "TextGenerateV2" && inputName === "sampling_mode.seed" && Object.hasOwn(inputs, "sampling_mode") && inputs.sampling_mode === "on";
 }
 function seedInteger(value) {
   if (typeof value === "number") {
@@ -43123,9 +43226,12 @@ function validateSeedForInputSpec(value, spec) {
     return false;
   }
 }
-function deviceSeedRange(catalog, nodeType, inputName) {
+function liveSeedSpec(catalog, nodeType, inputName, inputs) {
   const def = Object.hasOwn(catalog, nodeType) ? catalog[nodeType] : void 0;
-  const spec = [def?.input?.required, def?.input?.optional].find((group) => group && Object.hasOwn(group, inputName))?.[inputName];
+  return resolveWorkflowInputSpec(def, inputName, (key2) => Object.hasOwn(inputs, key2) ? inputs[key2] : void 0);
+}
+function deviceSeedRange(catalog, nodeType, inputName, inputs = {}) {
+  const { spec } = liveSeedSpec(catalog, nodeType, inputName, inputs);
   return seedRangeFromInputSpec(spec);
 }
 function randomSeedInRange({ min, max: max2 }) {
@@ -43159,12 +43265,12 @@ function wirePromptSeeds(graph2, catalog) {
   return Object.fromEntries(Object.entries(graph2).map(([id2, value]) => {
     const node2 = value;
     if (!node2?.inputs || !node2.class_type) return [id2, value];
-    const info = catalog?.[node2.class_type];
     let inputs;
     for (const [name, input2] of Object.entries(node2.inputs)) {
       if (!isSeedInput(name) || Array.isArray(input2)) continue;
-      const type = (info?.input?.required?.[name] || info?.input?.optional?.[name])?.[0];
-      if (type !== "INT" && (type !== void 0 || !/^(?:KSampler|RandomNoise|SamplerCustom)/.test(node2.class_type))) continue;
+      const live = catalog && liveSeedSpec(catalog, node2.class_type, name, node2.inputs);
+      const type = Array.isArray(live?.spec) ? live.spec[0] : void 0;
+      if (type !== "INT" && !(type === void 0 && (!name.includes(".") && /^(?:KSampler|RandomNoise|SamplerCustom)/.test(node2.class_type) || !catalog && isTextSamplingSeed(node2.class_type, name, node2.inputs)))) continue;
       const seed = seedInteger(input2);
       if (seed === void 0) throw Error(`Seed ${id2}.${name} \u987B\u662F\u7CBE\u786E\u7684 64 \u4F4D\u65E0\u7B26\u53F7\u6574\u6570\u3002`);
       if (typeof input2 === "string") {
@@ -43754,7 +43860,7 @@ var ComfyClient = class {
         redirect: "error",
         credentials: "omit"
       });
-      if (isRead && res.status === 404 && allowApiPrefixFallback && !this.apiPrefix && !selectedBase.endsWith("/api") && !route.startsWith("/api/")) {
+      if (isRead && (res.status === 404 || res.status === 405) && allowApiPrefixFallback && !this.apiPrefix && !selectedBase.endsWith("/api") && !route.startsWith("/api/")) {
         const altUrl = `${selectedBase}/api${route.startsWith("/") ? route : `/${route}`}`;
         const altRes = await fetch(altUrl, {
           ...init,
@@ -43954,7 +44060,8 @@ var ComfyClient = class {
     const revision = this.endpointRevision;
     let queue;
     try {
-      queue = await this.getQueue();
+      queue = await this.getQueue(guard.readSignal);
+      guard.readSignal?.throwIfAborted();
     } catch (cause) {
       throw new ComfyQueueMutationError("not_sent", "ComfyUI queue lookup failed; no cancel was sent.", void 0, cause);
     }
@@ -44015,7 +44122,7 @@ var ComfyClient = class {
       if (!targeted) {
         await response.body?.cancel().catch(() => {
         });
-        if (response.headers.get("content-type")?.toLowerCase().includes("text/html"))
+        if (isHtml(contentMime(response)))
           throw new ComfyQueueMutationError("unconfirmed", "Unexpected HTML response to ComfyUI queue operation.", status2);
         return true;
       }
@@ -45585,94 +45692,6 @@ function promptRoles(g) {
   return found;
 }
 
-// src/workflows/input-schema.ts
-var own2 = (value, key2) => value !== null && typeof value === "object" && !Array.isArray(value) && Object.hasOwn(value, key2) ? value[key2] : void 0;
-var field = (inputs, name) => own2(own2(inputs, "required"), name) ?? own2(own2(inputs, "optional"), name);
-var DYNAMIC_COMBO_V3 = "COMFY_DYNAMICCOMBO_V3";
-var MAX_BRANCHES = 2048;
-var MAX_DEPTH = 6;
-function dynamicComboOptions(spec) {
-  if (!Array.isArray(spec) || spec[0] !== DYNAMIC_COMBO_V3) return;
-  const options2 = own2(spec[1], "options");
-  if (Array.isArray(options2) && options2.length <= MAX_BRANCHES) return options2;
-}
-function branchInputs(branch) {
-  const inputs = own2(branch, "inputs");
-  if (inputs === void 0) return {};
-  if (inputs !== null && typeof inputs === "object" && !Array.isArray(inputs))
-    return inputs;
-}
-function dynamicComboChoiceSlots(spec) {
-  const options2 = dynamicComboOptions(spec);
-  if (!options2) return;
-  const counts = /* @__PURE__ */ new Map();
-  const rows = options2.map((option) => {
-    const key2 = own2(option, "key");
-    if (typeof key2 !== "string") return;
-    counts.set(key2, (counts.get(key2) ?? 0) + 1);
-    return { key: key2, option };
-  });
-  return rows.map((row) => row && counts.get(row.key) === 1 && branchInputs(row.option) ? row.key : void 0);
-}
-function selectedDynamicComboInputs(spec, value) {
-  if (typeof value !== "string") return;
-  const options2 = dynamicComboOptions(spec);
-  if (!options2) return;
-  let branch;
-  for (const option of options2) {
-    if (own2(option, "key") !== value) continue;
-    if (branch !== void 0) return;
-    branch = option;
-  }
-  if (branch === void 0) return;
-  return branchInputs(branch);
-}
-function resolveWorkflowInputSpec(definition, inputName, readInput) {
-  let schema = own2(definition, "input");
-  let remaining = inputName;
-  let prefix = "";
-  let dynamicPath = false;
-  if (inputName.length > 256) return { dynamicPath };
-  for (let depth = 0; depth <= MAX_DEPTH; depth++) {
-    const spec = field(schema, remaining);
-    if (spec !== void 0) return { spec, dynamicPath };
-    const dot = remaining.indexOf(".");
-    if (dot <= 0 || dot === remaining.length - 1) break;
-    const name = remaining.slice(0, dot);
-    const selector = field(schema, name);
-    if (!Array.isArray(selector) || selector[0] !== DYNAMIC_COMBO_V3) break;
-    dynamicPath = true;
-    schema = selectedDynamicComboInputs(selector, readInput(prefix + name));
-    if (!schema) break;
-    prefix += name + ".";
-    remaining = remaining.slice(dot + 1);
-  }
-  return { dynamicPath };
-}
-function parameterInputLookup(params, catalog, apiPrompt) {
-  let savedByNode;
-  return (param) => {
-    const definition = own2(catalog, param.nodeType);
-    if (typeof param.inputName !== "string" || definition === void 0) return { dynamicPath: false };
-    return resolveWorkflowInputSpec(definition, param.inputName, (name) => {
-      if (apiPrompt) {
-        const node2 = own2(apiPrompt, param.nodeId);
-        return own2(node2, "class_type") === param.nodeType ? own2(own2(node2, "inputs"), name) : void 0;
-      }
-      if (!savedByNode) {
-        savedByNode = /* @__PURE__ */ new Map();
-        for (const candidate of params) {
-          if (!candidate || typeof candidate !== "object") continue;
-          const row = savedByNode.get(candidate.nodeId) ?? /* @__PURE__ */ new Map();
-          if (!row.has(candidate.inputName)) row.set(candidate.inputName, candidate.currentValue);
-          savedByNode.set(candidate.nodeId, row);
-        }
-      }
-      return savedByNode.get(param.nodeId)?.get(name);
-    });
-  };
-}
-
 // src/scoped/library/graph.ts
 var MAX_GRAPH_BYTES = 1024 * 1024;
 var danger = /* @__PURE__ */ new Set(["prototype", "__proto__", "constructor"]);
@@ -45970,7 +45989,7 @@ function normalizedParameters(g, info) {
     for (const [k, v] of Object.entries(n.inputs)) {
       if (typeof v !== "number" && typeof v !== "string" && typeof v !== "boolean")
         continue;
-      const kind = classify(n.class_type, k, v, roles.get(id2));
+      const kind = isTextSamplingSeed(n.class_type, k, n.inputs) && (typeof v === "string" || typeof v === "number") ? "seed" : classify(n.class_type, k, v, roles.get(id2));
       if (!kind)
         continue;
       const sp = getSpec(fields2[k]);
@@ -46685,6 +46704,12 @@ var ArchiveStage = class {
         fs10.rmSync(this.work, { recursive: true, force: true });
     } catch {
     }
+  }
+};
+var JobWaitTimeoutError = class extends Error {
+  constructor(jobId, timeoutMs) {
+    super(`Timed out waiting ${timeoutMs < 1e3 ? timeoutMs + "ms" : Math.round(timeoutMs / 1e3) + "s"} for job ${jobId}; task continues in background.`);
+    this.name = "JobWaitTimeoutError";
   }
 };
 var ExternalAttachSelectionError = class extends Error {
@@ -47697,11 +47722,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
           if (settled) return;
           settled = true;
           cleanup();
-          reject(
-            new Error(
-              `Timed out waiting ${timeoutMs < 1e3 ? timeoutMs + "ms" : Math.round(timeoutMs / 1e3) + "s"} for job ${jobId}; task continues in background.`
-            )
-          );
+          reject(new JobWaitTimeoutError(jobId, timeoutMs));
         }, timeoutMs);
       }
       try {
@@ -47863,11 +47884,11 @@ var JobManager = class _JobManager extends EventEmitter3 {
       throw result3.error;
     return result3.job;
   }
-  async cancelJobWithReceipt(jobId, confirmExternal = false) {
-    const { job: job2, receipt } = await this.cancelJobResult(jobId, confirmExternal);
+  async cancelJobWithReceipt(jobId, confirmExternal = false, signal) {
+    const { job: job2, receipt } = await this.cancelJobResult(jobId, confirmExternal, signal);
     return { job: job2, receipt };
   }
-  async cancelJobResult(jobId, confirmExternal) {
+  async cancelJobResult(jobId, confirmExternal, signal) {
     this.store.syncIfModifiedExternally();
     const job2 = this.store.getJob(jobId);
     if (!job2) {
@@ -47909,6 +47930,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
         throw Error("ComfyUI endpoint or prompt identity changed before cancel readback.");
     };
     const beforeDispatch = () => {
+      signal?.throwIfAborted();
       assertSame();
       const live = readLive();
       if (isTerminal2(live.status) || live.pendingPromptAck)
@@ -47919,7 +47941,8 @@ var JobManager = class _JobManager extends EventEmitter3 {
     try {
       result3 = await this.client.cancelPrompt(job2.promptId, {
         matchesRow: (row) => matchesNativePrompt(job2, row),
-        beforeDispatch
+        beforeDispatch,
+        readSignal: signal
       });
     } catch (error62) {
       const receipt = mutationWriteFailure(target, error62);
@@ -47966,6 +47989,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
         if (isTerminal2(readLive().status)) return observe("confirmed", "target_terminal");
         const live = readLive();
         if (active2 === "running" && !hasHistory) {
+          if (signal?.aborted) return observe("still_active", "target_still_active");
           const current = await verifyQueue();
           if (current !== "running") return current ? observe("still_active", "target_still_active") : observe("inconclusive", "target_not_verified");
           try {
@@ -47973,6 +47997,8 @@ var JobManager = class _JobManager extends EventEmitter3 {
             result3 = { action: canceled ? "interrupted_running" : "not_found", requestStatus: "acknowledged" };
           } catch (error62) {
             const receipt = mutationWriteFailure(target, error62);
+            if (receipt.requestStatus === "not_sent" && signal?.aborted)
+              return observe("still_active", "target_still_active");
             if (receipt.requestStatus === "rejected" && [404, 405, 501].includes(receipt.diagnostic?.httpStatus ?? 0))
               return observe("still_active", "target_still_active");
             if (receipt.requestStatus === "not_sent" && !sameEndpoint()) receipt.reason = "endpoint_changed";
@@ -48126,35 +48152,18 @@ var JobManager = class _JobManager extends EventEmitter3 {
         const live = this.store.getJob(before.id);
         if (!live || !this.current(live) || isTerminal2(live.status) || (live.revision ?? 0) !== before.revision || live.promptId !== before.promptId || live.comfyUrl !== before.comfyUrl)
           continue;
-        const job2 = { ...live };
-        const entry = located.get(job2.promptId);
-        if (entry && matchesNativePrompt(job2, entry.row) && entry.position === 0) {
-          if (job2.status !== "running") {
-            job2.status = "running";
-            job2.startedAt = job2.startedAt || (/* @__PURE__ */ new Date()).toISOString();
-            job2.progress = {
-              ...job2.progress,
-              queuePosition: 0,
-              label: "\u6267\u884C\u6062\u590D\u4E2D..."
-            };
-            this.persistAndNotify(job2, before);
-          }
+        const entry = located.get(live.promptId);
+        if (entry && matchesQueueReadback(live, entry.row)) {
+          const running = entry.position === 0;
+          this.recordQueueReadback(
+            live,
+            running ? "running" : "queued",
+            running || pending.exact ? entry.position : void 0,
+            before
+          );
           continue;
         }
-        if (entry && matchesNativePrompt(job2, entry.row) && entry.position > 0) {
-          const pos = pending.exact ? entry.position : void 0;
-          if (job2.status !== "queued" || job2.progress.queuePosition !== pos) {
-            job2.status = "queued";
-            job2.progress = {
-              ...job2.progress,
-              queuePosition: pos,
-              label: pos === void 0 ? "\u6392\u961F\u4E2D\uFF08\u8BBE\u5907\u6392\u5E8F\u672A\u6838\u5B9E\uFF09" : `\u6392\u961F\u4E2D (\u7B2C ${pos} \u4F4D)`
-            };
-            this.persistAndNotify(job2, before);
-          }
-          continue;
-        }
-        missing.push(job2.id);
+        missing.push(live.id);
       }
       let next = 0;
       const probe = async () => {
@@ -48174,7 +48183,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
       await task;
     }
   }
-  async reconcileSingleJob(jobId, ackAlreadyChecked = false, updateExternalQueue = true) {
+  async reconcileSingleJob(jobId, ackAlreadyChecked = false, queueReadback = "external") {
     this.store.syncIfModifiedExternally();
     const before = this.store.getJob(jobId);
     const epoch = this.identityEpoch;
@@ -48194,8 +48203,8 @@ var JobManager = class _JobManager extends EventEmitter3 {
       if (endpoint?.aborted || epoch !== this.identityEpoch || !this.current(job2)) return;
       const entry = history && Object.hasOwn(history, job2.promptId) ? history[job2.promptId] : void 0;
       if (!entry) {
-        if (updateExternalQueue && job2.origin === "external") {
-          const observed = { revision: job2.revision ?? 0, promptId: job2.promptId, comfyUrl: job2.comfyUrl };
+        if ((queueReadback === "all" || queueReadback === "external" && job2.origin === "external") && !job2.pendingPromptAck && !job2.historySignalAt) {
+          const observed = observation(job2);
           const queue = await this.client.getQueue();
           if (endpoint?.aborted || epoch !== this.identityEpoch || !this.current(job2)) return;
           const running = queue.queue_running.filter((row) => row[1] === job2.promptId);
@@ -48203,17 +48212,8 @@ var JobManager = class _JobManager extends EventEmitter3 {
           const rank = pending.rows.findIndex((row) => row[1] === job2.promptId);
           const pos = pending.exact && rank >= 0 ? rank + 1 : void 0;
           const matches = running.length + pending.rows.filter((row) => row[1] === job2.promptId).length;
-          if (matches !== 1 || !matchesNativePrompt(job2, running[0] ?? pending.rows[rank])) return;
-          if (running.length && job2.status !== "running") {
-            this.persistAndNotify({
-              ...job2,
-              status: "running",
-              startedAt: job2.startedAt || (/* @__PURE__ */ new Date()).toISOString(),
-              progress: { ...job2.progress, queuePosition: 0, label: "\u5916\u90E8\u4EFB\u52A1\u6B63\u5728\u8FD0\u884C" }
-            }, observed);
-          } else if (!running.length && rank >= 0 && (job2.status !== "queued" || job2.progress.queuePosition !== pos)) {
-            this.persistAndNotify({ ...job2, status: "queued", progress: { ...job2.progress, queuePosition: pos, label: "\u5916\u90E8\u4EFB\u52A1\u6392\u961F\u4E2D" } }, observed);
-          }
+          if (matches !== 1 || !matchesQueueReadback(job2, running[0] ?? pending.rows[rank])) return;
+          this.recordQueueReadback(job2, running.length ? "running" : "queued", running.length ? 0 : pos, observed);
         }
         return;
       }
@@ -48221,12 +48221,41 @@ var JobManager = class _JobManager extends EventEmitter3 {
     } catch {
     }
   }
+  /** Queue snapshots can confirm a stage and rank, never terminal outcome or
+   * step percent. The store rejects observations overtaken by WS/peer writes. */
+  recordQueueReadback(job2, status2, queuePosition, observed) {
+    if (job2.status === status2 && job2.progress.queuePosition === queuePosition) return;
+    const stageChanged = job2.status !== status2;
+    this.persistAndNotify({
+      ...job2,
+      status: status2,
+      ...status2 === "running" ? { startedAt: job2.startedAt || (/* @__PURE__ */ new Date()).toISOString() } : {},
+      ...stageChanged && status2 === "queued" ? { preview: void 0 } : {},
+      progress: {
+        ...job2.progress,
+        ...stageChanged ? {
+          currentNodeId: void 0,
+          currentNodeTitle: void 0,
+          currentNodeType: void 0,
+          step: void 0,
+          maxSteps: void 0,
+          nodeStates: void 0,
+          executedNodeCount: void 0,
+          cachedNodeCount: void 0,
+          percent: null,
+          isDeterminate: false
+        } : {},
+        queuePosition,
+        label: status2 === "running" ? stageChanged ? "\u6267\u884C\u6062\u590D\u4E2D..." : job2.progress.label : queuePosition === void 0 ? "\u6392\u961F\u4E2D\uFF08\u8BBE\u5907\u6392\u5E8F\u672A\u6838\u5B9E\uFF09" : `\u6392\u961F\u4E2D (\u7B2C ${queuePosition} \u4F4D)`
+      }
+    }, observed);
+  }
   /** Explicitly requested by a caller that has already checked ownership.
    * Ordinary waiters, Studio snapshots and sidecars never poll terminal jobs. */
   async reconcileJobReadback(jobId) {
     this.store.syncIfModifiedExternally();
     const job2 = this.store.getJob(jobId);
-    if (!job2 || !isTerminal2(job2.status)) return this.reconcileSingleJob(jobId);
+    if (!job2 || !isTerminal2(job2.status)) return this.reconcileSingleJob(jobId, false, "all");
     if (!job2.pendingTerminalOutputs || !canRecoverTerminalOutputs(job2) || !this.current(job2)) return;
     const selection = this.client.getEndpointSignal?.(), epoch = this.identityEpoch;
     const existing = this.terminalReads.get(jobId);
@@ -48629,6 +48658,9 @@ function matchesNativePrompt(job2, row) {
 }
 function provesNativePrompt(job2, row, pid) {
   return Array.isArray(row) && typeof pid === "string" && row[1] === pid && !!job2.clientId && row[3]?.client_id === job2.clientId && row[3]?.agy_job_id === job2.id;
+}
+function matchesQueueReadback(job2, row) {
+  return job2.comfyEndpointInferred ? provesNativePrompt(job2, row, job2.promptId) : matchesNativePrompt(job2, row);
 }
 function coversObservedMedia(job2, refs) {
   if (!job2.observedMediaNodes?.length) return true;
@@ -50627,7 +50659,9 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
     if (!Array.isArray(v) || v.some((x) => typeof x !== "string")) throw Error("Invalid model list.");
     return v;
   }
-  async uploadMedia(input2) {
+  async uploadMedia(input2, signal) {
+    this.enforceOpen();
+    signal?.throwIfAborted();
     if (!safePart(input2.filename) || !(input2.bytes instanceof Uint8Array) || input2.bytes.length < 1 || input2.bytes.length > 64 * 1024 * 1024)
       throw Error("Invalid upload filename or size (limit 64 MiB).");
     const mime = mediaMime(input2.filename);
@@ -50642,6 +50676,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
     form.append("subfolder", subfolder);
     form.append("type", "input");
     form.append("overwrite", "false");
+    signal?.throwIfAborted();
     const result3 = await json(
       this.base,
       "/upload/image",
@@ -50986,7 +51021,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
     if (!isObj(result3)) return "unverified";
     if (!Object.hasOwn(result3, pid)) return Object.keys(result3).length ? "unverified" : "absent";
     const entry = result3[pid];
-    const previousText = enrich && s.textCaptureVersion === 1 && isObj(entry?.outputs) && this.ownsTextHistory(s, pid, entry) ? s.localText ?? await this.store.readText(s.job.id) : void 0;
+    const previousText = enrich && s.textCaptureVersion === 1 && isObj(entry?.outputs) && this.ownsOutputHistory(s, pid, entry) ? s.localText ?? await this.store.readText(s.job.id) : void 0;
     if (signal?.aborted) return done(s.job.status) ? "terminal" : "unverified";
     return this.applyHistory(
       s,
@@ -50996,7 +51031,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
       previousText
     ) ? "terminal" : "present";
   }
-  ownsTextHistory(s, pid, h2) {
+  ownsOutputHistory(s, pid, h2) {
     if (!isObj(h2) || !Array.isArray(h2.prompt)) return false;
     return h2.prompt[1] === pid && h2.prompt[3]?.client_id === this.store.clientId && h2.prompt[3]?.agy_comfyui_job_id === s.job.id;
   }
@@ -51008,9 +51043,10 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
     const evidence = terminalEvidence(h2.status, pid);
     if (!evidence) return false;
     const historyStatus = evidence.outcome === "completed" ? "succeeded" : evidence.outcome === "canceled" ? "cancelled" : evidence.outcome;
-    if (done(s.job.status) && enrich && (historyStatus !== s.job.status || historyStatus !== "succeeded" && !this.ownsTextHistory(s, pid, h2))) return false;
+    const owned = this.ownsOutputHistory(s, pid, h2);
+    if (done(s.job.status) && enrich && (historyStatus !== s.job.status || !owned)) return false;
     const count = s.job.outputs.length;
-    const observedOutputs = isObj(h2.outputs) ? Object.entries(h2.outputs) : void 0;
+    const observedOutputs = owned && isObj(h2.outputs) ? Object.entries(h2.outputs) : void 0;
     const missingKnownMedia = new Set(s.job.outputs.map((o) => o.id));
     for (const [n, v] of observedOutputs ?? []) {
       if (!nodeOk(n)) continue;
@@ -51018,7 +51054,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
       if (missingKnownMedia.size) for (const ref of refs) missingKnownMedia.delete(ref.id);
       this.mergeOutputs(s, refs);
     }
-    const verifiedOutputMap = !!observedOutputs && observedOutputs.every(([n, v]) => nodeOk(n) && isObj(v)) && // Previously attributed WS media cannot be erased by a shorter
+    const verifiedOutputMap = !!observedOutputs && observedOutputs.every(([n, v]) => nodeOk(n) && isObj(v) && coherentMediaFields(v)) && // Previously attributed WS media cannot be erased by a shorter
     // snapshot which claims success but omits those known outputs.
     missingKnownMedia.size === 0;
     if (done(s.job.status)) {
@@ -51029,7 +51065,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
           s.historyComplete = true;
           delete s.pendingTerminalOutputs;
           const priorText = s.localText ?? previousText;
-          if (s.textCaptureVersion === 1 && priorText?.evidence !== "authoritative_terminal_history" && this.ownsTextHistory(s, pid, h2)) {
+          if (s.textCaptureVersion === 1 && priorText?.evidence !== "authoritative_terminal_history") {
             s.localText = completeScopedTextOutputs(priorText, h2.outputs);
           }
         }
@@ -51043,12 +51079,12 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
       }
       return true;
     }
-    if (s.textCaptureVersion === 1 && historyStatus && observedOutputs && this.ownsTextHistory(s, pid, h2)) {
+    if (s.textCaptureVersion === 1 && observedOutputs) {
       if (verifiedOutputMap) s.localText = completeScopedTextOutputs(s.localText, h2.outputs);
       else for (const [n, v] of observedOutputs) s.localText = addScopedTextOutput(s.localText, n, v);
     }
     if (historyStatus === "failed" || historyStatus === "cancelled") {
-      if (verifiedOutputMap && this.ownsTextHistory(s, pid, h2)) s.historyComplete = true;
+      if (verifiedOutputMap) s.historyComplete = true;
       else s.pendingTerminalOutputs = true;
     }
     if (historyStatus === "cancelled") this.setTerminal(s, "cancelled", "Execution interrupted.");
@@ -51884,13 +51920,15 @@ var Runtime = class {
   serial = Promise.resolve();
   frames = /* @__PURE__ */ new Map();
   fallbackMedia;
+  uploads = /* @__PURE__ */ new Set();
   closing = false;
   shutdown;
   lastSidecar = 0;
   scanAt = 0;
-  async persist(s, patch) {
+  async persist(s, update) {
     s.saving = s.saving.catch(() => {
     }).then(async () => {
+      const patch = typeof update === "function" ? update(s.state) : update;
       await atomic(path12.join(s.dir, "state.json"), patch ? { ...s.state, ...patch } : s.state);
       if (patch) Object.assign(s.state, patch);
     });
@@ -52739,18 +52777,33 @@ var Runtime = class {
         };
       }
       case "upload_media": {
-        await this.live(s);
         if (typeof a.data !== "string" || a.data.length > 12 * 1024 * 1024 || a.data.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(a.data))
           fail("\u4E0A\u4F20\u5185\u5BB9\u8FC7\u5927\u6216\u5E76\u975E\u6709\u6548 base64");
         const b = Buffer.from(a.data, "base64");
         if (!b.length || b.length > 8 * 1024 * 1024) fail("\u6587\u4EF6\u5FC5\u987B\u5927\u4E8E\u96F6\u4E14\u4E0D\u8D85\u8FC7 8 MiB");
-        const uploaded = await s.engine.uploadMedia({ filename: a.filename, bytes: b, mime: a.mime });
-        s.state.uploaded = [
-          ...(s.state.uploaded || []).filter((x) => x.relativePath !== uploaded.relativePath),
-          { relativePath: uploaded.relativePath, mime: a.mime, baseUrl: s.state.settings.baseUrl }
-        ].slice(-1e3);
-        await this.persist(s);
-        return uploaded;
+        await this.live(s);
+        if (this.closing || signal?.aborted) fail("\u4E0A\u4F20\u5728\u53D1\u9001\u524D\u5DF2\u505C\u6B62\uFF1B\u672A\u4E0A\u4F20\u6587\u4EF6\u3002");
+        const baseUrl = s.state.settings.baseUrl;
+        const sent = (async () => {
+          const uploaded = await s.engine.uploadMedia({ filename: a.filename, bytes: b, mime: a.mime }, signal);
+          try {
+            await this.persist(s, (current) => ({
+              uploaded: [
+                ...(current.uploaded || []).filter((x) => x.relativePath !== uploaded.relativePath),
+                { relativePath: uploaded.relativePath, mime: a.mime, baseUrl }
+              ].slice(-1e3)
+            }));
+          } catch {
+            fail("\u8BBE\u5907\u5DF2\u786E\u8BA4\u4E0A\u4F20\uFF0C\u4F46\u5DE5\u4F5C\u5BA4\u672A\u80FD\u4FDD\u5B58\u4E0A\u4F20\u8BB0\u5F55\u3002\u8BF7\u68C0\u67E5\u5199\u5165\u6743\u9650\uFF1B\u4E0D\u8981\u76F2\u76EE\u91CD\u590D\u4E0A\u4F20\u3002");
+          }
+          return uploaded;
+        })();
+        this.uploads.add(sent);
+        try {
+          return await sent;
+        } finally {
+          this.uploads.delete(sent);
+        }
       }
       case "forget_asset": {
         if (a.confirm !== true) fail("\u5FC5\u987B\u660E\u786E\u786E\u8BA4\u79FB\u9664\u6B64\u8BB0\u5F55\u3002");
@@ -52849,6 +52902,7 @@ var Runtime = class {
   }
   async closeSessions() {
     this.bus.emit("wake");
+    await Promise.allSettled(this.uploads);
     for (const v of this.sessions.values()) {
       const s = await v.catch(() => null);
       if (s) {
@@ -56781,6 +56835,22 @@ function extractWorkflowParams(apiPrompt) {
     const classType = String(node2.class_type || "");
     const title = typeof node2._meta?.title === "string" ? node2._meta.title : void 0;
     const inputs = node2.inputs || {};
+    const samplingSeed = "sampling_mode.seed";
+    if (isTextSamplingSeed(classType, samplingSeed, inputs) && seedInteger(inputs[samplingSeed]) !== void 0) {
+      params.push({
+        key: claimKey("text_sampling_seed", nodeId, samplingSeed),
+        label: "Text Sampling Seed",
+        labelZh: "\u6587\u672C\u91C7\u6837\u79CD\u5B50 (Seed)",
+        kind: "seed",
+        valueType: "integer",
+        nodeId,
+        nodeType: classType,
+        nodeTitle: title,
+        inputName: samplingSeed,
+        defaultValue: inputs[samplingSeed],
+        currentValue: inputs[samplingSeed]
+      });
+    }
     if (classType === "FluxGuidance" && typeof inputs.guidance === "number") {
       params.push({
         key: claimKey("guidance", nodeId, "guidance"),
@@ -57485,7 +57555,7 @@ function applyWorkflowParams(baseApiPrompt, paramSpecs, overrides2 = {}, options
         const related = specsByLocation.get(locationKey(nodeId, inputName)) ?? [];
         keys.add(rawKey);
         for (const spec of related) keys.add(spec.key);
-        if (isSeedInput(inputName)) value = normalizeSeed(rawVal);
+        if (related.some((s) => s.kind === "seed") || !inputName.includes(".") && isSeedInput(inputName) || isTextSamplingSeed(prompt[nodeId].class_type, inputName, prompt[nodeId].inputs)) value = normalizeSeed(rawVal);
         else if (related.some((s) => s.valueType === "integer") && typeof rawVal === "number" && Number.isFinite(rawVal))
           value = Math.round(rawVal);
       } else {
@@ -57524,8 +57594,11 @@ function applyWorkflowParams(baseApiPrompt, paramSpecs, overrides2 = {}, options
       pending.set(location2, write);
     }
   }
+  for (const { nodeId, inputName, value } of pending.values()) {
+    if (value !== randomSeedRequest) prompt[nodeId].inputs[inputName] = value;
+  }
   for (const { nodeId, inputName, value, keys } of pending.values()) {
-    const resolved = value === randomSeedRequest ? options2.randomSeed ? options2.randomSeed({ nodeId, nodeType: prompt[nodeId].class_type, inputName }) : generateRandomSeed() : value;
+    const resolved = value === randomSeedRequest ? options2.randomSeed ? options2.randomSeed({ nodeId, nodeType: prompt[nodeId].class_type, inputName }, prompt[nodeId].inputs) : generateRandomSeed() : value;
     prompt[nodeId].inputs[inputName] = resolved;
     for (const key2 of keys) resolvedParams[key2] = resolved;
   }
@@ -58897,6 +58970,19 @@ function releasePathRegistry() {
     }
   };
 }
+function parseReleaseChecksums(text3) {
+  const entries = /* @__PURE__ */ new Map(), register = releasePathRegistry();
+  register("SHA256SUMS.txt");
+  for (const row of text3.split(/\r?\n/)) {
+    if (!row) continue;
+    const match = /^([a-f0-9]{64})  (.+)$/.exec(row);
+    if (!match || match[2] === "SHA256SUMS.txt" || entries.has(match[2]))
+      throw Error("Invalid or duplicate release checksum entry.");
+    register(match[2]);
+    entries.set(match[2], match[1]);
+  }
+  return entries;
+}
 
 // src/config/updater.ts
 var import_proper_lockfile9 = __toESM(require_proper_lockfile(), 1);
@@ -58995,19 +59081,11 @@ function stageBundleChecksums(root, stage, swap) {
   if (!previous) return false;
   const invalid = "\u5F53\u524D\u5B89\u88C5\u5305\u7684 SHA256SUMS.txt \u65E0\u6CD5\u6838\u9A8C\uFF0C\u672A\u66F4\u65B0\u3002\u8BF7\u4ECE\u5B8C\u6574\u53D1\u884C\u5305\u91CD\u65B0\u89E3\u538B\u3002";
   if (!previous.isFile() || previous.size > maxManifestBytes) throw Error(invalid);
-  const baseline = /* @__PURE__ */ new Map();
-  const baselinePaths = releasePathRegistry();
-  baselinePaths(BUNDLE_CHECKSUMS);
-  for (const line2 of fs21.readFileSync(current, "utf8").split(/\r?\n/)) {
-    if (!line2) continue;
-    const row = /^([a-f0-9]{64})  (.+)$/.exec(line2);
-    if (!row || row[2].toUpperCase() === BUNDLE_CHECKSUMS || baseline.has(row[2])) throw Error(invalid);
-    try {
-      baselinePaths(row[2]);
-    } catch {
-      throw Error(invalid);
-    }
-    baseline.set(row[2], row[1]);
+  let baseline;
+  try {
+    baseline = parseReleaseChecksums(fs21.readFileSync(current, "utf8"));
+  } catch {
+    throw Error(invalid);
   }
   if (!baseline.has("plugin.json")) throw Error(invalid);
   const selected2 = new Set(swap.filter((rel) => fileStat(path23.join(stage, rel))));
@@ -60203,7 +60281,7 @@ function planBatchSeeds(prompt, specs2, catalog, count, strategy, seedKey) {
   const perTargetValues = [];
   for (const selected2 of targets) {
     const node2 = prompt[selected2.nodeId];
-    const { min, max: max2 } = deviceSeedRange(catalog, node2.class_type, selected2.inputName);
+    const { min, max: max2 } = deviceSeedRange(catalog, node2.class_type, selected2.inputName, node2.inputs);
     let values;
     if (strategy === "random") values = distinctSeeds(min, max2, count);
     else {
@@ -60372,6 +60450,21 @@ async function buildImageContentBlocks(store, job2, signal) {
   }
   return blocks;
 }
+async function foregroundJobReply(store, job2, fields2, signal) {
+  if (!visibleJob(job2)) throw Error("\u5F53\u524D\u4E0A\u4E0B\u6587\u6CA1\u6709\u6B64\u4EFB\u52A1\u3002");
+  const imageBlocks = job2.status === "completed" ? await buildImageContentBlocks(store, job2, signal) : [];
+  const reply = jsonTextResult({ ...fields2, job: summarizeJobForModel(job2) }, imageBlocks, job2.status === "failed");
+  signal.throwIfAborted();
+  if (isTerminal2(job2.status)) {
+    try {
+      store.saveJob({ ...job2, notifiedAgent: true });
+      store.consumeWakeup(job2.id);
+    } catch (error62) {
+      logger.warn("wait-job", "Could not record foreground completion", { jobId: job2.id, error: String(error62) });
+    }
+  }
+  return reply;
+}
 function jsonTextResult(payload, extraBlocks = [], isError = false) {
   return {
     content: [
@@ -60534,12 +60627,12 @@ function prepareWorkflowVariants(base, specs2, args, catalog, media) {
     const overrideLayers = [args.paramOverrides?.[index], media].filter((layer) => layer !== void 0);
     const redactedSeeds = /* @__PURE__ */ new Set();
     try {
-      return { index, redactedSeeds, configured: configuredPrompt(base, specs2, args.params, { additionalOverrideLayers: overrideLayers, randomSeed: ({ nodeId, nodeType, inputName }) => {
+      return { index, redactedSeeds, configured: configuredPrompt(base, specs2, args.params, { additionalOverrideLayers: overrideLayers, randomSeed: ({ nodeId, nodeType, inputName }, inputs) => {
         redactedSeeds.add(seedEffectKey(nodeId, inputName));
         if (retained && !Object.hasOwn(retained, nodeId)) return seedValue(seedInteger(base[nodeId]?.inputs?.[inputName]) ?? 0n);
         try {
           if (catalog) {
-            const value = randomSeedInRange(deviceSeedRange(catalog, nodeType, inputName));
+            const value = randomSeedInRange(deviceSeedRange(catalog, nodeType, inputName, inputs));
             seedChecked();
             return value;
           }
@@ -60600,7 +60693,7 @@ function prepareWorkflowVariants(base, specs2, args, catalog, media) {
       if (!Object.hasOwn(selected2.effective, primarySeed.nodeId)) continue;
       seedChecked();
       try {
-        const value = randomSeedInRange(deviceSeedRange(catalog, primarySeed.nodeType, primarySeed.inputName));
+        const value = randomSeedInRange(deviceSeedRange(catalog, primarySeed.nodeType, primarySeed.inputName, selected2.effective[primarySeed.nodeId].inputs));
         row.redactedSeeds?.add(seedEffectKey(primarySeed.nodeId, primarySeed.inputName));
         rows[row.index] = extendVariant(row, specs2, { [primarySeed.key]: value });
       } catch (error62) {
@@ -62580,37 +62673,33 @@ function registerComfyTools(server, ctx) {
             nextStep: pendingConfirmation ? "\u4FDD\u7559\u539F\u4EFB\u52A1 ID\uFF0C\u6838\u5BF9\u540C\u4E00\u6B21\u63D0\u4EA4\u3002" : anyRejected ? "\u67E5\u770B\u5931\u8D25\u4EFB\u52A1\u7684\u8282\u70B9\u9519\u8BEF\u3002" : "\u6253\u5F00 Studio \u6216\u5BF9\u539F\u4EFB\u52A1\u8C03\u7528 comfyui_wait_job\u3002"
           }, [], anyRejected && !submitted && !pendingConfirmation);
         }
+        let finished;
         try {
-          const finished = await ctx.jobManager.waitForJob(primaryJob.id, {
+          finished = await ctx.jobManager.waitForJob(primaryJob.id, {
             timeoutMs: (waitTimeoutSec ?? ctx.store.getSettings().defaultTimeoutSec) * 1e3,
             signal: extra.signal,
             onProgress: progressReporter(extra)
           });
-          if (isTerminal2(finished.status)) {
-            finished.notifiedAgent = true;
-            ctx.store.saveJob(finished);
-            ctx.store.consumeWakeup(finished.id);
-          }
-          const imageBlocks = finished.status === "completed" ? await buildImageContentBlocks(ctx.store, finished, extra.signal) : [];
-          return jsonTextResult(
-            {
-              mode: "sync",
-              ...revisionEvidence,
-              job: summarizeJobForModel(finished)
-            },
-            imageBlocks,
-            finished.status === "failed"
-          );
-        } catch (err2) {
-          const latest = ctx.store.getJob(primaryJob.id) || primaryJob;
+        } catch (error62) {
+          extra.signal.throwIfAborted();
+          ctx.store.syncIfModifiedExternally();
+          const current = ctx.store.getJob(primaryJob.id);
+          if (current && !visibleJob(current)) throw Error("\u5F53\u524D\u4E0A\u4E0B\u6587\u6CA1\u6709\u6B64\u4EFB\u52A1\u3002");
+          const latest = current ?? primaryJob;
+          const timedOut = error62 instanceof JobWaitTimeoutError;
+          if (isTerminal2(latest.status))
+            return foregroundJobReply(ctx.store, latest, { mode: "sync", timedOut, ...revisionEvidence }, extra.signal);
           return jsonTextResult({
-            mode: latest.status === "unresolved" ? "sync_status_unconfirmed" : "sync_timed_out_still_running",
+            mode: latest.status === "unresolved" ? "sync_status_unconfirmed" : timedOut ? "sync_timed_out_still_running" : "sync_wait_unavailable",
+            timedOut,
             ...revisionEvidence,
-            message: err2?.message || "Sync wait timed out; generation continues in background.",
+            ...!timedOut ? { code: "JOB_WAIT_UNAVAILABLE" } : {},
+            message: timedOut ? "\u7B49\u5F85\u8D85\u65F6\uFF1B\u539F\u4EFB\u52A1\u672A\u53D6\u6D88\u3002" : "\u65E0\u6CD5\u7EE7\u7EED\u7B49\u5F85\uFF1B\u4E0D\u80FD\u636E\u6B64\u5224\u65AD\u539F\u4EFB\u52A1\u5931\u8D25\u3002",
             job: summarizeJobForModel(latest),
-            nextStep: "Call comfyui_wait_job({ jobId }) to resume waiting over WebSocket."
-          });
+            nextStep: "\u4FDD\u7559\u539F\u4EFB\u52A1 ID\uFF0C\u8C03\u7528 comfyui_get_job \u6216 comfyui_wait_job\uFF1B\u4E0D\u8981\u91CD\u65B0\u63D0\u4EA4\u3002"
+          }, [], !timedOut);
         }
+        return foregroundJobReply(ctx.store, finished, { mode: "sync", timedOut: false, ...revisionEvidence }, extra.signal);
       } catch (error62) {
         if (error62 instanceof WorkflowPreflightError) {
           return jsonTextResult({
@@ -62666,26 +62755,14 @@ function registerComfyTools(server, ctx) {
           onProgress: progressReporter(extra)
         });
       } catch (error62) {
-        if (extra.signal.aborted || !(error62 instanceof Error) || !/^Timed out waiting /i.test(error62.message)) throw error62;
+        if (extra.signal.aborted || !(error62 instanceof JobWaitTimeoutError)) throw error62;
         ctx.store.syncIfModifiedExternally();
         const latest = ctx.store.getJob(jobId);
-        if (!latest) throw error62;
+        if (!latest || !visibleJob(latest)) throw error62;
+        if (isTerminal2(latest.status)) return foregroundJobReply(ctx.store, latest, { timedOut: true }, extra.signal);
         return jsonTextResult({ timedOut: true, job: summarizeJobForModel(latest), nextStep: "\u4FDD\u7559\u539F\u4EFB\u52A1 ID\uFF0C\u7EE7\u7EED\u7B49\u5019\u6216\u6838\u5BF9\uFF1B\u4E0D\u8981\u518D\u6B21\u63D0\u4EA4\u3002" });
       }
-      if (isTerminal2(done2.status)) {
-        done2.notifiedAgent = true;
-        ctx.store.saveJob(done2);
-        ctx.store.consumeWakeup(done2.id);
-      }
-      const imageBlocks = done2.status === "completed" ? await buildImageContentBlocks(ctx.store, done2, extra.signal) : [];
-      return jsonTextResult(
-        {
-          timedOut: false,
-          job: summarizeJobForModel(done2)
-        },
-        imageBlocks,
-        done2.status === "failed"
-      );
+      return foregroundJobReply(ctx.store, done2, { timedOut: false }, extra.signal);
     }
   );
   registerAppTool(
@@ -62946,8 +63023,8 @@ function registerComfyTools(server, ctx) {
         confirmExternal: external_exports.literal(true).optional()
       })
     },
-    async ({ jobId, confirmExternal }) => {
-      const { job: job2, receipt } = await ctx.jobManager.cancelJobWithReceipt(jobId, confirmExternal);
+    async ({ jobId, confirmExternal }, extra) => {
+      const { job: job2, receipt } = await ctx.jobManager.cancelJobWithReceipt(jobId, confirmExternal, extra.signal);
       return queueControlResult({ job: summarizeJobForModel(job2) }, receipt);
     }
   );
@@ -63404,7 +63481,7 @@ function registerComfyTools(server, ctx) {
       const mismatch = endpointMismatch(expectedComfyUrl, target.endpoint);
       if (mismatch) return jsonTextResult({ ok: false, action, ...mismatch }, [], true);
       if (action === "cancel" && jobId) {
-        const { job: job2, receipt } = await ctx.jobManager.cancelJobWithReceipt(jobId, confirm);
+        const { job: job2, receipt } = await ctx.jobManager.cancelJobWithReceipt(jobId, confirm, extra.signal);
         return queueControlResult({ job: summarizeJobForModel(job2) }, receipt);
       }
       if (action === "retry" && jobId) {

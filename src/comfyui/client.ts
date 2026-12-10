@@ -296,7 +296,7 @@ export class ComfyClient {
       });
       if (
         isRead &&
-        res.status === 404 &&
+        (res.status === 404 || res.status === 405) &&
         allowApiPrefixFallback &&
         !this.apiPrefix &&
         !selectedBase.endsWith("/api") &&
@@ -545,6 +545,7 @@ export class ComfyClient {
   async cancelPrompt(promptId: string, guard: {
     matchesRow?: (row: ComfyQueueResponse["queue_pending"][number]) => boolean;
     beforeDispatch?: () => void;
+    readSignal?: AbortSignal;
   } = {}): Promise<{
     action: "deleted_pending" | "interrupted_running" | "not_found";
     requestStatus: "acknowledged" | "not_needed";
@@ -552,7 +553,8 @@ export class ComfyClient {
     const revision = this.endpointRevision;
     let queue: ComfyQueueResponse;
     try {
-      queue = await this.getQueue();
+      queue = await this.getQueue(guard.readSignal);
+      guard.readSignal?.throwIfAborted();
     } catch (cause) {
       throw new ComfyQueueMutationError("not_sent", "ComfyUI queue lookup failed; no cancel was sent.", undefined, cause);
     }
@@ -617,7 +619,7 @@ export class ComfyClient {
         // The official legacy delete/clear routes acknowledge with an empty 200.
         // A proxy login/error page is not a ComfyUI acknowledgment.
         await response.body?.cancel().catch(() => {});
-        if (response.headers.get("content-type")?.toLowerCase().includes("text/html"))
+        if (isHtml(contentMime(response)))
           throw new ComfyQueueMutationError("unconfirmed", "Unexpected HTML response to ComfyUI queue operation.", status);
         return true;
       }

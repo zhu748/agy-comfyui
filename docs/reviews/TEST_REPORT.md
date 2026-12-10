@@ -1,3 +1,26 @@
+# 第二十五轮：从请求撤回到实际队列和媒体
+
+基线 `e67d7b5189df386ce621929e845dc6ecbb0983e6`。从 Git 索引重新盘点 341 项跟踪文件：99 项 `src/`、18 项 `scripts/`、166 项 `tests/`、7 项已构建运行文件，以及清单、CI、示例、技能和说明。五个独立分区各自查找问题、复现和回归；整合时另外审查安装、更新与发行。静态审阅、协议夹具、真实设备及原生宿主是四种不同证据。
+
+| 分区与检查入口 | 主要场景、证据与边界 |
+| --- | --- |
+| 全部 `src/mcp/`（server、tools、原生/旧库路由、输入 schema、端点锁、目录/分页/回执/Studio bridge）；`src/merged/`（上下文、设备/目录/节点策略、提交/恢复、投影、身份与 UI 事件） | 实际 SDK 调用：有归属、匿名、同名跨工作室、受限视图及中止信号；任务、批次、选定输出、媒体与文字分页。新增 `round25-mcp-foreground-boundaries` 五个用例在旧版均失败。原生和 Studio 两条撤回路径在派发前都是零次删除；首次删除已 ACK 后撤回则只有一次定向写，没有后续中断。50 ms 真实等待期限与注入的监控故障返回不同结果；可选通知记账失败不遮盖已证实的完成。真实 stdio 目录仍是 45 个工具、两个 UI 资源。 |
+| `src/workflows/` 全部图、转换、输入声明、参数/Seed/条件、模型、接线、依赖、输出、预设/传输；`src/scoped/library/{graph,index}`、五个示例 | API 与两种画布、子图、连线槽、动态控件、模型/媒体值、按选定输出裁图和预设往返。新增 `round25-workflow-dynamic-seeds` 沿源 JSON → 原生/旧库校验 → 实际 MCP 读范围和批处理 → 设备收到的原始 JSON 核对两个相邻的大整数；关闭/声明为 STRING/分支重名等情况下不猜 INT。未授信类、无效分支均未新建作业。真实文本节点仅核对声明和保存参数，不报告模型推理。 |
+| `src/comfyui/{client,discovery,queue-readback,system-stats,ws-monitor}`、`src/jobs/`、`src/{store,sidecar,shared}/` | 发现与本机探测、WS 事件归属/重连、REST 根和 /api、队列和历史、批次恢复、持久化、媒体归档、预览/文本、通知授权和去重。新增 `round25-runtime-readback`：原生按 ID 读队列名次，只读、不覆盖并发更新或终态，不采纳重复/冲突身份；根返回 405 时只做 GET 协商，鉴权错误不改路径，写入只发一次，XHTML 不冒充设备确认。 |
+| `src/scoped/{contracts,configure,hook}`、`engine/{index,store,transport,types,text-output}`、`service/{broker,gate,runtime,watcher,operator,classic-route,common}` | 兼容协调器选主与关停、端点/写入互斥、恢复、身份约束、Sidecar 授权及旧工作室联通。新增 `scoped/review/round25-upload-and-history` 五个基线反例：等待连接时撤回、发出后撤回/关停、本地收据写失败、无归属的成功历史、延迟或形状错误的媒体。已归属的 WS 媒体不丢失，也不把残缺的新清单封存为完整。过去版本已写入的资产不追溯改写。 |
+| 全部 `src/ui/` 的 Studio/内联卡、RPC、编辑器、任务/设备/批次读回、媒体/文本、国际化与样式；`src/hooks/main`、根 Hook 清单与旧 Hook | Chromium 的实际页面 + 测试宿主桥接：一次导入在途不再同时发送第二次；文件读取过程中离开并返回同一标签也不能使用原来的选择；操作已发出后切走，延迟的运行及恢复确认不抢标签。已构建 Hook 对原会话的未决任务给出带 `reconcile:true` 的精确调用；五个新增基线反例。覆盖入口、卡片权限、视图变更与事件解绑，不等于原生桌面或完整无障碍验收。 |
+| `src/config/` 的路径、备份、事务及更新器；根和 `scripts/` 的 PS/CMD 启动器、`scripts/windows/*`、构建、校验、打包、测试与旧版比对脚本；CI、配置、锁文件、说明/规则/技能/许可 | 直接从旧源码发行 ZIP 制造无敏感内容的本地笔记，旧打包器确实将它装入安装 ZIP；现版在产生任何 ZIP 前拒绝。移出去后两次离线重打，安装包和源码包分别逐字节相同。新增 `round25-release-membership` 覆盖目录被普通文件替换、清单记录自己、重行及路径别名；更新时保留原件。验证的是发行清单内路径的成员关系，不是发布者签名。Windows CI 新增两项跨平台发行回归，未当作本轮原生 Windows 宿主实测。 |
+
+**完整验收。** Linux / Node 24.22.3、Chromium 158、官方 AGY CLI、旧上游源码样本和隔离的真实 ComfyUI 节点目录；`npm run verify` 完成类型检查、重建、**734 项测试（726 通过、0 失败、8 个条件跳过）**、官方严格校验、两包逐文件 SHA、共享运行文件一致和各自独立解包的 MCP 握手。8 项缺少原始发行安装包：0.1.0/0.1.1 预设和作业各两项、正式旧协调器一项、三种版本安装/回滚三项。独立解开源码 ZIP，以包内源及内置服务/HTML/Hook、外置相同锁定依赖另跑本轮的 24 项，全部通过。
+
+**安装识别不是助手调用。** 缓存的官方 Linux AGY CLI 1.5.28 在隔离 profile 中安装解开的安装 ZIP。`agy plugin list --json` 中只有一项启用的本插件且含 `comfyui` 服务；`inspect` 为 `hostRegistration:recognized`、`integrity:verified`，未装 Sidecar。核对已安装入口字节，最后卸载并检查插件消失。没有登录、没有宿主模型回合、没有宿主内工具调用或实际通知。
+
+**独立 SDK → [官方 ComfyUI 0.48.0](https://github.com/Comfy-Org/ComfyUI/tree/96489a738aa2b10cf8505d63348543d5d9e0595a)。** 使用 CPU、独立读写目录、禁用所有自定义节点，不碰用户设备。
+- 从已安装的插件入口读真实 `TextGenerateV2` 动态选项的 `sampling_mode.seed`：返回范围和设备原始 `/api/object_info` 中的 UINT64 精确整数一致；不加载 LLM。另核对 1,119 个节点的筛选、27 个模型目录、Seed 和音频质量分页、真实 Desktop userdata 文件修订与指定端点。
+- 为能观测瞬间状态，独立夹具只暂停官方 worker 的取队和开始执行两个时机：两个实际 SDK 作业从等待名次 1、2 变成运行和等待第 1，再释放 worker。设备真实历史正好两项，有原任务标志，各输出一张 16×16 PNG。这不是调度/性能基准。
+- 兼容引擎另行上传一份 69 B PNG 并比对设备收到的字节；真实 `EmptyImage → SaveImage` 得到 128×96 PNG，历史的 prompt ID、client ID、原作业标记三者匹配，同键重放后仍只有一项历史。
+- 从安装后的原生 MCP 核对选定的 PNG/FLAC、同名上传改名并逐像素比对、失败前的部分 PNG、只删指定历史、H.264 三帧 64×48/6 fps（2,123 B，停机后分五段与设备原件对比）。这些 SDK 实测不能证明 Windows AGY、已登录的对话、GPU/检查点、自定义节点或 Sidecar 对话投递可用。
+
 # 第二十四轮：从操作范围到真实设备输出
 
 基线 `b7ae54f325477c493f6e588c68a930d517c31664`。先按 Git 盘点 336 个跟踪条目：98 项 `src/`（含库说明）、18 项 `scripts/`、162 项 `tests/`、7 项 `dist/`，以及清单、CI、说明和示例。五个独立分区负责工具、工作流、原生运行时、UI/Hook、安装打包；整合时另查兼容协调器、历史证据及发布产物。下表区分运行过的场景和代码审阅，不表示每个文件都在原生宿主上执行过。

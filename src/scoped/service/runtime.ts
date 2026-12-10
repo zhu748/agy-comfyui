@@ -128,6 +128,7 @@ export class Runtime {
     { key: string; at: number; bytes: Buffer; mime: string; filename: string }
   >();
   private fallbackMedia?: { key: string; at: number; bytes: Buffer; mime: string; filename: string };
+  private readonly uploads = new Set<Promise<Obj>>();
   private closing = false;
   private shutdown?: Promise<void>;
   private lastSidecar = 0;
@@ -135,12 +136,13 @@ export class Runtime {
   constructor(readonly base: string) {
     this.bus.setMaxListeners(150);
   }
-  private async persist(s: Session, patch?: Partial<Store>) {
+  private async persist(s: Session, update?: Partial<Store> | ((current: Store) => Partial<Store>)) {
     s.saving = s.saving
       .catch(() => {})
       .then(async () => {
         // Serialize snapshots at write time. A log or media write enqueued
         // during a settings change must not overwrite newly committed settings.
+        const patch = typeof update === 'function' ? update(s.state) : update;
         await atomic(path.join(s.dir, 'state.json'), patch ? { ...s.state, ...patch } : s.state);
         if (patch) Object.assign(s.state, patch);
       });
@@ -1054,7 +1056,6 @@ export class Runtime {
         };
       }
       case 'upload_media': {
-        await this.live(s);
         if (
           typeof a.data !== 'string' ||
           a.data.length > 12 * 1024 * 1024 ||
@@ -1064,13 +1065,29 @@ export class Runtime {
           fail('上传内容过大或并非有效 base64');
         const b = Buffer.from(a.data, 'base64');
         if (!b.length || b.length > 8 * 1024 * 1024) fail('文件必须大于零且不超过 8 MiB');
-        const uploaded = await s.engine.uploadMedia({ filename: a.filename, bytes: b, mime: a.mime });
-        s.state.uploaded = [
-          ...(s.state.uploaded || []).filter((x) => x.relativePath !== uploaded.relativePath),
-          { relativePath: uploaded.relativePath, mime: a.mime, baseUrl: s.state.settings.baseUrl },
-        ].slice(-1000);
-        await this.persist(s);
-        return uploaded;
+        await this.live(s);
+        if (this.closing || signal?.aborted) fail('上传在发送前已停止；未上传文件。');
+        const baseUrl = s.state.settings.baseUrl; // endpoint read gate remains held through persistence
+        const sent = (async () => {
+          const uploaded = await s.engine.uploadMedia({ filename: a.filename, bytes: b, mime: a.mime }, signal);
+          try {
+            await this.persist(s, (current) => ({
+              uploaded: [
+                ...(current.uploaded || []).filter((x) => x.relativePath !== uploaded.relativePath),
+                { relativePath: uploaded.relativePath, mime: a.mime, baseUrl },
+              ].slice(-1000),
+            }));
+          } catch {
+            fail('设备已确认上传，但工作室未能保存上传记录。请检查写入权限；不要盲目重复上传。');
+          }
+          return uploaded;
+        })();
+        this.uploads.add(sent);
+        try {
+          return await sent;
+        } finally {
+          this.uploads.delete(sent);
+        }
       }
       case 'forget_asset': {
         if (a.confirm !== true) fail('必须明确确认移除此记录。');
@@ -1173,6 +1190,9 @@ export class Runtime {
   }
   private async closeSessions() {
     this.bus.emit('wake');
+    // A dispatched upload can still reach ComfyUI after the requester leaves.
+    // Keep the writer role until acknowledged upload records finish saving.
+    await Promise.allSettled(this.uploads);
     for (const v of this.sessions.values()) {
       const s = await v.catch(() => null);
       if (s) {

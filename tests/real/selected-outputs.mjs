@@ -112,6 +112,21 @@ try {
     parameterView:{kind:'seed',includeSeedRange:true}});
   assert.deepEqual(readSeeds.parameterPage.items.map(r=>r.seedRange),[{source:'live',min:bounds.min,max:bounds.max}]);
   assert.ok(!JSON.stringify(readSeeds).includes('18446744073709551612'));
+  const textInfo=JSON.parse(await (await read('/api/object_info/TextGenerateV2')).text(),
+    (k,v,ctx)=>typeof v==='number' && (k==='min'||k==='max') ? ctx.source : v);
+  const sampling=textInfo.TextGenerateV2.input.required.sampling_mode;
+  assert.equal(sampling[0],'COMFY_DYNAMICCOMBO_V3');
+  const samplingSeed=sampling[1].options.find(o=>o.key==='on').inputs.required.seed;
+  assert.equal(samplingSeed[0],'INT');
+  assert.deepEqual([samplingSeed[1].min,samplingSeed[1].max],['0','18446744073709551615']);
+  const textSeeded=(await call('import_workflow',{name:'Text seed range evidence',autoValidate:false,
+    workflowJson:'{"7":{"class_type":"TextGenerateV2","inputs":{"sampling_mode":"on","sampling_mode.seed":18446744073709551612}}}'})).workflow;
+  const textSeedPage=await call('get_workflow',{workflowId:textSeeded.id,liveChoices:true,
+    parameterView:{kind:'seed',includeSeedRange:true}});
+  assert.equal(textSeedPage.parameterPage.items[0].inputName,'sampling_mode.seed');
+  assert.deepEqual(textSeedPage.parameterPage.items[0].seedRange,{source:'live',min:'0',max:'18446744073709551615'});
+  assert.ok(!JSON.stringify(textSeedPage).includes('18446744073709551612'));
+  console.log('PASS official TextGenerateV2 active DynamicCombo Seed UINT64 readback; no model load or inference.');
   for(const tool of ['get_queue','system_info']){
     const summary=await call(tool,{expectedComfyUrl:endpoint});
     assert.equal(summary.url,endpoint);

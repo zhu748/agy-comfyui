@@ -2614,6 +2614,18 @@ function releasePathRegistry() {
     }
   };
 }
+function parseReleaseChecksums(text) {
+  let entries = /* @__PURE__ */ new Map(), register = releasePathRegistry();
+  register("SHA256SUMS.txt");
+  for (let row of text.split(/\r?\n/)) {
+    if (!row) continue;
+    let match = /^([a-f0-9]{64})  (.+)$/.exec(row);
+    if (!match || match[2] === "SHA256SUMS.txt" || entries.has(match[2]))
+      throw Error("Invalid or duplicate release checksum entry.");
+    register(match[2]), entries.set(match[2], match[1]);
+  }
+  return entries;
+}
 
 // src/config/updater.ts
 var import_proper_lockfile5 = __toESM(require_proper_lockfile(), 1);
@@ -2690,18 +2702,11 @@ function stageBundleChecksums(root, stage, swap) {
   if (!previous) return !1;
   let invalid = "\u5F53\u524D\u5B89\u88C5\u5305\u7684 SHA256SUMS.txt \u65E0\u6CD5\u6838\u9A8C\uFF0C\u672A\u66F4\u65B0\u3002\u8BF7\u4ECE\u5B8C\u6574\u53D1\u884C\u5305\u91CD\u65B0\u89E3\u538B\u3002";
   if (!previous.isFile() || previous.size > maxManifestBytes) throw Error(invalid);
-  let baseline = /* @__PURE__ */ new Map(), baselinePaths = releasePathRegistry();
-  baselinePaths(BUNDLE_CHECKSUMS);
-  for (let line of fs10.readFileSync(current, "utf8").split(/\r?\n/)) {
-    if (!line) continue;
-    let row = /^([a-f0-9]{64})  (.+)$/.exec(line);
-    if (!row || row[2].toUpperCase() === BUNDLE_CHECKSUMS || baseline.has(row[2])) throw Error(invalid);
-    try {
-      baselinePaths(row[2]);
-    } catch {
-      throw Error(invalid);
-    }
-    baseline.set(row[2], row[1]);
+  let baseline;
+  try {
+    baseline = parseReleaseChecksums(fs10.readFileSync(current, "utf8"));
+  } catch {
+    throw Error(invalid);
   }
   if (!baseline.has("plugin.json")) throw Error(invalid);
   let selected = new Set(swap.filter((rel) => fileStat(path10.join(stage, rel)))), remaining = /* @__PURE__ */ new Map(), managedDirs = /* @__PURE__ */ new Set();
