@@ -53,7 +53,9 @@ test('MCP execution plan reports selected branch and redacted scalar effects mat
   assert.equal(planned.valid, true);
   assert.equal(planned.staticValidationScope, 'selected_graph');
   assert.equal(planned.outputSelectionValidated, true);
-  assert.deepEqual(planned.executionPlan, {
+  const {planRevision, ...plan} = planned.executionPlan;
+  assert.match(planRevision, /^[a-f0-9]{64}$/);
+  assert.deepEqual(plan, {
     validationOnly: true, revalidationRequired: true, comfyUrl: m.base, workflowUpdatedAt: workflow.updatedAt, catalogState: 'available',
     outputSelection: { mode: 'explicit', status: 'verified', outputCount: 1, outputIds: ['2'] },
     nodeCountBeforeSelection: 4, nodeCountAfterSelection: 2,
@@ -65,7 +67,8 @@ test('MCP execution plan reports selected branch and redacted scalar effects mat
   assert.equal(m.uploads.length, 0);
   assert.equal((await call('list_jobs', {})).total, 0);
   await call('run_workflow', { ...request, expectedComfyUrl: planned.executionPlan.comfyUrl,
-    expectedWorkflowUpdatedAt: planned.executionPlan.workflowUpdatedAt, mode: 'async', idempotencyKey: 'verified-plan-to-real-prompt' });
+    expectedWorkflowUpdatedAt: planned.executionPlan.workflowUpdatedAt, expectedPlanRevision: planRevision,
+    mode: 'async', idempotencyKey: 'verified-plan-to-real-prompt' });
   assert.equal(m.posts.length, 1);
   const posted = m.posts[0];
   assert.deepEqual(Object.keys(posted.prompt), ['1', '2']);
@@ -79,6 +82,7 @@ test('MCP static validation does not claim an output branch; live selection fail
   const before = m.requests.filter(r => r === 'GET /object_info').length;
   const request = { workflowJson: graph, includePlan: true, outputNodes: ['2'], params: { '3.width': 640 } };
   const offline = await call('validate_workflow', { ...request, checkRemoteServer: false });
+  assert.equal(offline.executionPlan.planRevision, undefined);
   assert.equal(offline.valid, false);
   assert.equal(offline.staticValid, true);
   assert.equal(offline.staticValidationScope, 'full_graph_only');
@@ -113,6 +117,66 @@ test('MCP static validation does not claim an output branch; live selection fail
   assert.ok(unavailable.issues.some(i => i.code === 'OUTPUT_SELECTION_UNVERIFIED'));
   assert.equal(m.posts.length, 0);
   assert.equal(m.uploads.length, 0);
+});
+
+test('reviewed execution refuses changed inputs, scheduling, device and used declarations before allocating a job', { timeout: 15000 }, async t => {
+  const { m, raw, call, objectInfo } = await fixture(t);
+  const other = await mock({ objectInfo });
+  t.after(() => other.stop());
+  const args = { workflowJson: graph, outputNodes: ['2'], params: { width: 42, height: 25 }, front: true };
+  const plan = (await call('validate_workflow', { ...args, includePlan: true })).executionPlan;
+  assert.deepEqual(plan.dispatch, { front: true, managedBatch: false, startPaused: false });
+  const reviewed = { ...args, mode: 'async', expectedPlanRevision: plan.planRevision, idempotencyKey: 'exact-intent' };
+  const verifyChanged = async (input, tool = 'run_workflow') => {
+    const result = await raw(tool, input);
+    assert.equal(result.isError, true);
+    const refusal = result.structuredContent ?? JSON.parse(result.content[0].text);
+    assert.equal(refusal.code, 'WORKFLOW_PLAN_CHANGED');
+    assert.equal(refusal.submitted, false);
+    assert.equal((await call('find_submission', { idempotencyKey: input.idempotencyKey })).found, false);
+  };
+  await verifyChanged({ ...reviewed, params: { ...args.params, width: 43 } });
+  await verifyChanged({ ...reviewed, front: false });
+  await verifyChanged({ ...reviewed, managedBatch: true, startPaused: true });
+  await verifyChanged({ ...reviewed, outputNodes: ['4'], params: { '1.width': 42, '1.height': 25 } });
+  objectInfo.EmptyImage.input.required.width = ['INT', { min: 24 }];
+  await verifyChanged(reviewed);
+  objectInfo.EmptyImage.input.required.width = ['INT'];
+  await call('connect', { url: other.base, autoDetect: false });
+  await verifyChanged(reviewed);
+  await call('connect', { url: m.base, autoDetect: false });
+  await verifyChanged(reviewed);
+  assert.equal(m.posts.length + other.posts.length, 0);
+
+  const refreshed = (await call('validate_workflow', { ...args, includePlan: true })).executionPlan.planRevision;
+  objectInfo.UnusedNode = { input: { required: {} }, output: [] };
+  const accepted = await call('run_workflow', { ...reviewed, params: { height: 25, width: 42 }, expectedPlanRevision: refreshed });
+  assert.equal(accepted.submitted, true);
+  assert.equal(m.posts.length, 1);
+  assert.equal(m.posts[0].front, true);
+  assert.deepEqual(m.posts[0].prompt[1].inputs, { width: 42, height: 25, batch_size: 1, color: 0 });
+
+  const replay = await call('run_workflow', reviewed);
+  assert.equal(replay.replayed, true, 'a changed proof must not block finding the same durable intent');
+  assert.equal(replay.job.id, accepted.job.id);
+  assert.equal(m.posts.length, 1);
+});
+
+test('Studio forwards a reviewed staging plan and does not use a proof for a different scheduling choice', { timeout: 15000 }, async t => {
+  const { m, raw, call } = await fixture(t);
+  const { workflow } = await call('import_workflow', { workflowJson: graph, name: 'Reviewed staging' });
+  const request = { workflowId: workflow.id, batchCount: 2, managedBatch: true, startPaused: true };
+  const { validation } = await call('ui_workflow_action', { action: 'validate', ...request, includePlan: true });
+  const args = { ...request, action: 'run', expectedPlanRevision: validation.executionPlan.planRevision, idempotencyKey: 'staged-exactly' };
+  const refused = await raw('ui_workflow_action', { ...args, startPaused: false });
+  assert.equal(refused.isError, true);
+  assert.match(refused.content[0].text, /WORKFLOW_PLAN_CHANGED/);
+  assert.equal((await call('find_submission', { idempotencyKey: args.idempotencyKey })).found, false);
+  const staged = await call('ui_workflow_action', args);
+  assert.equal(staged.staged, true);
+  assert.equal(staged.batch.paused, true);
+  assert.deepEqual(staged.batch.entries.map(entry => entry.status), ['staged', 'staged']);
+  assert.equal(m.posts.length, 0);
 });
 
 test('MCP explicitly rejects execution plans for restored or directly keyed old workflows', { timeout: 15000 }, async t => {

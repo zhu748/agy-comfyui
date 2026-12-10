@@ -31,6 +31,42 @@ async function fixture(t) {
   return {runtime,client,call,ok};
 }
 
+bounded('a deferred history write cannot be upgraded to a confirmed clear by a later empty snapshot',async t=>{
+  const {runtime,call,ok}=await fixture(t);
+  let writes=0,reads=0,status=202;
+  const device=createServer((req,res)=>{
+    if(req.url==='/system_stats')
+      return res.writeHead(200,{'content-type':'application/json'}).end(JSON.stringify({
+        system:{os:'fixture',comfyui_version:'1'},devices:[],
+      }));
+    if(req.method==='POST'&&req.url==='/history'){
+      writes++;
+      return res.writeHead(status).end();
+    }
+    if(req.method==='GET'&&req.url==='/history?max_items=1'){
+      reads++;
+      return res.writeHead(200,{'content-type':'application/json'}).end('{}');
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((resolve,reject)=>device.once('error',reject).listen(0,'127.0.0.1',resolve));
+  t.after(()=>new Promise(resolve=>{device.close(resolve);device.closeAllConnections();}));
+  const endpoint='http://127.0.0.1:'+device.address().port;
+  runtime.client.setEndpoint(endpoint,false);
+  const request={action:'clear_history',confirm:true,expectedComfyUrl:endpoint};
+  const deferred=await call('control',request);
+  assert.equal(unpack(deferred).ok,false);
+  assert.equal(unpack(deferred).receipt.requestStatus,'unconfirmed');
+  assert.equal(unpack(deferred).receipt.verificationStatus,'not_checked');
+  assert.equal(reads,0);
+  status=204;
+  const confirmed=await ok('control',request);
+  assert.equal(confirmed.receipt.verificationStatus,'confirmed');
+  assert.equal(confirmed.clearedAll,true);
+  assert.equal(writes,2);
+  assert.equal(reads,1);
+});
+
 bounded('Desktop filename pagination detects actual list changes, preserves exact relative names, and does not pin archive rows',async t=>{
   const {runtime,client,call,ok}=await fixture(t);
   let names=['z-last.json','actions/镜头.json','a.json'], status=200, requests=0;

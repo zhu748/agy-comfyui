@@ -69,23 +69,28 @@ export function nativeUploadPath(store:PluginStore,candidate:string) {
   if(withinNamedRoot(store,p))throw Error("用途限定目录不能用作任意媒体上传源。");
   return p;
 }
-export function readNativeUpload(store:PluginStore,candidate:string,maximum:number) {
+export function nativeUploadStamp(stat: fs.BigIntStats): string {
+  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+}
+
+export function readNativeUpload(store:PluginStore,candidate:string,maximum:number,expectedStamp?:string) {
   const file=nativeUploadPath(store,candidate);
   const fd=fs.openSync(file,fs.constants.O_RDONLY|(fs.constants.O_NOFOLLOW??0)|(fs.constants.O_NONBLOCK??0));
   try {
-    const first=fs.fstatSync(fd),named=fs.lstatSync(file);
-    if(!first.isFile()||!named.isFile()||first.ino!==named.ino||first.dev!==named.dev||
-       first.size<1||first.size>maximum||nativeUploadPath(store,candidate)!==file)
+    const first=fs.fstatSync(fd,{bigint:true}),named=fs.lstatSync(file,{bigint:true});
+    const stamp=nativeUploadStamp(first);
+    if(!first.isFile()||!named.isFile()||nativeUploadStamp(named)!==stamp||
+       first.size<1n||first.size>BigInt(maximum)||nativeUploadPath(store,candidate)!==file)
       throw Error("请选择大小在上传限制内的本机普通媒体文件。");
-    const bytes=Buffer.alloc(first.size);
+    if(expectedStamp!==undefined&&stamp!==expectedStamp)throw Error("选定媒体已变更，请重新选择。");
+    const bytes=Buffer.alloc(Number(first.size));
     for(let offset=0;offset<bytes.length;){
       const count=fs.readSync(fd,bytes,offset,bytes.length-offset,offset);
       if(!count)throw Error("媒体在读取期间发生变化，未上传。");
       offset+=count;
     }
-    const last=fs.fstatSync(fd),current=fs.lstatSync(file);
-    if(!current.isFile()||current.ino!==first.ino||current.dev!==first.dev||last.size!==first.size||
-       last.mtimeMs!==first.mtimeMs||last.ctimeMs!==first.ctimeMs)
+    const last=fs.fstatSync(fd,{bigint:true}),current=fs.lstatSync(file,{bigint:true});
+    if(!current.isFile()||nativeUploadStamp(current)!==stamp||nativeUploadStamp(last)!==stamp)
       throw Error("媒体在读取期间发生变化，未上传。");
     return {file,bytes};
   }finally{fs.closeSync(fd);}

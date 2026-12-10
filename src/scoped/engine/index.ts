@@ -1,4 +1,5 @@
 import { wirePromptSeeds } from "../../workflows/seed.js";
+import { isCompleteCreationReply, isPromptAcknowledgment } from '../../comfyui/queue-evidence.js';
 import { terminalEvidence } from '../../shared/terminal-evidence.js';
 import { EventEmitter } from 'node:events';
 import { createHash, randomUUID } from 'node:crypto';
@@ -790,10 +791,12 @@ export class JobEngine extends EventEmitter {
       { method: 'POST', body: form },
       Math.max(this.httpMs, 30000),
       1024 * 1024,
+      isCompleteCreationReply,
     );
     if (
       !isObj(result) ||
       !safePart(result.name) ||
+      mediaMime(result.name) !== mime ||
       result.subfolder !== subfolder ||
       result.type !== 'input'
     )
@@ -963,7 +966,7 @@ export class JobEngine extends EventEmitter {
         this.sendJob(s);
         drainAtDispatch = this.queueDrainRevision;
         // Do not tie an already-dispatched POST to cancellation of its caller.
-        post = json(s.server, '/prompt', body, this.httpMs, 1024 * 1024);
+        post = json(s.server, '/prompt', body, this.httpMs, 1024 * 1024, isCompleteCreationReply);
         // The policy lock may be releasing while the device replies.
         void post.catch(() => {});
       };
@@ -985,7 +988,7 @@ export class JobEngine extends EventEmitter {
       }
       try {
         const result = await post;
-        if (!isObj(result) || !idOk(result.prompt_id))
+        if (!isPromptAcknowledgment(result))
           throw Error('Missing valid prompt ID in acknowledgment.');
         if (!this.identify(s, result.prompt_id)) throw Error('ComfyUI returned a duplicate prompt ID.');
         s.acknowledged = true;

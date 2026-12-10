@@ -21,7 +21,7 @@ export type ValidationReply = {
     liveValidated?: boolean;
     issues?: { severity?: string; message: string }[];
     nodeCandidates?: unknown;
-    executionPlan?: { batch?: BatchEvidence; workflowUpdatedAt?: string; comfyUrl?: string };
+    executionPlan?: { batch?: BatchEvidence; workflowUpdatedAt?: string; comfyUrl?: string; planRevision?: string };
   };
 };
 

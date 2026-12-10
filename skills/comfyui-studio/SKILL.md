@@ -67,7 +67,7 @@ description: 使用 agy-comfyui 插件操作本地 Windows ComfyUI Desktop 生�
 
 对耗时或只想运行个别输出的请求，先将实际 `params`、`outputNodes` 和 `includePlan:true` 传给 `comfyui_validate_workflow`。读 `valid`、`liveValidated` 以及 `executionPlan.outputSelection.status`，不要只看 MCP 调用是否成功。若只验证了整图结构或返回 `unverified`，不能说所选分支已经核过。计划不会排队；获得运行授权后，原样传入所核对的参数和分支，另带这次意图的稳定 `idempotencyKey`。旧档不支持这个计划时，不要静默换图提交。
 
-把计划的 `executionPlan.comfyUrl` 作为 `expectedComfyUrl` 随同提交。设备控制也可传入刚核对的地址。若返回 `COMFY_ENDPOINT_MISMATCH`，按返回地址核对所选设备再重新校验。已有幂等键仍可在原会话查回原任务。连接失败时，`attemptedUrl` 是尝试的地址，`url` 是保留的当前地址。
+预检时也传入实际调度选项 `front`、`managedBatch`、`startPaused`。实时校验通过时，将 `executionPlan.planRevision` 作为 `expectedPlanRevision`，将 `executionPlan.comfyUrl` 作为 `expectedComfyUrl` 随同提交。Load Area 仅填写所选分支内的媒体槽位。同一已授权文件可用于多个槽位。若返回 `WORKFLOW_PLAN_CHANGED` 或 `COMFY_ENDPOINT_MISMATCH`，重新核对参数、媒体和设备。已有幂等键或部分派发回执时，先在原视图查回原任务。设备控制也可传入刚核对的地址。连接失败时，`attemptedUrl` 是尝试的地址，`url` 是保留的当前地址。
 
 ### 批次停住或只收到部分回执
 
@@ -77,7 +77,7 @@ description: 使用 agy-comfyui 插件操作本地 Windows ComfyUI Desktop 生�
 
 批量运行前，应把真实的 `batchCount` / `paramOverrides`、Seed 策略与输出选择原样送入 `comfyui_validate_workflow(includePlan:true)`。检查每个条目的 `valid`、`liveValidated`；静态预演不证明节点在当前设备可运行，也不锁定 Seed。对清等待队列或取消某项的回答，应分别读 `receipt.requestStatus` 和 `verificationStatus`。已确认写入但未核实结果时不要重新调用控制指令，请回读原设备/任务；没有证据时不要称「已取消」。
 
-收到 `BATCH_DISPATCH_INTERRUPTED` 时，按返回的 `jobs` 和原 `idempotencyKey` 核对已记录任务，结合 `failedBatchIndex` 和 `remainingUnattempted` 判断剩余范围。兼容工作室的 `LEGACY_BATCH_STOPPED` 使用 `stoppedIndex`（从 0 数）和 `notAttemptedInThisCall`；按 `entries` 里各条原键或任务 ID 核对，不自动重投。原生预留的 `jobIds` 也包含未发出的条目，先查看 `comfyui_find_submission` 的逐项状态，再决定是否发起新的提交。
+收到 `BATCH_DISPATCH_INTERRUPTED` 时，读本次调用的 `entries`。`not_attempted` 表示派发还未到这一项，`unconfirmed` 需要用原 `idempotencyKey` 和原任务 ID 核对。之后的 `comfyui_find_submission` 返回仅有预留的条目时会标为 `reservation_only`。兼容工作室的 `LEGACY_BATCH_STOPPED` 使用 `stoppedIndex`（从 0 数）和 `notAttemptedInThisCall`，按 `entries` 中停止项的原键或任务 ID 核对。
 
 看大型保存模板时优先用 `get_workflow` 的 `parameterView`（支持按 `kind`、`exactKeys`、`search` 过滤，并返回安全的 `min`/`max`/`step` 与 `loadAreaSlot`）查准确键、标识和少量下拉选择，而不是先索取完整图和默认提示词。查询单节点定义用 `comfyui_list_nodes({nodeType,maxChoices})`（默认每个枚举最多 50 项，含 V3 子分支）。需要第 51 项以后的值，不必导入工作流：用同一工具的 `choicePage:{path:["format","mp4","codec"],search:"264",limit:16}`。路径交替填写准确的输入名和分支键，普通下拉仅填一个输入名；续页保留原 `nodeType`、分支路径、搜索条件，把 `choicePage.nextOffset`、`choicePage.revision` 分别作为 `offset`、`expectedRevision`。收到 `NODE_CHOICES_CHANGED` 就丢弃旧页，从 0 重读；不要把未列出的值当作不支持。该标记只核对当前选项，不锁定运行时设备；查看超过 200 节点的大图拓扑时配合 `topologyOffset`、`topologyLimit`、`topologyClassFilter` 分页查看 `topologyTotal` / `topologyNextOffset`。修改已保存模板默认参数时也可传 `expectedWorkflowUpdatedAt` 给 `comfyui_update_workflow`（变更参数后会同步更新 `loadArea`、刷新 `references/parameters.json` 并将 `verified` 重置为 `false`）。对需保证「按刚看过的版本执行」的操作，用该原生记录的精确 ID 和原样 `updatedAt` 作为 `expectedWorkflowUpdatedAt` 传给验证和实际运行。收到 `WORKFLOW_REVISION_MISMATCH` 时重读、比较、再请用户决定；已有该意图的预留或上传时不要重发。对不支持该能力的旧工作室，不得假装已锁定，可提示导入原生库。若 `comfyui_run_workflow` 在预检阶段被拒绝，先看返回的 `code`、`missingNodes`、`missingModels`、`untrustedNodes` 与 `nextStep`；若运行期失败，查看 `job.error.traceback` 与 `job.failureHint` 再决定参数调整或清理显存。
 

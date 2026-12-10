@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
-import {mkdtemp,readFile,rm} from 'node:fs/promises';
+import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import test from 'node:test';
 import {Client} from '@modelcontextprotocol/sdk/client/index.js';
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js';
-import {mock} from './scoped/engine/mock.mjs';
+import {mock,PNG} from './scoped/engine/mock.mjs';
 
 const root=fileURLToPath(new URL('..',import.meta.url));
 const graph=JSON.parse(await readFile(join(root,'examples/01-local-smoke.api.json'),'utf8'));
@@ -46,7 +46,7 @@ async function setup(t,opts={}){
   };
   const {call,raw}=await open();
   await call('connect',{url:device.base,autoDetect:false});
-  return {device,call,raw,open};
+  return {device,call,raw,open,home};
 }
 
 for(const rejectedIndex of [0,1,2]){
@@ -68,6 +68,9 @@ for(const rejectedIndex of [0,1,2]){
     assert.equal(stopped.pendingConfirmation,false);
     assert.equal(stopped.jobs[rejectedIndex].submissionStatus,'rejected');
     assert.equal(stopped.jobIds.length,3);
+    assert.equal(stopped.entryEvidence,'this_dispatch');
+    assert.deepEqual(stopped.entries.map(x=>x.submissionStatus),[
+      ...Array(rejectedIndex).fill('accepted'),'rejected',...Array(2-rejectedIndex).fill('not_attempted')]);
     const found=await call('find_submission',{idempotencyKey:args.idempotencyKey});
     assert.deepEqual(found.jobIds,stopped.jobIds);
     assert.deepEqual(found.entries.map(x=>x.submissionStatus),[
@@ -103,6 +106,58 @@ test('Studio native immediate batch reports a lost final acknowledgment separate
   assert.equal(replay.replayed,true);
   assert.deepEqual(replay.jobIds,stopped.jobIds);
   assert.equal(device.wirePrompts.length,2,'recovering either entry never resubmits');
+});
+
+test('native batch stops at a deferred prompt reply and recovers the original identity without another POST',{timeout:15000},async t=>{
+  const {device,call}=await setup(t,{onSubmit(s,id,_body,_req,res){
+    if(s.posts.length!==2)return;
+    s.queue.delete(id);
+    res.writeHead(202,{'content-type':'application/json'}).end(JSON.stringify({prompt_id:'proxy-ticket',number:2}));
+  }});
+  const args={workflowJson:graph,mode:'async',batchCount:3,idempotencyKey:'deferred-ack'};
+  const result=await call('run_workflow',args);
+  assert.equal(result.code,'BATCH_DISPATCH_INTERRUPTED');
+  assert.equal(result.pendingConfirmation,true);
+  assert.deepEqual(result.entries.map(row=>row.submissionStatus),['accepted','unconfirmed','not_attempted']);
+  assert.equal(device.posts.length,2);
+  const original=device.posts[1].id;
+  assert.equal(result.jobs[1].promptId,original);
+  assert.deepEqual((await call('find_submission',{idempotencyKey:args.idempotencyKey})).entries.map(row=>row.submissionStatus),
+    ['accepted','unconfirmed','reservation_only']);
+  device.finish(original,{notify:false,outputs:{2:{images:[{filename:'recovered.png',type:'output',subfolder:''}]}}});
+  const checked=await call('get_job',{jobId:result.jobIds[1],reconcile:true});
+  assert.equal(checked.job.status,'completed');
+  assert.equal(checked.job.promptId,original);
+  assert.equal(checked.job.outputs[0].filename,'recovered.png');
+  const replay=await call('run_workflow',args);
+  assert.equal(replay.replayed,true);
+  assert.equal(device.posts.length,2);
+});
+
+test('a deferred upload cannot advance a native Load Area run or register an input receipt',{timeout:15000},async t=>{
+  const {device,call,raw,home}=await setup(t,{
+    objectInfo:{...objectInfo,LoadImage:{python_module:'nodes',input:{required:{image:[['listed.png']]}},output:['IMAGE','MASK']}},
+    onUpload(name,_req,res){
+      res.writeHead(202,{'content-type':'application/json'}).end(JSON.stringify({name,type:'input',subfolder:''}));
+    },
+  });
+  const rejected=await raw('upload_media',{filename:'queued.png',base64:PNG.toString('base64')});
+  assert.equal(rejected.isError,true);
+  assert.match(rejected.content[0].text,/complete upload acknowledgment/);
+  const workflowJson={1:{class_type:'LoadImage',inputs:{image:'queued.png'}},2:graph[2]};
+  const validation=await call('validate_workflow',{workflowJson,includePlan:true});
+  assert.equal(validation.valid,false);
+  assert.equal(validation.executionPlan.planRevision,undefined);
+  const file=join(home,'active','tmp','queued.png');
+  await writeFile(file,PNG);
+  const idempotencyKey='deferred-load-area';
+  const run=await raw('run_workflow',{workflowJson,loadArea:{image_1:file},mode:'async',idempotencyKey});
+  assert.equal(run.isError,true);
+  assert.equal(data(run).mediaUploadAttempted,true);
+  assert.equal(data(run).reservationRetained,true);
+  assert.equal((await call('find_submission',{idempotencyKey})).found,true);
+  assert.equal(device.uploads.length,2);
+  assert.equal(device.posts.length,0);
 });
 
 test('linked legacy batch proves every derived key is free of native reservations before dispatch',{timeout:18000},async t=>{

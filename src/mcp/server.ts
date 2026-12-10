@@ -43,7 +43,7 @@ export function createComfyMcpRuntime(options: { dataDir?: string } = {}): Comfy
       version: VERSION,
     },
     {
-      instructions: "用 comfyui_connect、comfyui_list_workflows 选设备和工作流，再用 comfyui_validate_workflow({includePlan:true}) 检查实际参数。运行时沿用计划中的设备 URL 和模板版本，传 expectedComfyUrl、expectedWorkflowUpdatedAt 和稳定的 idempotencyKey。异步提交后等原 jobId（comfyui_wait_job）。回执丢失时用 comfyui_find_submission 查原键。旧数据仅在用户明确提供既有密钥时恢复。",
+      instructions: "用 comfyui_connect 和 comfyui_list_workflows 选设备及工作流。将实际参数、媒体、输出分支和批次设置传给 comfyui_validate_workflow({includePlan:true})。原生计划通过后，运行时带 expectedPlanRevision、expectedComfyUrl、expectedWorkflowUpdatedAt 和稳定的 idempotencyKey。异步提交后用 comfyui_wait_job 等待原任务。回执不明时用 comfyui_find_submission 查原键。旧数据仅在用户明确提供既有密钥时恢复。",
       capabilities: {
         tools: {},
         resources: {},

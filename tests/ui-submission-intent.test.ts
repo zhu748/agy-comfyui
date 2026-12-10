@@ -4,6 +4,7 @@ import {
   classifySubmission,
   jobSubmissionState,
   recordedRejection,
+  refusedBeforeSubmission,
   workflowIntentIdentity,
 } from "../src/ui/submission-recovery.js";
 
@@ -25,6 +26,16 @@ test("a workflow's original retry identity is stable for the same request, but n
   ]) assert.notEqual(workflowIntentIdentity(altered, version, endpoint), original);
   assert.notEqual(workflowIntentIdentity(request, "2026-06-01T00:00:00.000Z", endpoint), original);
   assert.notEqual(workflowIntentIdentity(request, version, "http://localhost:8189"), original);
+});
+
+test("plan refusal releases the form only when there is no reservation or attempted upload", () => {
+  const refused = { code: "WORKFLOW_PLAN_CHANGED", submitted: false };
+  assert.equal(refusedBeforeSubmission(refused), true);
+  assert.equal(refusedBeforeSubmission({ ...refused, code: "INVALID_LOAD_AREA" }), true);
+  for (const evidence of [
+    { reservationRetained: true }, { mediaUploadAttempted: true }, { pendingConfirmation: true },
+    { jobIds: ["job_existing"] }, { submitted: true }, { submitted: undefined },
+  ]) assert.equal(refusedBeforeSubmission({ ...refused, ...evidence }), false);
 });
 
 test("a proven structured retry rejection carries the exact job; incomplete or ambiguous replies cannot resolve it", () => {

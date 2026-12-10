@@ -7,7 +7,7 @@ import locks from "proper-lockfile";
 import type { ComfyMediaRef, ComfySystemStats } from "../shared/types.js";
 import { atomicWriteJson, guessMimeType } from "../config/paths.js";
 import { assertAllowedComfyUrl, isComfyQueueRows } from "./discovery.js";
-import { isCompleteQueueReply, isLegacyQueueAck } from "./queue-evidence.js";
+import { isCompleteCreationReply, isCompleteQueueReply, isLegacyQueueAck, isPromptAcknowledgment, type ComfyPromptResponse } from "./queue-evidence.js";
 import { hasComfySystemStats, projectComfySystemStats } from "./system-stats.js";
 
 export interface ComfyQueueResponse {
@@ -21,11 +21,7 @@ export type ComfyDiagnosticUnavailable =
 export type ComfyDiagnosticRead<T> = { status: "available"; data: T } | ComfyDiagnosticUnavailable;
 export type ComfyDeviceLogs = { entries: Array<{ t: string; m: string }> } | { raw: string };
 
-export interface ComfyPromptResponse {
-  prompt_id: string;
-  number: number;
-  node_errors?: Record<string, unknown>;
-}
+export type { ComfyPromptResponse } from "./queue-evidence.js";
 
 export class ComfyResponseTooLargeError extends Error {
   constructor(public readonly limit: number, public readonly sizeBytes?: number) {
@@ -458,7 +454,12 @@ export class ComfyClient {
     const route = nodeType ? `/object_info/${encodeURIComponent(nodeType)}` : "/object_info";
     const revision = this.endpointRevision;
     const request = nodeType ? 0 : ++this.catalogRequest;
-    const info = await this.requestJson<Record<string, any>>(route, { signal }, 30000, parseObjectInfoJson);
+    const response = await this.requestRaw(route,{ signal },30000);
+    if (response.ok && !isCompleteQueueReply(response)) {
+      await response.body?.cancel().catch(() => {});
+      throw new ComfyClientError("ComfyUI did not return a complete node catalog.", response.status);
+    }
+    const info = await this.readJsonResponse<Record<string, any>>(response,route,parseObjectInfoJson,false);
     if (!info || typeof info !== "object" || Array.isArray(info))
       throw new ComfyClientError("Endpoint did not return a valid ComfyUI node catalog.");
     if (!nodeType && revision === this.endpointRevision) {
@@ -573,21 +574,22 @@ export class ComfyClient {
       payload.extra_data = options.extraData;
     }
 
-    const res = await this.requestJson<ComfyPromptResponse>("/prompt", {
+    const response = await this.requestRaw("/prompt", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
-    }, 15000, JSON.parse, options.beforeDispatch, options.beforeDispatchSignal);
+    }, 15000, false, options.beforeDispatch, options.beforeDispatchSignal);
 
-    if (!res || typeof res.prompt_id !== "string" || !res.prompt_id.trim()) {
+    if (response.ok && !isCompleteCreationReply(response)) {
+      await response.body?.cancel().catch(() => {});
       throw new ComfyClientError(
-        "ComfyUI did not acknowledge the prompt id; check job history before retrying.",
+        "ComfyUI did not return a complete prompt acknowledgment.", response.status,
       );
     }
-    return {
-      ...res,
-      prompt_id: res.prompt_id || promptId,
-    };
+    const result = await this.readJsonResponse<unknown>(response, "/prompt");
+    if (!isPromptAcknowledgment(result))
+      throw new ComfyClientError("ComfyUI did not acknowledge the prompt ID; check the original job.");
+    return result;
   }
 
   /**
@@ -733,7 +735,7 @@ export class ComfyClient {
       // Stock ComfyUI only acknowledges setting worker flags, with an empty
       // 200. Also allow 204 and wrappers returning an empty JSON object. A
       // reverse-proxy login/landing page (even when mislabeled) is not an ACK.
-      if (isHtml(contentMime(response)) || ![200, 204].includes(httpStatus)) {
+      if (!isCompleteQueueReply(response, true)) {
         await response.body?.cancel().catch(() => {});
         return { requestStatus: "unconfirmed", reason: "unexpected_ack", httpStatus };
       }
@@ -782,9 +784,11 @@ export class ComfyClient {
       body: form,
       signal: options.signal,
     }, 15000, true, options.beforeDispatch);
-    const text = (
-      await readBounded(res, res.ok ? 32 * 1024 * 1024 : 128 * 1024)
-    ).toString("utf8");
+    if (res.ok && !isCompleteCreationReply(res)) {
+      await res.body?.cancel().catch(() => {});
+      throw new ComfyClientError("ComfyUI did not return a complete upload acknowledgment.", res.status);
+    }
+    const text = (await readBounded(res, res.ok ? 8192 : 128 * 1024)).toString("utf8");
     if (!res.ok) {
       throw new ComfyClientError(
         `Upload failed HTTP ${res.status}: ${text}`,
@@ -798,15 +802,12 @@ export class ComfyClient {
       !safePart(result.name) ||
       !safeSub(sub) ||
       sub !== (options.subfolder ?? "") ||
-      result.type !== (options.type ?? "input")
+      result.type !== (options.type ?? "input") ||
+      guessMimeType(result.name) !== mime
     )
       throw Error("Invalid or unexpected ComfyUI upload receipt.");
     selection.throwIfAborted();
-    if (
-      result.type === "input" &&
-      options.studioScope &&
-      guessMimeType(result.name) === mime
-    ) {
+    if (result.type === "input" && options.studioScope) {
       const relativePath = sub ? sub + "/" + result.name : result.name,
         scope = options.studioScope;
       await this.persistUploadReceipt({
@@ -1056,12 +1057,21 @@ export class ComfyClient {
     }
   }
 
-  async clearHistory(promptId?: string): Promise<void> {
-    await this.requestJson("/history", {
+  async clearHistory(promptId?: string, guard: { signal?: AbortSignal; beforeDispatch?: () => void } = {}): Promise<boolean> {
+    const response = await this.requestRaw("/history", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(promptId ? { delete: [promptId] } : { clear: true }),
-    });
+      body: JSON.stringify(promptId === undefined ? { clear: true } : { delete: [promptId] }),
+    }, 10000, false, guard.beforeDispatch, guard.signal);
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new ComfyClientError("ComfyUI HTTP " + response.status + " on /history", response.status);
+    }
+    if (!isCompleteQueueReply(response, true)) {
+      await response.body?.cancel().catch(() => {});
+      return false;
+    }
+    return isLegacyQueueAck(await readBounded(response, 4096));
   }
 
   async getLogs(signal?: AbortSignal): Promise<ComfyDiagnosticRead<ComfyDeviceLogs>> {
@@ -1236,6 +1246,10 @@ export class ComfyClient {
         `Failed to save userdata ${normalizedRel}: HTTP ${res.status}`,
         res.status,
       );
+    }
+    if (!isCompleteCreationReply(res)) {
+      await res.body?.cancel().catch(() => {});
+      throw new UserDataSaveUnconfirmedError(normalizedRel, res.status);
     }
     try {
       const receipt: unknown = JSON.parse((await readBounded(res, 8192)).toString("utf8"));

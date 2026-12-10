@@ -99,7 +99,7 @@ const catalogJob=(j:Obj)=>{
     error:rest.error?{message:String(rest.error.message??'').slice(0,600)}:undefined};
 };
 const studioRunFields=new Set(['action','workflowId','expectedWorkflowUpdatedAt','expectedComfyUrl',
-  'params','loadArea','paramOverrides','batchCount','front','outputNodes','managedBatch','startPaused',
+  'expectedPlanRevision','params','loadArea','paramOverrides','batchCount','front','outputNodes','managedBatch','startPaused',
   'seedStrategy','seedKey','idempotencyKey']);
 const conflictingWorkflowSource=()=>text({code:'WORKFLOW_SOURCE_CONFLICT',submitted:false,
   error:'请只指定已保存的工作流 ID 或待检查的原始 JSON，不可同时提供。未提交。'},true);
@@ -172,7 +172,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     if(explicit && (!has(k)||k==='read_completion'))throw Error('该操作不接受旧工作区密钥。');
     if(k==='get_workflow'&&raw.includeGraph!==undefined&&raw.includePromptGraph!==undefined&&raw.includeGraph!==raw.includePromptGraph)
       return text({code:'WORKFLOW_OPTION_CONFLICT',error:'includeGraph 与 includePromptGraph 不一致；请仅指定一个开关。'},true);
-    function unsupportedLegacyRead(){return raw.expectedWorkflowUpdatedAt !== undefined || raw.expectedComfyUrl !== undefined || raw.parameterView !== undefined || raw.connectionView !== undefined || raw.editorView !== undefined || raw.includeNodeCandidates!==undefined || raw.comfyUserDataExpectedRevision!==undefined || (k==='ui_workflow_action' && raw.action==='read_editor');}
+    function unsupportedLegacyRead(){return raw.expectedWorkflowUpdatedAt !== undefined || raw.expectedComfyUrl !== undefined || raw.expectedPlanRevision !== undefined || raw.parameterView !== undefined || raw.connectionView !== undefined || raw.editorView !== undefined || raw.includeNodeCandidates!==undefined || raw.comfyUserDataExpectedRevision!==undefined || (k==='ui_workflow_action' && raw.action==='read_editor');}
     const legacyReadError = () => text({ code:'WORKFLOW_OPTION_UNSUPPORTED', submitted:false,
       error:'旧工作室不支持此原生选项（设备或版本约束、参数或设备文件分页、连线视图或本机节点线索）；未执行。请改用原生工作流库。' },true);
     function unsupportedLegacyEvidence(){
@@ -192,6 +192,8 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     }
     if(k==='ui_workflow_action'&&raw.includeNodeCandidates!==undefined&&raw.action!=='validate')
       return text({code:'WORKFLOW_OPTION_UNSUPPORTED',submitted:false,error:'本机节点线索只可和 validate 一起读取；未执行。'},true);
+    if(k==='ui_workflow_action'&&raw.expectedPlanRevision!==undefined&&raw.action!=='run')
+      return text({code:'WORKFLOW_OPTION_UNSUPPORTED',submitted:false,error:'执行计划凭据仅用于运行；未执行。'},true);
     if(k==='get_job' && raw.textView!==undefined && raw.reconcile===true)
       return text({code:'JOB_TEXT_READ_ONLY',error:'textView 仅读取已保存的本地文字；不能同时要求联网核对。'},true);
     if(k==='get_media' && raw.mediaRevision!==undefined && (explicit || legacyJob(raw.jobId)))
@@ -396,7 +398,8 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       }
       if(h){
         if(h.origin==='legacy')requiredKey(key);
-        const pinned = raw.expectedWorkflowUpdatedAt !== undefined && (k==='run_workflow'||k==='validate_workflow'||k==='get_workflow'||k==='delete_workflow'||
+        const submittingPlan = raw.expectedPlanRevision !== undefined && (k==='run_workflow'||k==='ui_workflow_action'&&raw.action==='run');
+        const pinned = submittingPlan || raw.expectedWorkflowUpdatedAt !== undefined && (k==='run_workflow'||k==='validate_workflow'||k==='get_workflow'||k==='delete_workflow'||
           k==='ui_workflow_action' && (raw.action==='run'||raw.action==='validate'||raw.action==='read_editor'||raw.action==='update_params'||raw.action==='delete'));
         // A pinned native callback owns precise stale errors and, for submissions,
         // replay of an existing receipt even after the template was removed.
@@ -585,7 +588,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       if(['list_jobs','list_workflows','get_outputs','ui_state','snapshot'].includes(k))
         return merged(k,raw,e,key,scope.contextId);
       if(k==='ui_workflow_action'&&raw.action==='run'){
-        const r=await callback('run_workflow',keep({workflowId:raw.workflowId,expectedWorkflowUpdatedAt:raw.expectedWorkflowUpdatedAt,expectedComfyUrl:raw.expectedComfyUrl,params:raw.params,loadArea:raw.loadArea,paramOverrides:raw.paramOverrides,batchCount:raw.batchCount,front:raw.front,outputNodes:raw.outputNodes,managedBatch:raw.managedBatch,startPaused:raw.startPaused,seedStrategy:raw.seedStrategy,seedKey:raw.seedKey,idempotencyKey:raw.idempotencyKey,mode:'async'}),e);
+        const r=await callback('run_workflow',keep({workflowId:raw.workflowId,expectedWorkflowUpdatedAt:raw.expectedWorkflowUpdatedAt,expectedComfyUrl:raw.expectedComfyUrl,expectedPlanRevision:raw.expectedPlanRevision,params:raw.params,loadArea:raw.loadArea,paramOverrides:raw.paramOverrides,batchCount:raw.batchCount,front:raw.front,outputNodes:raw.outputNodes,managedBatch:raw.managedBatch,startPaused:raw.startPaused,seedStrategy:raw.seedStrategy,seedKey:raw.seedKey,idempotencyKey:raw.idempotencyKey,mode:'async'}),e);
         const d=unpack(r);
         if(r.isError && d.job?.submissionStatus!=='rejected')return r;
         return text({...d,ok:!r.isError,jobs:d.jobs??(d.job?[d.job]:[])});

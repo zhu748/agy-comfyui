@@ -11,7 +11,7 @@ import type { ComfyClient } from "../comfyui/client.js";
 import type { ComfyWsMonitor } from "../comfyui/ws-monitor.js";
 import { batchIdPattern, isBatchJobTerminal, managedJobIdPattern as jobIdPattern, readBatchTerminal } from "./batch-terminal.js";
 
-type StoredPlan = Omit<SubmitJobOptions, "signal" | "beforeDispatch" | "managedBatchId">;
+type StoredPlan = Omit<SubmitJobOptions, "signal" | "beforeDispatch" | "verifyCatalog" | "managedBatchId">;
 class DispatchWithdrawn extends Error {}
 
 type Entry = {

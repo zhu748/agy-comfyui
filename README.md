@@ -24,7 +24,7 @@
 - **大型模板按需编辑**：Studio 先显示一页参数；需要时再查看某个键的当前值、实时选项或输出分支，不因打开模板就发送生成请求。
 - **按审核版本运行**：原生模板可用 `get_workflow.parameterView` 分页找参数和候选值；运行时回传模板的 `expectedWorkflowUpdatedAt`，模板已改就先重新审核，不会静默改用新图。
 - **固定已核对的设备**：将 `executionPlan.comfyUrl` 原样传为 `expectedComfyUrl`，使运行只使用本次校验的地址。设备控制也接受同一约束。新地址连接失败时，`comfyui_connect` 会返回 `attemptedUrl`，并在 `url` 保留当前设备。
-- **整批只读预演**：把实际的 `params`、`loadArea`、`paramOverrides`、`batchCount`、Seed 策略和 `outputNodes` 与 `includePlan:true` 一起传给 `comfyui_validate_workflow`。计划显示媒体覆盖数和需要上传的文件数。文件上传和 GPU 执行都发生在实际运行时。
+- **整批只读预演**：将实际参数、Load Area、Seed 策略、输出分支和批次设置与 `includePlan:true` 一起传给 `comfyui_validate_workflow`。原生实时校验通过后，把 `executionPlan.planRevision` 传给运行工具的 `expectedPlanRevision`。运行前会重新核对计划。计划中的 `uploadsRequired` 是所需上传的不同本地文件数。
 - **托管批次与扫参**：单次或批量运行支持固定、递增、随机 Seed 与多组参数覆盖（`paramOverrides`）；支持优先插队（`front: true`）、接管 ComfyUI 外部已有任务（`comfyui_attach_job`）、暂停待提交队列、跳过单条待执行项、恢复运行与单独/整批重跑失败项。
 - **显存与队列管理**：提供设备级显存释放（`free_memory_only` / `free_vram` / `unload_models`）、历史清理、队列清空、中断当前任务与重连 WebSocket（破坏性操作需 `confirm: true`）。
 
@@ -195,7 +195,7 @@ node dist/scoped/configure.mjs --disable-notifications
 
 ### 恢复中途中断的批次
 
-`BATCH_DISPATCH_INTERRUPTED` 会返回已记录的 `jobs`、中断位置 `failedBatchIndex`（从 0 开始）和其后未尝试的条数 `remainingUnattempted`。批次收到一条不确定的提交回执时会停止余下派发。带幂等键的运行还会返回全部预留 `jobIds`。用原键调用 `comfyui_find_submission` 核对，再单独决定是否运行剩余项。
+`BATCH_DISPATCH_INTERRUPTED` 会返回已记录的 `jobs`、从 0 开始的 `failedBatchIndex`，以及逐项 `entries`。本次调用中明确未尝试的条目标为 `not_attempted`。提交回执不完整时停止余下派发。带幂等键的运行还会返回全部预留 `jobIds`。之后用原键调用 `comfyui_find_submission` 时，`reservation_only` 只表示本地预留。先核对原任务，再单独决定是否运行剩余项。
 
 重试成功创建的任务可用 `requeuedFromJobId` 追溯原任务。收到 `RETRY_DISPATCH_INTERRUPTED` 时，保留原幂等键和返回的任务 ID，先用 `comfyui_find_submission` 查证。
 
@@ -206,6 +206,14 @@ node dist/scoped/configure.mjs --disable-notifications
 删除原生模板前，用列表或详情中的精确 ID 和 `updatedAt` 调用 `comfyui_delete_workflow({workflowId, expectedWorkflowUpdatedAt: updatedAt, confirm: true})`。版本不符时重新查看模板，不要为了让删除成功而移除版本条件。同名模板和已经删除的模板不代替原目标。
 
 使用 `comfyui_get_media` 读取原生作业时，续读必须带上首块返回的 `mediaRevision` 和 `nextOffset`。版本变化时丢弃旧片段，从头读取。设备没有强版本标记，或正在通过统一工具查看已关联旧工作室的输出时，只能从偏移量 0 一次读取完整的小文件。若文件超过单次上限，请在原设备查看文件，不要按文件名或等长字节拼接。
+
+### 让 AGY 按核对过的计划提交
+
+1. 先选设备和工作流。在 `comfyui_validate_workflow` 中传入 `includePlan:true`、实际覆盖、媒体槽位、输出分支及调度选项（如 `front`、`managedBatch`、`startPaused`）。
+2. 确认 `valid:true` 和 `liveValidated:true`。调用 `comfyui_run_workflow` 时复用同一组设置，将计划中的 `planRevision`、`comfyUrl`、已保存工作流的 `workflowUpdatedAt` 分别传为 `expectedPlanRevision`、`expectedComfyUrl`、`expectedWorkflowUpdatedAt`，并提供稳定的 `idempotencyKey`。
+3. 收到 `WORKFLOW_PLAN_CHANGED` 时重新读取和校验。若响应已有任务 ID 或表明已预留、尝试上传，先查原键。收到异步任务 ID 后，用 `comfyui_wait_job` 等待该任务。
+
+原生计划凭据绑定当前视图和设备选择，切换设备或重启 MCP 后需要重新取得。随机 Seed 会在执行时按各项的有效范围生成。托管批次在创建时核对计划，实际派发时重新检查设备和节点策略。Load Area 使用所选分支内的媒体槽位，其他标量覆盖使用 `params`。
 
 ### 把保存后的参数同步到 ComfyUI
 

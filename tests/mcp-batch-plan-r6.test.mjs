@@ -96,13 +96,24 @@ test('randomized seed operations use actual device bounds without revealing gene
   assert.equal(plan.batch.seedStatus,'bounded');
   assert.ok(plan.batch.items.every(x=>x.valid && x.parameterEffects.generatedSeedEffectsOmitted===true && x.parameterEffects.changedInputCount===0));
   assert.equal(device.wirePrompts.length,0);
-  await call('run_workflow',{...base,seedStrategy:'random',mode:'async',idempotencyKey:'r6-tight-distinct'});
+  await call('run_workflow',{...base,seedStrategy:'random',mode:'async',expectedPlanRevision:plan.planRevision,idempotencyKey:'r6-tight-distinct'});
   assert.deepEqual(new Set(device.posts.map(row=>row.prompt[1].inputs.seed)),new Set([3,4]));
   await call('run_workflow',{...base,paramOverrides:[{seed:'random'},{seed:4}],mode:'async',idempotencyKey:'r6-tight-explicit'});
   await call('run_workflow',{...base,mode:'async',idempotencyKey:'r6-tight-implicit'});
   assert.equal(device.posts.length,6);
   assert.ok(device.posts.every(row=>[3,4].includes(row.prompt[1].inputs.seed)));
   assert.equal(device.posts[3].prompt[1].inputs.seed,4,'numeric seed stays exact and is never randomized');
+});
+
+test('a random start for an incrementing sweep always leaves room for the last seed', {timeout:15000}, async t=>{
+  const {call,device,workflowId}=await fixture(t);
+  const intent={workflowId,batchCount:2,seedStrategy:'increment',params:{seed:'random'}};
+  const plan=(await call('validate_workflow',{...intent,includePlan:true})).executionPlan;
+  assert.ok(plan.batch.items.every(item=>item.valid&&item.parameterEffects.generatedSeedEffectsOmitted));
+  assert.equal(device.posts.length,0);
+  const sent=await call('run_workflow',{...intent,expectedPlanRevision:plan.planRevision,mode:'async'});
+  assert.ok(sent.entries.every(entry=>entry.submissionStatus==='accepted'));
+  assert.deepEqual(device.posts.map(row=>row.prompt[1].inputs.seed),[3,4]);
 });
 
 test('batch preflight precedes media upload and every prompt uses the returned file reference', {timeout:15000}, async t=>{
@@ -130,4 +141,46 @@ test('batch preflight precedes media upload and every prompt uses the returned f
   assert.deepEqual(device.posts.map(row=>[row.prompt[1].inputs.image,row.prompt[2].inputs.filename_prefix]),[
     ['local (1).png','first'],['local (1).png','second'],
   ]);
+});
+
+test('Load Area accepts only selected media slots and uploads a shared local file once', {timeout:15000}, async t=>{
+  const {raw,call,device,home}=await fixture(t,{objectInfo:{...catalog,LoadImage:{
+    input:{required:{image:[['existing.png']]}},output:['IMAGE','MASK'],python_module:'nodes',
+  }},uploadName:'shared (1).png'});
+  const filename=path.join(home,'native','tmp','shared.png');
+  await writeFile(filename,PNG);
+  const loadImage={class_type:'LoadImage',inputs:{image:'existing.png'}};
+  const workflowJson={1:loadImage,2:graph[2],3:loadImage,4:{...graph[2],inputs:{...graph[2].inputs,images:['3',0]}}};
+  for (const request of [
+    {loadArea:{'2.filename_prefix':filename}},
+    {loadArea:{image_1:filename,'1.image':filename}},
+    {loadArea:{image_2:filename},outputNodes:['2']},
+  ]) {
+    const result=await call('validate_workflow',{workflowJson,...request,includePlan:true});
+    assert.equal(result.valid,false);
+    assert.equal(result.issues[0].code,'INVALID_LOAD_AREA');
+    const refused=await raw('run_workflow',{workflowJson,...request,mode:'async',idempotencyKey:'invalid-load-area'});
+    assert.equal(refused.isError,true);
+    assert.equal(unpack(refused).code,'INVALID_LOAD_AREA');
+  }
+  assert.equal((await call('find_submission',{idempotencyKey:'invalid-load-area'})).found,false);
+  assert.equal(device.posts.length,0);
+  assert.equal(device.uploads.length,0);
+
+  const intent={workflowJson,loadArea:{image_1:filename,'3.image':filename},batchCount:2};
+  const plan=(await call('validate_workflow',{...intent,includePlan:true})).executionPlan;
+  assert.deepEqual(plan.loadArea,{overrideCount:2,uploadsRequired:1});
+  await writeFile(filename,Buffer.concat([PNG,Buffer.from([0])]));
+  const args={...intent,mode:'async',idempotencyKey:'shared-load-area',expectedPlanRevision:plan.planRevision};
+  const changed=await raw('run_workflow',args);
+  assert.equal(changed.isError,true);
+  assert.equal(unpack(changed).code,'WORKFLOW_PLAN_CHANGED');
+  assert.equal((await call('find_submission',{idempotencyKey:args.idempotencyKey})).found,false);
+  assert.equal(device.uploads.length,0);
+  const refreshed=(await call('validate_workflow',{...intent,includePlan:true})).executionPlan;
+  const batch=await call('run_workflow',{...args,expectedPlanRevision:refreshed.planRevision});
+  assert.equal(device.uploads.length,1);
+  assert.deepEqual(batch.entries.map(entry=>entry.submissionStatus),['accepted','accepted']);
+  assert.deepEqual(device.posts.map(post=>[post.prompt[1].inputs.image,post.prompt[3].inputs.image]),
+    Array.from({length:2},()=>['shared (1).png','shared (1).png']));
 });

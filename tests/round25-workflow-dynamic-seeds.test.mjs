@@ -18,6 +18,7 @@ const fixtureJson = `{"1":{"class_type":"TextGenerateV2","inputs":{"sampling_mod
   "2":{"class_type":"SaveImage","inputs":{"images":["1",0],"filename_prefix":"demo"}}}`;
 const catalog = parseObjectInfoJson(`{"TextGenerateV2":{"input":{"required":{"sampling_mode":["COMFY_DYNAMICCOMBO_V3",{"options":[
   {"key":"on","inputs":{"required":{"seed":["INT",{"min":${minSeed},"max":${maxSeed}}]}}},
+  {"key":"tail","inputs":{"required":{"seed":["INT",{"min":23,"max":23}]}}},
   {"key":"off","inputs":{"required":{}}},
   {"key":"string","inputs":{"required":{"seed":["STRING",{}]}}}
 ]}]}},"output":["IMAGE"],"python_module":"comfy_extras.nodes_textgen"},
@@ -119,4 +120,12 @@ test("MCP exposes exact branch bounds without public value; preflight refuses in
   assert.equal(verified.valid,true,JSON.stringify(verified));
   await call("run_workflow",{...batch,mode:"async"});
   assert.deepEqual(device.wirePrompts.map(s=>s.match(/"sampling_mode\.seed":(\d+)/)?.[1]),[seed,maxSeed]);
+
+  const split={...batch,seedStrategy:"random",paramOverrides:[{},{"1.sampling_mode":"tail"}]};
+  const splitPlan=await call("validate_workflow",{...split,includePlan:true});
+  assert.equal(splitPlan.valid,true,JSON.stringify(splitPlan));
+  await call("run_workflow",{...split,mode:"async",expectedPlanRevision:splitPlan.executionPlan.planRevision});
+  const seeds=device.wirePrompts.slice(-2).map(s=>s.match(/"sampling_mode\.seed":(\d+)/)?.[1]);
+  assert.ok([minSeed,seed,maxSeed].includes(seeds[0]));
+  assert.equal(seeds[1],"23","the second row draws from its own dynamic branch");
 });

@@ -16,3 +16,18 @@ export function localReservationEntries(jobIds: readonly string[], evidence: rea
     };
   });
 }
+
+/** Unlike a later archive lookup, the dispatching call knows which entries
+ * were never reached by its loop, even if it reserved IDs for them. */
+export function immediateBatchEntries(
+  count: number, evidence: readonly ComfyJob[], reservedIds?: readonly string[], stoppedIndex = count - 1,
+) {
+  const jobIds = reservedIds ?? evidence.map(job => job.id);
+  const recorded = localReservationEntries(jobIds, evidence);
+  return Array.from({ length: count }, (_, index) => {
+    const jobId = jobIds[index];
+    const identity = { index, ...(jobId ? { jobId } : {}) };
+    if (index > stoppedIndex) return { ...identity, submissionStatus: "not_attempted" as const };
+    return recorded[index] ?? { ...identity, submissionStatus: "unconfirmed" as const };
+  });
+}

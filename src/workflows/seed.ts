@@ -181,3 +181,52 @@ export function distinctSeeds(min: bigint, max: bigint, count: number) {
   }
   return [...seen];
 }
+
+/** Find one distinct seed for every executable row even when dynamic input
+ * branches declare different ranges. Narrow ranges keep every candidate.
+ * A wider range needs only N candidates, because there are N rows in total. */
+export function distinctSeedsByRow(ranges: readonly SeedRange[]): bigint[] {
+  const count = ranges.length;
+  if (!count) return [];
+  const first = ranges[0];
+  if (ranges.every(range => range.min === first.min && range.max === first.max))
+    return distinctSeeds(first.min, first.max, count);
+  const candidates = ranges.map(({ min, max }) => {
+    const span = max - min + 1n;
+    return distinctSeeds(min, max, span < BigInt(count) ? Number(span) : count);
+  });
+  const owners = new Map<bigint, number>();
+  const assigned: bigint[] = [];
+  const assign = (index: number, seen: Set<bigint>): boolean => {
+    for (const seed of candidates[index]) {
+      if (seen.has(seed)) continue;
+      seen.add(seed);
+      const owner = owners.get(seed);
+      if (owner !== undefined && !assign(owner, seen)) continue;
+      owners.set(seed, index);
+      assigned[index] = seed;
+      return true;
+    }
+    return false;
+  };
+  for (let index = 0; index < count; index++) {
+    if (!assign(index, new Set())) throw Error("批次各项的 Seed 范围无法分配互异的值。");
+  }
+  return assigned;
+}
+
+export function incrementingSeedsByRow(ranges: readonly SeedRange[], start?: bigint): bigint[] {
+  if (!ranges.length) return [];
+  // For each row i, min <= start + i <= max. Intersect the allowed
+  // starts before sampling so a random start cannot overflow a later row.
+  let min = ranges[0].min, max = ranges[0].max;
+  for (const [index, range] of ranges.entries()) {
+    const lower = range.min - BigInt(index), upper = range.max - BigInt(index);
+    if (lower > min) min = lower;
+    if (upper < max) max = upper;
+  }
+  if (min > max || start !== undefined && (start < min || start > max))
+    throw Error("批次递增与一个或多个条目的 Seed 范围不符。");
+  const initial = start ?? distinctSeeds(min, max, 1)[0];
+  return ranges.map((_, index) => initial + BigInt(index));
+}

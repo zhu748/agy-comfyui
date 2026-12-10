@@ -5360,9 +5360,20 @@ import fs4 from "node:fs";
 import path4 from "node:path";
 
 // src/comfyui/queue-evidence.ts
-function isCompleteQueueReply(response, allowNoContent = false) {
+function hasCompleteBody(response) {
   const mime = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
-  return (response.status === 200 || allowNoContent && response.status === 204) && !response.headers.has("content-range") && mime !== "text/html" && mime !== "application/xhtml+xml";
+  return !response.headers.has("content-range") && mime !== "text/html" && mime !== "application/xhtml+xml";
+}
+function isCompleteQueueReply(response, allowNoContent = false) {
+  return (response.status === 200 || allowNoContent && response.status === 204) && hasCompleteBody(response);
+}
+function isCompleteCreationReply(response) {
+  return (response.status === 200 || response.status === 201) && hasCompleteBody(response);
+}
+function isPromptAcknowledgment(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const { prompt_id, number, node_errors, error } = value;
+  return typeof prompt_id === "string" && /^[a-zA-Z0-9._-]{1,160}$/.test(prompt_id) && prompt_id !== "." && prompt_id !== ".." && (error == null || error === false) && (number === void 0 || typeof number === "number" && Number.isFinite(number)) && (node_errors === void 0 || !!node_errors && typeof node_errors === "object" && !Array.isArray(node_errors));
 }
 function isLegacyQueueAck(bytes) {
   const text = Buffer.from(bytes).toString("utf8").trim();
@@ -7381,7 +7392,13 @@ var ComfyClient = class {
     const route = nodeType ? `/object_info/${encodeURIComponent(nodeType)}` : "/object_info";
     const revision = this.endpointRevision;
     const request = nodeType ? 0 : ++this.catalogRequest;
-    const info = await this.requestJson(route, { signal }, 3e4, parseObjectInfoJson);
+    const response = await this.requestRaw(route, { signal }, 3e4);
+    if (response.ok && !isCompleteQueueReply(response)) {
+      await response.body?.cancel().catch(() => {
+      });
+      throw new ComfyClientError("ComfyUI did not return a complete node catalog.", response.status);
+    }
+    const info = await this.readJsonResponse(response, route, parseObjectInfoJson, false);
     if (!info || typeof info !== "object" || Array.isArray(info))
       throw new ComfyClientError("Endpoint did not return a valid ComfyUI node catalog.");
     if (!nodeType && revision === this.endpointRevision) {
@@ -7472,20 +7489,23 @@ var ComfyClient = class {
     if (options.extraData) {
       payload.extra_data = options.extraData;
     }
-    const res = await this.requestJson("/prompt", {
+    const response = await this.requestRaw("/prompt", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload)
-    }, 15e3, JSON.parse, options.beforeDispatch, options.beforeDispatchSignal);
-    if (!res || typeof res.prompt_id !== "string" || !res.prompt_id.trim()) {
+    }, 15e3, false, options.beforeDispatch, options.beforeDispatchSignal);
+    if (response.ok && !isCompleteCreationReply(response)) {
+      await response.body?.cancel().catch(() => {
+      });
       throw new ComfyClientError(
-        "ComfyUI did not acknowledge the prompt id; check job history before retrying."
+        "ComfyUI did not return a complete prompt acknowledgment.",
+        response.status
       );
     }
-    return {
-      ...res,
-      prompt_id: res.prompt_id || promptId
-    };
+    const result = await this.readJsonResponse(response, "/prompt");
+    if (!isPromptAcknowledgment(result))
+      throw new ComfyClientError("ComfyUI did not acknowledge the prompt ID; check the original job.");
+    return result;
   }
   /**
    * Cancels only the target promptId safely:
@@ -7607,7 +7627,7 @@ var ComfyClient = class {
           return { requestStatus: "rejected", reason: "device_rejected", httpStatus };
         return { requestStatus: "unconfirmed", reason: "transport_failed", httpStatus };
       }
-      if (isHtml(contentMime(response)) || ![200, 204].includes(httpStatus)) {
+      if (!isCompleteQueueReply(response, true)) {
         await response.body?.cancel().catch(() => {
         });
         return { requestStatus: "unconfirmed", reason: "unexpected_ack", httpStatus };
@@ -7642,7 +7662,12 @@ var ComfyClient = class {
       body: form,
       signal: options.signal
     }, 15e3, true, options.beforeDispatch);
-    const text = (await readBounded(res, res.ok ? 32 * 1024 * 1024 : 128 * 1024)).toString("utf8");
+    if (res.ok && !isCompleteCreationReply(res)) {
+      await res.body?.cancel().catch(() => {
+      });
+      throw new ComfyClientError("ComfyUI did not return a complete upload acknowledgment.", res.status);
+    }
+    const text = (await readBounded(res, res.ok ? 8192 : 128 * 1024)).toString("utf8");
     if (!res.ok) {
       throw new ComfyClientError(
         `Upload failed HTTP ${res.status}: ${text}`,
@@ -7652,10 +7677,10 @@ var ComfyClient = class {
     }
     const result = JSON.parse(text);
     const sub = result.subfolder ?? "";
-    if (!safePart(result.name) || !safeSub(sub) || sub !== (options.subfolder ?? "") || result.type !== (options.type ?? "input"))
+    if (!safePart(result.name) || !safeSub(sub) || sub !== (options.subfolder ?? "") || result.type !== (options.type ?? "input") || guessMimeType(result.name) !== mime)
       throw Error("Invalid or unexpected ComfyUI upload receipt.");
     selection.throwIfAborted();
-    if (result.type === "input" && options.studioScope && guessMimeType(result.name) === mime) {
+    if (result.type === "input" && options.studioScope) {
       const relativePath = sub ? sub + "/" + result.name : result.name, scope = options.studioScope;
       await this.persistUploadReceipt({
         endpoint,
@@ -7854,12 +7879,23 @@ var ComfyClient = class {
       reader.releaseLock();
     }
   }
-  async clearHistory(promptId) {
-    await this.requestJson("/history", {
+  async clearHistory(promptId, guard = {}) {
+    const response = await this.requestRaw("/history", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(promptId ? { delete: [promptId] } : { clear: true })
-    });
+      body: JSON.stringify(promptId === void 0 ? { clear: true } : { delete: [promptId] })
+    }, 1e4, false, guard.beforeDispatch, guard.signal);
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {
+      });
+      throw new ComfyClientError("ComfyUI HTTP " + response.status + " on /history", response.status);
+    }
+    if (!isCompleteQueueReply(response, true)) {
+      await response.body?.cancel().catch(() => {
+      });
+      return false;
+    }
+    return isLegacyQueueAck(await readBounded(response, 4096));
   }
   async getLogs(signal) {
     const limit = 2 * 1024 * 1024;
@@ -8032,6 +8068,11 @@ var ComfyClient = class {
         `Failed to save userdata ${normalizedRel}: HTTP ${res.status}`,
         res.status
       );
+    }
+    if (!isCompleteCreationReply(res)) {
+      await res.body?.cancel().catch(() => {
+      });
+      throw new UserDataSaveUnconfirmedError(normalizedRel, res.status);
     }
     try {
       const receipt = JSON.parse((await readBounded(res, 8192)).toString("utf8"));
@@ -10452,6 +10493,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
     if (opts.endpoint && comfyUrl !== opts.endpoint) throw Error("\u8BF7\u5148\u8FDE\u63A5\u539F\u4EFB\u52A1\u6240\u7528\u7684 ComfyUI \u7AEF\u70B9\u3002");
     const catalog = await this.client.catalogForSubmit(opts.verifiedCatalog, signal);
     signal?.throwIfAborted();
+    opts.verifyCatalog?.(catalog);
     await this.ws.ready(5e3, signal);
     assertReadyToDispatch();
     await assertNativeNodePolicy(opts.prompt, catalog, comfyUrl, {
@@ -13060,9 +13102,10 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
       "/upload/image",
       { method: "POST", body: form },
       Math.max(this.httpMs, 3e4),
-      1024 * 1024
+      1024 * 1024,
+      isCompleteCreationReply
     );
-    if (!isObj(result) || !safePart(result.name) || result.subfolder !== subfolder || result.type !== "input")
+    if (!isObj(result) || !safePart(result.name) || mediaMime(result.name) !== mime || result.subfolder !== subfolder || result.type !== "input")
       throw Error("Invalid upload response from ComfyUI.");
     return {
       name: result.name,
@@ -13199,7 +13242,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
         if (post || this.closed || admission.aborted || this.base !== target) return;
         this.sendJob(s);
         drainAtDispatch = this.queueDrainRevision;
-        post = json(s.server, "/prompt", body, this.httpMs, 1024 * 1024);
+        post = json(s.server, "/prompt", body, this.httpMs, 1024 * 1024, isCompleteCreationReply);
         void post.catch(() => {
         });
       };
@@ -13222,7 +13265,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
       }
       try {
         const result = await post;
-        if (!isObj(result) || !idOk(result.prompt_id))
+        if (!isPromptAcknowledgment(result))
           throw Error("Missing valid prompt ID in acknowledgment.");
         if (!this.identify(s, result.prompt_id)) throw Error("ComfyUI returned a duplicate prompt ID.");
         s.acknowledged = true;

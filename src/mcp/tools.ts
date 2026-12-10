@@ -3,7 +3,7 @@ import { captureNativeNoticePlan } from "../scoped/service/classic-route.js";
 import type { ManagedBatches } from "../jobs/managed-batches.js";
 import { managedJobIdPattern } from "../jobs/batch-terminal.js";
 import type { SubmitJobOptions } from "../jobs/job-manager.js";
-import { parseWorkflowJson, seedInteger, seedValue, distinctSeeds, deviceSeedRange, randomSeedInRange } from "../workflows/seed.js";
+import { parseWorkflowJson, seedInteger, seedValue, distinctSeedsByRow, incrementingSeedsByRow, deviceSeedRange, randomSeedInRange } from "../workflows/seed.js";
 import { listOutputNodes, selectOutputGraph } from "../workflows/outputs.js";
 import { reconcileSavedBranchDefaults, savedBranchEdits, SavedBranchError } from "../workflows/saved-defaults.js";
 import {
@@ -16,13 +16,15 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import { listDirectoryModels,nativeUploadPath,readNativeUpload,readWorkflowFile } from "../merged/directory-policy.js";
+import { listDirectoryModels,readNativeUpload,readWorkflowFile } from "../merged/directory-policy.js";
 import { nativeOutputPath, readNativeArchiveInlineMedia, readNativeCatalogImage, readNativeDeviceInlineMedia, sameNativeJobForMedia, sameVisibleOutput } from "../merged/receipts.js";
 import { waitForStudioChange } from '../merged/ui-events.js';
 import { studioWorkflowRow } from "./studio-workflow-summary.js";
 import { studioTextPreview } from "./job-text-preview.js";
 import { savedWorkflowCatalogRevisionPattern, userDataCatalogChanged, userDataWorkflowPage, workflowCatalogRow } from "./workflow-catalog.js";
 import { workflowParameterRevision } from "./workflow-parameter-revision.js";
+import { MAX_LOCAL_LOAD_BYTES, planLoadArea, uploadLoadArea, type LocalMedia } from "./workflow-load-area.js";
+import { dispatchOptions, planCatalogStamp, planNodeClasses, planRevisionPattern, workflowPlanRevision, type PlanOptions } from "./workflow-plan-revision.js";
 import { queueAttachPromptId, queueAttachReceipts } from "./queue-attach-receipt.js";
 import { edgeSaveProofs, isEdgeSaveProof } from "./edge-save-proof.js";
 import { leadingPendingQueue, projectedQueueNumber, QUEUE_READBACK_LIMITS, summarizeQueueGraph } from "../comfyui/queue-readback.js";
@@ -30,7 +32,7 @@ import { readLocalNodeCandidates } from "./node-catalog-snapshot.js";
 import { isCatalogClass, liveNodeCatalog, nodeCatalogChanged } from "./live-node-catalog.js";
 import { isCatalogModelType, modelCatalogChanged, modelCatalogPage, modelCatalogRevision } from "./model-catalog-page.js";
 import { hasRetrySource } from "./retry-source.js";
-import { localReservationEntries } from "./submission-readback.js";
+import { immediateBatchEntries, localReservationEntries } from "./submission-readback.js";
 import { callScope,visibleAsset,visibleJob } from "./call-scope.js";
 import { checkNativeNodePolicy } from "../merged/node-policy.js";
 import { findSubmission, replaySubmission, reserveSubmission } from "../merged/submissions.js";
@@ -103,6 +105,8 @@ const variantCountSchema = z.number().int().min(1).max(8).optional();
 const variantOverridesSchema = z.array(z.record(z.string(), z.unknown())).min(1).max(8).optional();
 const workflowRevisionSchema = z.iso.datetime({ precision: 3 }).optional()
   .describe("Native saved workflows only: exact canonical workflowId and its updatedAt value from get_workflow or executionPlan. A mismatch never starts new generation.");
+const expectedPlanRevisionSchema = z.string().regex(planRevisionPattern).optional()
+  .describe("Native only. Copy executionPlan.planRevision from a successful live validation in this view. Refuse changed inputs, output selection, scheduling, local media or used node declarations before submitting.");
 export const expectedComfyUrlSchema = z.string().min(1).max(2048).optional()
   .describe("Exact ComfyUI URL returned by connect, get_queue, or executionPlan.comfyUrl. Refuse the action if the selected device has changed.");
 
@@ -258,14 +262,6 @@ function pinnedWorkflow(store:PluginStore,expected:string,workflowId?:string,has
   return found;
 }
 
-type VariantInput = {
-  params?: Record<string, unknown>;
-  paramOverrides?: Record<string, unknown>[];
-  batchCount?: number;
-  outputNodes?: string[];
-  seedStrategy?: 'fixed'|'increment'|'random';
-  seedKey?: string;
-};
 type VariantIssue = { severity: 'error'; code: string; message: string; nodeId?:string; inputName?:string };
 type PreparedVariant = {
   index: number;
@@ -275,16 +271,14 @@ type PreparedVariant = {
   redactedSeeds?: Set<string>;
 };
 type SeedPlanStatus = 'not_requested'|'bounded'|'unverified'|'invalid';
-const variantCount = (args: VariantInput) => args.paramOverrides?.length ?? args.batchCount ?? 1;
+const variantCount = (args: PlanOptions) => args.paramOverrides?.length ?? args.batchCount ?? 1;
 const variantIssue = (code: string, error: unknown): VariantIssue => ({ severity:'error', code, message: error instanceof Error ? error.message : String(error) });
 
-type PlannedSeedMap = Array<Record<string, number | string>>;
-
 function planBatchSeeds(
-  prompt: Record<string, any>, specs: WorkflowRecord["params"], catalog: Record<string, unknown>,
-  count: number, strategy?: "fixed" | "increment" | "random", seedKey?: string,
-): PlannedSeedMap | undefined {
-  if (!strategy || strategy === "fixed") return undefined;
+  first: PreparedVariant, rows: readonly PreparedVariant[], specs: WorkflowRecord["params"], catalog: Record<string, unknown>,
+  strategy: "increment" | "random", seedKey?: string,
+) {
+  const prompt=first.effective!;
   const eligible = specs.filter(p => p.kind === "seed" && Object.hasOwn(prompt, p.nodeId));
   const targets = seedKey === "__ALL__"
     ? eligible
@@ -296,23 +290,24 @@ function planBatchSeeds(
   if (!targets.length) throw Error("请为批次指定所选分支中的一个可编辑 Seed 参数。");
 
   const perTargetValues: Array<{ key: string; values: Array<number | string> }> = [];
+  const seedEffects=new Map<string, boolean>();
   for (const selected of targets) {
     const node = prompt[selected.nodeId];
-    const { min, max } = deviceSeedRange(catalog, node.class_type, selected.inputName, node.inputs);
-    let values: bigint[];
-    if (strategy === "random") values = distinctSeeds(min, max, count);
-    else {
-      const start = seedInteger(node.inputs[selected.inputName]);
-      if (start === undefined || start < min || start > max) throw Error("Seed 超出所选节点范围。");
-      if (start + BigInt(count - 1) > max) throw Error("批次递增超出节点 Seed 上限。");
-      values = Array.from({ length: count }, (_, index) => start + BigInt(index));
-    }
+    const {nodeId,inputName}=selected;
+    const ranges=rows.map(row=>deviceSeedRange(catalog,node.class_type,inputName,
+      row.configured?.prompt[nodeId]?.inputs??node.inputs));
+    const key = seedEffectKey(nodeId,inputName);
+    const sampledStart = first.redactedSeeds?.has(key) === true;
+    seedEffects.set(key, strategy === "random" || sampledStart);
+    const start = seedInteger(node.inputs[inputName]);
+    if (strategy === "increment" && start === undefined) throw Error("递增策略需要有效的起始 Seed。");
+    const values = strategy === "random" ? distinctSeedsByRow(ranges)
+      : incrementingSeedsByRow(ranges, sampledStart ? undefined : start);
     perTargetValues.push({ key: selected.key, values: values.map(seedValue) });
   }
 
-  return Array.from({ length: count }, (_, i) =>
-    Object.fromEntries(perTargetValues.map(item => [item.key, item.values[i]])),
-  );
+  return { seedEffects, values: rows.map((_, index) =>
+    Object.fromEntries(perTargetValues.map(item => [item.key, item.values[index]]))) };
 }
 
 const outputNodesSchema = z.array(z.string().min(1).max(128)).min(1).max(24)
@@ -696,7 +691,7 @@ function extendVariant(row: PreparedVariant, specs: WorkflowRecord['params'], va
   return {index:row.index,redactedSeeds:row.redactedSeeds,configured:{...configured,resolvedParams}};
 }
 
-function prepareWorkflowVariants(base: Record<string, any>, specs: WorkflowRecord['params'], args: VariantInput,
+function prepareWorkflowVariants(base: Record<string, any>, specs: WorkflowRecord['params'], args: PlanOptions,
   catalog?: Record<string, any>, media?: Record<string, string>) {
   const count = variantCount(args), selection = args.outputNodes;
   let seedStatus: SeedPlanStatus = 'not_requested';
@@ -733,16 +728,14 @@ function prepareWorkflowVariants(base: Record<string, any>, specs: WorkflowRecor
       if(first.issue)rows[0]=first;
       else {
         try {
-          const plan=planBatchSeeds(first.effective!,specs,catalog,count,args.seedStrategy,args.seedKey);
-          if(plan) {
-            seedChecked();
-            for (const row of rows) {
-              if(args.seedStrategy==='random')for (const key of Object.keys(plan[row.index])) {
-                const target=specs.find(s=>s.key===key);
-                if(target)row.redactedSeeds?.add(seedEffectKey(target.nodeId,target.inputName));
-              }
-              rows[row.index]=extendVariant(row,specs,plan[row.index]);
+          const plan=planBatchSeeds(first,rows,specs,catalog,args.seedStrategy,args.seedKey);
+          seedChecked();
+          for (const row of rows) {
+            for (const [key, sampled] of plan.seedEffects) {
+              if (sampled) row.redactedSeeds?.add(key);
+              else row.redactedSeeds?.delete(key);
             }
+            rows[row.index]=extendVariant(row,specs,plan.values[row.index]);
           }
         } catch(error) { seedStatus='invalid'; return {rows:rows.map(r=>effectiveVariant(r,catalog,selection)),count,seedStatus,
           batchIssue:variantIssue('INVALID_SEED_STRATEGY',error)}; }
@@ -772,39 +765,12 @@ function prepareWorkflowVariants(base: Record<string, any>, specs: WorkflowRecor
   return {rows:rows.map(row=>effectiveVariant(row,catalog,selection)),count,seedStatus,batchIssue:undefined};
 }
 
-const MAX_LOCAL_LOAD_BYTES = 128 * 1024 * 1024;
-type LocalMedia = {relativePath:string;mime:string};
-type LoadPlan = {slot:string;value:string;file?:string;stamp?:string;media?:LocalMedia};
-function mediaStamp(st:fs.Stats){return [st.dev,st.ino,st.size,st.mtimeMs,st.ctimeMs].join(':');}
-function planLoadArea(ctx:ToolRuntimeContext,loadArea?:Record<string,string>):LoadPlan[]{
-
-  return Object.entries(loadArea??{}).filter(([,v])=>v).map(([slot,value])=>{
-    if (!(path.isAbsolute(value)||value.includes('/')||value.includes('\\')) || !fs.existsSync(value)) return {slot,value};
-    const file=nativeUploadPath(ctx.store,value),st=fs.statSync(file);
-    if(!st.isFile()||st.size<1||st.size>MAX_LOCAL_LOAD_BYTES)throw Error('仅可选择 1 字节至 128 MiB 的本机普通媒体文件。');
-    const relativePath=path.basename(file), mime=guessMimeType(relativePath);
-    if(!/^(image|audio|video)\//.test(mime))throw Error('本机工作流输入必须是已识别的图片、音频或视频。');
-    return {slot,value:relativePath,file,stamp:mediaStamp(st),media:{relativePath,mime}};
-  });
-}
 const loadAreaSchema = z.record(z.string(), z.string()).optional();
 
-async function resolveLoadAreaMedia(ctx:ToolRuntimeContext,plan:LoadPlan[],check:()=>void,beforeUpload:()=>void,signal:AbortSignal):Promise<Record<string,string>>{
-  const mapped:Record<string,string>={};
-  for(const p of plan){
-    if(!p.file){mapped[p.slot]=p.value;continue;}
-    check(); // a later device choice may not receive these local bytes
-    const file=nativeUploadPath(ctx.store,p.file);
-    const fd=fs.openSync(file,fs.constants.O_RDONLY|(fs.constants.O_NOFOLLOW??0)|(fs.constants.O_NONBLOCK??0));
-    let buf:Buffer;
-    try{const st=fs.fstatSync(fd);if(!st.isFile()||mediaStamp(st)!==p.stamp)throw Error('选定媒体已变更，请重新选择。');buf=fs.readFileSync(fd);
-      if(buf.length!==st.size||mediaStamp(fs.fstatSync(fd))!==p.stamp)throw Error('选定媒体在读取期间变更；未上传。');
-    }finally{fs.closeSync(fd);}
-    check();
-    const uploaded=await ctx.client.uploadMedia(buf,path.basename(file),{type:"input",overwrite:false,studioScope:callScope()?.contextId,signal,beforeDispatch:beforeUpload});
-    mapped[p.slot]=uploaded.subfolder ? uploaded.subfolder+'/'+uploaded.name : uploaded.name;
-  }
-  return mapped;
+function retainedForMedia(base: Record<string, any>, catalog?: Record<string, any>, targets?: string[]) {
+  if (!catalog || !targets) return;
+  try { return selectOutputGraph(base, catalog, targets); }
+  catch { /* Execution preparation reports the exact output selection error. */ }
 }
 
 /** One sequence per MCP request. Node-local percentages can reset when the next sampler starts;
@@ -1034,19 +1000,15 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     const fields = { action: "clear_history", scope };
     let dispatched = false;
     try {
-      const response = await ctx.client.requestJson<unknown>("/history", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(promptId === undefined ? { clear: true } : { delete: [promptId] }),
+      const acknowledged = await ctx.client.clearHistory(promptId, {
         signal,
-      }, 10000, undefined, () => {
-        signal.throwIfAborted();
-        if (target.changed()) throw Error("Device selection changed before the history write.");
-        dispatched = true;
+        beforeDispatch: () => {
+          signal.throwIfAborted();
+          if (target.changed()) throw Error("Device selection changed before the history write.");
+          dispatched = true;
+        },
       });
-      // Official ComfyUI returns an empty HTTP 200, which requestJson maps to
-      // an empty object. A proxy's HTML/other unexpected reply is not an ack.
-      if (!response || typeof response !== "object" || Array.isArray(response) || Object.keys(response).length)
+      if (!acknowledged)
         return queueControlResult(fields, { ...identity, requestStatus: "unconfirmed",
           verificationStatus: "not_checked", reason: "unexpected_response" });
     } catch (error) {
@@ -1292,7 +1254,16 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     }
     return checked;
   }
-  async function validateNativeWorkflow(args: VariantInput & {workflowId?:string;workflowJson?:string|Record<string,unknown>;loadArea?:Record<string,string>;checkRemoteServer?:boolean;includePlan?:boolean;expectedWorkflowUpdatedAt?:string;expectedComfyUrl?:string;includeNodeCandidates?:boolean}, signal:AbortSignal) {
+  function executionPlanRevision(
+    target: ReturnType<typeof readbackSelection>, contextId: string,
+    base: Record<string, unknown>, saved: WorkflowRecord | undefined, specs: WorkflowRecord["params"],
+    args: PlanOptions, media: ReturnType<typeof planLoadArea>, catalogStamp: string,
+  ) {
+    return workflowPlanRevision(catalogueKey(target.selection),
+      { endpoint: target.endpoint, serial: target.serial, contextId }, base, saved, specs, args, media, catalogStamp);
+  }
+
+  async function validateNativeWorkflow(args: PlanOptions & {workflowId?:string;workflowJson?:string|Record<string,unknown>;loadArea?:Record<string,string>;checkRemoteServer?:boolean;includePlan?:boolean;expectedWorkflowUpdatedAt?:string;expectedComfyUrl?:string;includeNodeCandidates?:boolean}, signal:AbortSignal) {
     const {workflowId,workflowJson,outputNodes,checkRemoteServer=true,includePlan,expectedWorkflowUpdatedAt,includeNodeCandidates}=args;
     const target=readbackSelection(),{endpoint}=target;
     const mismatch = endpointMismatch(args.expectedComfyUrl, endpoint);
@@ -1314,10 +1285,6 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     try { raw=saved?.apiPrompt??parseWorkflowInput(workflowJson!); }
     catch(error) { return{valid:false,staticValid:false,liveValidated:false,issues:[variantIssue('INVALID_WORKFLOW',error)]}; }
 
-    let mediaPlan: LoadPlan[];
-    try { mediaPlan = planLoadArea(ctx,args.loadArea); }
-    catch(error) { return{valid:false,staticValid:false,liveValidated:false,issues:[variantIssue('INVALID_LOAD_AREA',error)]}; }
-    const mediaInputs=mediaPlan.flatMap(item=>item.media?[item.media]:[]);
     const stale=()=>({
       code:'COMFY_READBACK_CHANGED',error:'校验期间设备选择已变化；请核对设备后重新校验。',
       expectedComfyUrl:endpoint,currentComfyUrl:ctx.client.getBaseUrl(),valid:false,staticValid:false,liveValidated:false,
@@ -1329,18 +1296,21 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       if(!target.changed())throw error;
       return {};
     }):{};
-    const note:LiveNote={target,info,mediaInputs};
     signal.throwIfAborted();
     if(checkRemoteServer&&target.changed())return stale();
-    const catalog=catalogFrom(note.info);
+    const catalog=catalogFrom(info);
     let base:Record<string,any>,format:WorkflowRecord['sourceFormat'];
     try {
       if(saved){base=saved.apiPrompt;format=saved.sourceFormat;}
-      else {const inspected=validateWorkflow(raw,note.info);base=inspected.apiPrompt;format=inspected.format;}
+      else {const inspected=validateWorkflow(raw,info);base=inspected.apiPrompt;format=inspected.format;}
     } catch(error) { return{valid:false,staticValid:false,liveValidated:false,issues:[variantIssue('INVALID_WORKFLOW',error)]}; }
     const specs=saved?.params??extractWorkflowParams(base,catalog).params;
-    const prepared=prepareWorkflowVariants(base,specs,args,catalog,Object.fromEntries(mediaPlan.map(item=>[item.slot,item.value])));
-    const rows=await checkVariants(prepared.rows,note,checkRemoteServer,signal).catch(error=>{
+    let mediaPlan: ReturnType<typeof planLoadArea>;
+    try { mediaPlan=planLoadArea(ctx.store,base,specs,args.loadArea,args.loadArea&&retainedForMedia(base,catalog,outputNodes)); }
+    catch(error) { return{valid:false,staticValid:false,liveValidated:false,issues:[variantIssue('INVALID_LOAD_AREA',error)]}; }
+    const notice: LiveNote = {target, info, mediaInputs: mediaPlan.inputs};
+    const prepared=prepareWorkflowVariants(base,specs,args,catalog,mediaPlan.overrides);
+    const rows=await checkVariants(prepared.rows,notice,checkRemoteServer,signal).catch(error=>{
       signal.throwIfAborted();
       if(!checkRemoteServer||!target.changed())throw error;
       return undefined;
@@ -1390,10 +1360,18 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     }
     const outputs=includePlan && firstEffective && catalog ? outputNodes??listOutputNodes(firstEffective,catalog).map(n=>n.id) : undefined;
     const revision=saved?.updatedAt;
+    const scope=callScope();
+    const planRevision=includePlan && valid && catalog && scope && scope.ownerAvailable!==false
+      ? executionPlanRevision(target,scope.contextId,base,saved,specs,args,mediaPlan,
+          planCatalogStamp(planNodeClasses(rows.map(row=>row.effective)),catalog))
+      : undefined;
+    const dispatch=dispatchOptions(args);
     const plan=includePlan?{executionPlan:{
       validationOnly:true,revalidationRequired:true,
       ...(catalog ? { comfyUrl: endpoint } : {}),
-      ...(args.loadArea!==undefined?{loadArea:{overrideCount:mediaPlan.length,uploadsRequired:mediaInputs.length}}:{}),
+      ...(planRevision?{planRevision}:{}),
+      ...(dispatch.front||dispatch.managedBatch?{dispatch}:{}),
+      ...(args.loadArea!==undefined?{loadArea:{overrideCount:mediaPlan.items.length,uploadsRequired:mediaPlan.inputs.length}}:{}),
       ...(revision && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(revision)?{workflowUpdatedAt:revision}:{}),
       catalogState:catalog?'available':checkRemoteServer?'unavailable':'not_requested',
       outputSelection:{mode:outputNodes?'explicit':'all',status:first.issue?.code==='INVALID_OUTPUT'?'invalid':!firstEffective?'not_checked':outputs?'verified':'unverified',
@@ -2370,7 +2348,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Validate ComfyUI Workflow",
       description:
-        "Validate a saved workflow or raw UI/API graph. Pass the actual parameters, uploads, batch count, seed strategy and output nodes you intend to use. includePlan:true returns the device URL, saved revision and per-entry effects when available. Validation never uploads or submits jobs.",
+        "Validate a saved workflow or raw UI/API graph. Pass the actual parameters, Load Area, output nodes, batch and scheduling options. With includePlan:true, successful native live validation returns executionPlan.planRevision to copy to run_workflow.expectedPlanRevision. Validation never uploads or submits jobs.",
       annotations: { readOnlyHint: true },
       inputSchema: z.strictObject({
         workflowId: z.string().optional(),
@@ -2385,7 +2363,8 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         outputNodes: outputNodesSchema,
         batchCount:variantCountSchema.describe("Requested run count (1–8); a provided paramOverrides array determines the count instead."),
         paramOverrides:variantOverridesSchema.describe("Per-entry scalar overrides. Later layers replace global parameters targeting the same input."),
-        ...seedFields,
+        front: z.boolean().optional().describe("Preview the same queue priority that will be used when running."),
+        ...batchRunFields,
       }),
     },
     async (args, extra) => {
@@ -2598,11 +2577,12 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Run ComfyUI Workflow",
       description:
-        "Execute a saved workflow (recommended) or raw workflow JSON on local ComfyUI. Pass the device URL and saved revision from validation as expectedComfyUrl and expectedWorkflowUpdatedAt. Use a stable idempotencyKey and comfyui_find_submission if a reply is lost. mode='async' returns a job ID for comfyui_wait_job; mode='sync' waits for it. An immediate batch reports the first rejected or unconfirmed prompt, including the final entry, and does not dispatch later items. Inspect its original entry receipts before deciding what to run next.",
+        "Execute a saved workflow (recommended) or raw workflow JSON. Repeat the validated inputs and pass executionPlan.planRevision, comfyUrl and workflowUpdatedAt as expectedPlanRevision, expectedComfyUrl and expectedWorkflowUpdatedAt. Use a stable idempotencyKey and comfyui_find_submission if a reply is lost. mode='async' returns a job ID for comfyui_wait_job. An immediate batch stops at its first rejected or unconfirmed prompt.",
       inputSchema: z.strictObject({
         workflowId: z.string().optional().describe("ID or name of registered workflow to execute"),
         expectedWorkflowUpdatedAt:workflowRevisionSchema,
         expectedComfyUrl: expectedComfyUrlSchema,
+        expectedPlanRevision: expectedPlanRevisionSchema,
         idempotencyKey: z.string().trim().min(1).max(128).optional().describe("Use a stable key unique to this generation intent. A matching replay never submits again, even when ComfyUI is unavailable."),
         workflowJson: z
           .union([z.string(), z.record(z.string(), z.any())])
@@ -2631,18 +2611,18 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         },
       },
     },
-    async ({ workflowId, workflowJson, workflowName, params, loadArea, batchCount, paramOverrides, front, mode, waitTimeoutSec, idempotencyKey, outputNodes, managedBatch, startPaused, seedStrategy, seedKey, expectedWorkflowUpdatedAt, expectedComfyUrl }, extra) => {
+    async ({ workflowId, workflowJson, workflowName, params, loadArea, batchCount, paramOverrides, front, mode, waitTimeoutSec, idempotencyKey, outputNodes, managedBatch, startPaused, seedStrategy, seedKey, expectedWorkflowUpdatedAt, expectedComfyUrl, expectedPlanRevision }, extra) => {
       const target=readbackSelection(), pinnedUrl=target.endpoint;
       let reservedJobIds:string[]|undefined,mediaUploadAttempted=false,preflightComplete=false;
       try {
         extra.signal.throwIfAborted();
         ctx.store.syncIfModifiedExternally();
         const conversationId = getRootConversationId(extra);
-        const input={params,paramOverrides,batchCount,outputNodes,seedStrategy,seedKey};
+        const input={params,paramOverrides,batchCount,outputNodes,seedStrategy,seedKey,front,managedBatch,startPaused};
         const count=variantCount(input);
         const context = callScope();
         if (!context) throw Error("Missing Studio request context");
-        const managed = !!(managedBatch || startPaused);
+        const managed = dispatchOptions(input).managedBatch;
         const key = idempotencyKey || (managed ? randomUUID() : undefined);
         const reservationRoot = ctx.store.paths.dataDir;
         const revisionEvidence=expectedWorkflowUpdatedAt===undefined?{}:{workflowUpdatedAt:expectedWorkflowUpdatedAt};
@@ -2702,12 +2682,11 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           extra.signal.throwIfAborted();
           if(target.changed())throw Error("派发前设备选择已变化；不会向替换的设备提交。");
         };
+        const pinnedRevision = expectedWorkflowUpdatedAt ?? (expectedPlanRevision !== undefined ? wf?.updatedAt : undefined);
         const checkBeforeFirstPrompt = () => {
           checkBeforeWrite();
-          if(expectedWorkflowUpdatedAt!==undefined&&!promptAttempted)assertWorkflowRevision(ctx.store,expectedWorkflowUpdatedAt,wf!.id);
+          if(pinnedRevision!==undefined&&!promptAttempted)assertWorkflowRevision(ctx.store,pinnedRevision,wf!.id);
         };
-        const uploadPlan=planLoadArea(ctx,loadArea);
-        const simulateLoad=Object.fromEntries(uploadPlan.map(p=>[p.slot,p.value]));
         checkBeforeFirstPrompt();
         const info=await gatherAnalyzeContextForWorkflow(ctx.client, wf?.apiPrompt ?? raw, target.signal(extra.signal));
         checkBeforeFirstPrompt();
@@ -2724,7 +2703,13 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
             nextStep: "请确认 ComfyUI 已连接并可通过 /object_info 获取节点目录，然后重新校验。",
           });
         }
-        const prepared=prepareWorkflowVariants(basePrompt,paramSpecs,input,catalog,simulateLoad);
+        let uploadPlan: ReturnType<typeof planLoadArea>;
+        try { uploadPlan=planLoadArea(ctx.store,basePrompt,paramSpecs,loadArea,loadArea&&retainedForMedia(basePrompt,catalog,outputNodes)); }
+        catch(error) {
+          throw new WorkflowPreflightError({submitted:false,code:"INVALID_LOAD_AREA",
+            error:variantIssue("INVALID_LOAD_AREA",error).message,nextStep:"请用 get_workflow 核对所选输出分支内的媒体槽位。"});
+        }
+        const prepared=prepareWorkflowVariants(basePrompt,paramSpecs,input,catalog,uploadPlan.overrides);
         const ensureAdmitted = async (rows:PreparedVariant[],mediaInputs?:LocalMedia[]) => {
           const checked=await checkVariants(rows,{target,info,mediaInputs},true,extra.signal);
           checkBeforeFirstPrompt();
@@ -2765,8 +2750,23 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
             nextStep: "请调整 seedStrategy / seedKey / batchCount 或改用 fixed 策略后重试。",
           });
         }
-        await ensureAdmitted(prepared.rows,uploadPlan.flatMap(p=>p.media?[p.media]:[]));
+        await ensureAdmitted(prepared.rows,uploadPlan.inputs);
         checkBeforeFirstPrompt();
+        let verifyCatalog: SubmitJobOptions["verifyCatalog"];
+        if (expectedPlanRevision !== undefined) {
+          const changedPlan = () => new WorkflowPreflightError({
+            submitted: false, code: "WORKFLOW_PLAN_CHANGED",
+            error: "执行计划已变化或无法在当前上下文复核，未派发此项。",
+            nextStep: "请重新校验同一设备及实际参数。若已有批次条目或媒体上传，先核对原幂等键与已有回执。",
+          });
+          const classes=planNodeClasses(prepared.rows.map(row=>row.effective));
+          const stamp=planCatalogStamp(classes,catalog);
+          if (executionPlanRevision(target,context.contextId,basePrompt,wf,paramSpecs,input,uploadPlan,stamp)!==expectedPlanRevision)
+            throw changedPlan();
+          verifyCatalog = current => {
+            if (current!==catalog && planCatalogStamp(classes,current)!==stamp) throw changedPlan();
+          };
+        }
         preflightComplete=true;
         if (managed && !ctx.batches) throw Error("本机批次管理器不可用。");
         const reservation = key ? await reserveSubmission(reservationRoot,context.contextId,key,request,count) : null;
@@ -2774,11 +2774,11 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         if (reservation && !reservation.fresh) return replay(reservation.jobIds);
         reservedJobIds=reservation?.jobIds;
         checkBeforeFirstPrompt();
-        const resolvedLoadArea = await resolveLoadAreaMedia(ctx,uploadPlan,checkBeforeWrite,()=>{
+        const resolvedLoadArea = await uploadLoadArea(ctx.store,ctx.client,uploadPlan,context.contextId,checkBeforeWrite,()=>{
           checkBeforeFirstPrompt();mediaUploadAttempted=true;
         },extra.signal);
         checkBeforeWrite();
-        const renamedMedia=Object.fromEntries(Object.entries(resolvedLoadArea).filter(([slot,value])=>value!==simulateLoad[slot]));
+        const renamedMedia=Object.fromEntries(Object.entries(resolvedLoadArea).filter(([slot,value])=>value!==uploadPlan.overrides[slot]));
         const dispatchRows=Object.keys(renamedMedia).length ? prepared.rows.map(row=>{
           try { return effectiveVariant(extendVariant(row,paramSpecs,renamedMedia),catalog,outputNodes); }
           catch(error) { return {...row,issue:variantIssue('INVALID_OVERRIDE',error)}; }
@@ -2797,6 +2797,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           code: "BATCH_DISPATCH_INTERRUPTED", stopReason, batchCount: count,
           failedBatchIndex: index, remainingUnattempted: count - index - 1,
           jobIds: reservation?.jobIds ?? knownJobs.map(job => job.id),
+          entries: immediateBatchEntries(count,knownJobs,reservation?.jobIds,index), entryEvidence:"this_dispatch",
           job: summarizeJobForModel(knownJobs[0]), jobs: knownJobs.map(job => summarizeJobForModel(job)),
           error,
           nextStep: index + 1 < count
@@ -2822,7 +2823,9 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           } else {
             try {
               checkBeforeFirstPrompt();
-              submittedJobs.push(await ctx.jobManager.submitWorkflow({...plan,signal:extra.signal,beforeDispatch:checkBeforeFirstPrompt}));
+              submittedJobs.push(await ctx.jobManager.submitWorkflow({
+                ...plan, signal:extra.signal, beforeDispatch:checkBeforeFirstPrompt, verifyCatalog,
+              }));
             } catch (error) {
               if (!submittedJobs.length || extra.signal.aborted) throw error;
               const interrupted = plan.reservedJobId ? ctx.store.getJob(plan.reservedJobId) : undefined;
@@ -2860,7 +2863,11 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
             mode: count > 1 ? "async_batch" : "async",
             batchCount: count,
             job: summarizeJobForModel(primaryJob),
-            ...(count > 1 ? { jobs: submittedJobs.map((j) => summarizeJobForModel(j)) } : {}),
+            ...(count > 1 ? {
+              jobs: submittedJobs.map((j) => summarizeJobForModel(j)),
+              jobIds: submittedJobs.map(j=>j.id), entries: immediateBatchEntries(count,submittedJobs,reservation?.jobIds),
+              entryEvidence:"this_dispatch",
+            } : {}),
             nextStep:
               pendingConfirmation ? "保留原任务 ID，核对同一次提交。" : anyRejected ? "查看失败任务的节点错误。" :
               "打开 Studio 或对原任务调用 comfyui_wait_job。",
@@ -3804,6 +3811,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         paramOverrides: variantOverridesSchema,
         includePlan: z.boolean().optional(),
         includeNodeCandidates:z.boolean().optional(),
+        expectedPlanRevision: expectedPlanRevisionSchema,
         expectedWorkflowUpdatedAt:workflowRevisionSchema,
         expectedComfyUrl: expectedComfyUrlSchema,
         editorView:editorViewSchema.optional().describe("Read one bounded revision-pinned Studio editor projection. Only used with read_editor."),
@@ -3887,6 +3895,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         const validation=await validateNativeWorkflow({
           workflowId:args.workflowId,workflowJson:args.jsonText,params:args.params,loadArea:args.loadArea,
           outputNodes:args.outputNodes,batchCount:args.batchCount,paramOverrides:args.paramOverrides,
+          front:args.front,managedBatch:args.managedBatch,startPaused:args.startPaused,
           seedStrategy:args.seedStrategy,seedKey:args.seedKey,includePlan:args.includePlan,expectedWorkflowUpdatedAt:args.expectedWorkflowUpdatedAt,
           expectedComfyUrl:args.expectedComfyUrl,
           includeNodeCandidates:args.includeNodeCandidates,

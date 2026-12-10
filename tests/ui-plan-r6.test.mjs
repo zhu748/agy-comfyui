@@ -46,6 +46,7 @@ const state=overrides=>({ws:{connected:true},settings:{language:'zh-CN'},jobs:[]
 
 test('Studio previews and preflights the same batch options, never rounds an exact direct Seed, and refuses the rejected batch',opts,async t=>{
   const validations=[],runs=[],maxSeed='18446744073709551615';
+  const planRevision='a'.repeat(64);
   const seed=(key,nodeId,label)=>({key,nodeId,label,labelZh:label,kind:'seed',inputName:'seed',valueType:'integer',currentValue:42});
   const workflow={id:'flow',name:'Batch plan',description:'',category:'image',tags:[],sourceFormat:'api',nodeCount:4,
     updatedAt:'2026-06-01T01:02:03.000Z',loadArea:[],skillFiles:[],params:[seed('seed_a','4','Seed A'),seed('seed_b','5','Seed B')]};
@@ -59,7 +60,7 @@ test('Studio previews and preflights the same batch options, never rounds an exa
           {index:2,valid:false,staticValid:false,liveValidated:false,issueCodes:['INVALID_BATCH_SEED']},
         ]}}}});
       if(validations.length===3)return reply({validation:{valid:true,liveValidated:true}});
-      return reply({validation:{valid:true,liveValidated:true,executionPlan:{workflowUpdatedAt:workflow.updatedAt,batch:{count:3,seedStatus:'bounded',
+      return reply({validation:{valid:true,liveValidated:true,executionPlan:{workflowUpdatedAt:workflow.updatedAt,planRevision,batch:{count:3,seedStatus:'bounded',
         items:[0,1,2].map(index=>({index,valid:true,staticValid:true,liveValidated:true,nodeCountAfterSelection:3})),
       }}}});
     }
@@ -88,7 +89,7 @@ test('Studio previews and preflights the same batch options, never rounds an exa
   await f.getByText(/INVALID_BATCH_SEED/).waitFor();
   assert.deepEqual(validations[0],{action:'validate',workflowId:'flow',params:{'4.seed':maxSeed},
     batchCount:3,seedStrategy:'increment',seedKey:'seed_a',outputNodes:['9'],includePlan:true,
-    expectedWorkflowUpdatedAt:workflow.updatedAt});
+    managedBatch:true,startPaused:true,expectedWorkflowUpdatedAt:workflow.updatedAt});
   await run.click();
   await f.getByText(/批次未通过验证/).waitFor();
   assert.deepEqual(validations[1],validations[0]);
@@ -105,11 +106,12 @@ test('Studio previews and preflights the same batch options, never rounds an exa
   await run.click();
   await f.getByText('已创建本地批次。',{exact:true}).waitFor();
   const {action,includePlan,...shared}=validations.at(-1);
-  const {action:runAction,managedBatch,startPaused,idempotencyKey,...runShared}=runs[0];
+  const {action:runAction,expectedPlanRevision,idempotencyKey,...runShared}=runs[0];
   assert.deepEqual(runShared,shared);
+  assert.equal(expectedPlanRevision,planRevision);
   assert.equal(runShared.seedKey,undefined,'fixed strategy never sends a hidden target selection');
-  assert.equal(startPaused,true);
-  assert.equal(managedBatch,true);
+  assert.equal(runShared.startPaused,true);
+  assert.equal(runShared.managedBatch,true);
   assert.equal(runs.length,1);
   assert.deepEqual(errors,[]);
 });

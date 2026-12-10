@@ -191,7 +191,8 @@ export async function mock(opts = {}) {
         state.uploads.push(text);
         const sub = /name="subfolder"\r\n\r\n([^\r]+)/.exec(text)?.[1];
         const name = /filename="([^"]+)"/.exec(text)?.[1];
-        if (opts.onUpload) await opts.onUpload(name);
+        if (opts.onUpload) await opts.onUpload(name, req, res);
+        if (res.writableEnded) return;
         return send(res, { type: 'input', name: opts.uploadName ?? name, subfolder: sub });
       }
       return send(res, { error: 'unsupported' }, 404);

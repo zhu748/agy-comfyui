@@ -30,6 +30,23 @@ const input = (scope = 's', key = 'run-a') => ({
   workflowId: 'fixture',
   params: { seed: 1 },
 });
+
+test('legacy engine cannot accept a partial prompt receipt, but can recover the admitted prompt', async t => {
+  const { e, m } = await setup(t, { onSubmit(s, id, _body, _req, res) {
+    s.queue.delete(id);
+    res.writeHead(206, { 'content-type': 'application/json', 'content-range': 'bytes 0-31/64' });
+    res.end(JSON.stringify({ prompt_id: 'proxy-partial' }));
+  } });
+  await e.connect();
+  const unknown = await e.run(input());
+  assert.equal(unknown.status, 'unknown');
+  assert.equal(unknown.promptId, m.posts[0].id);
+  m.finish(unknown.promptId, { notify: false });
+  await e.reconcile('s');
+  assert.equal(e.get('s', unknown.id).status, 'succeeded');
+  assert.equal((await e.run(input())).id, unknown.id);
+  assert.equal(m.posts.length, 1);
+});
 test('push-only progress, cached nodes, attributed preview, history outputs, bounded result and node—not fake run—percent', async (t) => {
   const { e, m } = await setup(t);
   const conn = await e.connect();

@@ -150,6 +150,8 @@ class ArchiveStage {
 
 export interface SubmitJobOptions {
   verifiedCatalog?: Record<string, unknown>; // internal only, bound to the live client
+  /** Immediate planned runs compare the catalog actually used for dispatch. */
+  verifyCatalog?: (catalog: Record<string, unknown>) => void;
   studioScope?: string;
   /** Allocated by the local idempotency registry, never accepted straight from a caller. */
   reservedJobId?: string;
@@ -1446,6 +1448,7 @@ export class JobManager extends EventEmitter {
     if (opts.endpoint && comfyUrl !== opts.endpoint) throw Error("请先连接原任务所用的 ComfyUI 端点。");
     const catalog = await this.client.catalogForSubmit(opts.verifiedCatalog, signal);
     signal?.throwIfAborted();
+    opts.verifyCatalog?.(catalog);
     await this.ws.ready(5000, signal);
     assertReadyToDispatch();
     await assertNativeNodePolicy(opts.prompt, catalog, comfyUrl, {

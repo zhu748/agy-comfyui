@@ -17,7 +17,7 @@ import type {
 import { STUDIO_REQUEST_PAYLOAD_BUDGET, studioMediaUploadLimit } from "../shared/studio-media-upload.js";
 import { formatBytesGb, formatDuration, t } from "./i18n.js";
 import { callServerJson, connectStudioApp, createStudioApp, retireStudioApp, revealViewCode, resumeViewCode, ServerToolError } from "./rpc.js";
-import { classifySubmission, jobSubmissionState, legacyBatchStop, nativeBatchStop, workflowIntentIdentity, type LegacyBatchStop, type SubmissionLookup } from "./submission-recovery.js";
+import { classifySubmission, jobSubmissionState, legacyBatchStop, nativeBatchStop, refusedBeforeSubmission, workflowIntentIdentity, type LegacyBatchStop, type SubmissionLookup } from "./submission-recovery.js";
 import { batchConfirmationTarget, batchReadback, type BatchConfirmationAction, type BatchView } from "./batch-readback.js";
 import { BatchPreview, draftReadback, type DraftReadback, type ValidationReply } from "./workflow-readback.js";
 import { controlReadback, controlReceipt, type OperatorAction } from "./operator-readback.js";
@@ -1812,15 +1812,17 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       ...(seedKey && (seedStrategy==="increment" || seedStrategy==="random") ? {seedKey} : {}),
     } : {};
     const source = {workflowId:w.id,...draft};
+    const scheduling = {
+      ...(!w.guarded && frontPriority ? {front:true} : {}),
+      ...(managed ? {managedBatch:true,startPaused} : {}),
+    };
     return {
       count:batchCount,
       expectedRevision,
-      validate:{action:"validate",...source,...device,...(managed ? {batchCount,...seedOptions} : {}),
+      validate:{action:"validate",...source,...device,...scheduling,...(managed ? {batchCount,...seedOptions} : {}),
         ...(expectedRevision ? {expectedWorkflowUpdatedAt:expectedRevision} : {}),
         ...(managed || expectedRevision ? {includePlan:true} : {})},
-      run:{action:"run",...source,...device,batchCount,...seedOptions,
-        ...(!w.guarded && frontPriority ? {front:true} : {}),
-        ...(managed ? {managedBatch:true,startPaused} : {})},
+      run:{action:"run",...source,...device,batchCount,...seedOptions,...scheduling},
     };
   };
 
@@ -1929,7 +1931,9 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         ? "Nothing was submitted. Verify the server and template, then try again."
         : "未提交。请核实服务与模板后再试。"));
       requireForm();
-      const r=await callServerJson<SubmissionLookup>(app,'comfyui_ui_workflow_action',runArgs,undefined,()=>{
+      const planRevision = checked.validation?.executionPlan?.planRevision;
+      const r=await callServerJson<SubmissionLookup>(app,'comfyui_ui_workflow_action',
+        { ...runArgs, ...(!w.guarded && planRevision ? {expectedPlanRevision:planRevision} : {}) },undefined,()=>{
         requireForm();
         retryIntent.current.delete(w.id);
         inFlight={key,identity,workflowRevision:workflowRevision(w.updatedAt),stage:"sending",
@@ -1978,10 +1982,10 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
           return;
         }
       }
-      if(e instanceof ServerToolError && e.data && typeof e.data === "object" &&
-        "code" in e.data && (e.data.code === "COMFY_ENDPOINT_MISMATCH" ||
+      if(e instanceof ServerToolError && (refusedBeforeSubmission(e.data) ||
+        e.data && typeof e.data === "object" && "code" in e.data && (e.data.code === "COMFY_ENDPOINT_MISMATCH" ||
           (!!inFlight?.legacyBatchCount && e.data.code === "SUBMISSION_KEY_OTHER_SCOPE")) &&
-        "submitted" in e.data && e.data.submitted === false) {
+        "submitted" in e.data && e.data.submitted === false)) {
         if(inFlight && attempt.current.get(w.id)===inFlight)
           updateAttempt(w.id,retry?{...inFlight,stage:"unknown"}:undefined);
         if(sameScope()){

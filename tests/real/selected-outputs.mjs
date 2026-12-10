@@ -378,7 +378,17 @@ try {
   assert.equal(plan.nodeCountAfterSelection,4); assert.equal(plan.nodeCountBeforeSelection,5);
   assert.equal(plan.outputSelection.status,'verified'); assert.deepEqual(plan.outputSelection.outputIds,['2','4']);
   const req={...args,expectedComfyUrl:endpoint,expectedWorkflowUpdatedAt:plan.workflowUpdatedAt,
-    idempotencyKey:'real-selected-outputs',mode:'async'};
+    expectedPlanRevision:plan.planRevision,idempotencyKey:'real-selected-outputs',mode:'async'};
+  assert.match(plan.planRevision,/^[a-f0-9]{64}$/);
+  const changed=await client.callTool({name:'comfyui_run_workflow',arguments:{
+    ...req,paramOverrides:[{width:112,'1.width':112}],
+  }});
+  assert.equal(changed.isError,true);
+  assert.equal((changed.structuredContent??JSON.parse(changed.content[0].text)).code,'WORKFLOW_PLAN_CHANGED');
+  assert.equal((await call('find_submission',{idempotencyKey:req.idempotencyKey})).found,false);
+  assert.deepEqual(await (await read('/api/history')).json(),{});
+  assert.deepEqual(await (await read('/api/queue')).json(),{queue_running:[],queue_pending:[]});
+  console.log('PASS changed reviewed sweep refused before reservation or dispatch on stock ComfyUI.');
   const {job}=await call('run_workflow',req);
   assert.equal((await call('wait_job',{jobId:job.id,timeoutSec:30})).job.status,'completed');
   const replay=await call('run_workflow',req); assert.equal(replay.replayed,true); assert.equal(replay.job.id,job.id);

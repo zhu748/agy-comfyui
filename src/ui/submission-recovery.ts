@@ -39,6 +39,14 @@ export function recordedRejection(data: unknown): SubmissionLookup | undefined {
     ? reply : undefined;
 }
 
+export function refusedBeforeSubmission(data: unknown): boolean {
+  if (!data || typeof data !== "object") return false;
+  const result = data as Record<string, unknown>;
+  return (result.code === "WORKFLOW_PLAN_CHANGED" || result.code === "INVALID_LOAD_AREA") &&
+    result.submitted === false && result.reservationRetained !== true && result.mediaUploadAttempted !== true &&
+    result.pendingConfirmation !== true && result.jobIds === undefined;
+}
+
 export function jobSubmissionState(reply: SubmissionLookup): "recorded" | "unconfirmed" | "rejected" {
   if (reply.pendingConfirmation || reply.job?.submissionStatus === "unconfirmed" ||
       (!reply.job?.submissionStatus && reply.job?.status === "unresolved")) return "unconfirmed";

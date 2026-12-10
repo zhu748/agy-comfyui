@@ -55,8 +55,8 @@
     {
       "uri": "ui://agy-comfyui/studio.html",
       "mime": "text/html;profile=mcp-app",
-      "bytes": 854003,
-      "sha256": "5a54574df594281f8f41b515f170337f1f0f3ea1b00e743e85256d1d598ebd15"
+      "bytes": 854381,
+      "sha256": "d30e7e53cb8248097041e0aab1531d88ee287ee5e65f9c04bd00a8886d9d7140"
     },
     {
       "uri": "ui://agy-comfyui/inline-card.html",
