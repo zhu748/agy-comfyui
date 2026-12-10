@@ -242,7 +242,10 @@ export class Broker {
         return method === 'ping'
           ? Promise.resolve({ ok: true, wire: WIRE, version: VERSION })
           : this.rt!.dispatch(method, a, signal);
-      return this.remote(ep, method, a, 130000, signal);
+      // Older coordinators with the same package version cannot establish the
+      // parent of a retry receipt. A new method name makes that one operation
+      // fail closed there; never fall back to the less precise write.
+      return this.remote(ep, method === 'retry_job' ? 'internal_retry_exact_parent' : method, a, 130000, signal);
     };
     const ep = await this.endpoint();
     if (this.closed || signal?.aborted) fail('协调器请求已停止。');

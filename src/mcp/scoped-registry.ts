@@ -16,6 +16,7 @@ import { callScopes, visibleJob, visibleAsset } from './call-scope.js';
 import { StudioContexts, inlineWatchMeta } from '../merged/context.js';
 import { projectJob,projectJobStatus,projectFlow,parseAsset } from '../merged/projection.js';
 import { studioTextPreview } from './job-text-preview.js';
+import { boundWorkflowPage, workflowCatalogRow } from './workflow-catalog.js';
 import { mergeCatalogPage, type CatalogPage } from './catalog-page.js';
 import { assertNativeNodePolicy } from '../merged/node-policy.js';
 import { findSubmission,replaySubmission,reserveSubmission } from '../merged/submissions.js';
@@ -84,9 +85,6 @@ const catalogJob=(j:Obj)=>{
     outputCount:j.outputCount??outputs.length,textOutputCount:j.textOutputCount??textOutputs?.length??0,
     error:rest.error?{message:String(rest.error.message??'').slice(0,600)}:undefined};
 };
-const catalogFlow=(value:Obj)=>({...value,name:String(value.name??'').slice(0,180),
-  category:String(value.category??'').slice(0,100),description:String(value.description??'').slice(0,384),
-  tags:(value.tags??[]).slice(0,16).map((s:unknown)=>String(s).slice(0,64))});
 function reservationEntry(jobId:string,index:number,job:ComfyJob|undefined) {
   const identity={jobId,index};
   // A missing durable job is not proof that nothing was sent. The local row
@@ -552,7 +550,8 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     const app=k==='ui_state'||k==='snapshot', nativeName=app?'ui_state':k;
     const isJobs=k==='list_jobs',isFlows=k==='list_workflows',isOutputs=k==='get_outputs';
     const nativeArgs=app?keep({jobLimit:1,assetLimit:1,includePreviews:false}):
-      isFlows?keep({category:a.category,search:a.search??a.query,tag:a.tag,includeComfyUserData:a.includeComfyUserData,offset:a.offset,limit:a.limit}):
+      isFlows?keep({category:a.category,search:a.search??a.query,tag:a.tag,includeComfyUserData:a.includeComfyUserData,
+        comfyUserDataOffset:a.comfyUserDataOffset,comfyUserDataLimit:a.comfyUserDataLimit,expectedComfyUrl:a.expectedComfyUrl,offset:a.offset,limit:a.limit}):
       isJobs?keep({status:a.status,currentConversationOnly:a.currentConversationOnly,limit:a.limit}):isOutputs?keep({jobId:a.jobId,kind:a.kind,search:a.search,limit:a.limit,includeImageBlocks:a.includeImage??a.includeImageBlocks}):rest;
     const guardSnapshot=()=>key?broker.call('snapshot',{sessionKey:key,internalRevisionOnly:true},e.signal):Promise.resolve(undefined);
     const batchesDir=path.join(ctx.store.paths.dataDir,'managed-batches');
@@ -627,9 +626,9 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
         const old=await broker.call('list_workflows',keep({sessionKey:key,query:a.search??a.query,tag:a.tag,category:a.category,
           offset:Math.max(0,offset-nativeTotal),limit:Math.max(1,take)}),e.signal);
         s.total=nativeTotal+old.total;
-        if(take>0)s.workflows.push(...old.workflows.slice(0,take).map(projectFlow));
+        if(take>0)s.workflows.push(...old.workflows.slice(0,take).map((row:Obj)=>workflowCatalogRow(row,true)));
       }
-      s.workflows=s.workflows.map(catalogFlow);
+      s.workflows=boundWorkflowPage(s.workflows);
       if(s.workflows.length&&offset+s.workflows.length<s.total)s.nextOffset=offset+s.workflows.length;
     }
     if(app&&key){

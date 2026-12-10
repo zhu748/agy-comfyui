@@ -74,7 +74,7 @@ export async function mock(opts = {}) {
         return send(res, Object.hasOwn(catalog, k) ? { [k]: catalog[k] } : {});
       }
       if (route === '/models') return send(res, ['checkpoints']);
-      if (route === '/models/checkpoints') return send(res, ['fixture.safetensors']);
+      if (route === '/models/checkpoints') return send(res, opts.checkpoints ?? ['fixture.safetensors']);
       let bytes = Buffer.alloc(0);
       if (req.method === 'POST') {
         const chunks = [];

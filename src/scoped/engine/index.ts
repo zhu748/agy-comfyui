@@ -55,6 +55,10 @@ const nodeOk = (x: unknown): x is string =>
   typeof x === 'string' &&
   /^[a-zA-Z0-9._:-]{1,240}$/.test(x) &&
   !['.', '..', '__proto__', 'prototype', 'constructor'].includes(x);
+const eventNodeId = (value: unknown): string | undefined => {
+  const id = typeof value === 'number' && Number.isSafeInteger(value) ? String(value) : value;
+  return nodeOk(id) ? id : undefined;
+};
 const classOk = (x: unknown): x is string =>
   typeof x === 'string' &&
   x.trim().length > 0 &&
@@ -390,8 +394,8 @@ export class JobEngine extends EventEmitter {
     }
   }
   private setNode(s: IndexedStoredJob, node: unknown, reportedClass?: unknown) {
-    const id = typeof node === 'number' ? String(node) : node;
-    if (!nodeOk(id)) return;
+    const id = eventNodeId(node);
+    if (id === undefined) return;
     const j = s.job;
     if (j.nodeId !== id) {
       j.nodeId = id;
@@ -596,17 +600,19 @@ export class JobEngine extends EventEmitter {
     }
     return clone(await this.nodeFlight);
   }
-  async listModels(folder?: string): Promise<string[]> {
+  async listModels(folder?: string, signal?: AbortSignal): Promise<string[]> {
     if (folder !== undefined && !safePart(folder)) throw Error('Invalid model folder.');
     const v = await json(
       this.base,
       folder === undefined ? '/models' : '/models/' + encodeURIComponent(folder),
-      {},
+      { signal },
       this.httpMs,
       4 * 1024 * 1024,
     );
     if (!Array.isArray(v) || v.some((x) => typeof x !== 'string')) throw Error('Invalid model list.');
-    return v.slice(0, 20000);
+    // Transport already bounds the raw catalog to 4 MiB. Preserve its exact
+    // length here; the service emits only a bounded page.
+    return v;
   }
   async uploadMedia(input: { filename: string; bytes: Uint8Array; mime?: string; kind?: string }) {
     if (
@@ -679,7 +685,16 @@ export class JobEngine extends EventEmitter {
     )
       throw Error('Invalid or oversized effective workflow parameters.');
     checkGraph(input.workflow);
-    const sig = fingerprint([input.workflow, input.workflowId ?? null, input.params ?? {}]);
+    // Keep historical ordinary-run signatures readable; retries also bind the
+    // precise failed/cancelled parent, not just its often identical parameters.
+    const identity = [input.workflow, input.workflowId ?? null, input.params ?? {}];
+    if (input.retryOfJobId !== undefined) {
+      const parent = this.owned(input.scope, input.retryOfJobId);
+      if (!['failed', 'cancelled'].includes(parent.job.status) || parent.server !== this.base)
+        throw Error('Cannot retry a job outside its original device or terminal state.');
+      identity.push(input.retryOfJobId);
+    }
+    const sig = fingerprint(identity);
     const key = input.idempotencyKey && this.k(input.scope, input.idempotencyKey);
     if (key) {
       const flight = this.submitFlights.get(key);
@@ -749,6 +764,7 @@ export class JobEngine extends EventEmitter {
         promptId: id,
         label: input.label ?? input.workflowId ?? 'ComfyUI workflow',
         workflowId: input.workflowId,
+        retryOfJobId: input.retryOfJobId,
         params: input.params,
         status: 'submitting',
         createdAt: Date.now(),
@@ -851,7 +867,7 @@ export class JobEngine extends EventEmitter {
         ? 3
         : e.type === 'executed'
           ? 2
-          : ['progress', 'executing', 'execution_start', 'execution_cached'].includes(e.type)
+          : ['progress', 'progress_state', 'executing', 'execution_start', 'execution_cached'].includes(e.type)
             ? 1
             : 0;
     const priority = rank(m);
@@ -862,8 +878,8 @@ export class JobEngine extends EventEmitter {
       if (this.early.size >= 24) this.early.delete(this.early.keys().next().value!);
       slot = { at: now, messages: [] };
     }
-    if (m.type === 'progress') {
-      const old = slot.messages.findIndex((x) => x.type === 'progress' && x.data.node === m.data.node);
+    if (m.type === 'progress' || m.type === 'progress_state') {
+      const old = slot.messages.findIndex((x) => x.type === m.type && x.data.node === m.data.node);
       if (old >= 0) slot.messages.splice(old, 1);
     }
     if (slot.messages.length >= 16) {
@@ -939,11 +955,13 @@ export class JobEngine extends EventEmitter {
           this.checkTerminal(s, false);
           return;
         }
+        if (eventNodeId(d.node) === undefined) return;
         running();
         this.setNode(s, d.node);
         break;
       case 'progress':
         if (
+          eventNodeId(d.node) === undefined ||
           !Number.isFinite(d.value) ||
           !Number.isFinite(d.max) ||
           d.value < 0 ||
@@ -957,15 +975,46 @@ export class JobEngine extends EventEmitter {
         j.totalSteps = d.max;
         j.nodePercent = Math.round((d.value / d.max) * 100);
         break;
-      case 'executed':
-        running();
-        this.setNode(s, d.node);
-        if (nodeOk(String(d.node))) this.mergeOutputs(s, outputs(String(d.node), d.output));
-        if (s.textCaptureVersion === 1) {
-          const nodeId = Number.isSafeInteger(d.node) ? String(d.node) : d.node;
-          if (nodeOk(nodeId)) s.localText = addScopedTextOutput(s.localText, nodeId, d.output);
+      case 'progress_state': {
+        // Official ComfyUI publishes a map of non-pending nodes (including
+        // finished ones), not a percentage of the submitted graph.
+        if (!isObj(d.nodes)) return;
+        let chosen: { id: string; value: number; max: number } | undefined;
+        let count = 0, qualifying = 0;
+        for (const id in d.nodes) {
+          if (!Object.hasOwn(d.nodes, id)) continue;
+          if (++count > 2500) return;
+          const row = d.nodes[id];
+          if (!nodeOk(id) || !isObj(row) || row.state !== 'running' ||
+              (row.prompt_id !== undefined && row.prompt_id !== d.prompt_id) ||
+              (row.node_id !== undefined && eventNodeId(row.node_id) !== id) ||
+              !Number.isFinite(row.value) || !Number.isFinite(row.max) ||
+              row.value < 0 || row.max <= 0 || row.value > row.max) continue;
+          qualifying++;
+          if (!chosen || id === j.nodeId) chosen = { id, value: row.value, max: row.max };
         }
+        // Parallel nodes cannot identify one current step unless the
+        // previously attributed active node is explicitly present.
+        if (!chosen || (qualifying > 1 && chosen.id !== j.nodeId)) return;
+        if (j.status === 'running' && j.nodeId === chosen.id &&
+            j.step === chosen.value && j.totalSteps === chosen.max) return;
+        running();
+        this.setNode(s, chosen.id);
+        j.step = chosen.value;
+        j.totalSteps = chosen.max;
+        j.nodePercent = Math.round((chosen.value / chosen.max) * 100);
         break;
+      }
+      case 'executed': {
+        const nodeId = eventNodeId(d.node);
+        if (nodeId === undefined || !isObj(d.output)) return;
+        running();
+        this.setNode(s, nodeId);
+        this.mergeOutputs(s, outputs(nodeId, d.output));
+        if (s.textCaptureVersion === 1)
+          s.localText = addScopedTextOutput(s.localText, nodeId, d.output);
+        break;
+      }
       case 'execution_success':
         this.checkTerminal(s, true);
         return;
@@ -1046,6 +1095,7 @@ export class JobEngine extends EventEmitter {
     const observedOutputs = isObj(h.outputs) ? Object.entries(h.outputs) : undefined;
     const missingKnownMedia = new Set(s.job.outputs.map(o => o.id));
     for (const [n, v] of observedOutputs ?? []) {
+      if (!nodeOk(n)) continue;
       const refs = outputs(n, v);
       if (missingKnownMedia.size) for (const ref of refs) missingKnownMedia.delete(ref.id);
       this.mergeOutputs(s, refs);
@@ -1539,6 +1589,7 @@ export class JobEngine extends EventEmitter {
       scope,
       workflow: s.graph ?? await this.store.readGraph(id),
       workflowId: s.job.workflowId,
+      retryOfJobId: s.job.id,
       label: s.job.label,
       params: s.job.params,
       effectiveParams: s.effectiveParams,

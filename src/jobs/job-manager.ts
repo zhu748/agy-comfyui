@@ -841,6 +841,7 @@ export class JobManager extends EventEmitter {
     };
     this.ws.on("stopped", stopRecoveries);
     this.ws.on("endpoint_changing", stopRecoveries);
+    this.ws.on("close", () => { this.externalExecution = null; });
 
     this.ws.on("initial_open", () => {
       const epoch = this.identityEpoch;
@@ -862,6 +863,7 @@ export class JobManager extends EventEmitter {
 
     this.ws.on("reconnected", () => {
       const endpoint = this.client.getEndpointSignal?.();
+      const epoch = this.identityEpoch;
       void this.ws
         .refreshRunningIds(async () => {
           const q = await this.client.getQueue();
@@ -872,7 +874,7 @@ export class JobManager extends EventEmitter {
         })
         .catch(() => {})
         .finally(() => {
-          if (endpoint?.aborted) return;
+          if (endpoint?.aborted || epoch !== this.identityEpoch) return;
           void this.reconcileActiveJobs({ includeUnresolved: true }).catch(
             (err) => {
               logger.warn(
@@ -1975,7 +1977,9 @@ export class JobManager extends EventEmitter {
   private async reconcileHistoryEntry(job: ComfyJob, entry: any) {
     this.store.syncIfModifiedExternally();
     const live = this.store.getJob(job.id);
-    if (!entry || !live || live.promptId !== job.promptId || !this.current(live) || isTerminal(live.status)) return;
+    if (!entry || !live || live.promptId !== job.promptId || live.comfyUrl !== job.comfyUrl ||
+        live.studioScope !== job.studioScope || live.clientId !== job.clientId || live.origin !== job.origin ||
+        !this.current(live) || isTerminal(live.status)) return;
     job = live;
     if (!matchesNativePrompt(job, entry.prompt)) return;
     if (job.pendingPromptAck) {
@@ -1988,7 +1992,7 @@ export class JobManager extends EventEmitter {
       job = verified;
     }
 
-    const statusStr = String(entry?.status?.status_str || "");
+    const statusStr = entry?.status?.status_str;
     const messages = Array.isArray(entry?.status?.messages)
       ? entry.status.messages
       : [];
@@ -2000,22 +2004,18 @@ export class JobManager extends EventEmitter {
     if (statusStr === "error" || errTuple) {
       const errPayload = (errTuple?.[1] || {}) as Record<string, any>;
       const rawTraceback = Array.isArray(errPayload.traceback)
-        ? errPayload.traceback
+        ? errPayload.traceback.slice(-24)
             .filter((line: unknown): line is string => typeof line === "string")
-            .slice(-24)
-            .map((line: string) => (line.length > 400 ? `${line.slice(0, 400)}...` : line))
+            .map((line: string) => line.slice(0, 400))
         : undefined;
+      const field = (value: unknown, limit: number) => typeof value === "string" && value
+        ? value.slice(0, limit) : undefined;
       this.finalizeError(job, {
-        message: String(
-          errPayload.exception_message || "Execution failed (from history)",
-        ),
-        nodeId: errPayload.node_id ? String(errPayload.node_id) : undefined,
-        nodeType: errPayload.node_type
-          ? String(errPayload.node_type)
-          : undefined,
-        exceptionType: errPayload.exception_type
-          ? String(errPayload.exception_type)
-          : undefined,
+        message: field(errPayload.exception_message, 1600) || "Execution failed (from history)",
+        nodeId: typeof errPayload.node_id === "number" && Number.isSafeInteger(errPayload.node_id)
+          ? String(errPayload.node_id) : field(errPayload.node_id, 240),
+        nodeType: field(errPayload.node_type, 160),
+        exceptionType: field(errPayload.exception_type, 160),
         ...(rawTraceback && rawTraceback.length > 0 ? { traceback: rawTraceback } : {}),
       }, entry.outputs);
       return;
@@ -2173,8 +2173,17 @@ export class JobManager extends EventEmitter {
         queuePosition: 0,
         label: `已完成 · 耗时 ${(durationMs / 1000).toFixed(1)} 秒`,
       };
-      this.commitTerminal(job, "job_completed", assets, () => { committed = true; }, undefined, historyOutputs);
+      this.commitTerminal(job, "job_completed", assets, () => { committed = true; }, undefined, historyOutputs,
+        current => coversObservedMedia(current, refs));
       if (committed) this.store.pruneOldJobs(120);
+      else {
+        // The store reload under its lock may see additional WS evidence
+        // that arrived after our final archive-side check. Recheck history
+        // rather than publishing partial outputs or silently losing the job.
+        const current = this.store.getJob(job.id);
+        if (current && current.promptId === job.promptId && current.comfyUrl === job.comfyUrl &&
+            !coversObservedMedia(current, refs)) this.recoverEnd(current);
+      }
     } finally {
       stage?.dispose(committed);
       if (this.archiving.get(job.id) === abort) this.archiving.delete(job.id);
@@ -2261,9 +2270,14 @@ export class JobManager extends EventEmitter {
     if (!isTextOutputNodeId(nodeId)) return;
     const job = this.find(promptId);
     if (!job || isTerminal(job.status)) return;
-    const previous = job.observedMediaNodes ?? [];
-    if (previous.length < 32 && !previous.includes(nodeId))
-      this.persistAndNotify({ ...job, observedMediaNodes: [...previous, nodeId] });
+    const current = job.observedMediaNodes ?? [];
+    if (current.length >= 32 || current.includes(nodeId)) return;
+    try {
+      const updated = this.store.recordActiveJobMedia(job, nodeId);
+      if (updated) this.emit("job_updated", updated);
+    } catch {
+      logger.warn("job-manager", "ComfyUI media evidence could not be retained.");
+    }
   }
 
   private recordLiveText(promptId: string, nodeId: string, captured: CapturedTextOutput, found?: ComfyJob): void {
@@ -2315,12 +2329,13 @@ export class JobManager extends EventEmitter {
     onCommitted?: () => void,
     observed?: JobObservation,
     historyOutputs?: unknown,
+    mayCommit?: (live: ComfyJob) => boolean,
   ): boolean {
     delete job.pendingPromptAck;
     delete job.pendingAckSearchStoppedAt;
     delete job.observedMediaNodes;
     const actual = this.store.finishJob(job, assets, observed,
-      historyOutputs === undefined ? undefined : row => mergeHistoryText(row, historyOutputs));
+      historyOutputs === undefined ? undefined : row => mergeHistoryText(row, historyOutputs), mayCommit);
     const committed = actual === job && this.store.getJob(job.id) === actual;
     // Failed compare-and-swap must not clear recovery timers or resolve an
     // active waiter with this stale cancellation snapshot.
@@ -2387,15 +2402,25 @@ function coversObservedMedia(job: ComfyJob, refs: ComfyMediaRef[]): boolean {
 
 function promptIssues(value: unknown): ComfyJob["submissionIssues"] {
   if (!value || typeof value !== "object") return;
-  const issues = Object.entries(value).flatMap(([nodeId, entry]) => {
-    const errors = entry?.errors;
-    if (!Array.isArray(errors)) return [];
-    return errors.flatMap(error => typeof error?.message === "string" ? [{
-      nodeId: nodeId.slice(0, 128),
-      code: typeof error.type === "string" ? error.type.slice(0, 100) : undefined,
-      message: String(error.message + (typeof error.details === "string" ? " · " + error.details : "")).slice(0, 450),
-    }] : []);
-  }).slice(0, 25);
+  const issues: NonNullable<ComfyJob["submissionIssues"]> = [];
+  const rows = value as Record<string, { errors?: unknown } | null>;
+  for (const nodeId in rows) {
+    if (!Object.hasOwn(rows, nodeId)) continue;
+    const errors = rows[nodeId]?.errors;
+    if (!Array.isArray(errors)) continue;
+    for (const error of errors) {
+      if (typeof error?.message !== "string") continue;
+      const message = error.message.slice(0, 450);
+      const detail = typeof error.details === "string" && message.length < 447
+        ? " · " + error.details.slice(0, 447 - message.length) : "";
+      issues.push({
+        nodeId: nodeId.slice(0, 128),
+        code: typeof error.type === "string" ? error.type.slice(0, 100) : undefined,
+        message: message + detail,
+      });
+      if (issues.length === 25) return issues;
+    }
+  }
   return issues.length ? issues : undefined;
 }
 
@@ -2427,16 +2452,16 @@ export function extractMediaRefsFromOutputMap(
           typeof (item as any).filename !== "string"
         )
           continue;
-        const filename = String((item as any).filename);
-        const subfolder = String((item as any).subfolder || "");
-        if (!safePart(filename) || !safeSub(subfolder.replace(/\\/g, "/")))
-          continue;
-        const type = ((item as any).type || "output") as ComfyMediaRef["type"];
-        if (!["temp", "output", "input"].includes(type)) continue;
+        const filename = item.filename;
+        if (item.subfolder != null && typeof item.subfolder !== "string") continue;
+        const subfolder = (item.subfolder ?? "").replace(/\\/g, "/");
+        if (!safePart(filename) || !safeSub(subfolder)) continue;
+        const type = item.type ?? "output";
+        if (type !== "temp" && type !== "output" && type !== "input") continue;
         if (guessMediaKind(filename) === "unknown") continue;
         const key = JSON.stringify([
           type,
-          subfolder.replace(/\\/g, "/"),
+          subfolder,
           filename,
         ]);
         const ix = seen.get(key);
@@ -2451,13 +2476,13 @@ export function extractMediaRefsFromOutputMap(
         seen.set(key, results.length);
         results.push({
           filename,
-          subfolder: subfolder.replace(/\\/g, "/"),
+          subfolder,
           type,
           nodeId,
           kind: guessMediaKind(filename),
           format:
-            typeof (item as any).format === "string"
-              ? (item as any).format
+            typeof item.format === "string" && item.format.length <= 160
+              ? item.format
               : undefined,
         });
       }

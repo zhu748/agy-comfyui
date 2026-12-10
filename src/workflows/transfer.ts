@@ -141,14 +141,19 @@ export function exportWorkflowPresetZip(
     "api_prompt.json": strToU8(JSON.stringify(wf.apiPrompt, null, 2)),
   };
 
-  for (const rel of listSkillPackFiles(store.paths.skillsDir, wf.id)) {
+  const paths = listSkillPackFiles(store.paths.skillsDir, wf.id);
+  const rootEntries = Object.values(files);
+  let total = rootEntries.reduce((sum, bytes) => sum + bytes.byteLength, 0);
+  const tooLarge = () => Error("Preset zip exceeds size or entry limit.");
+  if (rootEntries.length + paths.length > MAX_ZIP_ENTRIES || total > MAX_ZIP_UNCOMPRESSED_BYTES)
+    throw tooLarge();
+  for (const rel of paths) {
     const content = readSkillPackFile(store.paths.skillsDir, wf.id, rel);
+    // Do not retain or continue reading the rest of an oversized preset.
+    total += Buffer.byteLength(content, "utf8");
+    if (total > MAX_ZIP_UNCOMPRESSED_BYTES) throw tooLarge();
     files[`skill/${rel}`] = strToU8(content);
   }
-
-  const entries = Object.values(files);
-  if (entries.length > MAX_ZIP_ENTRIES || entries.reduce((sum, bytes) => sum + bytes.byteLength, 0) > MAX_ZIP_UNCOMPRESSED_BYTES)
-    throw Error("Preset zip exceeds size or entry limit.");
   const zipped = zipSync(files, { level: 6 });
   return {
     filename: `${wf.id}-preset.zip`,

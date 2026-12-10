@@ -1,11 +1,11 @@
 // Projection of ComfyUI /object_info/<class>. No cached or workflow-supplied
 // schema, arbitrary property traversal, graph mutation, or prompt submission.
 import { createHmac } from 'node:crypto';
+import { DYNAMIC_COMBO_V3 as dynamic, dynamicComboChoiceSlots, dynamicComboOptions, selectedDynamicComboInputs } from '../workflows/input-schema.js';
 
 type Dict = Record<string, unknown>;
 const dict = (v: unknown): v is Dict => !!v && typeof v === 'object' && !Array.isArray(v);
 const own = (v: unknown, k: string) => dict(v) && Object.hasOwn(v, k) ? v[k] : undefined;
-const dynamic = 'COMFY_DYNAMICCOMBO_V3';
 function options(spec: unknown): readonly unknown[] | undefined {
   if (!Array.isArray(spec)) return;
   if (Array.isArray(spec[0])) return spec[0];
@@ -30,16 +30,16 @@ export function nodeChoicePage(def: unknown, query: ChoicePage, scope?: ChoiceSc
       return query.expectedRevision ? stale() : {code: 'CHOICE_PATH_NOT_FOUND', error: 'The parent is not a dynamic combo on this device.'};
     const key = path[i];
     let branch: unknown;
-    for (const b of options(spec) ?? []) {
+    for (const b of dynamicComboOptions(spec) ?? []) {
       if (own(b, 'key') !== key) continue;
       if (branch !== undefined) return query.expectedRevision ? stale() : {code: 'AMBIGUOUS_CHOICE_PATH', error: 'Duplicate dynamic branch key.'};
       branch = b;
     }
-    spec = specIn(own(branch, 'inputs'), path[i + 1]);
+    spec = specIn(selectedDynamicComboInputs(spec,key), path[i + 1]);
   }
-  const all = options(spec);
-  if (!all) return query.expectedRevision ? stale() : {code: 'CHOICE_LIST_UNAVAILABLE', error: 'No declared choice list at that exact path on this device.'};
   const isDynamic = Array.isArray(spec) && spec[0] === dynamic;
+  const all = isDynamic ? dynamicComboChoiceSlots(spec) : options(spec);
+  if (!all) return query.expectedRevision ? stale() : {code: 'CHOICE_LIST_UNAVAILABLE', error: 'No usable declared choice list at that exact path on this device.'};
   const search = query.search?.toLowerCase();
   // Hash only the projected stream for this exact query. Unrelated branch
   // declarations are not evidence, while a change outside the current page
@@ -48,22 +48,27 @@ export function nodeChoicePage(def: unknown, query: ChoicePage, scope?: ChoiceSc
     'node-choice-page/v1',scope.endpoint,scope.epoch,scope.nodeType,path,search??'',isDynamic,all.length,
   ]));
   const items: (string | number | boolean)[] = [];
-  let matched = 0, omittedCount = 0;
+  let matched = 0, omittedCount = 0, nextOffset = offset, bytes=0, pageEnded=false;
   for (const v of all) {
-    const value = isDynamic ? own(v, 'key') : v;
+    const value = v;
     const literal = typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value));
     if (search && (!literal || !String(value).toLowerCase().includes(search))) continue;
     if (fingerprint) fingerprint.update('\n').update(literal ? JSON.stringify(value) : 'null');
     const at = matched++;
-    if (at < offset || at - offset >= limit) continue;
-    if (!literal || typeof value === 'string' && Buffer.byteLength(value) > 1024) { omittedCount++; continue; }
-    items.push(value);
+    if (at < offset || at - offset >= limit || pageEnded) continue;
+    if (!literal || typeof value === 'string' &&
+      (Buffer.byteLength(value) > 1024 || isDynamic && (!value.length || value.length>256))) {
+      omittedCount++;nextOffset=at+1;continue;
+    }
+    const cost=Buffer.byteLength(JSON.stringify(value),'utf8')+12;
+    if(bytes+cost>52*1024){pageEnded=true;continue;}
+    bytes+=cost;items.push(value);nextOffset=at+1;
   }
   const revision = fingerprint?.digest('hex');
   if (query.expectedRevision && query.expectedRevision !== revision) return stale();
   return {choicePage: {path, kind: isDynamic ? 'dynamic_keys' : 'enum', total: all.length, matched,
     offset, limit, items, omittedCount, ...(revision ? {revision} : {}),
-    ...(offset + limit < matched ? {nextOffset:offset + limit} : {})}};
+    ...(nextOffset < matched ? {nextOffset} : {})}};
 }
 
 /** Only visit retained dynamic branches; never deep-clone discarded enumerations. */

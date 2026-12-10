@@ -95,7 +95,7 @@ export class HttpError extends Error {
   }
 }
 export function safeError(value: unknown): string {
-  return String(value ?? '')
+  return (typeof value === 'string' || typeof value === 'number' ? String(value) : '')
     .replace(/[A-Za-z]:[\\/][^\s]+/g, '[path]')
     .replace(/(?:bearer\s+|(?:api[_-]?key|token|secret|password)\s*[:=]\s*)[^\s,;}]+/gi, '[redacted]')
     .replace(/[\x00-\x1f\x7f]/g, ' ')

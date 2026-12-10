@@ -1,5 +1,5 @@
 import type { ParamKind, WorkflowParamSpec } from "../shared/types.js";
-import { seedInteger } from "./seed.js";
+import { isSeedInput, seedInteger, seedRangeFromInputSpec } from "./seed.js";
 import { DYNAMIC_COMBO_V3, dynamicComboChoiceSlots, parameterInputLookup, type resolveWorkflowInputSpec } from "./input-schema.js";
 
 export const WORKFLOW_PARAMETER_PAGE_LIMITS = Object.freeze({
@@ -42,6 +42,9 @@ export interface WorkflowParameterPageItem extends Partial<Record<Identifier, st
   min?: number;
   max?: number;
   step?: number;
+  /** Effective live unsigned 64-bit interval, lossless JSON decimal strings.
+   * When unavailable, a saved numeric hint is not evidence of a live range. */
+  seedRange?: { source: "live"; min: string; max: string } | { source: "unavailable" };
   loadAreaSlot?: string;
   omittedIdentifiers?: Identifier[];
   /** Source of the input declaration or fallback catalog. */
@@ -161,6 +164,16 @@ export function workflowParameterPage(
       const n = live === undefined && !dynamicPath ? param[bound] : live;
       if (typeof n === "number" && Number.isFinite(n) && (!(param.kind === "seed" || Number.isInteger(n)) || Number.isSafeInteger(n))) {
         enriched[bound] = n;
+      }
+    }
+    if (param.kind === "seed" && isSeedInput(param.inputName)) {
+      // Keep legacy numeric fields for older callers; newer clients should use
+      // this exact effective interval and never use a rounded decimal.
+      try {
+        const { min, max } = seedRangeFromInputSpec(spec);
+        enriched.seedRange = { source: "live", min: min.toString(), max: max.toString() };
+      } catch {
+        if (catalog) enriched.seedRange = { source: "unavailable" };
       }
     }
     return enriched;

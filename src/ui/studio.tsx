@@ -15,7 +15,7 @@ import type {
   WsStatusSnapshot,
 } from "../shared/types.js";
 import { formatBytesGb, formatDuration, t } from "./i18n.js";
-import { callServerJson, connectStudioApp, createStudioApp, retireStudioSizing, revealViewCode, resumeViewCode, ServerToolError } from "./rpc.js";
+import { callServerJson, connectStudioApp, createStudioApp, retireStudioApp, revealViewCode, resumeViewCode, ServerToolError } from "./rpc.js";
 import { classifySubmission, jobSubmissionState, legacyBatchStop, workflowIntentIdentity, type LegacyBatchStop, type SubmissionLookup } from "./submission-recovery.js";
 import { batchReadback, type BatchView } from "./batch-readback.js";
 import { BatchPreview, draftReadback, type DraftReadback, type ValidationReply } from "./workflow-readback.js";
@@ -25,7 +25,7 @@ import { useWorkflowEditor, type EditorParameter } from "./workflow-editor.js";
 import { JobTextPreviews } from "./job-text-output.js";
 import { DeviceQueueDrawer, isQueueAttachReceipt, useDeviceQueuePeek, type QueueAttachSelection } from "./device-queue.js";
 import { NodeCandidateReview } from "./node-candidate-review.js";
-import { LiveFrame, readBlob } from "./media.js";
+import { inlineMediaDataUrl, LiveFrame, readBlob } from "./media.js";
 import { JobDetails,RetryJob,type RetryLedger } from "./job-tools.js";
 import {
   IconStudio,
@@ -481,7 +481,12 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     });
     if(!fresh())return;
     setListFailure(null);
-    if(telemetry.current && studioEndpoint(telemetry.current)!==studioEndpoint(next))deviceVisit.current++;
+    if(telemetry.current && studioEndpoint(telemetry.current)!==studioEndpoint(next)){
+      deviceVisit.current++;
+      // Device-derived hints are not portable. Keep explicitly selected output
+      // IDs, rather than silently expanding an existing draft to all outputs.
+      setAvailableOutputs([]);setLiveChoicesState(null);
+    }
     if(telemetry.current?.linkedLegacy && !next.linkedLegacy){
       scopeEpoch.current++;lightboxVisit.current++;lightboxIdentity.current='';setConfirmDelete(null);rerunLedger.current.clear(); setDetailJob(null);setAssetAttach(false);setCopyFallback('');applyAssetParams.current=null;retryIntent.current.clear();setLightboxAsset(null);setLightboxDataUrl(null);setThumbUrls({});setFlowDetail(null);
       setSkillContent('');setSkillOpen(false);setSelectedWfId(null);setParamDraft({});attempt.current.clear();setTemplateReview(new Map());
@@ -566,11 +571,12 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       queuePeek.close();
       appRef.current = null;resetWatch.current=()=>{};
       document.removeEventListener('visibilitychange', refresh);
-      window.removeEventListener('pagehide', close);
+      window.removeEventListener('pagehide', retire);
     };
-    app.onteardown = async () => { retireStudioSizing(app); close(); return {}; };
+    const retire = () => { retireStudioApp(app); close(); };
+    app.onteardown = async () => { retire(); return {}; };
     document.addEventListener('visibilitychange',refresh);
-    window.addEventListener('pagehide',close);
+    window.addEventListener('pagehide',retire);
     void connectStudioApp(app).then(() => {
       if (closed) return;
       ready = true;
@@ -660,7 +666,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const pagedRevision=pagedWorkflow && listedWf?.editorPaging ? workflowRevision(listedWf.updatedAt) : undefined;
   const editor=useWorkflowEditor(appRef.current,pagedRevision && listedWf
     ? {id:listedWf.id,revision:pagedRevision,scope:scopeEpoch.current} : undefined,
-    tab==="workflows" && !staleTemplate,(id,prior)=>{noteTemplateReview(id,prior);void loadSnapshot();});
+    tab==="workflows" && !staleTemplate,deviceVisit.current,(id,prior)=>{noteTemplateReview(id,prior);void loadSnapshot();});
   const formReady=!!formIdentity && draftIdentity===formIdentity && (!pagedWorkflow || !!editor.page);
   const archivePending=!!pagedWorkflow && !!selectedWf && applyAssetParams.current?.id===selectedWf.id;
   const archiveBlocked=archivePending || archiveGap?.form===formIdentity;
@@ -735,8 +741,9 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         mode: "asset",
       })
         .then((res) => {
-          if (res.dataUrl && scope===scopeEpoch.current) {
-            setThumbUrls((prev) => Object.fromEntries([...Object.entries(prev).slice(-11),[asset.id,res.dataUrl!]]));
+          const dataUrl=inlineMediaDataUrl(res.dataUrl,"image");
+          if (dataUrl && scope===scopeEpoch.current) {
+            setThumbUrls((prev) => Object.fromEntries([...Object.entries(prev).slice(-11),[asset.id,dataUrl]]));
           }
         })
         .catch(() => {}).finally(()=>thumbBusy.current.delete(asset.id));
@@ -1320,6 +1327,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     const app=appRef.current,w=selectedWf;
     if(!app||!w||!formReady||editingBlocked||staleTemplate||runLock.current||Object.keys(uploadBlocks).length||attempt.current.has(w.id))return;
     const before = editEpoch.current, retry = retryIntent.current.get(w.id);
+    const navigation = visibleTab.current.revision, visit = deviceVisit.current;
     const key = retry?.key ?? crypto.randomUUID();
     const scope = scopeEpoch.current;
     const endpoint = studioEndpoint(telemetry.current);
@@ -1353,8 +1361,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       if(expected && !observed)throw Error(revisionNotConfirmed+" "+(lang==="en"
         ? "Nothing was submitted. Verify the server and template, then try again."
         : "未提交。请核实服务与模板后再试。"));
-      if(before!==editEpoch.current || !showWorkflowFeedback(w.id) || scope!==scopeEpoch.current ||
-        endpoint!==studioEndpoint(telemetry.current) ||
+      if(appRef.current!==app || before!==editEpoch.current || !showWorkflowFeedback(w.id) || scope!==scopeEpoch.current ||
+        navigation!==visibleTab.current.revision || visit!==deviceVisit.current || endpoint!==studioEndpoint(telemetry.current) ||
         w.updatedAt!==telemetry.current?.workflows.find(item=>item.id===w.id)?.updatedAt) {
         throw Error('验证期间输入已修改；未提交，请确认当前参数和设备。');
       }
@@ -1467,16 +1475,40 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       if (showWorkflowFeedback(id)) setStatusBanner(String(e));
     }
   };
-  const chooseOutputs = async () => {
-    const app = appRef.current, flow = selectedWf, before = editEpoch.current;
-    if (!app || !flow || flow.guarded) return;
-    if(pagedWorkflow){editor.showOutputs();return;}
-    try {
-      const result = await callServerJson<UiWorkflowSummary>(app, "comfyui_get_workflow", {workflowId:flow.id,includeOutputNodes:true});
-      if (before !== editEpoch.current || result.id!==flow.id) return;
-      setAvailableOutputs(result.outputNodes || []);
-      if (!result.outputNodes?.length) setStatusBanner("当前设备没有返回已声明的输出节点。");
-    } catch(error) { setStatusBanner(String(error)); }
+  const workflowReads = useRef({ liveChoices:0, includeOutputNodes:0, includeTopology:0 });
+  const readWorkflowView = async (kind:keyof typeof workflowReads.current) => {
+    const app=appRef.current, flow=selectedWf;
+    if(!app || !flow || (flow.guarded && kind!=="includeTopology") || detailsPending || staleTemplate)return;
+    if(kind==="includeOutputNodes" && pagedWorkflow){editor.showOutputs();return;}
+    const stamp=++workflowReads.current[kind], before=editEpoch.current;
+    const visit=deviceVisit.current,navigation=visibleTab.current.revision,scope=scopeEpoch.current;
+    const current=()=>workflowReads.current[kind]===stamp && appRef.current===app &&
+      scope===scopeEpoch.current && navigation===visibleTab.current.revision && showWorkflowFeedback(flow.id) &&
+      before===editEpoch.current && (kind==="includeTopology" || visit===deviceVisit.current) &&
+      telemetry.current?.workflows.find(item=>item.id===flow.id)?.updatedAt===flow.updatedAt;
+    try{
+      const result=await callServerJson<UiWorkflowSummary & {topology?:unknown[]}>(app,"comfyui_get_workflow",{
+        workflowId:flow.id,[kind]:true,...(kind==="includeTopology"?{liveChoices:false}:{}),
+      });
+      if(!current())return;
+      if(result.id!==flow.id || displayedWorkflowRevision(flow) && result.updatedAt!==flow.updatedAt)
+        throw Error(lang==="en"?"The returned workflow view did not match the template on screen.":"返回的工作流视图与当前模板不符。");
+      if(kind==="includeTopology"){setWfTopology({wfId:flow.id,nodes:result.topology??[]});return;}
+      if(kind==="includeOutputNodes"){
+        if(result.liveCatalogAvailable!==false && Array.isArray(result.outputNodes))setAvailableOutputs(result.outputNodes);
+        if(!result.outputNodes?.length || result.liveCatalogAvailable===false)
+          setStatusBanner(lang==="en"?"No live output catalog was confirmed. Existing output selections were kept."
+            :"未取得当前设备输出目录，保留现有选择。");
+        return;
+      }
+      if(result.liveCatalogAvailable!==true || !Array.isArray(result.params)){
+        setStatusBanner(lang==="en"?"Live ComfyUI choices could not be verified. Keeping the current choices."
+          :"未能核实当前 ComfyUI 的实时选项，保留现有选项。");
+        return;
+      }
+      setLiveChoicesState({wfId:flow.id,params:result.params});
+      setStatusBanner(lang==="en"?"Refreshed live model & sampler choices.":"已从当前 ComfyUI 刷新模型与采样器选项。");
+    }catch(e){if(current())setStatusBanner(e instanceof Error?e.message:String(e));}
   };
   const manageBatch = async (action: "pause" | "resume" | "cancel" | "retry_failed", batchId: string) => {
     const app = appRef.current;
@@ -1627,7 +1659,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       : selectedWf?.params || [];
   const shownOutputs=pagedWorkflow ? editor.outputs?.items??[] : availableOutputs;
   const toggleOutput=(id:string,checked:boolean)=>{
-    if(pagedWorkflow && !checked && outputNodes.length===1 && outputNodes[0]===id){
+    if(!checked && outputNodes.length===1 && outputNodes[0]===id){
       editEpoch.current++;setClearOutputsConfirm(true);return;
     }
     if(checked && outputNodes.length>=24){
@@ -2399,16 +2431,18 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
               <div class="wf-layout">
                 <aside class="wf-sidebar" aria-label="Workflow list">
                   {filteredWorkflows.map((wf) => (
-                    <div
+                    <button
+                      type="button"
                       key={wf.id}
                       class={`wf-item ${selectedWf?.id === wf.id ? "selected" : ""}`}
+                      aria-pressed={selectedWf?.id === wf.id}
                       onClick={() => setSelectedWfId(wf.id)}
                     >
-                      <div class="row" style={{ alignItems: "flex-start" }}>
+                      <span class="row" style={{ alignItems: "flex-start" }}>
                         <strong style={{ fontSize: "12.5px", lineHeight: 1.3 }}>{wf.name}</strong>
                         <span class="pill">{wf.sourceFormat.toUpperCase()}</span>
-                      </div>
-                      <div class="wf-item-meta">
+                      </span>
+                      <span class="wf-item-meta">
                         <span>{wf.category}</span>
                         <span>·</span>
                         <span class="mono">{wf.nodeCount} 节点</span>
@@ -2419,17 +2453,17 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                             · <IconCheck size={11} /> {lang==="en"?"Previously validated":"曾通过验证"}
                           </span>
                         )}
-                      </div>
+                      </span>
                       {wf.tags && wf.tags.length > 0 && (
-                        <div class="wf-tags">
+                        <span class="wf-tags">
                           {wf.tags.slice(0, 3).map((tag) => (
                             <span key={tag} class="tag-chip">
                               {tag}
                             </span>
                           ))}
-                        </div>
+                        </span>
                       )}
-                    </div>
+                    </button>
                   ))}
                 </aside>
 
@@ -2468,33 +2502,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                         {!selectedWf.guarded && !pagedWorkflow && (
                           <button
                             class="btn sm"
-                            onClick={() =>
-                              void callServerJson<UiWorkflowSummary>(
-                                appRef.current!,
-                                "comfyui_get_workflow",
-                                {
-                                  workflowId: selectedWf.id,
-                                  liveChoices: true,
-                                },
-                              )
-                                .then((res) => {
-                                  if(res.id!==selectedWf.id || !showWorkflowFeedback(selectedWf.id) ||
-                                    res.updatedAt!==undefined && res.updatedAt!==telemetry.current?.workflows.find(item=>item.id===res.id)?.updatedAt) return;
-                                  if(res.liveCatalogAvailable!==true){
-                                    setStatusBanner(lang==="en"
-                                      ? "Live ComfyUI choices could not be verified. Keeping the current choices."
-                                      : "未能核实当前 ComfyUI 的实时选项，保留现有选项。");
-                                    return;
-                                  }
-                                  setLiveChoicesState({ wfId: selectedWf.id, params: res.params || [] });
-                                  setStatusBanner(
-                                    lang === "en"
-                                      ? "Refreshed live model & sampler choices."
-                                      : "已从当前 ComfyUI 刷新模型与采样器选项。",
-                                  );
-                                })
-                                .catch((e) => setStatusBanner(String(e)))
-                            }
+                            onClick={()=>void readWorkflowView("liveChoices")}
                           >
                             <IconRefresh size={12} />
                             {t(lang, "refreshChoices")}
@@ -2507,19 +2515,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                               setWfTopology(null);
                               return;
                             }
-                            void callServerJson<{ topology?: any[] }>(
-                              appRef.current!,
-                              "comfyui_get_workflow",
-                              {
-                                workflowId: selectedWf.id,
-                                includeTopology: true,
-                                liveChoices: false,
-                              },
-                            )
-                              .then((res) =>
-                                setWfTopology({ wfId: selectedWf.id, nodes: res.topology || [] }),
-                              )
-                              .catch((e) => setStatusBanner(String(e)));
+                            void readWorkflowView("includeTopology");
                           }}
                         >
                           <IconTopology size={12} />
@@ -2973,7 +2969,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                     {!selectedWf.guarded && (
                       <div class="panel-section">
                         <div class="row">
-                          <button class="btn sm" type="button" onClick={() => void chooseOutputs()}>
+                          <button class="btn sm" type="button" onClick={() => void readWorkflowView("includeOutputNodes")}>
                             选择输出节点
                           </button>
                           <label class="check-chip">
@@ -3003,7 +2999,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                               ?"Live output catalog unavailable; keeping the current selection.":"未取得当前设备输出目录，保留现有选择。"}</span>}
                           </div>
                         )}
-                        {pagedWorkflow && !!outputNodes.length && (
+                        {!!outputNodes.length && (
                           <p class="muted">{lang==="en"?"Selected output IDs: ":"已选输出 ID："}<code>{outputNodes.join(", ")}</code>{" "}
                             <button class="btn sm" onClick={()=>{editEpoch.current++;setClearOutputsConfirm(true);}}>
                               {lang==="en"?"Change to all outputs…":"改为运行全部输出…"}

@@ -4,8 +4,17 @@ import { spawn } from "node:child_process";
 import { mkdtemp, rm, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+const studioUri = "ui://agy-comfyui/studio.html";
+const mimeType = "text/html;profile=mcp-app";
+const integrationTools = [
+  "comfyui_control",
+  "comfyui_run_workflow",
+  "comfyui_bind_chat",
+  "comfyui_open_panel",
+  "comfyui_find_submission",
+];
 export async function verifyRuntime(stage, expectedVersion) {
-  const spec = JSON.parse(await readFile(path.join(stage, "mcp_config.json"), "utf8")).mcpServers;
+  const spec = JSON.parse(await readFile(path.join(stage, "mcp_config.json"), "utf8"))?.mcpServers;
   const cfg = spec?.comfyui;
   if (
     !cfg ||
@@ -19,6 +28,10 @@ export async function verifyRuntime(stage, expectedVersion) {
     throw Error("Expected one canonical local stdio entrypoint in mcp_config.json.");
   if (cfg.env?.AGY_COMFYUI_PLUGIN_DATA !== "${PLUGIN_DATA}")
     throw Error("Expected AGY_COMFYUI_PLUGIN_DATA to bind the host's ${PLUGIN_DATA} in mcp_config.json.");
+  if (!cfg.tools || typeof cfg.tools !== "object" || Array.isArray(cfg.tools) ||
+      cfg.tools.comfyui_wait_job?.background !== "always")
+    throw Error("Expected comfyui_wait_job to be configured for background execution.");
+  const expectedTools = new Set([...integrationTools, ...Object.keys(cfg.tools)]);
   const configuredEntry = cfg.args[0].replace("${PLUGIN_ROOT}", stage);
   const dir = await mkdtemp(path.join(tmpdir(), "agy-runtime-preflight-"));
   const env = {
@@ -34,7 +47,6 @@ export async function verifyRuntime(stage, expectedVersion) {
     AGY_COMFYUI_PLUGIN_DATA: path.join(dir, "plugin-data"),
     AGY_COMFYUI_PREFLIGHT: "1",
     AGY_COMFYUI_NO_POINTER: "1",
-    AGY_COMFYUI_DATA_DIR: path.join(dir, "shared"),
     AGY_COMFY_HOME: path.join(dir, "studio"),
     TMPDIR: dir,
     TMP: dir,
@@ -122,14 +134,13 @@ export async function verifyRuntime(stage, expectedVersion) {
       );
     send({ method: "notifications/initialized" });
     const tools = await call("tools/list");
-    for (const name of [
-      "comfyui_control",
-      "comfyui_run_workflow",
-      "comfyui_bind_chat",
-      "comfyui_open_panel",
-      "comfyui_find_submission",
-    ]) {
-      if (!tools?.tools?.some((t) => t.name === name))
+    if (!Array.isArray(tools?.tools) || tools.nextCursor)
+      throw Error("Expected a complete staged MCP tool inventory in one response.");
+    const names = new Set(tools.tools.map(t => t?.name));
+    if (names.has(undefined) || names.size !== tools.tools.length)
+      throw Error("Staged MCP tool inventory has missing or duplicate names.");
+    for (const name of expectedTools) {
+      if (!names.has(name))
         throw Error("Staged MCP is missing required integration tool: " + name);
     }
     if (tools.tools.some((t) => /^comfyui_session_/.test(t.name)))
@@ -139,19 +150,30 @@ export async function verifyRuntime(stage, expectedVersion) {
         (x) => x.type === "global" || x.type === "aux_pane",
       ),
     );
-    if (portals.length !== 1 || portals[0].name !== "comfyui_open_panel")
+    const entries = portals[0]?._meta?.["com.google.antigravity/ui"]?.entrypoints ?? [];
+    if (portals.length !== 1 || portals[0].name !== "comfyui_open_panel" ||
+        portals[0]._meta?.ui?.resourceUri !== studioUri ||
+        entries.filter(e => e?.type === "global").length !== 1 ||
+        entries.filter(e => e?.type === "aux_pane").length !== 1)
       throw Error("Expected only the existing Studio as a native navigation entrypoint.");
     const resources = await call("resources/list");
     const appResources =
-      resources?.resources?.filter((r) => r.mimeType === "text/html;profile=mcp-app") || [];
-    if (appResources.length !== 2) throw Error("Expected exactly one Studio and one inline card.");
+      resources?.resources?.filter((r) => r.mimeType === mimeType) || [];
+    if (appResources.length !== 2 || resources.nextCursor)
+      throw Error("Expected exactly one Studio and one inline card.");
     for (const name of ["studio", "inline-card"]) {
       const uri = "ui://agy-comfyui/" + name + ".html";
-      if (!resources?.resources?.some((r) => r.uri === uri && r.mimeType === "text/html;profile=mcp-app"))
+      if (!appResources.some((r) => r.uri === uri))
         throw Error("Missing bundled MCP App resource: " + uri);
+      const expectedFile = path.join(stage, "dist", "ui", name + ".html");
+      const expectedHtml = await readFile(expectedFile, "utf8").catch(() => {
+        throw Error("Missing packaged app HTML: " + uri);
+      });
       const resource = await call("resources/read", { uri });
-      if (typeof resource?.contents?.[0]?.text !== "string" || !/<html\b/i.test(resource.contents[0].text))
-        throw Error("Unreadable MCP App resource: " + uri);
+      const content = resource?.contents?.[0];
+      if (resource?.contents?.length !== 1 || content?.uri !== uri ||
+          content.mimeType !== mimeType || !/<html\b/i.test(expectedHtml) || content.text !== expectedHtml)
+        throw Error("Served MCP App does not match packaged HTML: " + uri);
     }
   } finally {
     if (child && exit) {

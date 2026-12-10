@@ -677,10 +677,11 @@ export class PluginStore {
         job.promptId = current.promptId;
       }
       if (current && (current.revision ?? 0) !== (job.revision ?? 0)) {
-        // Ordinary stale progress writes cannot remove freshly captured text
-        // from another process. Text observations use updateActiveJobText.
+        // Preserve evidence committed by a peer after this progress
+        // snapshot; it may prevent a premature terminal history commit.
         job.textOutputs = current.textOutputs;
         job.textRetention = current.textRetention;
+        job.observedMediaNodes = current.observedMediaNodes;
       }
       job.revision = (current?.revision ?? 0) + 1;
       if (current?.notifiedAgent) job.notifiedAgent = true;
@@ -700,6 +701,22 @@ export class PluginStore {
       const job = { ...live };
       if (!merge(job)) return;
       job.revision = (live.revision ?? 0) + 1;
+      this.state.jobs[job.id] = job;
+      this.save();
+      return job;
+    });
+  }
+
+  /** Evidence can arrive concurrently with other progress and history writes. */
+  recordActiveJobMedia(observed: ComfyJob, nodeId: string): ComfyJob | undefined {
+    return this.change(() => {
+      const live = this.state.jobs[observed.id];
+      if (!live || live.promptId !== observed.promptId || live.comfyUrl !== observed.comfyUrl ||
+          live.studioScope !== observed.studioScope || live.status === "completed" ||
+          live.status === "failed" || live.status === "canceled") return;
+      const previous = live.observedMediaNodes ?? [];
+      if (previous.length >= 32 || previous.includes(nodeId)) return;
+      const job = { ...live, observedMediaNodes: [...previous, nodeId], revision: (live.revision ?? 0) + 1 };
       this.state.jobs[job.id] = job;
       this.save();
       return job;
@@ -891,6 +908,7 @@ export class PluginStore {
     job: ComfyJob, assets: AssetRecord[] = [],
     observed?: { revision: number; promptId: string; comfyUrl?: string },
     mergeText?: (job: ComfyJob) => void,
+    mayCommit?: (live: ComfyJob) => boolean,
   ): ComfyJob {
     return this.change(() => {
       const prev = this.state.jobs[job.id];
@@ -902,6 +920,7 @@ export class PluginStore {
       if (observed && ((prev.revision ?? 0) !== observed.revision ||
         prev.promptId !== observed.promptId || prev.comfyUrl !== observed.comfyUrl))
         return prev;
+      if (mayCommit && !mayCommit(prev)) return prev;
       if (mergeText || (prev.revision ?? 0) !== (job.revision ?? 0)) {
         job.textOutputs = prev.textOutputs;
         job.textRetention = prev.textRetention;

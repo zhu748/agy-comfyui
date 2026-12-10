@@ -33,6 +33,8 @@ export interface Job {
   promptId?: string;
   label: string;
   workflowId?: string;
+  /** Exact parent of an explicit retry. Never copied to the Comfy request. */
+  retryOfJobId?: string;
   params?: Record<string, unknown>;
   status: JobStatus;
   nodeId?: string;
@@ -55,6 +57,8 @@ export interface Job {
 export const validNotificationTag = (v: unknown): v is string =>
   typeof v === 'string' && /^[A-Za-z0-9_.:-]{1,145}$/.test(v);
 export interface RunInput {
+  /** Internal retry provenance, not an agent-supplied workflow parameter. */
+  retryOfJobId?: string;
   workflow: Workflow;
   workflowId?: string;
   label?: string;

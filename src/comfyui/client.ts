@@ -6,8 +6,8 @@ import path from "node:path";
 import locks from "proper-lockfile";
 import type { ComfyMediaRef, ComfySystemStats } from "../shared/types.js";
 import { atomicWriteJson, guessMimeType } from "../config/paths.js";
-import { assertAllowedComfyUrl } from "./discovery.js";
-import { projectComfySystemStats } from "./system-stats.js";
+import { assertAllowedComfyUrl, isComfyQueueRows } from "./discovery.js";
+import { hasComfySystemStats, projectComfySystemStats } from "./system-stats.js";
 
 export interface ComfyQueueResponse {
   queue_running: Array<[number, string, unknown, unknown?, unknown?]>;
@@ -399,10 +399,8 @@ export class ComfyClient {
   }
 
   async getSystemStats(signal?: AbortSignal): Promise<ComfySystemStats> {
-    const stats = await this.readCoreRoute("/system_stats", signal, (value): value is ComfySystemStats => {
-      const row = value as Partial<ComfySystemStats> | undefined;
-      return !!row?.system && typeof row.system === "object" && !Array.isArray(row.system) && Array.isArray(row.devices);
-    }, "Endpoint did not return ComfyUI system_stats", true);
+    const stats = await this.readCoreRoute("/system_stats", signal, hasComfySystemStats,
+      "Endpoint did not return ComfyUI system_stats", true);
     return projectComfySystemStats(stats);
   }
 
@@ -463,11 +461,9 @@ export class ComfyClient {
   }
 
   private async readQueue(signal: AbortSignal | undefined, prepareWrite: boolean): Promise<ComfyQueueResponse> {
-    const usable = (rows: unknown) => Array.isArray(rows) &&
-      rows.every(row => Array.isArray(row) && typeof row[1] === "string" && !!row[1]);
     return this.readCoreRoute("/queue", signal, (value): value is ComfyQueueResponse => {
       const row = value as Partial<ComfyQueueResponse> | undefined;
-      return usable(row?.queue_running) && usable(row?.queue_pending);
+      return isComfyQueueRows(row?.queue_running) && isComfyQueueRows(row?.queue_pending);
     }, "Endpoint did not return a valid ComfyUI queue.", prepareWrite);
   }
 

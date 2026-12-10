@@ -1011,6 +1011,9 @@ input[type="checkbox"] {
 
 .wf-item {
   position: relative;
+  color: inherit;
+  font: inherit;
+  text-align: start;
   padding: 8px 10px;
   cursor: pointer;
   border-radius: var(--agy-radius);
@@ -1026,6 +1029,11 @@ input[type="checkbox"] {
 .wf-item:hover {
   background: var(--agy-surface-hover);
   border-color: color-mix(in srgb, var(--agy-border) 55%, var(--agy-accent) 45%);
+}
+
+.wf-item:focus-visible {
+  outline: 2px solid var(--agy-accent);
+  outline-offset: -2px;
 }
 
 .wf-item.selected {

@@ -878,10 +878,12 @@ async function applyCheckedUpdate(options: UpdateOptions, root: string): Promise
     if (parsedRemote.version !== check.remoteVersion) {
       throw new Error("获取的插件清单版本与本次检查不一致，未合并。请重新检查。");
     }
-    // A broken release must not move HEAD and then fail validation.
+    // A symbolic link is also a Git blob. Accept only regular tracked files,
+    // before moving HEAD or replacing the currently installed runtime.
     for (const rel of REQUIRED_RUNTIME_FILES) {
-      if (runGit(info.pluginRoot, ["cat-file", "-t", `${fetched}:${rel}`], 5000) !== "blob") {
-        throw new Error(`origin/${branch} 缺少运行文件 ${rel}。`);
+      const entry = runGit(info.pluginRoot, ["ls-tree", "--full-tree", fetched, "--", rel], 5000);
+      if (!/^100(?:644|755) blob [a-f0-9]+\t/.test(entry)) {
+        throw new Error(`origin/${branch} 缺少常规运行文件 ${rel}，未更新。`);
       }
     }
     // A maintainer's local main may contain additional commits; 'merge --ff-only'
@@ -901,9 +903,15 @@ async function applyCheckedUpdate(options: UpdateOptions, root: string): Promise
       if (branchHead) runGit(info.pluginRoot,["switch","--no-guess","--no-overwrite-ignore","--",branch],25000);
       else runGit(info.pluginRoot,["switch","--no-overwrite-ignore","--create",branch,fetched],25000);
     }
-    if (branchHead && branchHead !== fetched) runGit(info.pluginRoot, ["merge", "--ff-only", fetched], 25000);
+    // Fast-forwarding normally overwrites ignored files when the incoming ref
+    // tracks the same path. Treat those files as operator data, not disposable
+    // build output.
+    if (branchHead && branchHead !== fetched)
+      runGit(info.pluginRoot, ["merge", "--ff-only", "--no-overwrite-ignore", fetched], 25000);
     const newVersion = validateExtractedPluginDir(info.pluginRoot);
     const newSha = runGit(info.pluginRoot, ["rev-parse", "HEAD"], 5000);
+    if (newSha.toLowerCase() !== remoteCommitSha || newVersion !== check.remoteVersion)
+      throw Error("更新后本地提交或版本与目标不一致，请核对工作区。");
     const now = new Date().toISOString();
     writeUpdateState(options.dataDir, {
       pluginRoot: info.pluginRoot,

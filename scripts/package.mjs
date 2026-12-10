@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { gatherPackageEntries, preparePackageEntry, gitPackagePaths } from './package-snapshot.mjs';
 import { createHash } from 'node:crypto';
 import { releasePathRegistry } from './windows/release-paths.mjs';
+import { verifyRuntime } from './windows/verify-runtime.mjs';
 import { execFileSync } from 'node:child_process';
 const root = fileURLToPath(new URL('..', import.meta.url)),
   args = process.argv.slice(2);
@@ -12,6 +13,9 @@ if (args.length && !(args.length === 2 && args[0] === '--out'))
   throw Error('Usage: node scripts/package.mjs [--out directory]');
 const dest = path.resolve(args[1] || path.join(root, 'release')),
   ver = JSON.parse(await readFile(path.join(root, 'plugin.json'), 'utf8')).version;
+// A valid manifest can still advertise a stale tool or a dangling UI entry.
+// Fail before creating ZIPs even when package is run without the verify task.
+await verifyRuntime(root, ver);
 await mkdir(dest, { recursive: true });
 // Generate the inventory from the exact binaries about to be shipped, not a hand-written capability list.
 const inventory=execFileSync(process.execPath,[path.join(root,'scripts/verify/inventory.mjs'),root],{cwd:root,encoding:'utf8'});

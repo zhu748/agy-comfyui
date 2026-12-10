@@ -68,6 +68,29 @@ try {
   };
   const endpoint=url+'/api';
   assert.equal((await call('connect',{url:endpoint,autoDetect:false})).connected,true);
+  // R21: use the device's raw numeric tokens here; JSON numbers above
+  // MAX_SAFE_INTEGER must never be compared after binary64 rounding.
+  const noiseInfo=JSON.parse(await (await read('/api/object_info/RandomNoise')).text(),
+    (k,v,ctx)=>typeof v==='number' && (k==='min'||k==='max') ? ctx.source : v);
+  const bounds=noiseInfo.RandomNoise.input.required.noise_seed[1];
+  assert.deepEqual([bounds.min,bounds.max], ['0','18446744073709551615']);
+  const seeded=(await call('import_workflow',{name:'Seed range evidence',autoValidate:false,
+    workflowJson:{1:{class_type:'RandomNoise',inputs:{noise_seed:'18446744073709551612'}}}})).workflow;
+  const readSeeds=await call('get_workflow',{workflowId:seeded.id,liveChoices:true,
+    parameterView:{kind:'seed',includeSeedRange:true}});
+  assert.deepEqual(readSeeds.parameterPage.items.map(r=>r.seedRange),[{source:'live',min:bounds.min,max:bounds.max}]);
+  assert.ok(!JSON.stringify(readSeeds).includes('18446744073709551612'));
+  for(const tool of ['get_queue','system_info']){
+    const summary=await call(tool,{expectedComfyUrl:endpoint});
+    assert.equal(summary.url,endpoint);
+    assert.deepEqual(tool==='get_queue'?[summary.runningCount,summary.pendingCount]:
+      [summary.queue.runningCount,summary.queue.pendingCount],[0,0]);
+    const denied=await client.callTool({name:'comfyui_'+tool,arguments:{expectedComfyUrl:url}});
+    assert.equal(denied.isError,true);
+    assert.equal((denied.structuredContent??JSON.parse(denied.content[0].text)).code,'COMFY_ENDPOINT_MISMATCH');
+  }
+  assert.deepEqual(await (await read('/api/history')).json(),{});
+  console.log('PASS real /api/RandomNoise UINT64 seed bounds exactly match raw object_info; both queue/system tools reject the wrong mount and return the selected empty device queue. No prompt submitted.');
   const expectedFolders=(await (await read('/api/models')).json()).sort();
   assert.ok(expectedFolders.includes('checkpoints') && expectedFolders.length>2);
   const catalog=await call('list_models',{expectedComfyUrl:endpoint,limit:2});

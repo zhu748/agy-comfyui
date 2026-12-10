@@ -8528,7 +8528,7 @@ var require_formats = __commonJS({
     }
     exports.fullFormats = {
       // date: http://tools.ietf.org/html/rfc3339#section-5.6
-      date: fmtDef(date6, compareDate),
+      date: fmtDef(date7, compareDate),
       // date-time: http://tools.ietf.org/html/rfc3339#section-5.6
       time: fmtDef(getTime(true), compareTime),
       "date-time": fmtDef(getDateTime(true), compareDateTime),
@@ -8594,7 +8594,7 @@ var require_formats = __commonJS({
     }
     var DATE = /^(\d\d\d\d)-(\d\d)-(\d\d)$/;
     var DAYS = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    function date6(str) {
+    function date7(str) {
       const matches = DATE.exec(str);
       if (!matches)
         return false;
@@ -8663,7 +8663,7 @@ var require_formats = __commonJS({
       const time3 = getTime(strictTimeZone);
       return function date_time(str) {
         const dateTime = str.split(DATE_TIME_SEPARATOR);
-        return dateTime.length === 2 && date6(dateTime[0]) && time3(dateTime[1]);
+        return dateTime.length === 2 && date7(dateTime[0]) && time3(dateTime[1]);
       };
     }
     function compareDateTime(dt1, dt2) {
@@ -12653,7 +12653,7 @@ var HttpError = class extends Error {
   }
 };
 function safeError(value) {
-  return String(value ?? "").replace(/[A-Za-z]:[\\/][^\s]+/g, "[path]").replace(/(?:bearer\s+|(?:api[_-]?key|token|secret|password)\s*[:=]\s*)[^\s,;}]+/gi, "[redacted]").replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 400);
+  return (typeof value === "string" || typeof value === "number" ? String(value) : "").replace(/[A-Za-z]:[\\/][^\s]+/g, "[path]").replace(/(?:bearer\s+|(?:api[_-]?key|token|secret|password)\s*[:=]\s*)[^\s,;}]+/gi, "[redacted]").replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 400);
 }
 var errorIdentifier = (x) => typeof x === "string" && /^[a-z0-9_.:-]{1,64}$/i.test(x);
 function promptErrorSummary(v) {
@@ -43090,11 +43090,6 @@ function seedInteger(value) {
 function seedValue(seed) {
   return seed <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(seed) : seed.toString();
 }
-function validateSeed(value, min, max2) {
-  const seed = seedInteger(value);
-  if (seed === void 0) return false;
-  return seed >= (seedInteger(min) ?? 0n) && seed <= (seedInteger(max2) ?? MAX_SEED);
-}
 function schemaSeedBound(value, isMin) {
   if (value === void 0) return isMin ? 0n : MAX_SEED;
   if (typeof value === "string" && /^-?\d{1,128}$/.test(value)) return BigInt(value);
@@ -43104,16 +43099,34 @@ function schemaSeedBound(value, isMin) {
   }
   throw Error("\u5F53\u524D\u8BBE\u5907\u7684 Seed \u8303\u56F4\u65E0\u6CD5\u7CBE\u786E\u8BFB\u53D6\u3002");
 }
-function deviceSeedRange(catalog, nodeType, inputName) {
-  const def = Object.hasOwn(catalog, nodeType) ? catalog[nodeType] : void 0;
-  const spec = [def?.input?.required, def?.input?.optional].find((group) => group && Object.hasOwn(group, inputName))?.[inputName];
-  if (!Array.isArray(spec) || spec[0] !== "INT") throw Error("\u5F53\u524D\u8BBE\u5907\u6CA1\u6709\u5C06\u8BE5 Seed \u58F0\u660E\u4E3A\u6574\u6570\u8F93\u5165\u3002");
-  const lower = schemaSeedBound(spec[1]?.min, true);
-  const upper = schemaSeedBound(spec[1]?.max, false);
+function seedRange(minimum, maximum) {
+  const lower = schemaSeedBound(minimum, true);
+  const upper = schemaSeedBound(maximum, false);
   const min = lower < 0n ? 0n : lower;
   const max2 = upper > MAX_SEED ? MAX_SEED : upper;
   if (min > max2) throw Error("\u5F53\u524D\u8BBE\u5907\u7684 Seed \u8303\u56F4\u4E0D\u5305\u542B\u6709\u6548\u7684\u65E0\u7B26\u53F7 64 \u4F4D\u6574\u6570\u3002");
   return { min, max: max2 };
+}
+function seedRangeFromInputSpec(spec) {
+  if (!Array.isArray(spec) || spec[0] !== "INT") throw Error("\u5F53\u524D\u8BBE\u5907\u6CA1\u6709\u5C06\u8BE5 Seed \u58F0\u660E\u4E3A\u6574\u6570\u8F93\u5165\u3002");
+  if (spec[1] !== void 0 && (!spec[1] || typeof spec[1] !== "object" || Array.isArray(spec[1])))
+    throw Error("\u5F53\u524D\u8BBE\u5907\u7684 Seed \u8303\u56F4\u65E0\u6CD5\u7CBE\u786E\u8BFB\u53D6\u3002");
+  return seedRange(spec[1]?.min, spec[1]?.max);
+}
+function validateSeedForInputSpec(value, spec) {
+  const seed = seedInteger(value);
+  if (seed === void 0) return false;
+  try {
+    const { min, max: max2 } = seedRangeFromInputSpec(spec);
+    return seed >= min && seed <= max2;
+  } catch {
+    return false;
+  }
+}
+function deviceSeedRange(catalog, nodeType, inputName) {
+  const def = Object.hasOwn(catalog, nodeType) ? catalog[nodeType] : void 0;
+  const spec = [def?.input?.required, def?.input?.optional].find((group) => group && Object.hasOwn(group, inputName))?.[inputName];
+  return seedRangeFromInputSpec(spec);
 }
 function randomSeedInRange({ min, max: max2 }) {
   return seedValue(distinctSeeds(min, max2, 1)[0]);
@@ -43185,8 +43198,59 @@ import path6 from "node:path";
 import fs5 from "node:fs";
 import os2 from "node:os";
 import path5 from "node:path";
+
+// src/comfyui/system-stats.ts
+var fields = {
+  systemText: [
+    "os",
+    "comfyui_version",
+    "python_version",
+    "pytorch_version",
+    "required_frontend_version",
+    "installed_templates_version",
+    "required_templates_version"
+  ],
+  systemNumbers: ["ram_total", "ram_free"],
+  deviceNumbers: ["index", "vram_total", "vram_free", "torch_vram_total", "torch_vram_free"]
+};
+function statsObject(value) {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+function hasComfySystemStats(value) {
+  return statsObject(value) && statsObject(value.system) && Array.isArray(value.devices);
+}
+function selectFields(source, textKeys, numberKeys) {
+  const entries = [];
+  for (const key2 of textKeys) {
+    const value = source[key2];
+    if (typeof value === "string") entries.push([key2, value.slice(0, 300)]);
+  }
+  for (const key2 of numberKeys) {
+    const value = source[key2];
+    if (typeof value === "number" && Number.isFinite(value)) entries.push([key2, value]);
+  }
+  return Object.fromEntries(entries);
+}
+function projectComfySystemStats(raw) {
+  if (!hasComfySystemStats(raw))
+    throw Error("Endpoint did not return ComfyUI system stats.");
+  return {
+    system: {
+      ...selectFields(raw.system, fields.systemText, fields.systemNumbers),
+      ...typeof raw.system.embedded_python === "boolean" ? { embedded_python: raw.system.embedded_python } : {}
+    },
+    devices: raw.devices.slice(0, 32).filter(statsObject).map((device) => ({
+      ...selectFields(device, [], fields.deviceNumbers),
+      name: typeof device.name === "string" ? device.name.slice(0, 300) : "",
+      type: typeof device.type === "string" ? device.type.slice(0, 300) : ""
+    }))
+  };
+}
+
+// src/comfyui/discovery.ts
 var LOOPBACK_HOSTS = /* @__PURE__ */ new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 var COMMON_PORTS = [8188, 8e3, 8189, 8190];
+var MAX_PORT_LOCK_BYTES = 64 * 1024;
 function normalizeBaseUrl(rawUrl) {
   const trimmed = rawUrl.trim();
   const withProto = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
@@ -43279,7 +43343,24 @@ function readPortLocks(lockDirs = getPortLockDirs()) {
       if (!Number.isInteger(port) || port <= 0 || port > 65535) continue;
       const filePath = path5.join(dir, file3);
       try {
-        const raw = JSON.parse(fs5.readFileSync(filePath, "utf8"));
+        const flags = fs5.constants.O_RDONLY | (process.platform === "win32" ? 0 : fs5.constants.O_NOFOLLOW | fs5.constants.O_NONBLOCK);
+        const fd2 = fs5.openSync(filePath, flags);
+        let raw;
+        try {
+          const st = fs5.fstatSync(fd2);
+          if (!st.isFile() || st.size > MAX_PORT_LOCK_BYTES) continue;
+          const bytes = Buffer.allocUnsafe(MAX_PORT_LOCK_BYTES + 1);
+          let read2 = 0;
+          while (read2 < bytes.length) {
+            const n = fs5.readSync(fd2, bytes, read2, bytes.length - read2, read2);
+            if (!n) break;
+            read2 += n;
+          }
+          if (read2 > MAX_PORT_LOCK_BYTES) continue;
+          raw = JSON.parse(bytes.toString("utf8", 0, read2));
+        } finally {
+          fs5.closeSync(fd2);
+        }
         const pid = typeof raw?.pid === "number" ? raw.pid : void 0;
         if (!isPidAlive(pid)) continue;
         results.push({
@@ -43338,7 +43419,7 @@ async function probeComfyEndpoint(url2, timeoutMs = 1500) {
       } catch {
         continue;
       }
-      if (route.endsWith("/system_stats") && data?.system && typeof data.system === "object" && !Array.isArray(data.system) && Array.isArray(data.devices) || route.endsWith("/queue") && Array.isArray(data?.queue_running) && Array.isArray(data?.queue_pending))
+      if (route.endsWith("/system_stats") && hasComfySystemStats(data) || route.endsWith("/queue") && isComfyQueueRows(data?.queue_running) && isComfyQueueRows(data?.queue_pending))
         return { reachable: true, latencyMs: Date.now() - start };
     }
     return { reachable: false, error: "Not a recognized ComfyUI API" };
@@ -43348,6 +43429,7 @@ async function probeComfyEndpoint(url2, timeoutMs = 1500) {
     clearTimeout(timer);
   }
 }
+var isComfyQueueRows = (rows) => Array.isArray(rows) && rows.every((row) => Array.isArray(row) && typeof row[1] === "string" && !!row[1]);
 async function discoverComfyEndpoints(options2 = {}) {
   const timeoutMs = options2.timeoutMs ?? 1200;
   const allowRemote = options2.allowRemote ?? false;
@@ -43422,54 +43504,6 @@ async function selectBestComfyEndpoint(options2 = {}) {
   return {
     selected: reachable[0],
     candidates
-  };
-}
-
-// src/comfyui/system-stats.ts
-var fields = {
-  systemText: [
-    "os",
-    "comfyui_version",
-    "python_version",
-    "pytorch_version",
-    "required_frontend_version",
-    "installed_templates_version",
-    "required_templates_version"
-  ],
-  systemNumbers: ["ram_total", "ram_free"],
-  deviceNumbers: ["index", "vram_total", "vram_free", "torch_vram_total", "torch_vram_free"]
-};
-function statsObject(value) {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
-function hasComfySystemStats(value) {
-  return statsObject(value) && statsObject(value.system) && Array.isArray(value.devices);
-}
-function selectFields(source, textKeys, numberKeys) {
-  const entries = [];
-  for (const key2 of textKeys) {
-    const value = source[key2];
-    if (typeof value === "string") entries.push([key2, value.slice(0, 300)]);
-  }
-  for (const key2 of numberKeys) {
-    const value = source[key2];
-    if (typeof value === "number" && Number.isFinite(value)) entries.push([key2, value]);
-  }
-  return Object.fromEntries(entries);
-}
-function projectComfySystemStats(raw) {
-  if (!hasComfySystemStats(raw))
-    throw Error("Endpoint did not return ComfyUI system stats.");
-  return {
-    system: {
-      ...selectFields(raw.system, fields.systemText, fields.systemNumbers),
-      ...typeof raw.system.embedded_python === "boolean" ? { embedded_python: raw.system.embedded_python } : {}
-    },
-    devices: raw.devices.slice(0, 32).filter(statsObject).map((device) => ({
-      ...selectFields(device, [], fields.deviceNumbers),
-      name: typeof device.name === "string" ? device.name.slice(0, 300) : "",
-      type: typeof device.type === "string" ? device.type.slice(0, 300) : ""
-    }))
   };
 }
 
@@ -43781,10 +43815,13 @@ var ComfyClient = class {
     return value;
   }
   async getSystemStats(signal) {
-    const stats = await this.readCoreRoute("/system_stats", signal, (value) => {
-      const row = value;
-      return !!row?.system && typeof row.system === "object" && !Array.isArray(row.system) && Array.isArray(row.devices);
-    }, "Endpoint did not return ComfyUI system_stats", true);
+    const stats = await this.readCoreRoute(
+      "/system_stats",
+      signal,
+      hasComfySystemStats,
+      "Endpoint did not return ComfyUI system_stats",
+      true
+    );
     return projectComfySystemStats(stats);
   }
   async getFeatures(signal) {
@@ -43836,10 +43873,9 @@ var ComfyClient = class {
     return this.readQueue(signal, false);
   }
   async readQueue(signal, prepareWrite) {
-    const usable = (rows) => Array.isArray(rows) && rows.every((row) => Array.isArray(row) && typeof row[1] === "string" && !!row[1]);
     return this.readCoreRoute("/queue", signal, (value) => {
       const row = value;
-      return usable(row?.queue_running) && usable(row?.queue_pending);
+      return isComfyQueueRows(row?.queue_running) && isComfyQueueRows(row?.queue_pending);
     }, "Endpoint did not return a valid ComfyUI queue.", prepareWrite);
   }
   async getHistory(promptId, maxItems, signal) {
@@ -44570,8 +44606,6 @@ var ComfyWsMonitor = class extends EventEmitter2 {
   heartbeatIntervalMs;
   handshakeTimeoutMs;
   pongTimeoutMs;
-  supportsPong = false;
-  lastActivityAtMs = 0;
   queueRemaining = 0;
   lastEventAt;
   lastError;
@@ -44610,6 +44644,7 @@ var ComfyWsMonitor = class extends EventEmitter2 {
       const cleanup = () => {
         clearTimeout(t);
         this.off("open", done2);
+        this.off("stopped", stopped);
         signal?.removeEventListener("abort", aborted2);
       };
       const done2 = () => {
@@ -44620,11 +44655,16 @@ var ComfyWsMonitor = class extends EventEmitter2 {
         cleanup();
         reject(signal?.reason);
       };
+      const stopped = () => {
+        cleanup();
+        reject(new Error("WebSocket stopped; no workflow was submitted."));
+      };
       const t = setTimeout(() => {
         cleanup();
         reject(new Error("WebSocket not ready; no workflow was submitted."));
       }, timeoutMs);
       this.once("open", done2);
+      this.once("stopped", stopped);
       signal?.addEventListener("abort", aborted2, { once: true });
       this.start();
     });
@@ -44719,23 +44759,20 @@ var ComfyWsMonitor = class extends EventEmitter2 {
     if (this.heartbeatIntervalMs <= 0) return;
     this.heartbeatTimer = setInterval(() => {
       if (this.ws !== sock || sock.readyState !== wrapper_default.OPEN) return;
+      if (this.pongTimeoutTimer) return;
       try {
         sock.ping();
       } catch {
         return;
       }
-      if (this.pongTimeoutTimer) clearTimeout(this.pongTimeoutTimer);
-      const pingSentAt = Date.now();
       this.pongTimeoutTimer = setTimeout(() => {
         this.pongTimeoutTimer = null;
         if (this.ws !== sock || sock.readyState !== wrapper_default.OPEN) return;
-        if (this.supportsPong || this.lastActivityAtMs < pingSentAt) {
-          logger.warn("ws-monitor", "WebSocket heartbeat timeout; terminating stale socket");
-          try {
-            sock.terminate();
-          } catch {
-            sock.close();
-          }
+        logger.warn("ws-monitor", "WebSocket heartbeat timeout; terminating stale socket");
+        try {
+          sock.terminate();
+        } catch {
+          sock.close();
         }
       }, this.pongTimeoutMs);
       this.pongTimeoutTimer.unref?.();
@@ -44808,8 +44845,6 @@ var ComfyWsMonitor = class extends EventEmitter2 {
       this.connected = true;
       this.reconnecting = false;
       this.reconnectAttempt = 0;
-      this.supportsPong = false;
-      this.lastActivityAtMs = Date.now();
       this.lastError = void 0;
       this.lastEventAt = (/* @__PURE__ */ new Date()).toISOString();
       try {
@@ -44842,8 +44877,6 @@ var ComfyWsMonitor = class extends EventEmitter2 {
     });
     sock.on("pong", () => {
       if (this.ws !== sock) return;
-      this.supportsPong = true;
-      this.lastActivityAtMs = Date.now();
       if (this.pongTimeoutTimer) {
         clearTimeout(this.pongTimeoutTimer);
         this.pongTimeoutTimer = null;
@@ -44851,7 +44884,6 @@ var ComfyWsMonitor = class extends EventEmitter2 {
     });
     sock.on("message", (data, isBinary) => {
       if (this.ws !== sock) return;
-      this.lastActivityAtMs = Date.now();
       this.lastEventAt = (/* @__PURE__ */ new Date()).toISOString();
       if (this.pongTimeoutTimer) {
         clearTimeout(this.pongTimeoutTimer);
@@ -45943,21 +45975,21 @@ function managedMedia(cls, field2, value, options2) {
     return false;
   return !!options2.uploadedMedia?.some((r) => r?.relativePath === value && typeof r.mime === "string" && (r.mime.startsWith(kind + "/") || kind === "audio" && r.mime.startsWith("video/")));
 }
-function matchInstalledModel(value, choices) {
+function resolveInstalledModelName(value, choices) {
   if (!safeComfyName(value))
-    return void 0;
+    return { state: "unsafe" };
   if (choices.includes(value))
-    return value;
+    return { state: "exact", name: value };
   const key2 = value.replaceAll("\\", "/");
   let result3;
   for (const c of choices) {
     if (typeof c !== "string" || c.replaceAll("\\", "/") !== key2 || !safeComfyName(c))
       continue;
     if (result3 !== void 0 && c !== result3)
-      return void 0;
+      return { state: "ambiguous" };
     result3 = c;
   }
-  return result3;
+  return result3 === void 0 ? { state: "unavailable" } : { state: "separator_alias", name: result3 };
 }
 function alignInstalledModelOptions(graph2, info) {
   if (!info) return graph2;
@@ -45970,10 +46002,10 @@ function alignInstalledModelOptions(graph2, info) {
     for (const [k, kind] of Object.entries(known)) {
       const v = n.inputs[k], choices = getSpec(fields2[k]).options;
       if (kind !== "model" || typeof v !== "string" || !choices) continue;
-      const picked = matchInstalledModel(v, choices);
-      if (picked !== void 0 && picked !== v) {
+      const picked = resolveInstalledModelName(v, choices);
+      if (picked.state === "separator_alias") {
         inputs ??= { ...n.inputs };
-        inputs[k] = picked;
+        inputs[k] = picked.name;
       }
     }
     if (inputs) {
@@ -46120,7 +46152,7 @@ function validateWorkflow(raw, info, options2 = {}) {
         add(loc + "\uFF1A\u6B64\u7248\u672C\u4E0D\u6267\u884C\u5BF9\u8C61\u3001\u5305\u88C5\u5217\u8868\u6216 null \u5E38\u91CF\uFF1B\u8BF7\u4F7F\u7528\u57FA\u7840\u8F93\u5165\u3002");
         continue;
       }
-      if (type === "INT" && (isSeedInput(k) ? !validateSeed(v, meta3.min, meta3.max) : !Number.isSafeInteger(v)))
+      if (type === "INT" && (isSeedInput(k) ? !validateSeedForInputSpec(v, fields2[k]) : !Number.isSafeInteger(v)))
         add(loc + "\uFF1A\u9700\u8981\u7CBE\u786E\u4E14\u7B26\u5408\u8282\u70B9\u8303\u56F4\u7684\u6574\u6570\u3002");
       if (type === "FLOAT" && (typeof v !== "number" || !Number.isFinite(v)))
         add(loc + "\uFF1A\u9700\u8981\u6709\u9650\u6570\u5B57\u3002");
@@ -47016,6 +47048,9 @@ var JobManager = class _JobManager extends EventEmitter3 {
     };
     this.ws.on("stopped", stopRecoveries);
     this.ws.on("endpoint_changing", stopRecoveries);
+    this.ws.on("close", () => {
+      this.externalExecution = null;
+    });
     this.ws.on("initial_open", () => {
       const epoch = this.identityEpoch;
       const url2 = this.client.getBaseUrl();
@@ -47033,13 +47068,14 @@ var JobManager = class _JobManager extends EventEmitter3 {
     });
     this.ws.on("reconnected", () => {
       const endpoint = this.client.getEndpointSignal?.();
+      const epoch = this.identityEpoch;
       void this.ws.refreshRunningIds(async () => {
         const q = await this.client.getQueue();
         endpoint?.throwIfAborted();
         return (q.queue_running || []).map((row) => String(row?.[1] || "")).filter(Boolean);
       }).catch(() => {
       }).finally(() => {
-        if (endpoint?.aborted) return;
+        if (endpoint?.aborted || epoch !== this.identityEpoch) return;
         void this.reconcileActiveJobs({ includeUnresolved: true }).catch(
           (err2) => {
             logger.warn(
@@ -47981,7 +48017,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
   async reconcileHistoryEntry(job2, entry) {
     this.store.syncIfModifiedExternally();
     const live = this.store.getJob(job2.id);
-    if (!entry || !live || live.promptId !== job2.promptId || !this.current(live) || isTerminal2(live.status)) return;
+    if (!entry || !live || live.promptId !== job2.promptId || live.comfyUrl !== job2.comfyUrl || live.studioScope !== job2.studioScope || live.clientId !== job2.clientId || live.origin !== job2.origin || !this.current(live) || isTerminal2(live.status)) return;
     job2 = live;
     if (!matchesNativePrompt(job2, entry.prompt)) return;
     if (job2.pendingPromptAck) {
@@ -47990,7 +48026,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
       if (!verified || isTerminal2(verified.status)) return;
       job2 = verified;
     }
-    const statusStr = String(entry?.status?.status_str || "");
+    const statusStr = entry?.status?.status_str;
     const messages = Array.isArray(entry?.status?.messages) ? entry.status.messages : [];
     if (interruptedInHistory(entry)) {
       this.finalizeCanceled(job2, "ComfyUI execution interrupted (history)", void 0, entry.outputs);
@@ -47999,14 +48035,13 @@ var JobManager = class _JobManager extends EventEmitter3 {
     const errTuple = messages.find((m) => Array.isArray(m) && m[0] === "execution_error");
     if (statusStr === "error" || errTuple) {
       const errPayload = errTuple?.[1] || {};
-      const rawTraceback = Array.isArray(errPayload.traceback) ? errPayload.traceback.filter((line2) => typeof line2 === "string").slice(-24).map((line2) => line2.length > 400 ? `${line2.slice(0, 400)}...` : line2) : void 0;
+      const rawTraceback = Array.isArray(errPayload.traceback) ? errPayload.traceback.slice(-24).filter((line2) => typeof line2 === "string").map((line2) => line2.slice(0, 400)) : void 0;
+      const field2 = (value, limit) => typeof value === "string" && value ? value.slice(0, limit) : void 0;
       this.finalizeError(job2, {
-        message: String(
-          errPayload.exception_message || "Execution failed (from history)"
-        ),
-        nodeId: errPayload.node_id ? String(errPayload.node_id) : void 0,
-        nodeType: errPayload.node_type ? String(errPayload.node_type) : void 0,
-        exceptionType: errPayload.exception_type ? String(errPayload.exception_type) : void 0,
+        message: field2(errPayload.exception_message, 1600) || "Execution failed (from history)",
+        nodeId: typeof errPayload.node_id === "number" && Number.isSafeInteger(errPayload.node_id) ? String(errPayload.node_id) : field2(errPayload.node_id, 240),
+        nodeType: field2(errPayload.node_type, 160),
+        exceptionType: field2(errPayload.exception_type, 160),
         ...rawTraceback && rawTraceback.length > 0 ? { traceback: rawTraceback } : {}
       }, entry.outputs);
       return;
@@ -48140,10 +48175,22 @@ var JobManager = class _JobManager extends EventEmitter3 {
         queuePosition: 0,
         label: `\u5DF2\u5B8C\u6210 \xB7 \u8017\u65F6 ${(durationMs / 1e3).toFixed(1)} \u79D2`
       };
-      this.commitTerminal(job2, "job_completed", assets, () => {
-        committed = true;
-      }, void 0, historyOutputs);
+      this.commitTerminal(
+        job2,
+        "job_completed",
+        assets,
+        () => {
+          committed = true;
+        },
+        void 0,
+        historyOutputs,
+        (current) => coversObservedMedia(current, refs)
+      );
       if (committed) this.store.pruneOldJobs(120);
+      else {
+        const current = this.store.getJob(job2.id);
+        if (current && current.promptId === job2.promptId && current.comfyUrl === job2.comfyUrl && !coversObservedMedia(current, refs)) this.recoverEnd(current);
+      }
     } finally {
       stage?.dispose(committed);
       if (this.archiving.get(job2.id) === abort) this.archiving.delete(job2.id);
@@ -48224,9 +48271,14 @@ var JobManager = class _JobManager extends EventEmitter3 {
     if (!isTextOutputNodeId(nodeId)) return;
     const job2 = this.find(promptId);
     if (!job2 || isTerminal2(job2.status)) return;
-    const previous = job2.observedMediaNodes ?? [];
-    if (previous.length < 32 && !previous.includes(nodeId))
-      this.persistAndNotify({ ...job2, observedMediaNodes: [...previous, nodeId] });
+    const current = job2.observedMediaNodes ?? [];
+    if (current.length >= 32 || current.includes(nodeId)) return;
+    try {
+      const updated = this.store.recordActiveJobMedia(job2, nodeId);
+      if (updated) this.emit("job_updated", updated);
+    } catch {
+      logger.warn("job-manager", "ComfyUI media evidence could not be retained.");
+    }
   }
   recordLiveText(promptId, nodeId, captured, found) {
     const job2 = found ?? this.find(promptId);
@@ -48265,7 +48317,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
     };
     return this.commitTerminal(job2, "job_canceled", [], void 0, observed, historyOutputs);
   }
-  commitTerminal(job2, event, assets = [], onCommitted, observed, historyOutputs) {
+  commitTerminal(job2, event, assets = [], onCommitted, observed, historyOutputs, mayCommit) {
     delete job2.pendingPromptAck;
     delete job2.pendingAckSearchStoppedAt;
     delete job2.observedMediaNodes;
@@ -48273,7 +48325,8 @@ var JobManager = class _JobManager extends EventEmitter3 {
       job2,
       assets,
       observed,
-      historyOutputs === void 0 ? void 0 : (row) => mergeHistoryText(row, historyOutputs)
+      historyOutputs === void 0 ? void 0 : (row) => mergeHistoryText(row, historyOutputs),
+      mayCommit
     );
     const committed = actual === job2 && this.store.getJob(job2.id) === actual;
     if (!isTerminal2(actual.status) || !committed && actual === job2) return false;
@@ -48324,15 +48377,24 @@ function coversObservedMedia(job2, refs) {
 }
 function promptIssues(value) {
   if (!value || typeof value !== "object") return;
-  const issues = Object.entries(value).flatMap(([nodeId, entry]) => {
-    const errors = entry?.errors;
-    if (!Array.isArray(errors)) return [];
-    return errors.flatMap((error62) => typeof error62?.message === "string" ? [{
-      nodeId: nodeId.slice(0, 128),
-      code: typeof error62.type === "string" ? error62.type.slice(0, 100) : void 0,
-      message: String(error62.message + (typeof error62.details === "string" ? " \xB7 " + error62.details : "")).slice(0, 450)
-    }] : []);
-  }).slice(0, 25);
+  const issues = [];
+  const rows = value;
+  for (const nodeId in rows) {
+    if (!Object.hasOwn(rows, nodeId)) continue;
+    const errors = rows[nodeId]?.errors;
+    if (!Array.isArray(errors)) continue;
+    for (const error62 of errors) {
+      if (typeof error62?.message !== "string") continue;
+      const message = error62.message.slice(0, 450);
+      const detail = typeof error62.details === "string" && message.length < 447 ? " \xB7 " + error62.details.slice(0, 447 - message.length) : "";
+      issues.push({
+        nodeId: nodeId.slice(0, 128),
+        code: typeof error62.type === "string" ? error62.type.slice(0, 100) : void 0,
+        message: message + detail
+      });
+      if (issues.length === 25) return issues;
+    }
+  }
   return issues.length ? issues : void 0;
 }
 function isTerminal2(status2) {
@@ -48353,16 +48415,16 @@ function extractMediaRefsFromOutputMap(outputs2) {
       for (const item of items) {
         if (!item || typeof item !== "object" || typeof item.filename !== "string")
           continue;
-        const filename = String(item.filename);
-        const subfolder = String(item.subfolder || "");
-        if (!safePart(filename) || !safeSub(subfolder.replace(/\\/g, "/")))
-          continue;
-        const type = item.type || "output";
-        if (!["temp", "output", "input"].includes(type)) continue;
+        const filename = item.filename;
+        if (item.subfolder != null && typeof item.subfolder !== "string") continue;
+        const subfolder = (item.subfolder ?? "").replace(/\\/g, "/");
+        if (!safePart(filename) || !safeSub(subfolder)) continue;
+        const type = item.type ?? "output";
+        if (type !== "temp" && type !== "output" && type !== "input") continue;
         if (guessMediaKind(filename) === "unknown") continue;
         const key2 = JSON.stringify([
           type,
-          subfolder.replace(/\\/g, "/"),
+          subfolder,
           filename
         ]);
         const ix = seen.get(key2);
@@ -48377,11 +48439,11 @@ function extractMediaRefsFromOutputMap(outputs2) {
         seen.set(key2, results.length);
         results.push({
           filename,
-          subfolder: subfolder.replace(/\\/g, "/"),
+          subfolder,
           type,
           nodeId,
           kind: guessMediaKind(filename),
-          format: typeof item.format === "string" ? item.format : void 0
+          format: typeof item.format === "string" && item.format.length <= 160 ? item.format : void 0
         });
       }
     }
@@ -48948,6 +49010,7 @@ var PluginStore = class {
       if (current && (current.revision ?? 0) !== (job2.revision ?? 0)) {
         job2.textOutputs = current.textOutputs;
         job2.textRetention = current.textRetention;
+        job2.observedMediaNodes = current.observedMediaNodes;
       }
       job2.revision = (current?.revision ?? 0) + 1;
       if (current?.notifiedAgent) job2.notifiedAgent = true;
@@ -48964,6 +49027,19 @@ var PluginStore = class {
       const job2 = { ...live };
       if (!merge2(job2)) return;
       job2.revision = (live.revision ?? 0) + 1;
+      this.state.jobs[job2.id] = job2;
+      this.save();
+      return job2;
+    });
+  }
+  /** Evidence can arrive concurrently with other progress and history writes. */
+  recordActiveJobMedia(observed, nodeId) {
+    return this.change(() => {
+      const live = this.state.jobs[observed.id];
+      if (!live || live.promptId !== observed.promptId || live.comfyUrl !== observed.comfyUrl || live.studioScope !== observed.studioScope || live.status === "completed" || live.status === "failed" || live.status === "canceled") return;
+      const previous = live.observedMediaNodes ?? [];
+      if (previous.length >= 32 || previous.includes(nodeId)) return;
+      const job2 = { ...live, observedMediaNodes: [...previous, nodeId], revision: (live.revision ?? 0) + 1 };
       this.state.jobs[job2.id] = job2;
       this.save();
       return job2;
@@ -49111,7 +49187,7 @@ var PluginStore = class {
     });
   }
   /** One atomic durable terminal transition including output index + wakeup, shared by all readers. */
-  finishJob(job2, assets = [], observed, mergeText) {
+  finishJob(job2, assets = [], observed, mergeText, mayCommit) {
     return this.change(() => {
       const prev = this.state.jobs[job2.id];
       if (!prev || ["completed", "failed", "canceled"].includes(prev.status))
@@ -49120,6 +49196,7 @@ var PluginStore = class {
         return prev;
       if (observed && ((prev.revision ?? 0) !== observed.revision || prev.promptId !== observed.promptId || prev.comfyUrl !== observed.comfyUrl))
         return prev;
+      if (mayCommit && !mayCommit(prev)) return prev;
       if (mergeText || (prev.revision ?? 0) !== (job2.revision ?? 0)) {
         job2.textOutputs = prev.textOutputs;
         job2.textRetention = prev.textRetention;
@@ -49772,6 +49849,10 @@ var ARCHIVE_RECHECK_MS = 3e4;
 var idOk = (x) => typeof x === "string" && /^[a-zA-Z0-9._-]{1,160}$/.test(x) && x !== "." && x !== "..";
 var validQueueRows = (value) => Array.isArray(value) && value.every((row) => Array.isArray(row) && idOk(row[1]));
 var nodeOk = (x) => typeof x === "string" && /^[a-zA-Z0-9._:-]{1,240}$/.test(x) && ![".", "..", "__proto__", "prototype", "constructor"].includes(x);
+var eventNodeId = (value) => {
+  const id2 = typeof value === "number" && Number.isSafeInteger(value) ? String(value) : value;
+  return nodeOk(id2) ? id2 : void 0;
+};
 var classOk = (x) => typeof x === "string" && x.trim().length > 0 && x.length <= 200 && !/[\/\\\x00-\x1f\x7f]/.test(x) && ![".", "..", "__proto__", "prototype", "constructor"].includes(x);
 var requireScope = (v) => {
   if (typeof v !== "string" || v.length === 0 || v.length > 256 || /[\x00-\x1f\x7f]/.test(v))
@@ -50045,8 +50126,8 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
     }
   }
   setNode(s, node2, reportedClass) {
-    const id2 = typeof node2 === "number" ? String(node2) : node2;
-    if (!nodeOk(id2)) return;
+    const id2 = eventNodeId(node2);
+    if (id2 === void 0) return;
     const j = s.job;
     if (j.nodeId !== id2) {
       j.nodeId = id2;
@@ -50242,17 +50323,17 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
     }
     return clone2(await this.nodeFlight);
   }
-  async listModels(folder) {
+  async listModels(folder, signal) {
     if (folder !== void 0 && !safePart(folder)) throw Error("Invalid model folder.");
     const v = await json(
       this.base,
       folder === void 0 ? "/models" : "/models/" + encodeURIComponent(folder),
-      {},
+      { signal },
       this.httpMs,
       4 * 1024 * 1024
     );
     if (!Array.isArray(v) || v.some((x) => typeof x !== "string")) throw Error("Invalid model list.");
-    return v.slice(0, 2e4);
+    return v;
   }
   async uploadMedia(input2) {
     if (!safePart(input2.filename) || !(input2.bytes instanceof Uint8Array) || input2.bytes.length < 1 || input2.bytes.length > 64 * 1024 * 1024)
@@ -50300,7 +50381,14 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
     if (input2.effectiveParams !== void 0 && (!isObj(input2.effectiveParams) || Buffer.byteLength(JSON.stringify(input2.effectiveParams)) > 65536))
       throw Error("Invalid or oversized effective workflow parameters.");
     checkGraph(input2.workflow);
-    const sig2 = fingerprint([input2.workflow, input2.workflowId ?? null, input2.params ?? {}]);
+    const identity2 = [input2.workflow, input2.workflowId ?? null, input2.params ?? {}];
+    if (input2.retryOfJobId !== void 0) {
+      const parent = this.owned(input2.scope, input2.retryOfJobId);
+      if (!["failed", "cancelled"].includes(parent.job.status) || parent.server !== this.base)
+        throw Error("Cannot retry a job outside its original device or terminal state.");
+      identity2.push(input2.retryOfJobId);
+    }
+    const sig2 = fingerprint(identity2);
     const key2 = input2.idempotencyKey && this.k(input2.scope, input2.idempotencyKey);
     if (key2) {
       const flight = this.submitFlights.get(key2);
@@ -50359,6 +50447,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
         promptId: id2,
         label: input2.label ?? input2.workflowId ?? "ComfyUI workflow",
         workflowId: input2.workflowId,
+        retryOfJobId: input2.retryOfJobId,
         params: input2.params,
         status: "submitting",
         createdAt: Date.now(),
@@ -50442,7 +50531,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
   }
   rememberEarly(m) {
     const now = Date.now(), pid = m.data.prompt_id;
-    const rank = (e) => ["execution_success", "execution_error", "execution_interrupted"].includes(e.type) || e.type === "executing" && e.data.node === null ? 3 : e.type === "executed" ? 2 : ["progress", "executing", "execution_start", "execution_cached"].includes(e.type) ? 1 : 0;
+    const rank = (e) => ["execution_success", "execution_error", "execution_interrupted"].includes(e.type) || e.type === "executing" && e.data.node === null ? 3 : e.type === "executed" ? 2 : ["progress", "progress_state", "executing", "execution_start", "execution_cached"].includes(e.type) ? 1 : 0;
     const priority = rank(m);
     if (!priority) return;
     for (const [k, v] of this.early) if (now - v.at > 2e4) this.early.delete(k);
@@ -50451,8 +50540,8 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
       if (this.early.size >= 24) this.early.delete(this.early.keys().next().value);
       slot = { at: now, messages: [] };
     }
-    if (m.type === "progress") {
-      const old2 = slot.messages.findIndex((x) => x.type === "progress" && x.data.node === m.data.node);
+    if (m.type === "progress" || m.type === "progress_state") {
+      const old2 = slot.messages.findIndex((x) => x.type === m.type && x.data.node === m.data.node);
       if (old2 >= 0) slot.messages.splice(old2, 1);
     }
     if (slot.messages.length >= 16) {
@@ -50524,11 +50613,12 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
           this.checkTerminal(s, false);
           return;
         }
+        if (eventNodeId(d.node) === void 0) return;
         running();
         this.setNode(s, d.node);
         break;
       case "progress":
-        if (!Number.isFinite(d.value) || !Number.isFinite(d.max) || d.value < 0 || d.max <= 0 || d.value > d.max)
+        if (eventNodeId(d.node) === void 0 || !Number.isFinite(d.value) || !Number.isFinite(d.max) || d.value < 0 || d.max <= 0 || d.value > d.max)
           return;
         running();
         this.setNode(s, d.node);
@@ -50536,15 +50626,37 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
         j.totalSteps = d.max;
         j.nodePercent = Math.round(d.value / d.max * 100);
         break;
-      case "executed":
-        running();
-        this.setNode(s, d.node);
-        if (nodeOk(String(d.node))) this.mergeOutputs(s, outputs(String(d.node), d.output));
-        if (s.textCaptureVersion === 1) {
-          const nodeId = Number.isSafeInteger(d.node) ? String(d.node) : d.node;
-          if (nodeOk(nodeId)) s.localText = addScopedTextOutput(s.localText, nodeId, d.output);
+      case "progress_state": {
+        if (!isObj(d.nodes)) return;
+        let chosen;
+        let count = 0, qualifying = 0;
+        for (const id2 in d.nodes) {
+          if (!Object.hasOwn(d.nodes, id2)) continue;
+          if (++count > 2500) return;
+          const row = d.nodes[id2];
+          if (!nodeOk(id2) || !isObj(row) || row.state !== "running" || row.prompt_id !== void 0 && row.prompt_id !== d.prompt_id || row.node_id !== void 0 && eventNodeId(row.node_id) !== id2 || !Number.isFinite(row.value) || !Number.isFinite(row.max) || row.value < 0 || row.max <= 0 || row.value > row.max) continue;
+          qualifying++;
+          if (!chosen || id2 === j.nodeId) chosen = { id: id2, value: row.value, max: row.max };
         }
+        if (!chosen || qualifying > 1 && chosen.id !== j.nodeId) return;
+        if (j.status === "running" && j.nodeId === chosen.id && j.step === chosen.value && j.totalSteps === chosen.max) return;
+        running();
+        this.setNode(s, chosen.id);
+        j.step = chosen.value;
+        j.totalSteps = chosen.max;
+        j.nodePercent = Math.round(chosen.value / chosen.max * 100);
         break;
+      }
+      case "executed": {
+        const nodeId = eventNodeId(d.node);
+        if (nodeId === void 0 || !isObj(d.output)) return;
+        running();
+        this.setNode(s, nodeId);
+        this.mergeOutputs(s, outputs(nodeId, d.output));
+        if (s.textCaptureVersion === 1)
+          s.localText = addScopedTextOutput(s.localText, nodeId, d.output);
+        break;
+      }
       case "execution_success":
         this.checkTerminal(s, true);
         return;
@@ -50603,6 +50715,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
     const observedOutputs = isObj(h2.outputs) ? Object.entries(h2.outputs) : void 0;
     const missingKnownMedia = new Set(s.job.outputs.map((o) => o.id));
     for (const [n, v] of observedOutputs ?? []) {
+      if (!nodeOk(n)) continue;
       const refs = outputs(n, v);
       if (missingKnownMedia.size) for (const ref of refs) missingKnownMedia.delete(ref.id);
       this.mergeOutputs(s, refs);
@@ -51025,6 +51138,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
       scope,
       workflow: s.graph ?? await this.store.readGraph(id2),
       workflowId: s.job.workflowId,
+      retryOfJobId: s.job.id,
       label: s.job.label,
       params: s.job.params,
       effectiveParams: s.effectiveParams,
@@ -51759,10 +51873,12 @@ var Runtime = class {
     );
     return { w, p, graph: graph2, v, effective };
   }
-  replay(s, key2, workflowId, overrides2) {
+  replay(s, key2, workflowId, overrides2, retryOfJobId) {
     if (key2 === void 0) return;
     const prior = s.engine.findByKey(s.key, key2);
     if (!prior) return;
+    if (prior.retryOfJobId !== retryOfJobId)
+      fail("\u6B64\u5E42\u7B49\u952E\u672A\u7ED1\u5B9A\u672C\u6B21\u64CD\u4F5C\u53CA\u51C6\u786E\u7684\u91CD\u8BD5\u6E90\u4EFB\u52A1\u3002\u8BF7\u7528 find_submission \u67E5\u8BE2\u539F\u56DE\u6267\uFF1B\u4E0D\u4F1A\u91CD\u65B0\u63D0\u4EA4\u3002");
     if (prior.workflowId !== workflowId || !isDeepStrictEqual(prior.params ?? {}, overrides2))
       fail("\u6B64\u5E42\u7B49\u952E\u5DF2\u7528\u4E8E\u4E0D\u540C\u7684\u5DE5\u4F5C\u6D41\u6216\u8986\u76D6\u53C2\u6570\u3002");
     return prior;
@@ -51981,6 +52097,7 @@ var Runtime = class {
   async dispatch(method, a, signal) {
     if (this.closing) fail("\u6B63\u5728\u9000\u51FA\u3002");
     if (method === "internal_take_notice") return this.notice(signal);
+    if (method === "internal_retry_exact_parent") method = "retry_job";
     if (signal?.aborted) fail("\u5DE5\u4F5C\u5BA4\u8BF7\u6C42\u5DF2\u505C\u6B62\u3002");
     if (method === "read_completion") return this.redemption(a, signal);
     if (method === "open_session" || ["open_panel", "studio", "side_panel"].includes(method)) {
@@ -52085,8 +52202,26 @@ var Runtime = class {
       }
       case "list_models": {
         this.pinnedHttp(s);
-        const rows = await s.engine.listModels(a.folder), offset = a.offset || 0;
-        return { models: rows.slice(offset, offset + (a.limit || 100)), offset, total: rows.length };
+        const rows = await s.engine.listModels(a.folder, signal), offset = a.offset || 0;
+        const models = [];
+        let at = offset, bytes = 0, omittedCount = 0;
+        for (; at < rows.length && at - offset < (a.limit || 100); at++) {
+          const cost = Buffer.byteLength(JSON.stringify(rows[at]), "utf8") + 1;
+          if (cost > 8192) {
+            omittedCount++;
+            continue;
+          }
+          if (bytes + cost > 32 * 1024) break;
+          models.push(rows[at]);
+          bytes += cost;
+        }
+        return {
+          models,
+          offset,
+          total: rows.length,
+          ...at < rows.length ? { nextOffset: at } : {},
+          ...omittedCount ? { omittedCount } : {}
+        };
       }
       case "list_workflows": {
         return s.lib.page(a, a.offset || 0, a.limit || 100);
@@ -52227,7 +52362,7 @@ var Runtime = class {
         const old2 = s.engine.get(s.key, a.jobId);
         if (!["failed", "cancelled"].includes(old2.status) || !old2.workflowId)
           fail("\u4EC5\u5BF9\u5DF2\u5931\u8D25\u6216\u53D6\u6D88\u7684\u5DE5\u4F5C\u6D41\u91CD\u8BD5\uFF1B\u6210\u529F\u4EFB\u52A1\u8BF7\u660E\u786E\u53D1\u8D77\u4E00\u6B21\u65B0\u7684 run\u3002");
-        const prior = this.replay(s, a.idempotencyKey, old2.workflowId, old2.params ?? {});
+        const prior = this.replay(s, a.idempotencyKey, old2.workflowId, old2.params ?? {}, old2.id);
         if (prior) return { job: this.job(s, prior) };
         await this.live(s);
         const { p, v, graph: graph2, effective } = await this.prepare(s, old2.workflowId, old2.params || {}, signal);
@@ -52237,6 +52372,7 @@ var Runtime = class {
         const job2 = await s.engine.run({
           workflow: graph2,
           workflowId: old2.workflowId,
+          retryOfJobId: old2.id,
           label: old2.label,
           params: old2.params || {},
           effectiveParams: effective,
@@ -52633,7 +52769,7 @@ var Broker = class {
     const invoke = (ep2, a) => {
       if (this.own?.token === ep2.token)
         return method === "ping" ? Promise.resolve({ ok: true, wire: WIRE, version: VERSION }) : this.rt.dispatch(method, a, signal);
-      return this.remote(ep2, method, a, 13e4, signal);
+      return this.remote(ep2, method === "retry_job" ? "internal_retry_exact_parent" : method, a, 13e4, signal);
     };
     const ep = await this.endpoint();
     if (this.closed || signal?.aborted) fail("\u534F\u8C03\u5668\u8BF7\u6C42\u5DF2\u505C\u6B62\u3002");
@@ -52931,7 +53067,7 @@ var definitions = {
   ],
   retry_job: [
     object3({ ...job, idempotencyKey: idemp }),
-    "\u53EA\u5728\u7528\u6237\u660E\u786E\u8981\u6C42\u65F6\u521B\u5EFA\u65B0\u4EFB\u52A1\uFF0C\u4FDD\u7559\u539F\u8BB0\u5F55\uFF1B\u91CD\u590D\u5C1D\u8BD5\u8BF7\u590D\u7528\u952E\u3002",
+    "\u660E\u786E\u91CD\u8BD5\u5931\u8D25\u6216\u5DF2\u53D6\u6D88\u7684\u4EFB\u52A1\u65F6\u4F7F\u7528\u65B0\u7684\u5E42\u7B49\u952E\u3002\u540C\u4E00\u6E90\u4EFB\u52A1\u7684\u540C\u4E00\u6B21\u91CD\u8BD5\u53EF\u590D\u7528\u8BE5\u952E\uFF1B\u4E0D\u8981\u501F\u7528\u666E\u901A\u63D0\u4EA4\u6216\u53E6\u4E00\u4EFB\u52A1\u7684\u952E\u3002",
     false
   ],
   get_outputs: [
@@ -53269,6 +53405,63 @@ function studioTextPreview(entries) {
     };
   });
   return { textOutputCount: valid.length, ...clips.length ? { textOutputs: clips } : {} };
+}
+
+// src/mcp/workflow-catalog.ts
+var byteSize = (value) => Buffer.byteLength(JSON.stringify(value), "utf8");
+var fitName = (key2) => typeof key2 === "string" && byteSize(key2) <= 1024;
+var date6 = (t) => typeof t === "number" && Number.isFinite(t) && Math.abs(t) <= 864e13 ? new Date(t).toISOString() : void 0;
+function workflowCatalogRow(value, guarded = false) {
+  const keys = guarded ? (value.parameters ?? []).slice(0, 24).map((p) => p.key) : value.paramKeys ?? [];
+  const slots = guarded ? [] : value.loadAreaSlots ?? [];
+  return {
+    id: value.id,
+    skillId: value.skillId ?? value.id,
+    name: String(value.name ?? "").slice(0, 180),
+    category: String(value.category ?? "").slice(0, 100),
+    description: String(value.description ?? "").slice(0, 384),
+    tags: (value.tags ?? []).slice(0, 16).map((s) => String(s).slice(0, 64)),
+    sourceFormat: guarded ? "api" : value.sourceFormat,
+    verified: guarded ? false : value.verified,
+    updatedAt: guarded ? date6(value.createdAt) : value.updatedAt,
+    paramKeys: keys.filter(fitName),
+    paramKeyCount: guarded ? value.parameters?.length : value.paramKeyCount,
+    loadAreaSlots: slots.filter(fitName),
+    loadAreaSlotCount: guarded ? 0 : value.loadAreaSlotCount,
+    ...guarded ? { guarded: true, nodeCount: value.nodeCount } : {}
+  };
+}
+function boundWorkflowPage(rows) {
+  let size = 0, end = 0;
+  for (const row of rows) {
+    const cost = byteSize(row) + 128;
+    if (size + cost > 144 * 1024 && end > 0) break;
+    size += cost;
+    end++;
+  }
+  return rows.slice(0, end);
+}
+function userDataWorkflowPage(filenames, offset, limit) {
+  const ordered = [...filenames].sort();
+  let i = offset, bytes = 0, omitted = 0;
+  const rows = [];
+  for (; i < ordered.length && i < offset + limit; i++) {
+    const cost = byteSize(ordered[i]) + 4;
+    if (cost > 8192) {
+      omitted++;
+      continue;
+    }
+    if (bytes + cost > 32 * 1024) break;
+    bytes += cost;
+    rows.push(ordered[i]);
+  }
+  return {
+    comfyUserDataWorkflows: rows,
+    comfyUserDataOffset: offset,
+    comfyUserDataListedCount: ordered.length,
+    ...i < ordered.length ? { comfyUserDataNextOffset: i } : {},
+    ...omitted ? { comfyUserDataOmittedCount: omitted } : {}
+  };
 }
 
 // src/merged/submissions.ts
@@ -55423,14 +55616,14 @@ async function readLocalNodeCandidates(endpoint, missing, signal) {
     signal.throwIfAborted();
     const payload = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(data));
     if (!isMap(payload) || payload.version !== 1 || payload.endpoint !== base || !isMap(payload.mapping) || Object.keys(payload).some((k) => !["version", "endpoint", "capturedAt", "mapping"].includes(k))) return lookupState("unavailable");
-    const date6 = payload.capturedAt;
-    if (date6 !== void 0 && (typeof date6 !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(date6) || !Number.isFinite(Date.parse(date6)) || new Date(date6).toISOString() !== date6)) return lookupState("unavailable");
+    const date7 = payload.capturedAt;
+    if (date7 !== void 0 && (typeof date7 !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(date7) || !Number.isFinite(Date.parse(date7)) || new Date(date7).toISOString() !== date7)) return lookupState("unavailable");
     const projection = projectNodeDependencyCandidates(missing, payload.mapping);
     if (projection.source === "unavailable") return lookupState("unavailable");
     return {
       state: "available",
       ...projection,
-      ...date6 === void 0 ? {} : { snapshotCapturedAt: date6 },
+      ...date7 === void 0 ? {} : { snapshotCapturedAt: date7 },
       rows: projection.rows.map((row) => ({
         ...row,
         candidateStatus: row.candidates.length ? "matched" : row.coreListed ? "core_listed" : row.classListed ? "no_usable_hint" : projection.mappingScanLimited ? "unknown_scan_limited" : projection.mappingPartial ? "unknown_snapshot_partial" : "not_in_snapshot"
@@ -55562,12 +55755,11 @@ function modelCatalogPage(list, query, scope) {
 import { createHmac as createHmac7 } from "node:crypto";
 var dict = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 var own4 = (v, k) => dict(v) && Object.hasOwn(v, k) ? v[k] : void 0;
-var dynamic = "COMFY_DYNAMICCOMBO_V3";
 function options(spec) {
   if (!Array.isArray(spec)) return;
   if (Array.isArray(spec[0])) return spec[0];
   const list = own4(spec[1], "options");
-  if ((spec[0] === "COMBO" || spec[0] === dynamic) && Array.isArray(list)) return list;
+  if ((spec[0] === "COMBO" || spec[0] === DYNAMIC_COMBO_V3) && Array.isArray(list)) return list;
 }
 var specIn = (inputs, key2) => own4(own4(inputs, "required"), key2) ?? own4(own4(inputs, "optional"), key2);
 function nodeChoicePage(def, query, scope) {
@@ -55580,20 +55772,20 @@ function nodeChoicePage(def, query, scope) {
     return { code: "INVALID_CHOICE_PATH", error: "Use alternating input and branch keys, ending at an input." };
   let spec = specIn(own4(def, "input"), path29[0]);
   for (let i = 1; i < path29.length; i += 2) {
-    if (!Array.isArray(spec) || spec[0] !== dynamic)
+    if (!Array.isArray(spec) || spec[0] !== DYNAMIC_COMBO_V3)
       return query.expectedRevision ? stale() : { code: "CHOICE_PATH_NOT_FOUND", error: "The parent is not a dynamic combo on this device." };
     const key2 = path29[i];
     let branch;
-    for (const b of options(spec) ?? []) {
+    for (const b of dynamicComboOptions(spec) ?? []) {
       if (own4(b, "key") !== key2) continue;
       if (branch !== void 0) return query.expectedRevision ? stale() : { code: "AMBIGUOUS_CHOICE_PATH", error: "Duplicate dynamic branch key." };
       branch = b;
     }
-    spec = specIn(own4(branch, "inputs"), path29[i + 1]);
+    spec = specIn(selectedDynamicComboInputs(spec, key2), path29[i + 1]);
   }
-  const all = options(spec);
-  if (!all) return query.expectedRevision ? stale() : { code: "CHOICE_LIST_UNAVAILABLE", error: "No declared choice list at that exact path on this device." };
-  const isDynamic = Array.isArray(spec) && spec[0] === dynamic;
+  const isDynamic = Array.isArray(spec) && spec[0] === DYNAMIC_COMBO_V3;
+  const all = isDynamic ? dynamicComboChoiceSlots(spec) : options(spec);
+  if (!all) return query.expectedRevision ? stale() : { code: "CHOICE_LIST_UNAVAILABLE", error: "No usable declared choice list at that exact path on this device." };
   const search = query.search?.toLowerCase();
   const fingerprint2 = scope && createHmac7("sha256", scope.key).update(JSON.stringify([
     "node-choice-page/v1",
@@ -55606,19 +55798,27 @@ function nodeChoicePage(def, query, scope) {
     all.length
   ]));
   const items = [];
-  let matched = 0, omittedCount = 0;
+  let matched = 0, omittedCount = 0, nextOffset = offset, bytes = 0, pageEnded = false;
   for (const v of all) {
-    const value = isDynamic ? own4(v, "key") : v;
+    const value = v;
     const literal2 = typeof value === "string" || typeof value === "boolean" || typeof value === "number" && Number.isFinite(value);
     if (search && (!literal2 || !String(value).toLowerCase().includes(search))) continue;
     if (fingerprint2) fingerprint2.update("\n").update(literal2 ? JSON.stringify(value) : "null");
     const at = matched++;
-    if (at < offset || at - offset >= limit) continue;
-    if (!literal2 || typeof value === "string" && Buffer.byteLength(value) > 1024) {
+    if (at < offset || at - offset >= limit || pageEnded) continue;
+    if (!literal2 || typeof value === "string" && (Buffer.byteLength(value) > 1024 || isDynamic && (!value.length || value.length > 256))) {
       omittedCount++;
+      nextOffset = at + 1;
       continue;
     }
+    const cost = Buffer.byteLength(JSON.stringify(value), "utf8") + 12;
+    if (bytes + cost > 52 * 1024) {
+      pageEnded = true;
+      continue;
+    }
+    bytes += cost;
     items.push(value);
+    nextOffset = at + 1;
   }
   const revision = fingerprint2?.digest("hex");
   if (query.expectedRevision && query.expectedRevision !== revision) return stale();
@@ -55632,7 +55832,7 @@ function nodeChoicePage(def, query, scope) {
     items,
     omittedCount,
     ...revision ? { revision } : {},
-    ...offset + limit < matched ? { nextOffset: offset + limit } : {}
+    ...nextOffset < matched ? { nextOffset } : {}
   } };
 }
 function projectNodeSchema(def, cap) {
@@ -55661,7 +55861,7 @@ function projectNodeSchema(def, cap) {
           else top[name] = values.length;
         }
         const kept = values.slice(0, take);
-        if (spec[0] === dynamic) {
+        if (spec[0] === DYNAMIC_COMBO_V3) {
           for (let i = 0; i < kept.length; i++) {
             const b = kept[i];
             if (dict(b) && Object.hasOwn(b, "inputs")) {
@@ -55915,13 +56115,15 @@ function subgraphWidgets(node2, def) {
   }
   return promoted;
 }
-function flattenUiSubgraphs(rootGraph, subgraphsById, counters = { nextNode: 1e4, nextLink: 1e4, nodes: 0, links: 0 }, ancestry = /* @__PURE__ */ new Set()) {
+function flattenUiSubgraphs(rootGraph, subgraphsById, counters = { nextNode: 1e4, nextLink: 1e4, nodes: 0, links: 0, usedNodes: /* @__PURE__ */ new Set(), usedLinks: /* @__PURE__ */ new Set() }, ancestry = /* @__PURE__ */ new Set()) {
   counters.nodes += rootGraph.nodes?.length ?? 0;
   counters.links += rootGraph.links?.length ?? 0;
   if (counters.nodes > 5e3 || counters.links > 5e4)
     throw new Error("Workflow subgraph expansion exceeds the canvas limits. Export Workflow (API) from ComfyUI instead.");
   const scopedNodes = indexUiNodes(rootGraph.nodes || []);
   const scopedLinks = indexUiLinks(rootGraph);
+  if (ancestry.size > 0 && (scopedNodes.has("-10") || scopedNodes.has("-20")))
+    throw Error("Subgraph nodes cannot reuse virtual boundary IDs. Export Workflow (API) from ComfyUI to resolve the graph.");
   checkCanvasLinks(scopedNodes, scopedLinks, ancestry.size > 0);
   if (!subgraphsById.size) return rootGraph;
   const nodes = (rootGraph.nodes || []).map((n) => ({
@@ -55934,13 +56136,31 @@ function flattenUiSubgraphs(rootGraph, subgraphsById, counters = { nextNode: 1e4
     const t = normalizeUiLink(row);
     if (t) links.push(t);
   }
+  const headroom = Number.MAX_SAFE_INTEGER - 1e6;
   for (const n of nodes) {
-    const numId = Number(n.id);
-    if (Number.isFinite(numId) && numId >= counters.nextNode) counters.nextNode = Math.trunc(numId) + 1;
+    const id2 = String(n.id), numeric = Number(id2);
+    counters.usedNodes.add(id2);
+    if (Number.isSafeInteger(numeric) && numeric >= counters.nextNode && numeric < headroom)
+      counters.nextNode = numeric + 1;
   }
-  for (const l of links) {
-    if (Number.isFinite(l[0]) && l[0] >= counters.nextLink) counters.nextLink = Math.trunc(l[0]) + 1;
+  for (const [id2] of links) {
+    counters.usedLinks.add(id2);
+    if (id2 >= counters.nextLink && id2 < headroom) counters.nextLink = id2 + 1;
   }
+  const nextNodeId = () => {
+    if (counters.nextNode >= Number.MAX_SAFE_INTEGER) counters.nextNode = 1e4;
+    while (counters.usedNodes.has(String(counters.nextNode))) counters.nextNode++;
+    const id2 = String(counters.nextNode++);
+    counters.usedNodes.add(id2);
+    return id2;
+  };
+  const nextLinkId = () => {
+    if (counters.nextLink >= Number.MAX_SAFE_INTEGER) counters.nextLink = 1e4;
+    while (counters.usedLinks.has(counters.nextLink)) counters.nextLink++;
+    const id2 = counters.nextLink++;
+    counters.usedLinks.add(id2);
+    return id2;
+  };
   const expandedNodes = [];
   for (const node2 of nodes) {
     const sgDef = subgraphsById.get(String(node2.type));
@@ -55964,7 +56184,7 @@ function flattenUiSubgraphs(rootGraph, subgraphsById, counters = { nextNode: 1e4
     const innerIdMap = /* @__PURE__ */ new Map();
     const clonedInners = /* @__PURE__ */ new Map();
     for (const inner of flatSg.nodes || []) {
-      const freshId = String(counters.nextNode++);
+      const freshId = nextNodeId();
       innerIdMap.set(String(inner.id), freshId);
       const clone3 = {
         ...inner,
@@ -56006,7 +56226,7 @@ function flattenUiSubgraphs(rootGraph, subgraphsById, counters = { nextNode: 1e4
       const mappedOrig = innerIdMap.get(origStr);
       const mappedTgt = innerIdMap.get(tgtStr);
       if (!mappedOrig || !mappedTgt) continue;
-      const freshLinkId = counters.nextLink++;
+      const freshLinkId = nextLinkId();
       links.push([freshLinkId, mappedOrig, origSlot, mappedTgt, tgtSlot, lType]);
       const tgtNode = clonedInners.get(mappedTgt);
       if (tgtNode?.inputs?.[tgtSlot]) {
@@ -56015,8 +56235,12 @@ function flattenUiSubgraphs(rootGraph, subgraphsById, counters = { nextNode: 1e4
     }
     const portIndex = (direction, slot) => {
       const name = node2[direction]?.[slot]?.name;
-      const matches = name === void 0 ? [] : (sgDef[direction] ?? []).flatMap((p, i) => p.name === name ? [i] : []);
+      const ports = sgDef[direction];
+      const matches = name === void 0 ? [] : (ports ?? []).flatMap((p, i) => p.name === name ? [i] : []);
       if (matches.length > 1) throw apiExportRequired(node2, `ambiguous subgraph ${direction} port "${name}"`);
+      const completeNameTable = ports?.every((p) => typeof p.name === "string" && p.name.length > 0);
+      if (ports && matches.length === 0 && (slot >= ports.length || name !== void 0 && completeNameTable))
+        throw apiExportRequired(node2, `subgraph ${direction} no longer matches the definition at port ${slot}`);
       return matches.length === 1 ? matches[0] : slot;
     };
     const incoming = /* @__PURE__ */ new Map();
@@ -56029,7 +56253,7 @@ function flattenUiSubgraphs(rootGraph, subgraphsById, counters = { nextNode: 1e4
     const nextLinks = [];
     const linkPort = (port, source) => {
       for (const t of subInTargets.get(port) ?? []) {
-        const id2 = counters.nextLink++;
+        const id2 = nextLinkId();
         nextLinks.push([id2, source.id, source.slot, t.targetNodeId, t.targetSlot, t.type]);
         const target = clonedInners.get(t.targetNodeId)?.inputs?.[t.targetSlot];
         if (target) target.link = id2;
@@ -56037,7 +56261,7 @@ function flattenUiSubgraphs(rootGraph, subgraphsById, counters = { nextNode: 1e4
     };
     for (const [port, value] of promoted) {
       if (incoming.has(port)) continue;
-      const id2 = String(counters.nextNode++);
+      const id2 = nextNodeId();
       expandedNodes.push({ id: id2, type: "PrimitiveNode", widgets_values: [value] });
       const origin = { id: id2, slot: 0 };
       incoming.set(port, origin);
@@ -57038,13 +57262,15 @@ var DEFAULT_MODEL_FOLDERS = [
   "model_patches"
 ];
 function getModelFoldersForInput(classType, inputName) {
-  return CLASS_INPUT_TO_FOLDER[classType]?.[inputName] || MODEL_INPUT_TO_FOLDER[inputName];
+  const byClass = Object.hasOwn(CLASS_INPUT_TO_FOLDER, classType) ? CLASS_INPUT_TO_FOLDER[classType] : void 0;
+  if (byClass && Object.hasOwn(byClass, inputName)) return byClass[inputName];
+  return Object.hasOwn(MODEL_INPUT_TO_FOLDER, inputName) ? MODEL_INPUT_TO_FOLDER[inputName] : void 0;
 }
-function declaredModelChoices(def, input2) {
-  const spec = def?.input?.required?.[input2] ?? def?.input?.optional?.[input2];
+function declaredModelChoices(def, input2, values) {
+  const { spec } = resolveWorkflowInputSpec(def, input2, (key2) => Object.hasOwn(values, key2) ? values[key2] : void 0);
   if (!Array.isArray(spec)) return void 0;
   const choices = Array.isArray(spec[0]) ? spec[0] : spec[0] === "COMBO" ? spec[1]?.options : void 0;
-  return Array.isArray(choices) && choices.every((v) => typeof v === "string") ? choices : void 0;
+  return Array.isArray(choices) ? choices : void 0;
 }
 function neededModelFoldersForGraph(apiPrompt, objectInfo) {
   const folders = /* @__PURE__ */ new Set();
@@ -57058,8 +57284,8 @@ function neededModelFoldersForGraph(apiPrompt, objectInfo) {
       if (typeof value !== "string") continue;
       const mappedFolders = getModelFoldersForInput(classType, inputName);
       if (!mappedFolders || mappedFolders.length === 0) continue;
-      const declared = def ? declaredModelChoices(def, inputName) : void 0;
-      if (!declared || declared.length === 0) {
+      const declared = declaredModelChoices(def, inputName, inputs);
+      if (declared === void 0) {
         for (const f of mappedFolders) folders.add(f);
       }
     }
@@ -57202,14 +57428,25 @@ function validateWorkflow2(rawWorkflow, ctx = {}) {
       }
       const modelFolders = getModelFoldersForInput(classType, inputName);
       if (typeof value === "string" && value.trim() && modelFolders) {
-        const declared = declaredModelChoices(def, inputName);
-        const availableLists = declared ? [declared] : modelFolders.map((f) => ctx.modelsByFolder?.[f]).filter((arr) => Array.isArray(arr));
-        if (availableLists.length > 0) {
-          const normalizedTarget = value.replace(/\\/g, "/");
-          const found = availableLists.some(
-            (list) => list.some((item) => item.replace(/\\/g, "/") === normalizedTarget)
-          );
+        const declared = declaredModelChoices(def, inputName, inputs);
+        const availableLists = modelFolders.map((f) => ctx.modelsByFolder?.[f]).filter((arr) => Array.isArray(arr));
+        if (declared !== void 0 || availableLists.length > 0) {
+          const match = declared === void 0 ? void 0 : resolveInstalledModelName(value, declared);
+          const normalizedTarget = value.replaceAll("\\", "/");
+          const found = match ? match.state === "exact" : safeComfyName(value) && availableLists.some((list) => list.some((item) => safeComfyName(item) && item.replaceAll("\\", "/") === normalizedTarget));
           if (!found) {
+            if (match?.state === "ambiguous" || match?.state === "separator_alias") {
+              const ambiguous = match.state === "ambiguous";
+              issues.push({
+                severity: "error",
+                code: ambiguous ? "AMBIGUOUS_MODEL_NAME" : "MODEL_NAME_REQUIRES_ADVERTISED_SPELLING",
+                nodeId,
+                nodeType: classType,
+                inputName,
+                message: ambiguous ? "More than one installed model spelling matches this input. Select one exact choice from the node's live model list." : "Select the exact model name advertised by this input. The workflow's spelling does not match the live choice."
+              });
+              continue;
+            }
             missingModels.push({
               nodeId,
               inputName,
@@ -57731,6 +57968,14 @@ function workflowParameterPage(params, options2 = {}, catalog, apiPrompt) {
         enriched[bound] = n;
       }
     }
+    if (param.kind === "seed" && isSeedInput(param.inputName)) {
+      try {
+        const { min, max: max2 } = seedRangeFromInputSpec(spec);
+        enriched.seedRange = { source: "live", min: min.toString(), max: max2.toString() };
+      } catch {
+        if (catalog) enriched.seedRange = { source: "unavailable" };
+      }
+    }
     return enriched;
   });
 }
@@ -58163,13 +58408,18 @@ function exportWorkflowPresetZip(store, workflowId) {
     "workflow.json": strToU8(JSON.stringify(wf.rawWorkflow, null, 2)),
     "api_prompt.json": strToU8(JSON.stringify(wf.apiPrompt, null, 2))
   };
-  for (const rel of listSkillPackFiles(store.paths.skillsDir, wf.id)) {
+  const paths = listSkillPackFiles(store.paths.skillsDir, wf.id);
+  const rootEntries = Object.values(files);
+  let total = rootEntries.reduce((sum, bytes) => sum + bytes.byteLength, 0);
+  const tooLarge = () => Error("Preset zip exceeds size or entry limit.");
+  if (rootEntries.length + paths.length > MAX_ZIP_ENTRIES || total > MAX_ZIP_UNCOMPRESSED_BYTES)
+    throw tooLarge();
+  for (const rel of paths) {
     const content = readSkillPackFile(store.paths.skillsDir, wf.id, rel);
+    total += Buffer.byteLength(content, "utf8");
+    if (total > MAX_ZIP_UNCOMPRESSED_BYTES) throw tooLarge();
     files[`skill/${rel}`] = strToU8(content);
   }
-  const entries = Object.values(files);
-  if (entries.length > MAX_ZIP_ENTRIES || entries.reduce((sum, bytes) => sum + bytes.byteLength, 0) > MAX_ZIP_UNCOMPRESSED_BYTES)
-    throw Error("Preset zip exceeds size or entry limit.");
   const zipped = zipSync(files, { level: 6 });
   return {
     filename: `${wf.id}-preset.zip`,
@@ -59207,8 +59457,9 @@ async function applyCheckedUpdate(options2, root) {
       throw new Error("\u83B7\u53D6\u7684\u63D2\u4EF6\u6E05\u5355\u7248\u672C\u4E0E\u672C\u6B21\u68C0\u67E5\u4E0D\u4E00\u81F4\uFF0C\u672A\u5408\u5E76\u3002\u8BF7\u91CD\u65B0\u68C0\u67E5\u3002");
     }
     for (const rel of REQUIRED_RUNTIME_FILES) {
-      if (runGit(info.pluginRoot, ["cat-file", "-t", `${fetched}:${rel}`], 5e3) !== "blob") {
-        throw new Error(`origin/${branch} \u7F3A\u5C11\u8FD0\u884C\u6587\u4EF6 ${rel}\u3002`);
+      const entry = runGit(info.pluginRoot, ["ls-tree", "--full-tree", fetched, "--", rel], 5e3);
+      if (!/^100(?:644|755) blob [a-f0-9]+\t/.test(entry)) {
+        throw new Error(`origin/${branch} \u7F3A\u5C11\u5E38\u89C4\u8FD0\u884C\u6587\u4EF6 ${rel}\uFF0C\u672A\u66F4\u65B0\u3002`);
       }
     }
     let branchHead = info.localCommitSha;
@@ -59227,9 +59478,12 @@ async function applyCheckedUpdate(options2, root) {
       if (branchHead) runGit(info.pluginRoot, ["switch", "--no-guess", "--no-overwrite-ignore", "--", branch], 25e3);
       else runGit(info.pluginRoot, ["switch", "--no-overwrite-ignore", "--create", branch, fetched], 25e3);
     }
-    if (branchHead && branchHead !== fetched) runGit(info.pluginRoot, ["merge", "--ff-only", fetched], 25e3);
+    if (branchHead && branchHead !== fetched)
+      runGit(info.pluginRoot, ["merge", "--ff-only", "--no-overwrite-ignore", fetched], 25e3);
     const newVersion = validateExtractedPluginDir(info.pluginRoot);
     const newSha = runGit(info.pluginRoot, ["rev-parse", "HEAD"], 5e3);
+    if (newSha.toLowerCase() !== remoteCommitSha || newVersion !== check2.remoteVersion)
+      throw Error("\u66F4\u65B0\u540E\u672C\u5730\u63D0\u4EA4\u6216\u7248\u672C\u4E0E\u76EE\u6807\u4E0D\u4E00\u81F4\uFF0C\u8BF7\u6838\u5BF9\u5DE5\u4F5C\u533A\u3002");
     const now = (/* @__PURE__ */ new Date()).toISOString();
     writeUpdateState(options2.dataDir, {
       pluginRoot: info.pluginRoot,
@@ -59442,6 +59696,19 @@ function endpointMismatch(expected, actual) {
     nextStep: "\u8BF7\u6838\u5BF9\u5F53\u524D\u7AEF\u70B9\uFF0C\u5207\u56DE\u539F\u8BBE\u5907\u6216\u5728\u65B0\u8BBE\u5907\u91CD\u65B0\u6821\u9A8C\u540E\u518D\u6267\u884C\u3002"
   };
 }
+function statusReadback(job2) {
+  if (job2.pendingPromptAck) return {
+    evidence: job2.pendingAckSearchStoppedAt ? "submission_lookup_exhausted" : "submission_unconfirmed",
+    resolution: job2.pendingAckSearchStoppedAt ? "\u8BBE\u5907\u672A\u786E\u8BA4\u6536\u5230\u63D0\u4EA4\uFF0C\u540E\u53F0\u67E5\u627E\u5DF2\u7ECF\u505C\u6B62\uFF1B\u4E0D\u80FD\u5224\u65AD\u4EFB\u52A1\u662F\u5426\u6267\u884C\u3002" : "\u8BBE\u5907\u5C1A\u672A\u786E\u8BA4\u6536\u5230\u8FD9\u6B21\u63D0\u4EA4\uFF1B\u4E0D\u80FD\u5224\u65AD\u4EFB\u52A1\u662F\u5426\u5DF2\u8FDB\u5165\u961F\u5217\u3002",
+    nextStep: "\u4FDD\u7559\u539F\u4EFB\u52A1 ID \u548C\u63D0\u4EA4\u952E\uFF0C\u5728\u539F\u8BBE\u5907\u4F7F\u7528 comfyui_get_job({jobId,reconcile:true}) \u6838\u5BF9\uFF1B\u4E0D\u8981\u91CD\u65B0\u63D0\u4EA4\u3002"
+  };
+  if (job2.status !== "unresolved") return;
+  return {
+    evidence: job2.historySignalAt ? "completion_hint_unverified" : "device_outcome_unverified",
+    resolution: job2.historySignalAt ? "\u5DF2\u6536\u5230\u6267\u884C\u7ED3\u675F\u4FE1\u53F7\uFF0C\u4F46\u539F ComfyUI \u7684\u5386\u53F2\u8BB0\u5F55\u5C1A\u672A\u786E\u8BA4\uFF1B\u4E0D\u80FD\u5224\u4E3A\u6210\u529F\u3001\u5931\u8D25\u6216\u5DF2\u53D6\u6D88\u3002" : "\u539F ComfyUI \u5C1A\u672A\u786E\u8BA4\u6700\u7EC8\u72B6\u6001\uFF1B\u4E0D\u80FD\u5224\u4E3A\u6210\u529F\u3001\u5931\u8D25\u6216\u5DF2\u53D6\u6D88\u3002",
+    nextStep: "\u4FDD\u7559\u539F\u4EFB\u52A1 ID\uFF1B\u5728\u539F\u8BBE\u5907\u4F7F\u7528 comfyui_get_job({jobId,reconcile:true}) \u6838\u5BF9\u3002\u4E0D\u8981\u91CD\u8BD5\u6216\u91CD\u65B0\u751F\u6210\u3002"
+  };
+}
 var workflowConnectionSchema = external_exports.strictObject({
   targetNodeId: external_exports.string().refine(isConnectionNodeId).describe("Exact target node ID in the saved API graph."),
   inputName: external_exports.string().refine(isConnectionInputName).optional().describe("Exact declared target input; omit it to list the target's ports."),
@@ -59645,10 +59912,7 @@ function summarizeJobForModel(job2, includePreview = false) {
     mode: job2.mode,
     status: job2.status,
     notificationDelivery: job2.notificationDelivery,
-    ...job2.status === "unresolved" ? {
-      resolution: "\u6267\u884C\u7ED3\u675F\u4FE1\u53F7\u5DF2\u6536\u5230\uFF0C\u4F46\u539F ComfyUI \u7684\u5386\u53F2\u8BB0\u5F55\u5C1A\u672A\u786E\u8BA4\uFF1B\u4E0D\u80FD\u5224\u4E3A\u6210\u529F\u3001\u5931\u8D25\u6216\u5DF2\u53D6\u6D88\u3002",
-      nextStep: "\u4FDD\u7559\u6B64\u4EFB\u52A1 ID\uFF1B\u7528 comfyui_get_job({jobId,reconcile:true}) \u5411\u539F\u7AEF\u70B9\u6838\u5BF9\uFF0C\u6216\u7528 comfyui_wait_job \u7B49\u5F85\u3002\u4E0D\u8981\u91CD\u8BD5\u6216\u91CD\u65B0\u751F\u6210\u3002"
-    } : {},
+    ...statusReadback(job2),
     progress: {
       percent: job2.progress.percent,
       isDeterminate: job2.progress.isDeterminate,
@@ -60054,6 +60318,22 @@ function registerComfyTools(server, ctx) {
   const checkCurrent = (serial) => {
     if (serial !== epoch.value) throw Error("\u8FDE\u63A5\u9009\u62E9\u5DF2\u88AB\u8F83\u65B0\u7684\u64CD\u4F5C\u53D6\u4EE3\uFF1B\u672A\u6539\u52A8\u7AEF\u70B9\u3002");
   };
+  function readbackSelection() {
+    const endpoint = ctx.client.getBaseUrl(), selection = ctx.client.getEndpointSignal(), serial = epoch.value;
+    return {
+      endpoint,
+      selection,
+      serial,
+      signal: (request) => AbortSignal.any([request, selection]),
+      changed: () => selection.aborted || endpoint !== ctx.client.getBaseUrl() || serial !== epoch.value,
+      staleReply: () => jsonTextResult({
+        code: "COMFY_READBACK_CHANGED",
+        expectedComfyUrl: endpoint,
+        currentComfyUrl: ctx.client.getBaseUrl(),
+        error: "\u8BFB\u53D6\u671F\u95F4\u8BBE\u5907\u9009\u62E9\u5DF2\u53D8\u5316\uFF1B\u8BF7\u6838\u5BF9\u8BBE\u5907\u540E\u91CD\u65B0\u8BFB\u53D6\u3002"
+      }, [], true)
+    };
+  }
   const pinUploadDevice = (expected) => {
     const endpoint = ctx.client.getBaseUrl(), selection = ctx.client.getEndpointSignal(), serial = epoch.value;
     const mismatch = endpointMismatch(expected, endpoint);
@@ -60599,18 +60879,21 @@ function registerComfyTools(server, ctx) {
     "comfyui_system_info",
     {
       title: "ComfyUI System & Queue Info",
-      description: "Inspect local ComfyUI GPU/VRAM/RAM stats, server version, queue counts, WebSocket status, active agy-comfyui job counts, and optional logs/extensions/embeddings.",
+      description: "Inspect local ComfyUI GPU/VRAM/RAM stats, server version, queue counts, WebSocket status, active agy-comfyui job counts, and optional bounded logs/extensions/embeddings. Pin expectedComfyUrl to check the reviewed device.",
+      annotations: { readOnlyHint: true, openWorldHint: false },
       inputSchema: external_exports.strictObject({
         includeQueueDetails: external_exports.boolean().optional().default(false),
         includeLogs: external_exports.boolean().optional().default(false),
         includeEmbeddings: external_exports.boolean().optional().default(false),
-        includeExtensions: external_exports.boolean().optional().default(false)
+        includeExtensions: external_exports.boolean().optional().default(false),
+        expectedComfyUrl: expectedComfyUrlSchema
       })
     },
-    async ({ includeQueueDetails, includeLogs, includeEmbeddings, includeExtensions }, extra) => {
+    async ({ includeQueueDetails, includeLogs, includeEmbeddings, includeExtensions, expectedComfyUrl }, extra) => {
       ctx.store.syncIfModifiedExternally();
-      const serial = epoch.value, endpoint = ctx.client.getBaseUrl();
-      const signal = AbortSignal.any([extra.signal, ctx.client.getEndpointSignal()]);
+      const target = readbackSelection(), { endpoint } = target, signal = target.signal(extra.signal);
+      const mismatch = endpointMismatch(expectedComfyUrl, endpoint);
+      if (mismatch) return jsonTextResult(mismatch, [], true);
       const [stats, features, queue, logs, embeddings, extensions] = await Promise.all([
         ctx.client.getSystemStats(signal),
         ctx.client.getFeatures(signal),
@@ -60618,9 +60901,13 @@ function registerComfyTools(server, ctx) {
         includeLogs ? ctx.client.getLogs(signal).catch(() => void 0) : void 0,
         includeEmbeddings ? ctx.client.getEmbeddings(signal).catch(() => []) : void 0,
         includeExtensions ? ctx.client.getExtensions(signal).catch(() => []) : void 0
-      ]);
-      signal.throwIfAborted();
-      checkCurrent(serial);
+      ]).catch((error62) => {
+        extra.signal.throwIfAborted();
+        if (!target.changed()) throw error62;
+        return [];
+      });
+      extra.signal.throwIfAborted();
+      if (target.changed() || !queue) return target.staleReply();
       const jobs = ctx.store.listJobs().filter((j) => visibleJob(j) && (!j.comfyUrl || j.comfyUrl === endpoint));
       const jobsByPrompt = new Map(jobs.filter((job2) => job2.comfyUrl === endpoint && !job2.comfyEndpointInferred).map((job2) => [job2.promptId, job2]));
       const summarizeQueueItem = (row) => {
@@ -60646,7 +60933,18 @@ function registerComfyTools(server, ctx) {
         };
       }
       if (includeLogs) {
-        extras.logs = logs?.entries ? { entries: logs.entries.slice(-120) } : logs?.raw ? { raw: logs.raw.slice(-16384) } : {};
+        if (logs?.entries) {
+          let cost = 0;
+          const entries = [];
+          for (let i = logs.entries.length - 1; i >= Math.max(0, logs.entries.length - 120); i--) {
+            const entry = logs.entries[i], bytes = Buffer.byteLength(JSON.stringify(entry, null, 2), "utf8");
+            if (cost + bytes > 48 * 1024) break;
+            cost += bytes;
+            entries.push(entry);
+          }
+          extras.logs = { entries: entries.reverse(), ...entries.length < logs.entries.length ? { truncated: true } : {} };
+        } else if (logs?.raw) extras.logs = { raw: logs.raw.slice(-8192), ...logs.raw.length > 8192 ? { truncated: true } : {} };
+        else extras.logs = { unavailable: true };
       }
       if (embeddings) extras.embeddings = embeddings.slice(0, 200);
       if (extensions) extras.extensions = extensions.slice(0, 200);
@@ -60704,27 +61002,29 @@ function registerComfyTools(server, ctx) {
     "comfyui_get_queue",
     {
       title: "Inspect ComfyUI Queue & Recent History",
-      description: "Inspect live ComfyUI Desktop queue (up to 20 running and the first 100 pending) and optional bounded history. classTypes is a small summary, not a dependency list. To attach an unfamiliar row use its attachReceipt with the exact promptId.",
+      description: "Inspect live ComfyUI Desktop queue (up to 20 running and the first 100 pending) and optional bounded history. Pin expectedComfyUrl when following up on a specific device. To attach an unfamiliar row use its attachReceipt with the exact promptId.",
       inputSchema: external_exports.strictObject({
         includeHistory: external_exports.boolean().optional().default(true),
-        historyLimit: external_exports.number().int().min(1).max(50).optional().default(12)
+        historyLimit: external_exports.number().int().min(1).max(50).optional().default(12),
+        expectedComfyUrl: expectedComfyUrlSchema
       }),
       annotations: { readOnlyHint: true, openWorldHint: false }
     },
-    async ({ includeHistory, historyLimit }, extra) => {
-      const serial = epoch.value, endpoint = ctx.client.getBaseUrl(), connection = ctx.client.getEndpointSignal();
-      const assertSnapshot = () => {
-        extra.signal.throwIfAborted();
-        if (connection.aborted || ctx.client.getBaseUrl() !== endpoint) throw Error("\u8FDE\u63A5\u5DF2\u5207\u6362\uFF1B\u8BF7\u91CD\u65B0\u8BFB\u53D6\u539F\u8BBE\u5907\u961F\u5217\u3002");
-        checkCurrent(serial);
-      };
-      assertSnapshot();
-      const signal = AbortSignal.any([extra.signal, connection]);
+    async ({ includeHistory, historyLimit, expectedComfyUrl }, extra) => {
+      const target = readbackSelection(), { endpoint, serial, selection: connection } = target;
+      const mismatch = endpointMismatch(expectedComfyUrl, endpoint);
+      if (mismatch) return jsonTextResult(mismatch, [], true);
+      const signal = target.signal(extra.signal);
       const [queue, hist] = await Promise.all([
         ctx.client.getQueue(signal),
         includeHistory ? ctx.client.getHistory(void 0, historyLimit, signal).catch(() => void 0) : void 0
-      ]);
-      assertSnapshot();
+      ]).catch((error62) => {
+        extra.signal.throwIfAborted();
+        if (!target.changed()) throw error62;
+        return [];
+      });
+      extra.signal.throwIfAborted();
+      if (target.changed() || !queue) return target.staleReply();
       let history;
       const historyUnavailable = !!includeHistory && hist === void 0;
       let historyTruncated = false;
@@ -60902,17 +61202,23 @@ function registerComfyTools(server, ctx) {
     "comfyui_list_workflows",
     {
       title: "List Saved Workflows",
-      description: "Page through registered ComfyUI workflows (50 by default; nextOffset when more remain). Prefer verified workflows, then request exact workflow parameters with comfyui_get_workflow.",
+      description: "Page through compact registered workflow records (nextOffset when more remain). Get exact parameter definitions and values from comfyui_get_workflow. When includeComfyUserData is true, the selected device's separate filename listing uses comfyUserDataOffset and comfyUserDataNextOffset; pin expectedComfyUrl when continuing it.",
+      annotations: { readOnlyHint: true, openWorldHint: false },
       inputSchema: external_exports.strictObject({
         category: external_exports.string().optional(),
         search: external_exports.string().max(512).optional(),
         tag: external_exports.string().optional(),
         offset: external_exports.number().int().min(0).max(1e6).optional().default(0),
         limit: external_exports.number().int().min(1).max(250).optional().default(50),
-        includeComfyUserData: external_exports.boolean().optional().default(false)
+        includeComfyUserData: external_exports.boolean().optional().default(false),
+        comfyUserDataOffset: external_exports.number().int().min(0).max(1e6).optional(),
+        comfyUserDataLimit: external_exports.number().int().min(1).max(250).optional(),
+        expectedComfyUrl: expectedComfyUrlSchema
       })
     },
-    async ({ category, search, tag, includeComfyUserData, offset, limit }) => {
+    async ({ category, search, tag, includeComfyUserData, offset, limit, comfyUserDataOffset, comfyUserDataLimit, expectedComfyUrl }, extra) => {
+      if (!includeComfyUserData && (comfyUserDataOffset !== void 0 || comfyUserDataLimit !== void 0 || expectedComfyUrl !== void 0))
+        return jsonTextResult({ code: "USERDATA_LIST_OPTION_CONFLICT", error: "Device and userdata paging options require includeComfyUserData:true." }, [], true);
       ctx.store.syncIfModifiedExternally();
       let workflows = ctx.store.listWorkflows();
       if (category) {
@@ -60929,16 +61235,23 @@ function registerComfyTools(server, ctx) {
       }
       let comfyUserData;
       if (includeComfyUserData) {
+        const target = readbackSelection();
+        const mismatch = endpointMismatch(expectedComfyUrl, target.endpoint);
+        if (mismatch) return jsonTextResult(mismatch, [], true);
         try {
-          comfyUserData = await ctx.client.listUserDataWorkflows();
+          const files = await ctx.client.listUserDataWorkflows(target.signal(extra.signal));
+          comfyUserData = userDataWorkflowPage(files, comfyUserDataOffset ?? 0, comfyUserDataLimit ?? 100);
         } catch {
-          comfyUserData = [];
+          comfyUserData = { comfyUserDataWorkflows: [], comfyUserDataUnavailable: true };
         }
+        extra.signal.throwIfAborted();
+        if (target.changed()) return target.staleReply();
+        comfyUserData = { ...comfyUserData, comfyUserDataUrl: target.endpoint };
       }
       return jsonTextResult({
         total: workflows.length,
         offset,
-        workflows: workflows.slice(offset, offset + limit).map((w) => ({
+        workflows: workflows.slice(offset, offset + limit).map((w) => workflowCatalogRow({
           id: w.id,
           name: w.name,
           category: w.category,
@@ -60953,7 +61266,7 @@ function registerComfyTools(server, ctx) {
           skillId: w.skillId,
           updatedAt: w.updatedAt
         })),
-        ...comfyUserData !== void 0 ? { comfyUserDataWorkflows: comfyUserData } : {}
+        ...comfyUserData
       });
     }
   );
@@ -60970,7 +61283,7 @@ function registerComfyTools(server, ctx) {
         topologyOffset: external_exports.number().int().min(0).max(1e6).optional(),
         topologyLimit: external_exports.number().int().min(1).max(200).optional(),
         topologyClassFilter: external_exports.string().max(160).optional(),
-        liveChoices: external_exports.boolean().optional().default(true),
+        liveChoices: external_exports.boolean().optional().default(true).describe("Allow the selected device's catalogue when reading live choices or seed ranges. Set false to read only the saved template."),
         expectedWorkflowUpdatedAt: workflowRevisionSchema,
         connectionView: workflowConnectionSchema.optional().describe("Native exact saved-workflow ID only; not combinable with parameterView, full graph, topology or output-node listing."),
         parameterView: external_exports.strictObject({
@@ -60980,6 +61293,7 @@ function registerComfyTools(server, ctx) {
           offset: external_exports.number().int().min(0).max(1e6).optional(),
           limit: external_exports.number().int().min(1).max(WORKFLOW_PARAMETER_PAGE_LIMITS.limit).optional(),
           includeChoices: external_exports.boolean().optional(),
+          includeSeedRange: external_exports.boolean().optional().describe("Read exact live seed bounds as decimal strings for seed parameters."),
           choiceOffset: external_exports.number().int().min(0).max(1e6).optional(),
           choiceLimit: external_exports.number().int().min(1).max(WORKFLOW_PARAMETER_PAGE_LIMITS.choiceLimit).optional()
         }).optional().describe("Compact native parameter lookup; not combinable with a full graph, topology or output-node response.")
@@ -61144,11 +61458,11 @@ function registerComfyTools(server, ctx) {
       if (parameterView) {
         if (includePromptGraph || includeTopology || includeOutputNodes || topologyOffset !== void 0 || topologyLimit !== void 0 || topologyClassFilter !== void 0)
           return jsonTextResult({ error: "parameterView \u53EA\u8FD4\u56DE\u53C2\u6570\u9875\uFF1B\u5B8C\u6574\u56FE\u3001\u62D3\u6251\u6216\u8F93\u51FA\u6E05\u5355\u5E94\u53E6\u884C\u8BFB\u53D6\u3002" }, [], true);
-        const wantCatalog = liveChoices && parameterView.includeChoices === true;
-        const serial2 = epoch.value;
-        const info = wantCatalog ? await ctx.client.getObjectInfo(void 0, extra.signal).catch(() => void 0) : void 0;
+        const wantCatalog = liveChoices && (parameterView.includeChoices === true || parameterView.includeSeedRange === true);
+        const target = readbackSelection();
+        const info = wantCatalog ? await ctx.client.getObjectInfo(void 0, target.signal(extra.signal)).catch(() => void 0) : void 0;
         extra.signal.throwIfAborted();
-        if (serial2 !== epoch.value) throw Error("\u53C2\u6570\u8BFB\u53D6\u671F\u95F4\u8BBE\u5907\u5DF2\u5207\u6362\uFF1B\u8BF7\u91CD\u65B0\u67E5\u770B\u539F\u8BBE\u5907\u3002");
+        if (wantCatalog && target.changed()) return target.staleReply();
         const available = !!info && typeof info === "object" && !Array.isArray(info) && Object.keys(info).length > 0;
         const payload = {
           id: wf.id,
@@ -61948,7 +62262,7 @@ function registerComfyTools(server, ctx) {
         await ctx.jobManager.reconcileSingleJob(jobId);
       }
       const job2 = ctx.store.getJob(jobId);
-      if (!job2) {
+      if (!job2 || !visibleJob(job2)) {
         return jsonTextResult({ error: `Job "${jobId}" not found.` }, [], true);
       }
       return jsonTextResult({ job: { ...summarizeJobForModel(job2), paramsUsed: compactDetailParams(job2.paramsUsed) } });
@@ -62340,7 +62654,23 @@ function registerComfyTools(server, ctx) {
         summary: {
           activeJobs: jobs.filter((j) => j.status === "queued" || j.status === "running").length,
           unresolvedJobs: jobs.filter((j) => j.status === "unresolved").length,
-          recentJobs: jobs.map((j) => summarizeJobForModel(j)),
+          recentJobs: jobs.map((j) => {
+            const { id: id2, workflowId: workflowId2, workflowName, status: status2, createdAt, submissionStatus, progress } = summarizeJobForModel(
+              { ...j, outputs: [], textOutputs: void 0, error: void 0 }
+            );
+            const { percent, isDeterminate, label } = progress;
+            return {
+              id: id2,
+              workflowId: workflowId2,
+              workflowName: workflowName.slice(0, 180),
+              status: status2,
+              createdAt,
+              submissionStatus,
+              progress: { percent, isDeterminate, label: label.slice(0, 240) },
+              outputCount: j.outputs.length,
+              ...studioTextPreview(j.textOutputs)
+            };
+          }),
           workflowCount: workflows.length,
           assetCount: ctx.store.listAssets({}).filter((a) => visibleAsset(a, ctx.store.getJob(a.jobId))).length
         }
@@ -62713,6 +63043,12 @@ function registerComfyTools(server, ctx) {
       }
       if (args.action === "export_zip" && args.workflowId) {
         const exported = exportWorkflowPresetZip(ctx.store, args.workflowId);
+        if (exported.buffer.length > 650 * 1024)
+          return jsonTextResult({
+            code: "WORKFLOW_PRESET_INLINE_LIMIT",
+            sizeBytes: exported.buffer.length,
+            error: "\u9884\u8BBE\u8D85\u8FC7 Studio \u7684\u5185\u8054\u5BFC\u51FA\u4E0A\u9650\uFF1B\u53EF\u5728\u672C\u673A\u4F7F\u7528\u4FDD\u5B58\u7684\u5DE5\u4F5C\u6D41\u4E0E\u6280\u80FD\u6587\u4EF6\u3002"
+          }, [], true);
         return jsonTextResult({
           ok: true,
           filename: exported.filename,
@@ -63049,13 +63385,6 @@ var catalogJob = (j) => {
     error: rest.error ? { message: String(rest.error.message ?? "").slice(0, 600) } : void 0
   };
 };
-var catalogFlow = (value) => ({
-  ...value,
-  name: String(value.name ?? "").slice(0, 180),
-  category: String(value.category ?? "").slice(0, 100),
-  description: String(value.description ?? "").slice(0, 384),
-  tags: (value.tags ?? []).slice(0, 16).map((s) => String(s).slice(0, 64))
-});
 function reservationEntry(jobId, index, job2) {
   const identity2 = { jobId, index };
   if (!job2) return { ...identity2, submissionStatus: "reservation_only" };
@@ -63606,7 +63935,17 @@ function combinedRegistry(server, broker, ctx) {
     const { afterRevision, watchMs, ...rest } = a;
     const app = k === "ui_state" || k === "snapshot", nativeName = app ? "ui_state" : k;
     const isJobs = k === "list_jobs", isFlows = k === "list_workflows", isOutputs = k === "get_outputs";
-    const nativeArgs = app ? keep({ jobLimit: 1, assetLimit: 1, includePreviews: false }) : isFlows ? keep({ category: a.category, search: a.search ?? a.query, tag: a.tag, includeComfyUserData: a.includeComfyUserData, offset: a.offset, limit: a.limit }) : isJobs ? keep({ status: a.status, currentConversationOnly: a.currentConversationOnly, limit: a.limit }) : isOutputs ? keep({ jobId: a.jobId, kind: a.kind, search: a.search, limit: a.limit, includeImageBlocks: a.includeImage ?? a.includeImageBlocks }) : rest;
+    const nativeArgs = app ? keep({ jobLimit: 1, assetLimit: 1, includePreviews: false }) : isFlows ? keep({
+      category: a.category,
+      search: a.search ?? a.query,
+      tag: a.tag,
+      includeComfyUserData: a.includeComfyUserData,
+      comfyUserDataOffset: a.comfyUserDataOffset,
+      comfyUserDataLimit: a.comfyUserDataLimit,
+      expectedComfyUrl: a.expectedComfyUrl,
+      offset: a.offset,
+      limit: a.limit
+    }) : isJobs ? keep({ status: a.status, currentConversationOnly: a.currentConversationOnly, limit: a.limit }) : isOutputs ? keep({ jobId: a.jobId, kind: a.kind, search: a.search, limit: a.limit, includeImageBlocks: a.includeImage ?? a.includeImageBlocks }) : rest;
     const guardSnapshot = () => key2 ? broker.call("snapshot", { sessionKey: key2, internalRevisionOnly: true }, e.signal) : Promise.resolve(void 0);
     const batchesDir = path27.join(ctx.store.paths.dataDir, "managed-batches");
     let old2 = app ? await guardSnapshot() : void 0;
@@ -63714,9 +64053,9 @@ function combinedRegistry(server, broker, ctx) {
           limit: Math.max(1, take)
         }), e.signal);
         s.total = nativeTotal + old3.total;
-        if (take > 0) s.workflows.push(...old3.workflows.slice(0, take).map(projectFlow));
+        if (take > 0) s.workflows.push(...old3.workflows.slice(0, take).map((row) => workflowCatalogRow(row, true)));
       }
-      s.workflows = s.workflows.map(catalogFlow);
+      s.workflows = boundWorkflowPage(s.workflows);
       if (s.workflows.length && offset + s.workflows.length < s.total) s.nextOffset = offset + s.workflows.length;
     }
     if (app && key2) {

@@ -162,7 +162,7 @@ export const definitions: Record<ToolName, [z.ZodType, string, boolean]> = {
   ],
   retry_job: [
     object({ ...job, idempotencyKey: idemp }),
-    '只在用户明确要求时创建新任务，保留原记录；重复尝试请复用键。',
+    '明确重试失败或已取消的任务时使用新的幂等键。同一源任务的同一次重试可复用该键；不要借用普通提交或另一任务的键。',
     false,
   ],
   get_outputs: [

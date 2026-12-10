@@ -2,7 +2,8 @@ import { render } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { ComfyJob, MediaKind, WsStatusSnapshot } from "../shared/types.js";
 import { formatDuration } from "./i18n.js";
-import { callServerJson, connectStudioApp, createStudioApp, retireStudioSizing, ServerToolError } from "./rpc.js";
+import { callServerJson, connectStudioApp, createStudioApp, retireStudioApp, ServerToolError } from "./rpc.js";
+import { inlineMediaDataUrl } from "./media.js";
 import { controlReadback, controlReceipt } from "./operator-readback.js";
 import { JobTextPreviews } from "./job-text-output.js";
 import { RetryJob, type RetryLedger } from "./job-tools.js";
@@ -81,11 +82,13 @@ function InlineJobCard() {
         const output = snapshot.outputs?.find(
           (o) => o.kind === "image" || o.kind === "video" || o.kind === "audio",
         );
-        if (!output?.kind) return;
+        const kind=output?.kind;
+        if (!output || (kind!=="image" && kind!=="video" && kind!=="audio"))return;
         const value = await callServerJson<{ dataUrl?: string }>(
           app, "comfyui_ui_job_media", { assetId: output.id, jobId: id, mode: "asset" }, signal,
         ).catch(() => ({} as { dataUrl?: string }));
-        if (alive() && value.dataUrl) setOutputMedia({ dataUrl: value.dataUrl, kind: output.kind });
+        const dataUrl=inlineMediaDataUrl(value.dataUrl,kind);
+        if (alive() && dataUrl) setOutputMedia({ dataUrl, kind });
       };
       // The invocation can already have delivered a verified terminal result.
       // No progress call is needed and a callback error must not imply it failed.
@@ -189,6 +192,7 @@ function InlineJobCard() {
       }
     };
     const close = () => {
+      retireStudioApp(app);
       closed = true;
       ready = false;
       targetVisit.current++;
@@ -198,7 +202,6 @@ function InlineJobCard() {
       window.removeEventListener("pagehide", close);
     };
     app.onteardown = async () => {
-      retireStudioSizing(app);
       close();
       return {};
     };
@@ -292,7 +295,7 @@ function InlineJobCard() {
 
   const pct = job?.status === "unresolved" ? null : job?.progress.percent;
   const visibleMedia = progressOnly ? null : outputMedia;
-  const imgSrc = progressOnly ? null : (visibleMedia?.kind === "image" ? visibleMedia.dataUrl : null) || job?.preview?.dataUrl;
+  const imgSrc = progressOnly ? null : (visibleMedia?.kind === "image" ? visibleMedia.dataUrl : null) || inlineMediaDataUrl(job?.preview?.dataUrl,"image");
 
   return (
     <div class="inline-wrap" data-mcp-content="">

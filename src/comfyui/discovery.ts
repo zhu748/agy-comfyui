@@ -2,9 +2,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ComfyEndpointDiscovery } from "../shared/types.js";
+import { hasComfySystemStats } from "./system-stats.js";
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 const COMMON_PORTS = [8188, 8000, 8189, 8190];
+const MAX_PORT_LOCK_BYTES = 64 * 1024;
 
 export interface PortLockInfo {
   port: number;
@@ -126,11 +128,31 @@ export function readPortLocks(lockDirs = getPortLockDirs()): PortLockInfo[] {
 
       const filePath = path.join(dir, file);
       try {
-        const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as {
+        // These are tiny Desktop metadata files. Bound the actual read
+        // instead of trusting a size check before a concurrent replacement.
+        const flags = fs.constants.O_RDONLY | (process.platform === "win32" ? 0 :
+          fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+        const fd = fs.openSync(filePath, flags);
+        let raw: {
           pid?: unknown;
           installationName?: unknown;
           timestamp?: unknown;
         };
+        try {
+          const st = fs.fstatSync(fd);
+          if (!st.isFile() || st.size > MAX_PORT_LOCK_BYTES) continue;
+          const bytes = Buffer.allocUnsafe(MAX_PORT_LOCK_BYTES + 1);
+          let read = 0;
+          while (read < bytes.length) {
+            const n = fs.readSync(fd, bytes, read, bytes.length - read, read);
+            if (!n) break;
+            read += n;
+          }
+          if (read > MAX_PORT_LOCK_BYTES) continue;
+          raw = JSON.parse(bytes.toString("utf8", 0, read));
+        } finally {
+          fs.closeSync(fd);
+        }
         const pid = typeof raw?.pid === "number" ? raw.pid : undefined;
         // A Desktop lock identifies a live process, not just a port with a filename.
         if (!isPidAlive(pid)) continue;
@@ -204,14 +226,10 @@ export async function probeComfyEndpoint(
         continue;
       }
       if (
-        (route.endsWith("/system_stats") &&
-          data?.system &&
-          typeof data.system === "object" &&
-          !Array.isArray(data.system) &&
-          Array.isArray(data.devices)) ||
+        (route.endsWith("/system_stats") && hasComfySystemStats(data)) ||
         (route.endsWith("/queue") &&
-          Array.isArray(data?.queue_running) &&
-          Array.isArray(data?.queue_pending))
+          isComfyQueueRows(data?.queue_running) &&
+          isComfyQueueRows(data?.queue_pending))
       )
         return { reachable: true, latencyMs: Date.now() - start };
     }
@@ -222,6 +240,9 @@ export async function probeComfyEndpoint(
     clearTimeout(timer);
   }
 }
+
+export const isComfyQueueRows = (rows: unknown): boolean => Array.isArray(rows) &&
+  rows.every(row => Array.isArray(row) && typeof row[1] === "string" && !!row[1]);
 
 export interface DiscoverOptions {
   preferredUrl?: string;

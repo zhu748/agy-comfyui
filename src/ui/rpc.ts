@@ -96,6 +96,16 @@ export interface StudioAppOptions {
 const appOptions = new WeakMap<App, StudioAppOptions>();
 const appSizeCleanup = new WeakMap<App, () => void>();
 const retiredSizing = new WeakSet<App>();
+const appLifetimes = new WeakMap<App, AbortController>();
+
+/** Stop queued and in-flight tool requests, but acknowledge the host's
+ * teardown request on the still-open transport. A view-code restore is not a
+ * teardown; it resets the view signal while preserving the iframe connection. */
+export function retireStudioApp(app: App): void {
+  appLifetimes.get(app)?.abort();
+  retireStudioSizing(app);
+}
+
 
 /** Quiesce sizing while leaving the transport open to acknowledge host teardown. */
 export function retireStudioSizing(app:App):void {
@@ -180,6 +190,7 @@ export function createStudioApp(
     { autoResize: false },
   );
   appOptions.set(app, options);
+  appLifetimes.set(app, new AbortController());
 
   const applyThemeFromContext = (ctx?: McpUiHostContext) => {
     if (!ctx) return;
@@ -207,7 +218,7 @@ export function createStudioApp(
 
   const origClose = app.close.bind(app);
   app.close = async () => {
-    retireStudioSizing(app);
+    retireStudioApp(app);
     return origClose();
   };
 
@@ -256,7 +267,9 @@ export async function callServerJson<T = any>(
   signal?: AbortSignal,
 ): Promise<T> {
   const scope=viewCapability, frame=frameInstance, viewSignal=viewAbort.signal;
-  const active=signal ? AbortSignal.any([viewSignal,signal]) : viewSignal;
+  const lifetime = appLifetimes.get(app)?.signal;
+  const signals = [viewSignal, lifetime, signal].filter((candidate): candidate is AbortSignal => !!candidate);
+  const active = signals.length === 1 ? viewSignal : AbortSignal.any(signals);
   return rpcQueue.run(async () => {
     const res = await app.callServerTool({ name, arguments: args, _meta: { "agy-comfyui/view-capability":scope,"agy-comfyui/frame-instance":frame } }, {signal:active});
     active.throwIfAborted();

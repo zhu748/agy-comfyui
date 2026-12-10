@@ -449,12 +449,14 @@ export class Runtime {
     );
     return { w, p, graph, v, effective };
   }
-  private replay(s: Session, key: string | undefined, workflowId: string, overrides: Obj) {
+  private replay(s: Session, key: string | undefined, workflowId: string, overrides: Obj, retryOfJobId?: string) {
     if (key === undefined) return;
     const prior = s.engine.findByKey(s.key, key);
     if (!prior) return;
     // Imported workflow IDs refer to immutable packages. A committed receipt for
     // these inputs is a read, even if today's server or node policy has changed.
+    if (prior.retryOfJobId !== retryOfJobId)
+      fail('此幂等键未绑定本次操作及准确的重试源任务。请用 find_submission 查询原回执；不会重新提交。');
     if (prior.workflowId !== workflowId || !isDeepStrictEqual(prior.params ?? {}, overrides))
       fail('此幂等键已用于不同的工作流或覆盖参数。');
     return prior;
@@ -686,6 +688,7 @@ export class Runtime {
   async dispatch(method: string, a: Obj, signal?: AbortSignal): Promise<Obj> {
     if (this.closing) fail('正在退出。');
     if (method === 'internal_take_notice') return this.notice(signal);
+    if (method === 'internal_retry_exact_parent') method = 'retry_job';
     if (signal?.aborted) fail('工作室请求已停止。');
     if (method === 'read_completion') return this.redemption(a, signal);
     if (method === 'open_session' || ['open_panel', 'studio', 'side_panel'].includes(method)) {
@@ -811,9 +814,19 @@ export class Runtime {
       }
       case 'list_models': {
         this.pinnedHttp(s);
-        const rows = await s.engine.listModels(a.folder),
-          offset = a.offset || 0;
-        return { models: rows.slice(offset, offset + (a.limit || 100)), offset, total: rows.length };
+        const rows = await s.engine.listModels(a.folder, signal), offset = a.offset || 0;
+        // Keep exact server order/identifiers, even when one filename cannot be
+        // represented in a useful reply. The cursor advances by consumed rows.
+        const models: string[] = [];
+        let at = offset, bytes = 0, omittedCount = 0;
+        for (; at < rows.length && at - offset < (a.limit || 100); at++) {
+          const cost = Buffer.byteLength(JSON.stringify(rows[at]), 'utf8') + 1;
+          if (cost > 8192) { omittedCount++; continue; }
+          if (bytes + cost > 32 * 1024) break;
+          models.push(rows[at]); bytes += cost;
+        }
+        return { models, offset, total: rows.length,
+          ...(at < rows.length ? { nextOffset: at } : {}), ...(omittedCount ? { omittedCount } : {}) };
       }
       case 'list_workflows': {
         return s.lib.page(a, a.offset || 0, a.limit || 100);
@@ -959,7 +972,7 @@ export class Runtime {
         const old = s.engine.get(s.key, a.jobId);
         if (!['failed', 'cancelled'].includes(old.status) || !old.workflowId)
           fail('仅对已失败或取消的工作流重试；成功任务请明确发起一次新的 run。');
-        const prior = this.replay(s, a.idempotencyKey, old.workflowId, old.params ?? {});
+        const prior = this.replay(s, a.idempotencyKey, old.workflowId, old.params ?? {}, old.id);
         if (prior) return { job: this.job(s, prior) };
         await this.live(s);
         const { p, v, graph, effective } = await this.prepare(s, old.workflowId, old.params || {}, signal);
@@ -969,6 +982,7 @@ export class Runtime {
         const job = await s.engine.run({
           workflow: graph,
           workflowId: old.workflowId,
+          retryOfJobId: old.id,
           label: old.label,
           params: old.params || {},
           effectiveParams: effective,

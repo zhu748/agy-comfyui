@@ -272,7 +272,7 @@ function subgraphWidgets(node: UiNode, def: UiSubgraphDefinition): Map<number, s
 function flattenUiSubgraphs(
   rootGraph: UiWorkflowGraph,
   subgraphsById: Map<string, UiSubgraphDefinition>,
-  counters = { nextNode: 10000, nextLink: 10000, nodes: 0, links: 0 },
+  counters = { nextNode: 10000, nextLink: 10000, nodes: 0, links: 0, usedNodes: new Set<string>(), usedLinks: new Set<number>() },
   ancestry = new Set<string>(),
 ): UiWorkflowGraph {
   counters.nodes += rootGraph.nodes?.length ?? 0;
@@ -284,6 +284,8 @@ function flattenUiSubgraphs(
   // in the flattened output while their links may be wired to the wrong node.
   const scopedNodes = indexUiNodes(rootGraph.nodes || []);
   const scopedLinks = indexUiLinks(rootGraph);
+  if (ancestry.size > 0 && (scopedNodes.has("-10") || scopedNodes.has("-20")))
+    throw Error("Subgraph nodes cannot reuse virtual boundary IDs. Export Workflow (API) from ComfyUI to resolve the graph.");
   checkCanvasLinks(scopedNodes, scopedLinks, ancestry.size > 0);
   if (!subgraphsById.size) return rootGraph;
 
@@ -298,13 +300,35 @@ function flattenUiSubgraphs(
     if (t) links.push(t);
   }
 
+  // Preserve common generated IDs when possible, without placing the
+  // allocator above a near-limit input ID (MAX_SAFE_INTEGER + 2 can round
+  // back to MAX_SAFE_INTEGER + 1). Every exact original and generated ID is
+  // reserved even when it doesn't advance the cursor.
+  const headroom = Number.MAX_SAFE_INTEGER - 1_000_000;
   for (const n of nodes) {
-    const numId = Number(n.id);
-    if (Number.isFinite(numId) && numId >= counters.nextNode) counters.nextNode = Math.trunc(numId) + 1;
+    const id = String(n.id), numeric = Number(id);
+    counters.usedNodes.add(id);
+    if (Number.isSafeInteger(numeric) && numeric >= counters.nextNode && numeric < headroom)
+      counters.nextNode = numeric + 1;
   }
-  for (const l of links) {
-    if (Number.isFinite(l[0]) && l[0] >= counters.nextLink) counters.nextLink = Math.trunc(l[0]) + 1;
+  for (const [id] of links) {
+    counters.usedLinks.add(id);
+    if (id >= counters.nextLink && id < headroom) counters.nextLink = id + 1;
   }
+  const nextNodeId = () => {
+    if (counters.nextNode >= Number.MAX_SAFE_INTEGER) counters.nextNode = 10000;
+    while (counters.usedNodes.has(String(counters.nextNode))) counters.nextNode++;
+    const id = String(counters.nextNode++);
+    counters.usedNodes.add(id);
+    return id;
+  };
+  const nextLinkId = () => {
+    if (counters.nextLink >= Number.MAX_SAFE_INTEGER) counters.nextLink = 10000;
+    while (counters.usedLinks.has(counters.nextLink)) counters.nextLink++;
+    const id = counters.nextLink++;
+    counters.usedLinks.add(id);
+    return id;
+  };
 
   const expandedNodes: UiNode[] = [];
   for (const node of nodes) {
@@ -334,7 +358,7 @@ function flattenUiSubgraphs(
     const innerIdMap = new Map<string, string>();
     const clonedInners = new Map<string, UiNode>();
     for (const inner of flatSg.nodes || []) {
-      const freshId = String(counters.nextNode++);
+      const freshId = nextNodeId();
       innerIdMap.set(String(inner.id), freshId);
       const clone: UiNode = {
         ...inner,
@@ -382,7 +406,7 @@ function flattenUiSubgraphs(
       const mappedOrig = innerIdMap.get(origStr);
       const mappedTgt = innerIdMap.get(tgtStr);
       if (!mappedOrig || !mappedTgt) continue;
-      const freshLinkId = counters.nextLink++;
+      const freshLinkId = nextLinkId();
       links.push([freshLinkId, mappedOrig, origSlot, mappedTgt, tgtSlot, lType]);
       const tgtNode = clonedInners.get(mappedTgt);
       if (tgtNode?.inputs?.[tgtSlot]) {
@@ -390,12 +414,16 @@ function flattenUiSubgraphs(
       }
     }
 
-    // Serialized host inputs may be compressed/reordered; prefer a unique
-    // name match to the definition's stable port name, then legacy position.
+    // A complete port-name table is stronger than a legacy position; only
+    // fall back to position when one side omitted name evidence.
     const portIndex = (direction: "inputs" | "outputs", slot: number) => {
       const name = node[direction]?.[slot]?.name;
-      const matches = name === undefined ? [] : (sgDef[direction] ?? []).flatMap((p, i) => p.name === name ? [i] : []);
+      const ports = sgDef[direction];
+      const matches = name === undefined ? [] : (ports ?? []).flatMap((p, i) => p.name === name ? [i] : []);
       if (matches.length > 1) throw apiExportRequired(node, `ambiguous subgraph ${direction} port "${name}"`);
+      const completeNameTable = ports?.every(p => typeof p.name === "string" && p.name.length > 0);
+      if (ports && matches.length === 0 && (slot >= ports.length || (name !== undefined && completeNameTable)))
+        throw apiExportRequired(node, `subgraph ${direction} no longer matches the definition at port ${slot}`);
       return matches.length === 1 ? matches[0] : slot;
     };
     const incoming = new Map<number, { id: number | string; slot: number }>();
@@ -408,7 +436,7 @@ function flattenUiSubgraphs(
     const nextLinks: typeof links = [];
     const linkPort = (port: number, source: { id: number | string; slot: number }) => {
       for (const t of subInTargets.get(port) ?? []) {
-        const id = counters.nextLink++;
+        const id = nextLinkId();
         nextLinks.push([id, source.id, source.slot, t.targetNodeId, t.targetSlot, t.type]);
         const target = clonedInners.get(t.targetNodeId)?.inputs?.[t.targetSlot];
         if (target) target.link = id;
@@ -416,7 +444,7 @@ function flattenUiSubgraphs(
     };
     for (const [port, value] of promoted) {
       if (incoming.has(port)) continue;
-      const id = String(counters.nextNode++);
+      const id = nextNodeId();
       expandedNodes.push({ id, type: "PrimitiveNode", widgets_values: [value] });
       const origin = { id, slot: 0 };
       incoming.set(port, origin);

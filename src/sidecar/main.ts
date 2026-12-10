@@ -29,7 +29,7 @@ export class ComfySidecarDaemon {
   readonly client: ComfyClient;
   readonly ws: ComfyWsMonitor;
   readonly jobManager: JobManager;
-  private readonly batches: ManagedBatches;
+  private batches: ManagedBatches;
   private readonly agentApiBin: string;
   private readonly reconcileIntervalMs: number;
   private pollTimer: NodeJS.Timeout | null = null;
@@ -141,7 +141,15 @@ export class ComfySidecarDaemon {
     if (this.started) return;
     this.started = true;
     this.stopped = false;
-    if (this.stopSignal.signal.aborted) this.stopSignal = new AbortController();
+    if (this.stopSignal.signal.aborted) {
+      this.stopSignal = new AbortController();
+      // stop() permanently fences the old batch dispatcher (including any
+      // in-flight preflight). Reopening the daemon needs a fresh dispatcher.
+      this.batches = new ManagedBatches(this.store, this.jobManager, this.client, this.ws);
+      this.observed.clear();
+      this.lastRecovery = 0;
+      this.recovering = false;
+    }
     const run = this.stopSignal;
     const settings = this.store.getSettings();
     if (settings.autoDetect) {
@@ -210,7 +218,7 @@ export class ComfySidecarDaemon {
           .reconcileActiveJobs()
           .catch(() => {})
           .finally(() => {
-            this.recovering = false;
+            if (this.stopSignal === run) this.recovering = false;
           });
       }
       this.deliverPending();

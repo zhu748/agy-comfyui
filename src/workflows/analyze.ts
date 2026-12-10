@@ -9,7 +9,8 @@ import type {
 import { sanitizeSlug } from "../config/paths.js";
 import { convertWorkflowToApi } from "./convert.js";
 import { detectWorkflowFormat, isApiLink } from "./graph.js";
-import { alignInstalledModelOptions } from "../scoped/library/graph.js";
+import { alignInstalledModelOptions, resolveInstalledModelName, safeComfyName } from "../scoped/library/graph.js";
+import { resolveWorkflowInputSpec } from "./input-schema.js";
 export { alignInstalledModelOptions };
 import { isWindowsDeviceName } from "./reference-name.js";
 import { enrichWorkflowParamsLive, extractWorkflowParams } from "./params.js";
@@ -81,14 +82,18 @@ const DEFAULT_MODEL_FOLDERS = [
 ];
 
 function getModelFoldersForInput(classType: string, inputName: string): string[] | undefined {
-  return CLASS_INPUT_TO_FOLDER[classType]?.[inputName] || MODEL_INPUT_TO_FOLDER[inputName];
+  const byClass = Object.hasOwn(CLASS_INPUT_TO_FOLDER, classType) ? CLASS_INPUT_TO_FOLDER[classType] : undefined;
+  if (byClass && Object.hasOwn(byClass, inputName)) return byClass[inputName];
+  return Object.hasOwn(MODEL_INPUT_TO_FOLDER, inputName) ? MODEL_INPUT_TO_FOLDER[inputName] : undefined;
 }
 
-function declaredModelChoices(def: any, input: string): string[] | undefined {
-  const spec = def?.input?.required?.[input] ?? def?.input?.optional?.[input];
+function declaredModelChoices(def: unknown, input: string, values: Record<string, unknown>): readonly unknown[] | undefined {
+  const { spec } = resolveWorkflowInputSpec(def, input, key => Object.hasOwn(values, key) ? values[key] : undefined);
   if (!Array.isArray(spec)) return undefined;
   const choices = Array.isArray(spec[0]) ? spec[0] : spec[0] === "COMBO" ? spec[1]?.options : undefined;
-  return Array.isArray(choices) && choices.every(v => typeof v === "string") ? choices : undefined;
+  // A declared empty enum is definitive. Mixed choices may still contain
+  // string names; never replace the node's contract with a folder list.
+  return Array.isArray(choices) ? choices : undefined;
 }
 
 export interface AnalyzeContext {
@@ -112,9 +117,9 @@ export function neededModelFoldersForGraph(
       if (typeof value !== "string") continue;
       const mappedFolders = getModelFoldersForInput(classType, inputName);
       if (!mappedFolders || mappedFolders.length === 0) continue;
-      const declared = def ? declaredModelChoices(def, inputName) : undefined;
-      // Only fetch /models/<folder> when /object_info does not already declare non-empty choices for this input.
-      if (!declared || declared.length === 0) {
+      const declared = declaredModelChoices(def, inputName, inputs);
+      // Do not query generic folders if this node explicitly declares zero choices.
+      if (declared === undefined) {
         for (const f of mappedFolders) folders.add(f);
       }
     }
@@ -287,16 +292,30 @@ export function validateWorkflow(
       if (typeof value === "string" && value.trim() && modelFolders) {
         // The node may customize /models or use a different folder alias. Its own live
         // input choices are the executable contract, not the generic folder catalog.
-        const declared = declaredModelChoices(def, inputName);
-        const availableLists = declared ? [declared] : modelFolders
+        const declared = declaredModelChoices(def, inputName, inputs);
+        const availableLists = modelFolders
           .map((f) => ctx.modelsByFolder?.[f])
           .filter((arr): arr is string[] => Array.isArray(arr));
-        if (availableLists.length > 0) {
-          const normalizedTarget = value.replace(/\\/g, "/");
-          const found = availableLists.some((list) =>
-            list.some((item) => item.replace(/\\/g, "/") === normalizedTarget),
-          );
+        if (declared !== undefined || availableLists.length > 0) {
+          const match = declared === undefined ? undefined : resolveInstalledModelName(value, declared);
+          const normalizedTarget = value.replaceAll("\\", "/");
+          const found = match
+            ? match.state === "exact"
+            : safeComfyName(value) && availableLists.some(list => list.some(item =>
+                safeComfyName(item) && item.replaceAll("\\", "/") === normalizedTarget));
           if (!found) {
+            if (match?.state === "ambiguous" || match?.state === "separator_alias") {
+              const ambiguous = match.state === "ambiguous";
+              issues.push({
+                severity: "error",
+                code: ambiguous ? "AMBIGUOUS_MODEL_NAME" : "MODEL_NAME_REQUIRES_ADVERTISED_SPELLING",
+                nodeId, nodeType: classType, inputName,
+                message: ambiguous
+                  ? "More than one installed model spelling matches this input. Select one exact choice from the node's live model list."
+                  : "Select the exact model name advertised by this input. The workflow's spelling does not match the live choice.",
+              });
+              continue;
+            }
             missingModels.push({
               nodeId,
               inputName,

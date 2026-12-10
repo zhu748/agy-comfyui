@@ -1742,7 +1742,7 @@ var PluginStore = class {
   saveJob(job, observed) {
     return this.change(() => {
       let current = this.state.jobs[job.id];
-      return observed && (!current || (current.revision ?? 0) !== observed.revision || current.promptId !== observed.promptId || current.comfyUrl !== observed.comfyUrl) ? !1 : current && ["canceled", "failed", "completed"].includes(current.status) ? (job.notifiedAgent && !current.notifiedAgent && (current.notifiedAgent = !0, this.save()), !1) : (current && !current.pendingPromptAck && job.pendingPromptAck && (delete job.pendingPromptAck, job.promptId = current.promptId), current && (current.revision ?? 0) !== (job.revision ?? 0) && (job.textOutputs = current.textOutputs, job.textRetention = current.textRetention), job.revision = (current?.revision ?? 0) + 1, current?.notifiedAgent && (job.notifiedAgent = !0), this.state.jobs[job.id] = job, this.save(), !0);
+      return observed && (!current || (current.revision ?? 0) !== observed.revision || current.promptId !== observed.promptId || current.comfyUrl !== observed.comfyUrl) ? !1 : current && ["canceled", "failed", "completed"].includes(current.status) ? (job.notifiedAgent && !current.notifiedAgent && (current.notifiedAgent = !0, this.save()), !1) : (current && !current.pendingPromptAck && job.pendingPromptAck && (delete job.pendingPromptAck, job.promptId = current.promptId), current && (current.revision ?? 0) !== (job.revision ?? 0) && (job.textOutputs = current.textOutputs, job.textRetention = current.textRetention, job.observedMediaNodes = current.observedMediaNodes), job.revision = (current?.revision ?? 0) + 1, current?.notifiedAgent && (job.notifiedAgent = !0), this.state.jobs[job.id] = job, this.save(), !0);
     });
   }
   /** Serialize a text-state merge with the other runtime writer, using the real prompt identity. */
@@ -1753,6 +1753,17 @@ var PluginStore = class {
       let job = { ...live };
       if (merge(job))
         return job.revision = (live.revision ?? 0) + 1, this.state.jobs[job.id] = job, this.save(), job;
+    });
+  }
+  /** Evidence can arrive concurrently with other progress and history writes. */
+  recordActiveJobMedia(observed, nodeId) {
+    return this.change(() => {
+      let live = this.state.jobs[observed.id];
+      if (!live || live.promptId !== observed.promptId || live.comfyUrl !== observed.comfyUrl || live.studioScope !== observed.studioScope || live.status === "completed" || live.status === "failed" || live.status === "canceled") return;
+      let previous = live.observedMediaNodes ?? [];
+      if (previous.length >= 32 || previous.includes(nodeId)) return;
+      let job = { ...live, observedMediaNodes: [...previous, nodeId], revision: (live.revision ?? 0) + 1 };
+      return this.state.jobs[job.id] = job, this.save(), job;
     });
   }
   /**
@@ -1853,13 +1864,12 @@ var PluginStore = class {
     });
   }
   /** One atomic durable terminal transition including output index + wakeup, shared by all readers. */
-  finishJob(job, assets = [], observed, mergeText) {
+  finishJob(job, assets = [], observed, mergeText, mayCommit) {
     return this.change(() => {
       let prev = this.state.jobs[job.id];
       if (!prev || ["completed", "failed", "canceled"].includes(prev.status))
         return prev || job;
-      if (prev.promptId !== job.promptId || job.comfyUrl !== void 0 && prev.comfyUrl !== job.comfyUrl || prev.studioScope !== job.studioScope || observed && ((prev.revision ?? 0) !== observed.revision || prev.promptId !== observed.promptId || prev.comfyUrl !== observed.comfyUrl))
-        return prev;
+      if (prev.promptId !== job.promptId || job.comfyUrl !== void 0 && prev.comfyUrl !== job.comfyUrl || prev.studioScope !== job.studioScope || observed && ((prev.revision ?? 0) !== observed.revision || prev.promptId !== observed.promptId || prev.comfyUrl !== observed.comfyUrl) || mayCommit && !mayCommit(prev)) return prev;
       (mergeText || (prev.revision ?? 0) !== (job.revision ?? 0)) && (job.textOutputs = prev.textOutputs, job.textRetention = prev.textRetention), mergeText?.(job), job.revision = (prev.revision ?? 0) + 1, job.notifiedAgent ||= prev.notifiedAgent, this.state.jobs[job.id] = job;
       for (let asset of assets) this.state.assets[asset.id] = asset;
       return (job.status !== "canceled" || job.noticePlan) && !job.notifiedAgent && !this.state.pendingWakeups.some((w) => w.jobId === job.id) && this.state.pendingWakeups.push({
@@ -1999,6 +2009,7 @@ var specs = {
 
 // src/comfyui/discovery.ts
 var LOOPBACK_HOSTS = /* @__PURE__ */ new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+var MAX_PORT_LOCK_BYTES = 64 * 1024;
 function normalizeBaseUrl(rawUrl) {
   let trimmed = rawUrl.trim(), withProto = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`, parsed = new URL(withProto);
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:")
@@ -3250,9 +3261,11 @@ async function applyCheckedUpdate(options, root) {
       throw new Error(`origin/${branch} \u7684 plugin.json \u6821\u9A8C\u5931\u8D25\u3002`);
     if (parsedRemote.version !== check.remoteVersion)
       throw new Error("\u83B7\u53D6\u7684\u63D2\u4EF6\u6E05\u5355\u7248\u672C\u4E0E\u672C\u6B21\u68C0\u67E5\u4E0D\u4E00\u81F4\uFF0C\u672A\u5408\u5E76\u3002\u8BF7\u91CD\u65B0\u68C0\u67E5\u3002");
-    for (let rel of REQUIRED_RUNTIME_FILES)
-      if (runGit(info.pluginRoot, ["cat-file", "-t", `${fetched}:${rel}`], 5e3) !== "blob")
-        throw new Error(`origin/${branch} \u7F3A\u5C11\u8FD0\u884C\u6587\u4EF6 ${rel}\u3002`);
+    for (let rel of REQUIRED_RUNTIME_FILES) {
+      let entry = runGit(info.pluginRoot, ["ls-tree", "--full-tree", fetched, "--", rel], 5e3);
+      if (!/^100(?:644|755) blob [a-f0-9]+\t/.test(entry))
+        throw new Error(`origin/${branch} \u7F3A\u5C11\u5E38\u89C4\u8FD0\u884C\u6587\u4EF6 ${rel}\uFF0C\u672A\u66F4\u65B0\u3002`);
+    }
     let branchHead = info.localCommitSha;
     if (switching)
       try {
@@ -3264,8 +3277,11 @@ async function applyCheckedUpdate(options, root) {
       throw Error(`\u672C\u5730 ${branch} \u9886\u5148\u6216\u4E0E\u5B98\u65B9\u63D0\u4EA4\u5206\u53C9\uFF0C\u65E0\u6CD5\u5FEB\u8FDB\u3002`);
     if (runGit(info.pluginRoot, ["status", "--porcelain"], 5e3) || runGit(info.pluginRoot, ["rev-parse", "HEAD"], 5e3) !== info.localCommitSha || runGit(info.pluginRoot, ["rev-parse", "--abbrev-ref", "HEAD"], 5e3) !== info.localBranch)
       throw Error("\u68C0\u6D4B\u540E\u672C\u5730\u5DE5\u4F5C\u533A\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u68C0\u67E5\u3002");
-    switching && (branchHead ? runGit(info.pluginRoot, ["switch", "--no-guess", "--no-overwrite-ignore", "--", branch], 25e3) : runGit(info.pluginRoot, ["switch", "--no-overwrite-ignore", "--create", branch, fetched], 25e3)), branchHead && branchHead !== fetched && runGit(info.pluginRoot, ["merge", "--ff-only", fetched], 25e3);
-    let newVersion = validateExtractedPluginDir(info.pluginRoot), newSha = runGit(info.pluginRoot, ["rev-parse", "HEAD"], 5e3), now = (/* @__PURE__ */ new Date()).toISOString();
+    switching && (branchHead ? runGit(info.pluginRoot, ["switch", "--no-guess", "--no-overwrite-ignore", "--", branch], 25e3) : runGit(info.pluginRoot, ["switch", "--no-overwrite-ignore", "--create", branch, fetched], 25e3)), branchHead && branchHead !== fetched && runGit(info.pluginRoot, ["merge", "--ff-only", "--no-overwrite-ignore", fetched], 25e3);
+    let newVersion = validateExtractedPluginDir(info.pluginRoot), newSha = runGit(info.pluginRoot, ["rev-parse", "HEAD"], 5e3);
+    if (newSha.toLowerCase() !== remoteCommitSha || newVersion !== check.remoteVersion)
+      throw Error("\u66F4\u65B0\u540E\u672C\u5730\u63D0\u4EA4\u6216\u7248\u672C\u4E0E\u76EE\u6807\u4E0D\u4E00\u81F4\uFF0C\u8BF7\u6838\u5BF9\u5DE5\u4F5C\u533A\u3002");
+    let now = (/* @__PURE__ */ new Date()).toISOString();
     return writeUpdateState(options.dataDir, {
       pluginRoot: info.pluginRoot,
       installedVersion: newVersion,

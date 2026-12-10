@@ -6,6 +6,16 @@ type App=ReturnType<typeof createStudioApp>;
 type Part={total:number;offset:number;nextOffset?:number;frameId?:string;mediaRevision?:string;mime:string;data:string};
 const MEDIA=/^(?:image\/(?:png|jpeg|webp|avif|gif)|video\/(?:mp4|webm|ogg|quicktime)|audio\/(?:mpeg|mp4|aac|wav|x-wav|ogg|flac|webm))$/;
 const STEP=192*1024;
+/** Inline media is an MCP byte payload, never a browser navigation or a
+ * direct connection to a ComfyUI (or other) URL. */
+export function inlineMediaDataUrl(value:unknown,kind:"image"|"video"|"audio"):string|undefined {
+  if(typeof value!=="string" || value.length>900*1024)return;
+  const prefix=/^data:([^;]+);base64,/.exec(value);
+  const mime=prefix?.[1]?.toLowerCase();
+  if(!prefix || !mime || !mime.startsWith(kind+"/") || !MEDIA.test(mime))return;
+  const body=value.slice(prefix[0].length);
+  return body.length>0 && body.length%4===0 && /^[A-Za-z0-9+/]+={0,2}$/.test(body) ? value : undefined;
+}
 export async function readBlob(app:App,jobId:string,outputId?:string,signal?:AbortSignal,cap=outputId?32*1024*1024:2*1024*1024){
   const parts:Uint8Array<ArrayBuffer>[]=[];let pos=0,total=-1,mime='',frame='';
   let mediaRevision:string|undefined;
@@ -63,5 +73,6 @@ export function LiveFrame({app,jobId,marker,embedded}:{app:App|null;jobId:string
     return()=>{ac.abort();observer.disconnect();window.clearTimeout(timer);document.removeEventListener('visibilitychange',refresh);if(current)URL.revokeObjectURL(current);};
   },[app,jobId]);
   useEffect(()=>{poke.current();},[marker]);
-  return <div ref={ref} class="studio-preview">{url||embedded?<img src={url||embedded} alt="最近的任务实时预览" />:<span>{note||'等待预览帧…'}</span>}</div>;
+  const image=url||inlineMediaDataUrl(embedded,'image');
+  return <div ref={ref} class="studio-preview">{image?<img src={image} alt="最近的任务实时预览" />:<span>{note||'等待预览帧…'}</span>}</div>;
 }

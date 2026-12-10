@@ -235,7 +235,18 @@ async function readInstalled() {
     (saved.sidecarDefinition !== sidecarDefinition || typeof saved.sidecarDefinition !== "boolean")
   )
     fail("Installed Sidecar definition does not match its receipt.");
-  return { version: installed.version, sidecarDefinition, marker: saved.marker };
+  const registration = matches[0];
+  const hostRegistration = Array.isArray(registration.mcpServers) &&
+    registration.mcpServers.length === 1 && registration.mcpServers[0] === "comfyui" &&
+    Array.isArray(registration.hooks) && registration.hooks.includes("comfyui-events") &&
+    Array.isArray(registration.skills) && registration.skills.includes("comfyui-studio");
+  return {
+    version: installed.version,
+    sidecarDefinition,
+    marker: saved.marker,
+    hostRegistration,
+    pluginEnabled: typeof registration.enabled === "boolean" ? registration.enabled : "unknown",
+  };
 }
 async function inspect() {
   const current = await readInstalled();
@@ -247,6 +258,8 @@ async function inspect() {
             version: current.version,
             sidecarDefinition: current.sidecarDefinition,
             integrity: "verified",
+            hostRegistration: current.hostRegistration ? "recognized" : "unconfirmed",
+            pluginEnabled: current.pluginEnabled,
             hostEnabled: "not-read",
           }
         : { installed: false },
@@ -407,6 +420,8 @@ async function install({ sidecar, checkOnly, validateOnly }) {
       diff(files, await walk(target, true)).length
     )
       fail("Installed inventory differs. Nothing automatically deleted: inspect " + target);
+    if (!got.hostRegistration)
+      fail("Files are installed, but the official CLI did not confirm the ComfyUI MCP server, hooks and skill. Nothing automatically deleted: inspect " + target);
     console.log(
       "Installed " +
         id +
@@ -416,6 +431,8 @@ async function install({ sidecar, checkOnly, validateOnly }) {
         (sidecar ? "included by request; host enablement is separate" : "not installed") +
         ". No OS service, scheduled task or model installed.",
     );
+    if (got.pluginEnabled !== true)
+      console.warn("The official CLI did not report this plugin enabled. Verify it in your host profile; no enablement setting was changed.");
   } finally {
     await rm(stage, { recursive: true, force: true, maxRetries: 4, retryDelay: 80 });
   }

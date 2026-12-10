@@ -115,8 +115,6 @@ export class ComfyWsMonitor extends EventEmitter {
   private heartbeatIntervalMs: number;
   private handshakeTimeoutMs: number;
   private pongTimeoutMs: number;
-  private supportsPong = false;
-  private lastActivityAtMs = 0;
   private queueRemaining = 0;
   private lastEventAt?: string;
   private lastError?: string;
@@ -158,6 +156,7 @@ export class ComfyWsMonitor extends EventEmitter {
       const cleanup = () => {
         clearTimeout(t);
         this.off("open", done);
+        this.off("stopped", stopped);
         signal?.removeEventListener("abort", aborted);
       };
       const done = () => {
@@ -168,11 +167,16 @@ export class ComfyWsMonitor extends EventEmitter {
         cleanup();
         reject(signal?.reason);
       };
+      const stopped = () => {
+        cleanup();
+        reject(new Error("WebSocket stopped; no workflow was submitted."));
+      };
       const t = setTimeout(() => {
         cleanup();
         reject(new Error("WebSocket not ready; no workflow was submitted."));
       }, timeoutMs);
       this.once("open", done);
+      this.once("stopped", stopped);
       signal?.addEventListener("abort", aborted, { once: true });
       this.start();
     });
@@ -289,24 +293,24 @@ export class ComfyWsMonitor extends EventEmitter {
     if (this.heartbeatIntervalMs <= 0) return;
     this.heartbeatTimer = setInterval(() => {
       if (this.ws !== sock || sock.readyState !== WebSocket.OPEN) return;
+      // Never replace an outstanding deadline on the next tick. In
+      // particular, a shorter ping interval must not keep a silent socket
+      // alive forever by continually moving its timeout.
+      if (this.pongTimeoutTimer) return;
       try {
         sock.ping();
       } catch {
         return;
       }
-      if (this.pongTimeoutTimer) clearTimeout(this.pongTimeoutTimer);
-      const pingSentAt = Date.now();
       this.pongTimeoutTimer = setTimeout(() => {
         this.pongTimeoutTimer = null;
         if (this.ws !== sock || sock.readyState !== WebSocket.OPEN) return;
-        // Terminate silent dead connections if server supports pong OR zero messages arrived since ping
-        if (this.supportsPong || this.lastActivityAtMs < pingSentAt) {
-          logger.warn("ws-monitor", "WebSocket heartbeat timeout; terminating stale socket");
-          try {
-            sock.terminate();
-          } catch {
-            sock.close();
-          }
+        // A pong or incoming application message clears this deadline.
+        logger.warn("ws-monitor", "WebSocket heartbeat timeout; terminating stale socket");
+        try {
+          sock.terminate();
+        } catch {
+          sock.close();
         }
       }, this.pongTimeoutMs);
       this.pongTimeoutTimer.unref?.();
@@ -390,8 +394,6 @@ export class ComfyWsMonitor extends EventEmitter {
       this.connected = true;
       this.reconnecting = false;
       this.reconnectAttempt = 0;
-      this.supportsPong = false;
-      this.lastActivityAtMs = Date.now();
       this.lastError = undefined;
       this.lastEventAt = new Date().toISOString();
 
@@ -430,8 +432,6 @@ export class ComfyWsMonitor extends EventEmitter {
 
     sock.on("pong", () => {
       if (this.ws !== sock) return;
-      this.supportsPong = true;
-      this.lastActivityAtMs = Date.now();
       if (this.pongTimeoutTimer) {
         clearTimeout(this.pongTimeoutTimer);
         this.pongTimeoutTimer = null;
@@ -440,7 +440,6 @@ export class ComfyWsMonitor extends EventEmitter {
 
     sock.on("message", (data, isBinary) => {
       if (this.ws !== sock) return;
-      this.lastActivityAtMs = Date.now();
       this.lastEventAt = new Date().toISOString();
       if (this.pongTimeoutTimer) {
         clearTimeout(this.pongTimeoutTimer);

@@ -17,6 +17,8 @@ import { listDirectoryModels,nativeUploadPath,readNativeUpload,readWorkflowFile 
 import { nativeOutputPath, readNativeArchiveInlineMedia, readNativeCatalogImage, readNativeDeviceInlineMedia } from "../merged/receipts.js";
 import { waitForStudioChange } from '../merged/ui-events.js';
 import { studioWorkflowRow } from "./studio-workflow-summary.js";
+import { studioTextPreview } from "./job-text-preview.js";
+import { userDataWorkflowPage, workflowCatalogRow } from "./workflow-catalog.js";
 import { queueAttachPromptId, queueAttachReceipts } from "./queue-attach-receipt.js";
 import { edgeSaveProofs, isEdgeSaveProof } from "./edge-save-proof.js";
 import { leadingPendingQueue, projectedQueueNumber, QUEUE_READBACK_LIMITS, summarizeQueueGraph } from "../comfyui/queue-readback.js";
@@ -106,6 +108,24 @@ export function endpointMismatch(expected: string | undefined, actual: string) {
     error: "当前 ComfyUI 与已核对的设备不一致，未执行本次操作。",
     nextStep: "请核对当前端点，切回原设备或在新设备重新校验后再执行。",
   } as const;
+}
+
+function statusReadback(job: ComfyJob) {
+  if (job.pendingPromptAck) return {
+    evidence:job.pendingAckSearchStoppedAt?"submission_lookup_exhausted":"submission_unconfirmed",
+    resolution:job.pendingAckSearchStoppedAt
+      ?"设备未确认收到提交，后台查找已经停止；不能判断任务是否执行。"
+      :"设备尚未确认收到这次提交；不能判断任务是否已进入队列。",
+    nextStep:"保留原任务 ID 和提交键，在原设备使用 comfyui_get_job({jobId,reconcile:true}) 核对；不要重新提交。",
+  };
+  if(job.status!=="unresolved")return;
+  return {
+    evidence:job.historySignalAt?"completion_hint_unverified":"device_outcome_unverified",
+    resolution:job.historySignalAt
+      ?"已收到执行结束信号，但原 ComfyUI 的历史记录尚未确认；不能判为成功、失败或已取消。"
+      :"原 ComfyUI 尚未确认最终状态；不能判为成功、失败或已取消。",
+    nextStep:"保留原任务 ID；在原设备使用 comfyui_get_job({jobId,reconcile:true}) 核对。不要重试或重新生成。",
+  };
 }
 
 const workflowConnectionSchema=z.strictObject({
@@ -349,10 +369,7 @@ export function summarizeJobForModel(job: ComfyJob, includePreview = false) {
     conversationId: job.conversationId,
     mode: job.mode,
     status: job.status,notificationDelivery:job.notificationDelivery,
-    ...(job.status === "unresolved" ? {
-      resolution: "执行结束信号已收到，但原 ComfyUI 的历史记录尚未确认；不能判为成功、失败或已取消。",
-      nextStep: "保留此任务 ID；用 comfyui_get_job({jobId,reconcile:true}) 向原端点核对，或用 comfyui_wait_job 等待。不要重试或重新生成。",
-    } : {}),
+    ...statusReadback(job),
     progress: {
       percent: job.progress.percent,
       isDeterminate: job.progress.isDeterminate,
@@ -780,6 +797,17 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
   const checkCurrent = (serial: number) => {
     if (serial !== epoch.value) throw Error('连接选择已被较新的操作取代；未改动端点。');
   };
+
+  function readbackSelection() {
+    const endpoint=ctx.client.getBaseUrl(), selection=ctx.client.getEndpointSignal(), serial=epoch.value;
+    return {
+      endpoint,selection,serial,
+      signal:(request:AbortSignal)=>AbortSignal.any([request,selection]),
+      changed:()=>selection.aborted||endpoint!==ctx.client.getBaseUrl()||serial!==epoch.value,
+      staleReply:()=>jsonTextResult({code:"COMFY_READBACK_CHANGED",expectedComfyUrl:endpoint,currentComfyUrl:ctx.client.getBaseUrl(),
+        error:"读取期间设备选择已变化；请核对设备后重新读取。"},[],true),
+    };
+  }
 
   const pinUploadDevice = (expected?: string) => {
     const endpoint = ctx.client.getBaseUrl(), selection = ctx.client.getEndpointSignal(), serial = epoch.value;
@@ -1295,26 +1323,33 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "ComfyUI System & Queue Info",
       description:
-        "Inspect local ComfyUI GPU/VRAM/RAM stats, server version, queue counts, WebSocket status, active agy-comfyui job counts, and optional logs/extensions/embeddings.",
+        "Inspect local ComfyUI GPU/VRAM/RAM stats, server version, queue counts, WebSocket status, active agy-comfyui job counts, and optional bounded logs/extensions/embeddings. Pin expectedComfyUrl to check the reviewed device.",
+      annotations: { readOnlyHint: true, openWorldHint: false },
       inputSchema: z.strictObject({
         includeQueueDetails: z.boolean().optional().default(false),
         includeLogs: z.boolean().optional().default(false),
         includeEmbeddings: z.boolean().optional().default(false),
         includeExtensions: z.boolean().optional().default(false),
+        expectedComfyUrl: expectedComfyUrlSchema,
       }),
     },
-    async ({ includeQueueDetails, includeLogs, includeEmbeddings, includeExtensions }, extra) => {
+    async ({ includeQueueDetails, includeLogs, includeEmbeddings, includeExtensions,expectedComfyUrl }, extra) => {
       ctx.store.syncIfModifiedExternally();
-      const serial=epoch.value,endpoint=ctx.client.getBaseUrl();
-      const signal = AbortSignal.any([extra.signal,ctx.client.getEndpointSignal()]);
+      const target=readbackSelection(), {endpoint}=target, signal=target.signal(extra.signal);
+      const mismatch=endpointMismatch(expectedComfyUrl,endpoint);
+      if(mismatch)return jsonTextResult(mismatch,[],true);
       const [stats, features, queue, logs, embeddings, extensions] = await Promise.all([
         ctx.client.getSystemStats(signal), ctx.client.getFeatures(signal), ctx.client.getQueue(signal),
         includeLogs ? ctx.client.getLogs(signal).catch(() => undefined) : undefined,
         includeEmbeddings ? ctx.client.getEmbeddings(signal).catch(() => []) : undefined,
         includeExtensions ? ctx.client.getExtensions(signal).catch(() => []) : undefined,
-      ]);
-      signal.throwIfAborted();
-      checkCurrent(serial);
+      ]).catch(error=>{
+        extra.signal.throwIfAborted();
+        if(!target.changed())throw error;
+        return [] as const;
+      });
+      extra.signal.throwIfAborted();
+      if(target.changed()||!queue)return target.staleReply();
       const jobs = ctx.store.listJobs().filter(j=>visibleJob(j)&&(!j.comfyUrl||j.comfyUrl===endpoint));
       const jobsByPrompt = new Map(jobs.filter(job => job.comfyUrl === endpoint && !job.comfyEndpointInferred)
         .map(job => [job.promptId, job]));
@@ -1344,11 +1379,17 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         };
       }
       if (includeLogs) {
-        extras.logs = logs?.entries
-          ? { entries: logs.entries.slice(-120) }
-          : logs?.raw
-            ? { raw: logs.raw.slice(-16384) }
-            : {};
+        if(logs?.entries){
+          let cost=0;
+          const entries:Record<string,unknown>[]=[];
+          for(let i=logs.entries.length-1;i>=Math.max(0,logs.entries.length-120);i--){
+            const entry=logs.entries[i], bytes=Buffer.byteLength(JSON.stringify(entry,null,2),'utf8');
+            if(cost+bytes>48*1024)break;
+            cost+=bytes;entries.push(entry);
+          }
+          extras.logs={entries:entries.reverse(),...(entries.length<logs.entries.length?{truncated:true}:{})};
+        } else if(logs?.raw)extras.logs={raw:logs.raw.slice(-8192),...(logs.raw.length>8192?{truncated:true}:{})};
+        else extras.logs={unavailable:true};
       }
       if (embeddings) extras.embeddings = embeddings.slice(0, 200);
       if (extensions) extras.extensions = extensions.slice(0, 200);
@@ -1413,27 +1454,29 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Inspect ComfyUI Queue & Recent History",
       description:
-        "Inspect live ComfyUI Desktop queue (up to 20 running and the first 100 pending) and optional bounded history. classTypes is a small summary, not a dependency list. To attach an unfamiliar row use its attachReceipt with the exact promptId.",
+        "Inspect live ComfyUI Desktop queue (up to 20 running and the first 100 pending) and optional bounded history. Pin expectedComfyUrl when following up on a specific device. To attach an unfamiliar row use its attachReceipt with the exact promptId.",
       inputSchema: z.strictObject({
         includeHistory: z.boolean().optional().default(true),
         historyLimit: z.number().int().min(1).max(50).optional().default(12),
+        expectedComfyUrl: expectedComfyUrlSchema,
       }),
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    async ({ includeHistory, historyLimit }, extra) => {
-      const serial=epoch.value,endpoint=ctx.client.getBaseUrl(),connection=ctx.client.getEndpointSignal();
-      const assertSnapshot=()=>{
-        extra.signal.throwIfAborted();
-        if(connection.aborted || ctx.client.getBaseUrl()!==endpoint)throw Error("连接已切换；请重新读取原设备队列。");
-        checkCurrent(serial);
-      };
-      assertSnapshot();
-      const signal = AbortSignal.any([extra.signal,connection]);
+    async ({ includeHistory, historyLimit,expectedComfyUrl }, extra) => {
+      const target=readbackSelection(),{endpoint,serial,selection:connection}=target;
+      const mismatch=endpointMismatch(expectedComfyUrl,endpoint);
+      if(mismatch)return jsonTextResult(mismatch,[],true);
+      const signal=target.signal(extra.signal);
       const [queue, hist] = await Promise.all([
         ctx.client.getQueue(signal),
         includeHistory ? ctx.client.getHistory(undefined,historyLimit,signal).catch(() => undefined) : undefined,
-      ]);
-      assertSnapshot();
+      ]).catch(error=>{
+        extra.signal.throwIfAborted();
+        if(!target.changed())throw error;
+        return [] as const;
+      });
+      extra.signal.throwIfAborted();
+      if(target.changed()||!queue)return target.staleReply();
       let history: [string, any][] | undefined;
       const historyUnavailable = !!includeHistory && hist === undefined;
       let historyTruncated = false;
@@ -1624,7 +1667,8 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "List Saved Workflows",
       description:
-        "Page through registered ComfyUI workflows (50 by default; nextOffset when more remain). Prefer verified workflows, then request exact workflow parameters with comfyui_get_workflow.",
+        "Page through compact registered workflow records (nextOffset when more remain). Get exact parameter definitions and values from comfyui_get_workflow. When includeComfyUserData is true, the selected device's separate filename listing uses comfyUserDataOffset and comfyUserDataNextOffset; pin expectedComfyUrl when continuing it.",
+      annotations: { readOnlyHint: true, openWorldHint: false },
       inputSchema: z.strictObject({
         category: z.string().optional(),
         search: z.string().max(512).optional(),
@@ -1632,9 +1676,14 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         offset:z.number().int().min(0).max(1000000).optional().default(0),
         limit:z.number().int().min(1).max(250).optional().default(50),
         includeComfyUserData: z.boolean().optional().default(false),
+        comfyUserDataOffset: z.number().int().min(0).max(1000000).optional(),
+        comfyUserDataLimit: z.number().int().min(1).max(250).optional(),
+        expectedComfyUrl: expectedComfyUrlSchema,
       }),
     },
-    async ({ category, search, tag, includeComfyUserData,offset,limit }) => {
+    async ({ category, search, tag, includeComfyUserData,offset,limit,comfyUserDataOffset,comfyUserDataLimit,expectedComfyUrl },extra) => {
+      if(!includeComfyUserData&&(comfyUserDataOffset!==undefined||comfyUserDataLimit!==undefined||expectedComfyUrl!==undefined))
+        return jsonTextResult({code:"USERDATA_LIST_OPTION_CONFLICT",error:"Device and userdata paging options require includeComfyUserData:true."},[],true);
       ctx.store.syncIfModifiedExternally();
       let workflows = ctx.store.listWorkflows();
       if (category) {
@@ -1653,18 +1702,25 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         );
       }
 
-      let comfyUserData: string[] | undefined;
+      let comfyUserData;
       if (includeComfyUserData) {
+        const target=readbackSelection();
+        const mismatch=endpointMismatch(expectedComfyUrl,target.endpoint);
+        if(mismatch)return jsonTextResult(mismatch,[],true);
         try {
-          comfyUserData = await ctx.client.listUserDataWorkflows();
+          const files=await ctx.client.listUserDataWorkflows(target.signal(extra.signal));
+          comfyUserData=userDataWorkflowPage(files,comfyUserDataOffset??0,comfyUserDataLimit??100);
         } catch {
-          comfyUserData = [];
+          comfyUserData={comfyUserDataWorkflows:[],comfyUserDataUnavailable:true};
         }
+        extra.signal.throwIfAborted();
+        if(target.changed())return target.staleReply();
+        comfyUserData={...comfyUserData,comfyUserDataUrl:target.endpoint};
       }
 
       return jsonTextResult({
         total:workflows.length,offset,
-        workflows: workflows.slice(offset,offset+limit).map((w) => ({
+        workflows: workflows.slice(offset,offset+limit).map((w) => workflowCatalogRow({
           id: w.id,
           name: w.name,
           category: w.category,
@@ -1679,7 +1735,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           skillId: w.skillId,
           updatedAt: w.updatedAt,
         })),
-        ...(comfyUserData !== undefined ? { comfyUserDataWorkflows: comfyUserData } : {}),
+        ...comfyUserData,
       });
     },
   );
@@ -1698,7 +1754,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         topologyOffset: z.number().int().min(0).max(1000000).optional(),
         topologyLimit: z.number().int().min(1).max(200).optional(),
         topologyClassFilter: z.string().max(160).optional(),
-        liveChoices: z.boolean().optional().default(true),
+        liveChoices: z.boolean().optional().default(true).describe("Allow the selected device's catalogue when reading live choices or seed ranges. Set false to read only the saved template."),
         expectedWorkflowUpdatedAt:workflowRevisionSchema,
         connectionView:workflowConnectionSchema.optional().describe("Native exact saved-workflow ID only; not combinable with parameterView, full graph, topology or output-node listing."),
         parameterView: z.strictObject({
@@ -1708,6 +1764,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           offset: z.number().int().min(0).max(1000000).optional(),
           limit: z.number().int().min(1).max(pageLimits.limit).optional(),
           includeChoices: z.boolean().optional(),
+          includeSeedRange: z.boolean().optional().describe("Read exact live seed bounds as decimal strings for seed parameters."),
           choiceOffset: z.number().int().min(0).max(1000000).optional(),
           choiceLimit: z.number().int().min(1).max(pageLimits.choiceLimit).optional(),
         }).optional().describe("Compact native parameter lookup; not combinable with a full graph, topology or output-node response."),
@@ -1855,11 +1912,11 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       if (parameterView) {
         if (includePromptGraph || includeTopology || includeOutputNodes || topologyOffset!==undefined || topologyLimit!==undefined || topologyClassFilter!==undefined)
           return jsonTextResult({ error: "parameterView 只返回参数页；完整图、拓扑或输出清单应另行读取。" },[],true);
-        const wantCatalog = liveChoices && parameterView.includeChoices === true;
-        const serial=epoch.value;
-        const info = wantCatalog ? await ctx.client.getObjectInfo(undefined,extra.signal).catch(()=>undefined) : undefined;
+        const wantCatalog = liveChoices && (parameterView.includeChoices === true || parameterView.includeSeedRange === true);
+        const target=readbackSelection();
+        const info = wantCatalog ? await ctx.client.getObjectInfo(undefined,target.signal(extra.signal)).catch(()=>undefined) : undefined;
         extra.signal.throwIfAborted();
-        if (serial!==epoch.value) throw Error("参数读取期间设备已切换；请重新查看原设备。");
+        if (wantCatalog && target.changed())return target.staleReply();
         const available = !!info && typeof info === "object" && !Array.isArray(info) && Object.keys(info).length > 0;
         const payload={ id:wf.id, updatedAt:wf.updatedAt,
           catalogState: !wantCatalog ? "not_requested" : available ? "available" : "unavailable",
@@ -2648,7 +2705,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         await ctx.jobManager.reconcileSingleJob(jobId);
       }
       const job = ctx.store.getJob(jobId);
-      if (!job) {
+      if (!job || !visibleJob(job)) {
         return jsonTextResult({ error: `Job "${jobId}" not found.` }, [], true);
       }
       return jsonTextResult({ job: {...summarizeJobForModel(job), paramsUsed:compactDetailParams(job.paramsUsed)} });
@@ -3049,7 +3106,15 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         summary: {
           activeJobs: jobs.filter((j) => j.status === "queued" || j.status === "running").length,
           unresolvedJobs: jobs.filter((j) => j.status === "unresolved").length,
-          recentJobs: jobs.map((j) => summarizeJobForModel(j)),
+          recentJobs: jobs.map((j) => {
+            // The panel immediately fetches a bounded Studio snapshot. Its
+            // launch result need not repeat full saved text, params, or errors.
+            const {id,workflowId,workflowName,status,createdAt,submissionStatus,progress}=summarizeJobForModel(
+              {...j,outputs:[],textOutputs:undefined,error:undefined});
+            const {percent,isDeterminate,label}=progress;
+            return {id,workflowId,workflowName:workflowName.slice(0,180),status,createdAt,submissionStatus,
+              progress:{percent,isDeterminate,label:label.slice(0,240)},outputCount:j.outputs.length,...studioTextPreview(j.textOutputs)};
+          }),
           workflowCount: workflows.length,
           assetCount: ctx.store.listAssets({}).filter(a=>visibleAsset(a,ctx.store.getJob(a.jobId))).length,
         },
@@ -3443,6 +3508,11 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
 
       if (args.action === "export_zip" && args.workflowId) {
         const exported = exportWorkflowPresetZip(ctx.store, args.workflowId);
+        // Base64 and the JSON-RPC envelope must fit the host's 1 MiB tool
+        // result limit. Use the same conservative cap as restored presets.
+        if (exported.buffer.length > 650 * 1024)
+          return jsonTextResult({code:"WORKFLOW_PRESET_INLINE_LIMIT",sizeBytes:exported.buffer.length,
+            error:"预设超过 Studio 的内联导出上限；可在本机使用保存的工作流与技能文件。"},[],true);
         return jsonTextResult({
           ok: true,
           filename: exported.filename,

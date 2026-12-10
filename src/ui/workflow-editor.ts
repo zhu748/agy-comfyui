@@ -41,6 +41,7 @@ export function useWorkflowEditor(
   app: ReturnType<typeof createStudioApp>|null,
   target: EditorIdentity|undefined,
   visible:boolean,
+  deviceVisit:number,
   onRevisionChange: (id:string, revision:string)=>void,
 ) {
   const identity=target ? JSON.stringify([target.id,target.revision,target.scope]) : "";
@@ -55,8 +56,11 @@ export function useWorkflowEditor(
   const primary = pageState?.key===pageKey ? pageState : undefined;
   const page = primary?.page;
   const nextWindow=useRef(0);
-  const [aux,setAux]=useState<{identity:string;kind:"choices"|"outputs"; key?:string;cursor:Cursor;live?:boolean;enumRevision?:string;stamp:number}|null>(null);
-  const window=aux?.identity===identity ? aux : null;
+  const [aux,setAux]=useState<{identity:string;kind:"choices"|"outputs"; key?:string;cursor:Cursor;live?:boolean;
+    enumRevision?:string;stamp:number;deviceVisit?:number}|null>(null);
+  // Saved-choice pages survive a device change. A live-choice/output
+  // continuation, including a late reply, cannot populate another visit.
+  const window=aux?.identity===identity && (aux.deviceVisit===undefined || aux.deviceVisit===deviceVisit) ? aux : null;
   const windowKey=window ? JSON.stringify(window) : "";
   const [auxResult,setAuxResult]=useState<{key:string; data?:EditorReply; error?:string}|null>(null);
   const pane=auxResult?.key===windowKey ? auxResult : undefined;
@@ -131,8 +135,8 @@ export function useWorkflowEditor(
     choices:pane?.data?.choicePage, outputs:pane?.data?.outputPage,
     windowNext:next(windowData)!==undefined,windowPrevious:!!window?.cursor.trail.length,
     pageWindow,
-    showChoices:(key:string,live:boolean)=>{setAux({identity,kind:"choices",key,cursor:FIRST,live,stamp:++nextWindow.current});},
-    showOutputs:()=>{setAux({identity,kind:"outputs",cursor:FIRST,stamp:++nextWindow.current});},
+    showChoices:(key:string,live:boolean)=>{setAux({identity,kind:"choices",key,cursor:FIRST,live,stamp:++nextWindow.current,...(live?{deviceVisit}:{})});},
+    showOutputs:()=>{setAux({identity,kind:"outputs",cursor:FIRST,stamp:++nextWindow.current,deviceVisit});},
     closeWindow:()=>setAux(null),
   };
 }

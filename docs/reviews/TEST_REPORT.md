@@ -1,3 +1,32 @@
+# 第二十一轮：从公开工具到官方安装识别
+
+基线 `bcf3e902df397e8a39005087034b3bf774f12178`。从 **320 个 Git 跟踪条目**盘点：`src/` 96 项（含库说明）、`scripts/` 18、`tests/` 148、`dist/` 7；其余为配置、宿主协议、说明、工作流示例与归属文件。五组独立检查 MCP、工作流、原生运行时、Studio 和打包；另行复查兼容引擎／协调器及组合后的发行入口。下表是实际覆盖，不是逐行正确性声明。
+
+| 分区 | 代码和入口 | 本轮复验 |
+| --- | --- | --- |
+| MCP、授权和工具路由 | `src/mcp/` 的 server、tools、两套注册/路由、能力范围、目录/预演/票据/任务文字和 UI bridge；`src/merged/` 的上下文、目录/节点策略、工作流身份、通知/提交与媒体投影 | 临时 stdio 客户端通过公开工具验证切换设备过程中不返回错队列、不签发旧接管回执；大列表与 Unicode 转义按字节分页，保留精确 ID，过大预设返回错误而非超大响应；未知提交不同于未证实的结束线索。既有路由、票据、权限和进度回归一起执行。见 `tests/round21-mcp-device-readback.test.mjs`。 |
+| 图、模型和媒体输入 | `src/workflows/` 的 canvas/API 转换、条件、参数、图/连线、依赖、输出、种子、参考文件和预设；`src/scoped/library/` 的图验证及读写；五份 `examples/`、操作规则与 Skill/参考说明 | 实际转换接近最大安全整数的多节点子图，核对精确连线和原图不变；具名端口变化、保留 ID、模型名歧义或空枚举均单测。文件系统夹具证明预设达到累计限额后不再读取后续文件。发布 MCP 读真实/夹具设备 Seed 上下限，用十进制字符串核对，不回显参数原值。见 `tests/round21-workflow-evidence.test.mjs`。 |
+| 设备、任务、存储和 Sidecar | `src/{comfyui,jobs,shared,store,sidecar}/` 共 15 个源文件：探测/协议、WS、队列与批次、等待/恢复/取消、文字及媒体、落盘和通知 | 真实进程内 HTTP/WS 回环及临时目录：静默心跳到期、停止正在连接的监视器、无效 Desktop 锁和队列、断线清理未归属快照、并发进度不抹除媒体、终态落盘与另一观察者竞争、坏媒体行不丢有效相邻行。Sidecar 重启后恢复调度但不双投。见 `tests/round21-runtime-recovery.test.mjs`。 |
+| 隔离工作室和兼容引擎 | `src/scoped/{contracts,service,engine}`：broker 选主/重放，gate、operator 和通知 watcher，工作室运行时、图和任务持久化、HTTP、WS 与文字归属 | 两个真实 MCP 子进程、同一协调器：同参数的两项失败任务竞争一次重试键，设备只收到一个新 POST；关闭重启后正确父任务离线取回，错误父任务、普通运行键不会重发。比较旧发行入口发现两条新增归属测试均失败：旧重试误取原任务、缺失节点被登记为字面 `undefined` 的媒体。现有节点/提示标识要相符，全部 finished 也不制造成功。分页实际读到第 20,004 项，有界地跳过一个超长名称。见 `tests/round21-scoped-attribution.test.mjs`；没有投递真实通知。 |
+| Studio、卡片和 Hooks | `src/ui/` 所有组件、编辑／版本状态、订阅、RPC、媒体、样式和语言；`src/hooks/main.ts`、`src/scoped/hook.ts`、`hooks.json` | Chromium 中模拟宿主 teardown、工作流和设备离开后返回、单页/分页输出回读、外部媒体 URL；验证待处理请求结束、旧计划不投递，不默认放宽已选输出。另跑实际编译 MCP/Sidecar/Hook 与宿主消息夹具。见 `tests/round21-studio-lifecycle.test.mjs`。 |
+| 安装与发布入口 | `src/config/`、`src/scoped/configure.ts`、根和兼容 PowerShell/CMD、`scripts/{windows,verify,build*,package*,test*,validate*}`，CI、主包／锁/清单/Sidecar 声明，许可证、归属与使用文档 | 临时 Git 仓库验证忽略文件冲突、运行入口为链接不能移动 HEAD；预检会拒绝工具清单不符、缺少 UI 导航和回退 HTML。官方 CLI 验证含/不含 Sidecar，另验证从 `95fe7f6` 导出的未受管上游不被覆盖。两份发布 ZIP 各自核验清单、分别独立解包并启动 stdio；共同运行文件逐字节比对。见 `tests/round21-install-preflight.test.mjs` 和 `scripts/verify/packages.mjs`。 |
+
+**验收结果**
+
+1. **官方宿主安装识别：通过。** Linux 官方 AGY CLI **1.5.28** 在空 profile 中安装发行物。`agy plugin list --json` 显示唯一启用的 `agy-comfyui` 和 `comfyui` MCP；本机 `manage.mjs inspect` 分别返回 `integrity:verified`、`hostRegistration:recognized`、`pluginEnabled:true`。将安装后的服务字节与解包原件比对，正常卸载后再次列举确认已消失。验收不需要登录，没有发起 `agy --print` 或 AGY 对话内的工具调用。
+2. **独立设备链（SDK 调用，不计作 AGY 调用）：通过。** 在禁用自定义节点的[官方 ComfyUI 源码](https://github.com/Comfy-Org/ComfyUI/tree/96489a738aa2b10cf8505d63348543d5d9e0595a)上 CPU 启动，SDK 连接同一已安装服务。新测试将 `RandomNoise` 的原始 `/api/object_info/RandomNoise` 数字词元与工具返回的 **0 至 18446744073709551615** 逐字核对；队列和系统查询接受已核对的 `/api` 挂载点，拒绝同一端口的错误根地址，且这几项检查没有提交任何任务。另复验 1,119 个节点、27 个模型分类、动态音频分支、Desktop 保存、同名文件两次上传和逐像素图像；离线归档与设备 PNG／FLAC／H.264 视频字节一致。
+3. **整套回归：659 项，651 通过、0 失败、8 条件跳过。** Linux Node 24.22.3、Chromium 158，启用官方 CLI、上游未受管样本及真实设备声明。初次整合有两条失败：一条旧断言要求对明确空枚举继续查通用模型目录；更新为分别覆盖“空枚举零请求”和“无枚举只查目标目录”。另一条因尚未重建的 bundle 仍把不可用动态分支列为选项；重建后原断言保留。条件跳过不算通过；旧版本发行 ZIP/协调器不可得的比较、本轮没有的 Windows/PowerShell、独立第三方节点和 GPU 未获实机证明。
+
+复验时使用隔离 profile；CLI 与后端实验互不替代：
+
+```sh
+AGY_TEST_UPSTREAM_DIR=/path/to/export-of-95fe7f6 AGY_CLI=/path/to/agy AGY_TEST_CLI=/path/to/agy AGY_REQUIRE_CLI=1 AGY_CHROMIUM=/path/to/chromium AGY_ROUND18_REAL_URL=http://127.0.0.1:PORT npm run verify
+# 从独立解开的安装包，按 README 执行 manage.mjs install → agy plugin list --json → manage.mjs inspect。
+AGY_BUNDLE_DIR=/path/to/installed/plugin node tests/real/selected-outputs.mjs /path/to/ComfyUI /path/to/ComfyUI/.venv/bin/python
+```
+
+---
+
 # 第二十轮：分区覆盖与真实上传回读
 
 基线 `fbb44d55d934558ac1c04ce6fffd05bc873b5c72` 有 312 个 Git 项，其中 `src/` 95 项（含说明）、`scripts/` 16、`tests/` 143、`dist/` 7。按入口分给五组独立复核；下表列哪些是源码追踪、哪些实际执行，不把同一用例重复计数。

@@ -61,9 +61,15 @@ describe("AI-Control Optimizations", () => {
     await gatherAnalyzeContextForWorkflow(client, ckptGraph);
     assert.equal(device.requests.filter((r) => r.startsWith("GET /models")).length, 0);
 
-    // Empty enum in /object_info -> fetches ONLY /models/checkpoints
+    // An explicit empty enum means the node accepts no names; a generic folder
+    // does not override it. Only an undeclared selection needs the folder.
     catalog.CheckpointLoaderSimple.input.required.ckpt_name[0] = [];
-    const before = device.requests.length;
+    let before = device.requests.length;
+    await gatherAnalyzeContextForWorkflow(client, ckptGraph);
+    assert.deepEqual(device.requests.slice(before).filter(r => r.startsWith("GET /models")), []);
+    assert.deepEqual(neededModelFoldersForGraph(ckptGraph, catalog), []);
+    catalog.CheckpointLoaderSimple.input.required.ckpt_name = ["STRING"];
+    before = device.requests.length;
     await gatherAnalyzeContextForWorkflow(client, ckptGraph);
     const modelReqs = device.requests.slice(before).filter((r) => r.startsWith("GET /models"));
     assert.deepEqual(modelReqs, ["GET /models/checkpoints"]);

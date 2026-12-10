@@ -27,7 +27,12 @@ export function seedValue(seed: bigint): number | string {
 export function validateSeed(value: unknown, min?: unknown, max?: unknown) {
   const seed = seedInteger(value);
   if (seed === undefined) return false;
-  return seed >= (seedInteger(min) ?? 0n) && seed <= (seedInteger(max) ?? MAX_SEED);
+  try {
+    const range = seedRange(min, max);
+    return seed >= range.min && seed <= range.max;
+  } catch {
+    return false;
+  }
 }
 
 export interface SeedTarget {
@@ -51,6 +56,34 @@ function schemaSeedBound(value: unknown, isMin: boolean): bigint {
   throw Error("当前设备的 Seed 范围无法精确读取。");
 }
 
+function seedRange(minimum: unknown, maximum: unknown): SeedRange {
+  const lower = schemaSeedBound(minimum, true);
+  const upper = schemaSeedBound(maximum, false);
+  const min = lower < 0n ? 0n : lower;
+  const max = upper > MAX_SEED ? MAX_SEED : upper;
+  if (min > max) throw Error("当前设备的 Seed 范围不包含有效的无符号 64 位整数。");
+  return { min, max };
+}
+
+/** The same effective interval drives validation, random sampling and the readback. */
+export function seedRangeFromInputSpec(spec: unknown): SeedRange {
+  if (!Array.isArray(spec) || spec[0] !== "INT") throw Error("当前设备没有将该 Seed 声明为整数输入。");
+  if (spec[1] !== undefined && (!spec[1] || typeof spec[1] !== "object" || Array.isArray(spec[1])))
+    throw Error("当前设备的 Seed 范围无法精确读取。");
+  return seedRange(spec[1]?.min, spec[1]?.max);
+}
+
+export function validateSeedForInputSpec(value: unknown, spec: unknown): boolean {
+  const seed = seedInteger(value);
+  if (seed === undefined) return false;
+  try {
+    const { min, max } = seedRangeFromInputSpec(spec);
+    return seed >= min && seed <= max;
+  } catch {
+    return false;
+  }
+}
+
 /** Only the selected device's integer input may determine an automatic seed. */
 export function deviceSeedRange(catalog: Record<string, unknown>, nodeType: string, inputName: string): SeedRange {
   const def = Object.hasOwn(catalog, nodeType) ? catalog[nodeType] as {
@@ -58,13 +91,7 @@ export function deviceSeedRange(catalog: Record<string, unknown>, nodeType: stri
   } | undefined : undefined;
   const spec = [def?.input?.required, def?.input?.optional]
     .find(group => group && Object.hasOwn(group, inputName))?.[inputName];
-  if (!Array.isArray(spec) || spec[0] !== "INT") throw Error("当前设备没有将该 Seed 声明为整数输入。");
-  const lower = schemaSeedBound(spec[1]?.min, true);
-  const upper = schemaSeedBound(spec[1]?.max, false);
-  const min = lower < 0n ? 0n : lower;
-  const max = upper > MAX_SEED ? MAX_SEED : upper;
-  if (min > max) throw Error("当前设备的 Seed 范围不包含有效的无符号 64 位整数。");
-  return { min, max };
+  return seedRangeFromInputSpec(spec);
 }
 
 export function randomSeedInRange({ min, max }: SeedRange): number | string {

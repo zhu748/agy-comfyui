@@ -1,7 +1,7 @@
 import { promptRoles, textNodes } from "../../workflows/conditioning.js";
 import { identifyWorkflowSource, isApiLink } from "../../workflows/graph.js";
 import { DYNAMIC_COMBO_V3, dynamicComboOptions, selectedDynamicComboInputs } from "../../workflows/input-schema.js";
-import { isSeedInput, parseWorkflowJson, seedInteger, validateSeed } from "../../workflows/seed.js";
+import { isSeedInput, parseWorkflowJson, seedInteger, validateSeedForInputSpec } from "../../workflows/seed.js";
 /** Plain JSON API prompts, never executable files or Comfy frontend widget guesses. */
 export type Primitive = string | number | boolean;
 export type WorkflowGraph = Record<string, {
@@ -357,21 +357,22 @@ function managedMedia(cls: string, field: string, value: unknown, options: Valid
 }
 /** folder_paths.get_filename_list uses the host OS's os.path.relpath separator. Use only an
  * exact installed model option, never case-fold, pick by basename, or guess a folder. */
-function matchInstalledModel(value: string, choices: unknown[]): string | undefined {
+export function resolveInstalledModelName(value: string, choices: readonly unknown[]):
+    { state: 'exact' | 'separator_alias'; name: string } | { state: 'unsafe' | 'ambiguous' | 'unavailable' } {
     if (!safeComfyName(value))
-        return undefined;
+        return { state: 'unsafe' };
     if (choices.includes(value))
-        return value;
+        return { state: 'exact', name: value };
     const key = value.replaceAll('\\', '/');
     let result: string | undefined;
     for (const c of choices) {
         if (typeof c !== 'string' || c.replaceAll('\\', '/') !== key || !safeComfyName(c))
             continue;
         if (result !== undefined && c !== result)
-            return undefined;
+            return { state: 'ambiguous' };
         result = c;
     }
-    return result;
+    return result === undefined ? { state: 'unavailable' } : { state: 'separator_alias', name: result };
 }
 /** Use the exact advertised spelling for a known model input without changing
  * the stored graph, and never choose if more than one installed option matches. */
@@ -386,10 +387,10 @@ export function alignInstalledModelOptions<T extends Record<string, { class_type
         for (const [k, kind] of Object.entries(known)) {
             const v = n.inputs[k], choices = getSpec(fields[k]).options;
             if (kind !== 'model' || typeof v !== 'string' || !choices) continue;
-            const picked = matchInstalledModel(v, choices);
-            if (picked !== undefined && picked !== v) {
+            const picked = resolveInstalledModelName(v, choices);
+            if (picked.state === 'separator_alias') {
                 inputs ??= { ...n.inputs };
-                inputs[k] = picked;
+                inputs[k] = picked.name;
             }
         }
         if (inputs) {
@@ -538,7 +539,7 @@ export function validateWorkflow(raw: unknown, info?: ObjectInfo, options: Valid
                 add(loc + '：此版本不执行对象、包装列表或 null 常量；请使用基础输入。');
                 continue;
             }
-            if (type === 'INT' && (isSeedInput(k) ? !validateSeed(v, meta.min, meta.max) : !Number.isSafeInteger(v)))
+            if (type === 'INT' && (isSeedInput(k) ? !validateSeedForInputSpec(v, fields[k]) : !Number.isSafeInteger(v)))
                 add(loc + '：需要精确且符合节点范围的整数。');
             if (type === 'FLOAT' && (typeof v !== 'number' || !Number.isFinite(v)))
                 add(loc + '：需要有限数字。');
