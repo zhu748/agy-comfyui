@@ -9,7 +9,8 @@ import locks from "proper-lockfile";
 import { ComfyClientError, ComfyQueueIdentityError, ComfyQueueMutationError, type ComfyClient, type ComfyQueueResponse } from "../comfyui/client.js";
 import { pendingQueueOrder } from "../comfyui/queue-readback.js";
 import type { ComfyWsEventMap, ComfyWsMonitor } from "../comfyui/ws-monitor.js";
-import { safePart, safeSub } from "../scoped/engine/transport.js";
+import { coherentMediaFields, isObj, safePart, safeSub, STANDARD_MEDIA_COLLECTIONS } from "../scoped/engine/transport.js";
+import { neededModelFoldersForGraph, planCatalogStamp, planNodeClasses, readModelFolders, workflowModelProblem } from "../workflows/device-evidence.js";
 import {
   atomicWriteFile,
   assertPathAuthorized,
@@ -36,7 +37,6 @@ const MAX_STEP_PREVIEW_BYTES = 1024 * 1024;
 const MAX_ARCHIVE_JOB_BYTES = 768 * 1024 * 1024;
 const MAX_ARCHIVE_FILE_BYTES = 256 * 1024 * 1024;
 const MAX_TERMINAL_OUTPUT_REFERENCES = 256;
-const STANDARD_MEDIA_COLLECTIONS = ["images", "gifs", "videos", "audio", "audios"];
 
 function checkedArchiveDir(dir: string, root: string): fs.Stats {
   const st = fs.lstatSync(dir);
@@ -152,6 +152,8 @@ export interface SubmitJobOptions {
   verifiedCatalog?: Record<string, unknown>; // internal only, bound to the live client
   /** Immediate planned runs compare the catalog actually used for dispatch. */
   verifyCatalog?: (catalog: Record<string, unknown>) => void;
+  /** Managed plans keep the inspected declarations for each entry across restarts. */
+  expectedCatalogStamp?: string;
   studioScope?: string;
   /** Allocated by the local idempotency registry, never accepted straight from a caller. */
   reservedJobId?: string;
@@ -209,7 +211,7 @@ export interface QueueMutationReceipt {
 }
 
 export type JobReadbackReceipt =
-  | { status: "observed"; source: "device_history" | "device_queue"; endpoint: string; observedStatus: ComfyJob["status"] }
+  | { status: "observed"; source: "device_history" | "device_queue"; endpoint: string; observedStatus: ComfyJob["status"]; outputsPending?: true }
   | { status: "inconclusive"; reason: "prompt_not_observed" | "history_not_bound" | "history_outcome_unverified" | "terminal_outputs_not_verified" | "queue_snapshot_superseded" | "stale_pending_after_start"; endpoint: string }
   | { status: "not_checked"; reason: "job_not_found" | "original_device_not_selected" | "archived_terminal"; endpoint: string }
   | { status: "unavailable"; reason: "endpoint_changed" | "device_read_failed"; endpoint: string };
@@ -275,13 +277,10 @@ function terminalHistory(entry: any, promptId: string) {
   const evidence = terminalEvidence(entry?.status, promptId);
   if (!evidence) return;
   const outputs = entry?.outputs;
-  const outputMap = outputs && typeof outputs === "object" && !Array.isArray(outputs) &&
-    // A standard collection that is present but not yet an array is not
-    // an empty result. Keep history recoverable instead of permanently
-    // publishing a partial archive (or sealing failed-job media readback).
-    Object.values(outputs).every(value => value && typeof value === "object" && !Array.isArray(value) &&
-      STANDARD_MEDIA_COLLECTIONS.every(field => !Object.hasOwn(value, field) || Array.isArray((value as Record<string, unknown>)[field])))
-    ? outputs as Record<string, unknown> : undefined;
+  // Keep history recoverable while standard media fields or their
+  // descriptors are still incomplete.
+  const outputMap = isObj(outputs) && Object.values(outputs).every(value => isObj(value) &&
+    coherentMediaFields(value, { allowImplicitOutputType: true, maxItems: Infinity })) ? outputs : undefined;
   const status = evidence.outcome ?? (!entry?.status && outputMap ? 'completed' as const : undefined);
   return { status, error: evidence.error, outputMap };
 }
@@ -1448,12 +1447,34 @@ export class JobManager extends EventEmitter {
     if (opts.endpoint && comfyUrl !== opts.endpoint) throw Error("请先连接原任务所用的 ComfyUI 端点。");
     const catalog = await this.client.catalogForSubmit(opts.verifiedCatalog, signal);
     signal?.throwIfAborted();
-    opts.verifyCatalog?.(catalog);
+    const classes = opts.expectedCatalogStamp === undefined ? undefined : planNodeClasses([opts.prompt]);
+    const verifyObservedCatalog = () => {
+      if (!classes && !opts.verifyCatalog) return;
+      const current = this.client.latestObservedCatalog(catalog);
+      if (classes && planCatalogStamp(classes,current) !== opts.expectedCatalogStamp)
+        throw Error("批次项的节点声明已变化，未提交。请重新校验该项的工作流。");
+      opts.verifyCatalog?.(current);
+    };
+    verifyObservedCatalog();
     await this.ws.ready(5000, signal);
     assertReadyToDispatch();
     await assertNativeNodePolicy(opts.prompt, catalog, comfyUrl, {
       mediaInputs: this.client.recentInputMedia(opts.studioScope),
     });
+    if (opts.managedBatchId || opts.requeuedFromJobId) {
+      const folders = neededModelFoldersForGraph(opts.prompt, catalog);
+      if (folders.length) {
+        const modelsByFolder = await readModelFolders(this.client, folders, signal);
+        const evidence = { modelsByFolder, requireModelEvidence: true };
+        for (const [id, { class_type: classType, inputs }] of Object.entries(opts.prompt)) {
+          const node = { id, classType, inputs, definition: catalog[classType] };
+          for (const [input, value] of Object.entries(inputs)) {
+            const problem = workflowModelProblem(node, input, value, evidence);
+            if (problem) throw Error(problem.issue.message);
+          }
+        }
+      }
+    }
     assertReadyToDispatch();
 
     const promptId = randomUUID();
@@ -1524,6 +1545,7 @@ export class JobManager extends EventEmitter {
           // Route negotiation can await HTTP. Recheck admission at the actual
           // send boundary and persist the job before execution events can arrive.
           assertReadyToDispatch();
+          verifyObservedCatalog();
           opts.beforeDispatch?.();
           assertReadyToDispatch();
           this.store.reserveNewJob(job);
@@ -1901,6 +1923,29 @@ export class JobManager extends EventEmitter {
       if (isTerminal(live.status) || live.pendingPromptAck)
         throw Error("Job is no longer an acknowledged active target.");
     };
+    const verifyHistory = async () => {
+      const history = await this.client.getHistory(job.promptId, undefined, connection);
+      assertSame();
+      const found = Object.hasOwn(history, job.promptId);
+      if (found) {
+        await this.reconcileHistoryEntry(readLive(), history[job.promptId]);
+        assertSame();
+      }
+      return found;
+    };
+    const observeUnconfirmedWrite = async (receipt: QueueMutationReceipt) => {
+      if (receipt.requestStatus !== "unconfirmed" || !sameEndpoint()) return;
+      try {
+        assertSame();
+        // A terminal event can arrive even when the response breaks. Otherwise
+        // consult this exact prompt's history once. Absence cannot prove cancel.
+        if (!isTerminal(readLive().status)) await verifyHistory();
+        if (isTerminal(readLive().status)) {
+          receipt.verificationStatus = "confirmed";
+          receipt.reason = "target_terminal";
+        }
+      } catch { /* keep the uncertain write receipt */ }
+    };
     const before = observation(job);
     let result: Awaited<ReturnType<ComfyClient["cancelPrompt"]>>;
     try {
@@ -1913,32 +1958,12 @@ export class JobManager extends EventEmitter {
       const receipt = mutationWriteFailure(target, error);
       if (receipt.requestStatus === "not_sent" && !sameEndpoint()) receipt.reason = "endpoint_changed";
       else if (receipt.requestStatus === "not_sent" && signal?.aborted) receipt.reason = "request_aborted";
-      if (receipt.requestStatus === "unconfirmed" && sameEndpoint()) {
-        // A normal terminal WS event may have independently arrived while a
-        // write returned no usable acknowledgment. This confirms the job's
-        // outcome, not the original API acknowledgment or its effect.
-        this.store.syncIfModifiedExternally();
-        const live = readLive();
-        if (live.promptId === target.promptId && isTerminal(live.status)) {
-          receipt.verificationStatus = "confirmed";
-          receipt.reason = "target_terminal";
-        }
-      }
+      await observeUnconfirmedWrite(receipt);
       return { job: readLive(), error, receipt };
     }
     const requestStatus = result.requestStatus ?? (result.action === "not_found" ? "not_needed" : "acknowledged");
     const observe = (verificationStatus: QueueMutationReceipt["verificationStatus"], reason: QueueMutationReceipt["reason"]) =>
       ({ job: readLive(), receipt: { ...target, requestStatus, verificationStatus, reason } });
-    const verifyHistory = async () => {
-      const history = await this.client.getHistory(job.promptId);
-      assertSame();
-      const found = Object.hasOwn(history, job.promptId);
-      if (found) {
-        await this.reconcileHistoryEntry(readLive(), history[job.promptId]);
-        assertSame();
-      }
-      return found;
-    };
     const verifyQueue = async () => {
       const q = await this.client.getQueue();
       assertSame();
@@ -1980,6 +2005,7 @@ export class JobManager extends EventEmitter {
             if (receipt.requestStatus === "rejected" && [404,405,501].includes(receipt.diagnostic?.httpStatus ?? 0))
               return observe("still_active", "target_still_active");
             if (receipt.requestStatus === "not_sent" && !sameEndpoint()) receipt.reason = "endpoint_changed";
+            await observeUnconfirmedWrite(receipt);
             return {job:readLive(),error,receipt};
           }
         } else {
@@ -2285,7 +2311,8 @@ export class JobManager extends EventEmitter {
       const evidence = await this.reconcileHistoryEntry(job, entry);
       request?.throwIfAborted();
       if (!sameTarget()) return changed;
-      return evidence?.status ? {status:"observed",source:"device_history",endpoint,observedStatus:evidence.status}
+      return evidence?.status ? {status:"observed",source:"device_history",endpoint,observedStatus:evidence.status,
+        ...(evidence.outputsPending ? {outputsPending:true as const} : {})}
         : {status:"inconclusive",reason:evidence ? "history_outcome_unverified" : "history_not_bound",endpoint};
     } catch {
       request?.throwIfAborted();
@@ -2466,7 +2493,7 @@ export class JobManager extends EventEmitter {
     const refs = history.outputMap ? extractMediaRefsFromOutputMap(history.outputMap) : [];
     if (!history.outputMap || !coversObservedMedia(job, refs)) {
       this.recoverEnd(job);
-      return { status: history.status };
+      return { status: history.status, outputsPending: true as const };
     }
     await this.handlePromptSuccess(job, history.outputMap, refs);
     return { status: history.status };

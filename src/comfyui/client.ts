@@ -7,7 +7,7 @@ import locks from "proper-lockfile";
 import type { ComfyMediaRef, ComfySystemStats } from "../shared/types.js";
 import { atomicWriteJson, guessMimeType } from "../config/paths.js";
 import { assertAllowedComfyUrl, isComfyQueueRows } from "./discovery.js";
-import { isCompleteCreationReply, isCompleteQueueReply, isLegacyQueueAck, isPromptAcknowledgment, type ComfyPromptResponse } from "./queue-evidence.js";
+import { isCompleteCreationReply, isCompleteQueueReply, isLegacyQueueAck, isPromptAcknowledgment, targetedCancelAck, type ComfyPromptResponse } from "./queue-evidence.js";
 import { hasComfySystemStats, projectComfySystemStats } from "./system-stats.js";
 
 export interface ComfyQueueResponse {
@@ -343,6 +343,16 @@ export class ComfyClient {
     return this.readJsonResponse<T>(res, route, parse);
   }
 
+  private async requestCompleteJson<T>(route: string, signal?: AbortSignal,
+    timeoutMs = 15000, parse = JSON.parse): Promise<T> {
+    const response = await this.requestRaw(route, { signal }, timeoutMs);
+    if (response.ok && !isCompleteQueueReply(response)) {
+      await response.body?.cancel().catch(() => {});
+      throw new ComfyClientError(`ComfyUI did not return a complete response on ${route}.`, response.status);
+    }
+    return this.readJsonResponse<T>(response, route, parse, false);
+  }
+
   private async readJsonResponse<T>(
     res: Response,
     route: string,
@@ -454,12 +464,7 @@ export class ComfyClient {
     const route = nodeType ? `/object_info/${encodeURIComponent(nodeType)}` : "/object_info";
     const revision = this.endpointRevision;
     const request = nodeType ? 0 : ++this.catalogRequest;
-    const response = await this.requestRaw(route,{ signal },30000);
-    if (response.ok && !isCompleteQueueReply(response)) {
-      await response.body?.cancel().catch(() => {});
-      throw new ComfyClientError("ComfyUI did not return a complete node catalog.", response.status);
-    }
-    const info = await this.readJsonResponse<Record<string, any>>(response,route,parseObjectInfoJson,false);
+    const info = await this.requestCompleteJson<Record<string, any>>(route, signal, 30000, parseObjectInfoJson);
     if (!info || typeof info !== "object" || Array.isArray(info))
       throw new ComfyClientError("Endpoint did not return a valid ComfyUI node catalog.");
     if (!nodeType && revision === this.endpointRevision) {
@@ -478,18 +483,25 @@ export class ComfyClient {
     // newest supported evidence and check the prepared graph against it.
     if (candidate && this.catalogReads.has(candidate) && current && performance.now() - current.at <= 3000)
       return current.info;
-    return this.getObjectInfo(undefined, signal);
+    const loaded = await this.getObjectInfo(undefined, signal);
+    signal?.throwIfAborted();
+    return this.latestObservedCatalog(loaded);
+  }
+
+  /** A slower call must not displace a newer full catalog already observed. */
+  latestObservedCatalog(candidate: Record<string, unknown>) {
+    return this.catalogReads.has(candidate) && this.latestCatalog ? this.latestCatalog.info : candidate;
   }
 
   async getModelTypes(signal?: AbortSignal): Promise<string[]> {
-    const types = await this.requestJson<unknown>("/models", { signal });
+    const types = await this.requestCompleteJson<unknown>("/models", signal);
     if (!Array.isArray(types) || types.some(type => typeof type !== "string"))
       throw new ComfyClientError("Endpoint did not return a valid ComfyUI model folder list.");
     return types;
   }
 
   async getModels(folder: string, signal?: AbortSignal): Promise<string[]> {
-    const models = await this.requestJson<string[]>(`/models/${encodeURIComponent(folder)}`, { signal });
+    const models = await this.requestCompleteJson<string[]>(`/models/${encodeURIComponent(folder)}`, signal);
     if (!Array.isArray(models) || models.some(model => typeof model !== "string"))
       throw new ComfyClientError("Endpoint did not return a valid ComfyUI model list.");
     return models;
@@ -513,12 +525,7 @@ export class ComfyClient {
       ? `/history/${encodeURIComponent(promptId)}`
       : maxItems === undefined ? "/history" : `/history?max_items=${maxItems}`;
     // An empty dictionary can prove absence only in a complete, final reply.
-    const response = await this.requestRaw(route, { signal });
-    if (response.ok && !isCompleteQueueReply(response)) {
-      await response.body?.cancel().catch(() => {});
-      throw new ComfyClientError("ComfyUI did not return a complete history response.", response.status);
-    }
-    const history = await this.readJsonResponse<Record<string, any>>(response, route, JSON.parse, false);
+    const history = await this.requestCompleteJson<Record<string, any>>(route, signal);
     if (!history || typeof history !== "object" || Array.isArray(history))
       throw new ComfyClientError("Endpoint did not return a valid ComfyUI history.");
     if (promptId) {
@@ -625,7 +632,7 @@ export class ComfyClient {
     if (pending.length + running.length > 1 || (live && guard.matchesRow?.(live) === false))
       throw new ComfyQueueIdentityError();
     if (pending.length) {
-      await this.queueMutation("/queue", { delete: [promptId] }, false, guard.beforeDispatch, guard.readSignal);
+      await this.queueMutation("/queue", { delete: [promptId] }, undefined, guard.beforeDispatch, guard.readSignal);
       return { action: "deleted_pending", requestStatus: "acknowledged" };
     }
     if (running.length) {
@@ -638,14 +645,15 @@ export class ComfyClient {
 
   /** The device checks the prompt ID at dispatch, even if it just finished. */
   async cancelRunningPrompt(promptId: string, beforeDispatch?: () => void, signal?: AbortSignal): Promise<boolean> {
-    return this.queueMutation("/api/jobs/" + encodeURIComponent(promptId) + "/cancel", {}, true, beforeDispatch, signal);
+    return this.queueMutation("/api/jobs/" + encodeURIComponent(promptId) + "/cancel", {}, promptId, beforeDispatch, signal);
   }
 
   async clearPendingQueue(beforeDispatch?: () => void, signal?: AbortSignal): Promise<void> {
-    await this.queueMutation("/queue", { clear: true }, false, beforeDispatch, signal);
+    await this.queueMutation("/queue", { clear: true }, undefined, beforeDispatch, signal);
   }
 
-  private async queueMutation(route: string, body: Record<string, unknown>, targeted = false, beforeDispatch?: () => void, beforeDispatchSignal?: AbortSignal): Promise<boolean> {
+  private async queueMutation(route: string, body: Record<string, unknown>, targetedPromptId?: string, beforeDispatch?: () => void, beforeDispatchSignal?: AbortSignal): Promise<boolean> {
+    const targeted = targetedPromptId !== undefined;
     let dispatched = false;
     const noGlobal = targeted ? "；未调用全局中断。" : "";
     try {
@@ -690,8 +698,8 @@ export class ComfyClient {
       catch (cause) {
         throw new ComfyQueueMutationError("unconfirmed", "设备未返回有效的单任务取消回执；未调用全局中断。", status, cause);
       }
-      if (parsed && typeof parsed === "object" && "cancelled" in parsed && typeof parsed.cancelled === "boolean")
-        return parsed.cancelled;
+      const ack = targetedPromptId === undefined ? undefined : targetedCancelAck(parsed, targetedPromptId);
+      if (ack !== undefined) return ack;
       throw new ComfyQueueMutationError("unconfirmed", "设备未返回有效的单任务取消回执；未调用全局中断。", status);
     } catch (cause) {
       if (cause instanceof ComfyQueueMutationError) throw cause;
@@ -703,7 +711,7 @@ export class ComfyClient {
   }
 
   async interruptActive(promptId?: string, beforeDispatch?: () => void, signal?: AbortSignal): Promise<void> {
-    await this.queueMutation("/interrupt", promptId ? { prompt_id: promptId } : {}, false, beforeDispatch, signal);
+    await this.queueMutation("/interrupt", promptId ? { prompt_id: promptId } : {}, undefined, beforeDispatch, signal);
   }
 
   async freeMemory(unloadModels = true, freeMemory = true, guard: {

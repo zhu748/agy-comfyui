@@ -145,6 +145,9 @@ describe("MCP Stdio Server, MCP Apps Resources, Sidecar AgentAPI & Hooks E2E", (
       assert.ok(mock.getFreeMemoryCalls() >= 1);
 
       // 3. Async Run + Background Wait with Progress Notification
+      // The waiter's exact history probe establishes that it is registered.
+      // Keep WS progress behind that probe so a fast mock cannot win the race.
+      mock.gateNextProgressOnExactHistory();
       const runAsync = await client.callTool({
         name: "comfyui_run_workflow",
         arguments: {

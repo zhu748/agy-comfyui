@@ -35,9 +35,15 @@ test('a successful native job waits for non-materialized standard media fields b
   const { device, daemon, id, promptId } = await fixture(t);
   const first = descriptor('sibling.png'), late = descriptor('late.png');
   device.finish(promptId, { notify: false, outputs: { 2: { images: [first] }, 3: { images: null } } });
-  await daemon.jobManager.reconcileSingleJob(id);
+  const waiting = await daemon.jobManager.reconcileSingleJob(id);
+  assert.equal(waiting.observedStatus,'completed');
+  assert.equal(waiting.outputsPending,true);
   assert.notEqual(daemon.store.getJob(id).status, 'completed');
   assert.deepEqual(daemon.store.listAssets(), [], 'do not publish a partial archive');
+  device.history.get(promptId).outputs[3].images = [null, {filename: late.filename, type: 'pending'}];
+  await daemon.jobManager.reconcileSingleJob(id);
+  assert.notEqual(daemon.store.getJob(id).status, 'completed', 'a placeholder inside an array is not a materialized result');
+  assert.deepEqual(daemon.store.listAssets(), []);
   device.history.get(promptId).outputs[3].images = [late];
   const completed = await until(() => {
     const row = daemon.store.getJob(id);
@@ -50,7 +56,7 @@ test('a successful native job waits for non-materialized standard media fields b
 
 test('failed native jobs retain explicit output readback after malformed media fields, without changing the failure', { timeout: 7000 }, async t => {
   const { device, daemon, id, promptId } = await fixture(t);
-  device.finish(promptId, { status: 'error', notify: false, outputs: { 2: { videos: { pending: true } } } });
+  device.finish(promptId, { status: 'error', notify: false, outputs: { 2: { videos: [{type: 'output'}] } } });
   await daemon.jobManager.reconcileSingleJob(id);
   assert.equal(daemon.store.getJob(id).status, 'failed');
   assert.equal(daemon.store.getJob(id).pendingTerminalOutputs, true);

@@ -69,6 +69,8 @@ description: 使用 agy-comfyui 插件操作本地 Windows ComfyUI Desktop 生�
 
 预检时也传入实际调度选项 `front`、`managedBatch`、`startPaused`。实时校验通过时，将 `executionPlan.planRevision` 作为 `expectedPlanRevision`，将 `executionPlan.comfyUrl` 作为 `expectedComfyUrl` 随同提交。Load Area 仅填写所选分支内的媒体槽位。同一已授权文件可用于多个槽位。若返回 `WORKFLOW_PLAN_CHANGED` 或 `COMFY_ENDPOINT_MISMATCH`，重新核对参数、媒体和设备。已有幂等键或部分派发回执时，先在原视图查回原任务。设备控制也可传入刚核对的地址。连接失败时，`attemptedUrl` 是尝试的地址，`url` 是保留的当前地址。
 
+遇到 `MODEL_INVENTORY_UNAVAILABLE`，在原设备恢复可用的模型清单后重新校验。使用执行计划登记的托管批次会检查每一项所用的节点声明。批次暂停时看 `comfyui_batch_control` 的 `entries[].problem`，如声明变化，先重新校验尚需运行的工作流。取消结果中 `requestStatus` 描述设备是否确认请求，`verificationStatus` 描述是否核实原任务终态，两者独立。
+
 ### 批次停住或只收到部分回执
 
 - 按原键调用 `comfyui_find_submission`。原生多项预留的 `entries` 是按顺序排列的本地证据：`reservation_only` 不表示排队；`unconfirmed` 不表示被拒绝。只对明确存在、属于本次意图的任务 ID 调 `comfyui_get_job` 或 `comfyui_wait_job`。

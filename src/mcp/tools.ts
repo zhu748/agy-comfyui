@@ -24,7 +24,7 @@ import { studioTextPreview } from "./job-text-preview.js";
 import { savedWorkflowCatalogRevisionPattern, userDataCatalogChanged, userDataWorkflowPage, workflowCatalogRow } from "./workflow-catalog.js";
 import { workflowParameterRevision } from "./workflow-parameter-revision.js";
 import { MAX_LOCAL_LOAD_BYTES, planLoadArea, uploadLoadArea, type LocalMedia } from "./workflow-load-area.js";
-import { dispatchOptions, planCatalogStamp, planNodeClasses, planRevisionPattern, workflowPlanRevision, type PlanOptions } from "./workflow-plan-revision.js";
+import { dispatchOptions, planRevisionPattern, workflowPlanRevision, type PlanOptions } from "./workflow-plan-revision.js";
 import { queueAttachPromptId, queueAttachReceipts } from "./queue-attach-receipt.js";
 import { edgeSaveProofs, isEdgeSaveProof } from "./edge-save-proof.js";
 import { leadingPendingQueue, projectedQueueNumber, QUEUE_READBACK_LIMITS, summarizeQueueGraph } from "../comfyui/queue-readback.js";
@@ -50,6 +50,8 @@ import { jobTextViewSchema } from "./job-text-schema.js";
 import type { ComfyJob, JobOutputMedia, PluginSettings, WorkflowRecord } from "../shared/types.js";
 import { WorkflowRevisionConflictError, WorkflowVariantStoreError, type PluginStore } from "../store/store.js";
 import { alignInstalledModelOptions, gatherAnalyzeContext, gatherAnalyzeContextForWorkflow, validateWorkflow, type AnalyzeContext } from "../workflows/analyze.js";
+import { neededModelFoldersForGraph, planCatalogStamp, planNodeClasses, readModelFolders } from "../workflows/device-evidence.js";
+import { convertWorkflowToApi } from "../workflows/convert.js";
 import { findApiConnectedComponents, findApiWorkflowCycle } from "../workflows/graph.js";
 import { buildWorkflowEdgeDraft, isWorkflowEdgeDraftId, isWorkflowEdgeDraftName } from "../workflows/edge-draft.js";
 import { isConnectionInputName, isConnectionNodeId, prepareWorkflowEdgeVariant, workflowConnectionView, WORKFLOW_CONNECTION_LIMITS } from "../workflows/connection-view.js";
@@ -1244,6 +1246,15 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
   }
 
   const catalogFrom=(info:LiveNote['info'])=> info.objectInfo && typeof info.objectInfo==='object' && !Array.isArray(info.objectInfo) && Object.keys(info.objectInfo).length ? info.objectInfo : undefined;
+  async function variantModelContext(rows: PreparedVariant[], catalog: Record<string, any> | undefined, signal: AbortSignal): Promise<AnalyzeContext> {
+    if (!catalog) return {};
+    const folders = new Set<string>();
+    for (const row of rows) {
+      if (row.effective) for (const folder of neededModelFoldersForGraph(row.effective, catalog)) folders.add(folder);
+    }
+    const modelsByFolder = await readModelFolders(ctx.client, [...folders], signal);
+    return { objectInfo:catalog, modelsByFolder, requireModelEvidence:true };
+  }
   async function checkVariants(rows: PreparedVariant[], note: LiveNote, live: boolean, signal?: AbortSignal) {
     const checked: Array<PreparedVariant & {validation?: Awaited<ReturnType<typeof verifiedGraph>>}> = [];
     for (const entry of rows) {
@@ -1291,26 +1302,24 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       issues:[variantIssue('COMFY_READBACK_CHANGED','校验期间设备选择已变化。')],
     });
     const readSignal=target.signal(signal);
-    const info=checkRemoteServer?await gatherAnalyzeContextForWorkflow(ctx.client,raw,readSignal).catch(error=>{
-      signal.throwIfAborted();
-      if(!target.changed())throw error;
-      return {};
-    }):{};
+    const objectInfo = checkRemoteServer ? await ctx.client.getObjectInfo(undefined, readSignal).catch(() => undefined) : undefined;
     signal.throwIfAborted();
     if(checkRemoteServer&&target.changed())return stale();
-    const catalog=catalogFrom(info);
+    const catalog=catalogFrom({objectInfo});
     let base:Record<string,any>,format:WorkflowRecord['sourceFormat'];
     try {
       if(saved){base=saved.apiPrompt;format=saved.sourceFormat;}
-      else {const inspected=validateWorkflow(raw,info);base=inspected.apiPrompt;format=inspected.format;}
+      else {const converted=convertWorkflowToApi(raw,catalog);base=converted.apiPrompt;format=converted.format;}
     } catch(error) { return{valid:false,staticValid:false,liveValidated:false,issues:[variantIssue('INVALID_WORKFLOW',error)]}; }
     const specs=saved?.params??extractWorkflowParams(base,catalog).params;
     let mediaPlan: ReturnType<typeof planLoadArea>;
     try { mediaPlan=planLoadArea(ctx.store,base,specs,args.loadArea,args.loadArea&&retainedForMedia(base,catalog,outputNodes)); }
     catch(error) { return{valid:false,staticValid:false,liveValidated:false,issues:[variantIssue('INVALID_LOAD_AREA',error)]}; }
-    const notice: LiveNote = {target, info, mediaInputs: mediaPlan.inputs};
     const prepared=prepareWorkflowVariants(base,specs,args,catalog,mediaPlan.overrides);
-    const rows=await checkVariants(prepared.rows,notice,checkRemoteServer,signal).catch(error=>{
+    const rows=await (async () => {
+      const info = await variantModelContext(prepared.rows,catalog,readSignal);
+      return checkVariants(prepared.rows,{target,info,mediaInputs:mediaPlan.inputs},checkRemoteServer,signal);
+    })().catch(error=>{
       signal.throwIfAborted();
       if(!checkRemoteServer||!target.changed())throw error;
       return undefined;
@@ -2688,13 +2697,10 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           if(pinnedRevision!==undefined&&!promptAttempted)assertWorkflowRevision(ctx.store,pinnedRevision,wf!.id);
         };
         checkBeforeFirstPrompt();
-        const info=await gatherAnalyzeContextForWorkflow(ctx.client, wf?.apiPrompt ?? raw, target.signal(extra.signal));
+        const readSignal = target.signal(extra.signal);
+        const objectInfo = await ctx.client.getObjectInfo(undefined,readSignal).catch(() => undefined);
         checkBeforeFirstPrompt();
-        // Convert raw UI graphs and validate the effective graph against one device
-        // catalog, instead of downloading /object_info twice for an ad-hoc run.
-        const basePrompt = wf?.apiPrompt ?? validateWorkflow(raw!, info).apiPrompt;
-        const catalog=catalogFrom(info);
-        const paramSpecs = wf?.params ?? extractWorkflowParams(basePrompt,catalog).params;
+        const catalog=catalogFrom({objectInfo});
         if (!catalog) {
           throw new WorkflowPreflightError({
             submitted: false,
@@ -2703,6 +2709,8 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
             nextStep: "请确认 ComfyUI 已连接并可通过 /object_info 获取节点目录，然后重新校验。",
           });
         }
+        const basePrompt = wf?.apiPrompt ?? convertWorkflowToApi(raw!,catalog).apiPrompt;
+        const paramSpecs = wf?.params ?? extractWorkflowParams(basePrompt,catalog).params;
         let uploadPlan: ReturnType<typeof planLoadArea>;
         try { uploadPlan=planLoadArea(ctx.store,basePrompt,paramSpecs,loadArea,loadArea&&retainedForMedia(basePrompt,catalog,outputNodes)); }
         catch(error) {
@@ -2710,6 +2718,8 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
             error:variantIssue("INVALID_LOAD_AREA",error).message,nextStep:"请用 get_workflow 核对所选输出分支内的媒体槽位。"});
         }
         const prepared=prepareWorkflowVariants(basePrompt,paramSpecs,input,catalog,uploadPlan.overrides);
+        const info = await variantModelContext(prepared.rows,catalog,readSignal);
+        checkBeforeFirstPrompt();
         const ensureAdmitted = async (rows:PreparedVariant[],mediaInputs?:LocalMedia[]) => {
           const checked=await checkVariants(rows,{target,info,mediaInputs},true,extra.signal);
           checkBeforeFirstPrompt();
@@ -2719,16 +2729,20 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
             const where=count>1?`第 ${failed.index+1} / ${count} 项`:'工作流';
             const errorMsg=`${where}未通过本机执行检查；未提交：`+errors.slice(0,6).map(i=>i.message).join('；');
             const v=failed.validation;
+            const needsModelEvidence = errors.some(i => i.code === "MODEL_INVENTORY_UNAVAILABLE");
             const nextStep = v?.untrustedNodes?.length
               ? "检测到未授权的本地自定义节点：请用户在本机终端使用 configure --trust-device-node 授权后重试（AI 不可自行信任）。"
               : v?.missingModels?.length
                 ? "请调用 comfyui_list_models 查找当前设备可用模型，并通过 params 覆盖对应模型文件名。"
                 : v?.missingNodes?.length
                   ? "请调用 comfyui_validate_workflow({ includeNodeCandidates: true }) 排查缺失节点或改用已安装节点。"
-                  : "请调用 comfyui_validate_workflow({ includePlan: true }) 查看详细问题并修正参数后重试。";
+                  : needsModelEvidence
+                    ? "请核对原设备的节点选择和模型清单，恢复完整读取后重新校验。"
+                    : "请调用 comfyui_validate_workflow({ includePlan: true }) 查看详细问题并修正参数后重试。";
             throw new WorkflowPreflightError({
               submitted: false,
-              code: failed.issue?.code || (v?.untrustedNodes?.length ? "UNTRUSTED_NODE" : v?.missingNodes?.length ? "MISSING_NODE" : v?.missingModels?.length ? "MISSING_MODEL" : "WORKFLOW_VALIDATION_FAILED"),
+              code: failed.issue?.code || (v?.untrustedNodes?.length ? "UNTRUSTED_NODE" : v?.missingNodes?.length ? "MISSING_NODE" : v?.missingModels?.length ? "MISSING_MODEL" :
+                needsModelEvidence ? "MODEL_INVENTORY_UNAVAILABLE" : "WORKFLOW_VALIDATION_FAILED"),
               error: errorMsg,
               ...(count > 1 ? { failedBatchIndex: failed.index } : {}),
               issues: errors.slice(0, 12),
@@ -2767,6 +2781,8 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
             if (current!==catalog && planCatalogStamp(classes,current)!==stamp) throw changedPlan();
           };
         }
+        const verifyObservedPlan = () => verifyCatalog?.(ctx.client.latestObservedCatalog(catalog));
+        verifyObservedPlan();
         preflightComplete=true;
         if (managed && !ctx.batches) throw Error("本机批次管理器不可用。");
         const reservation = key ? await reserveSubmission(reservationRoot,context.contextId,key,request,count) : null;
@@ -2775,7 +2791,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         reservedJobIds=reservation?.jobIds;
         checkBeforeFirstPrompt();
         const resolvedLoadArea = await uploadLoadArea(ctx.store,ctx.client,uploadPlan,context.contextId,checkBeforeWrite,()=>{
-          checkBeforeFirstPrompt();mediaUploadAttempted=true;
+          checkBeforeFirstPrompt();verifyObservedPlan();mediaUploadAttempted=true;
         },extra.signal);
         checkBeforeWrite();
         const renamedMedia=Object.fromEntries(Object.entries(resolvedLoadArea).filter(([slot,value])=>value!==uploadPlan.overrides[slot]));
@@ -2818,6 +2834,8 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           };
           if (managed) {
             delete plan.verifiedCatalog;
+            if (expectedPlanRevision !== undefined)
+              plan.expectedCatalogStamp = planCatalogStamp(planNodeClasses([row.effective]),catalog);
             plan.noticePlan = noticePlan || null;
             plans.push(plan);
           } else {
@@ -2848,7 +2866,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           checkBeforeFirstPrompt();
           const batch = await ctx.batches!.create({
             id: batchId, scope: context.contextId, title: labelName, endpoint: pinnedUrl, paused: startPaused, plans,
-            beforeCommit:checkBeforeFirstPrompt,
+            beforeCommit:()=>{checkBeforeFirstPrompt();verifyObservedPlan();},
           });
           return jsonTextResult({ staged: true, batch, jobIds: reservation!.jobIds,...revisionEvidence });
         }
@@ -3150,6 +3168,16 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         if(selection.aborted||ctx.client.getBaseUrl()!==source.endpoint||serial!==epoch.value)throw Error("请先切换回原批次的设备。");
       };
       check();
+      const pinned = source.entries.filter(entry => entry.plan.expectedCatalogStamp !== undefined);
+      if (pinned.length) {
+        const read = await ctx.client.getObjectInfo(undefined,AbortSignal.any([extra.signal,selection])).catch(() => undefined);
+        check();
+        const catalog = read && ctx.client.latestObservedCatalog(read);
+        if (!catalog || pinned.some(({plan}) => planCatalogStamp(planNodeClasses([plan.prompt]),catalog) !== plan.expectedCatalogStamp))
+          return jsonTextResult({code:"BATCH_RETRY_CATALOG_CHANGED",batchId,submitted:false,
+            error:"批次项的节点声明已变化或无法核对。本次未登记重跑。",
+            nextStep:"请在原设备重新校验需要运行的工作流，再创建新的执行计划。"},[],true);
+      }
       const reservation = await reserveSubmission(root, scope, key,request,source.entries.length);
       const id = "batch_" + reservation.jobIds[0].slice(4);
       if (!reservation.fresh) return replay(reservation.jobIds);

@@ -1,4 +1,4 @@
-# ComfyUI Studio · agy-comfyui (v0.0.1)
+# ComfyUI Studio · agy-comfyui (v0.0.2)
 
 用于 Google Antigravity（App / IDE / CLI）及通用 MCP 客户端的本机 ComfyUI 集成插件。通过内置 MCP 服务、WebSocket 实时监听、后台托管任务与可视化 **ComfyUI Studio** 面板，让 AI 代理直接驱动你本机的 ComfyUI（Desktop / 本地版）完成生图、视频、音频生成与工作流调度。
 
@@ -57,7 +57,7 @@
 打开 Antigravity（Desktop App / IDE / `agy` CLI），把仓库地址和下面这段指令发给它即可自动完成克隆、校验与安装：
 
 ```text
-请从 https://github.com/zhu748/agy-comfyui 克隆最新版本（0.0.1）并帮我安装为 Antigravity 插件：
+请从 https://github.com/zhu748/agy-comfyui 克隆最新版本（0.0.2）并帮我安装为 Antigravity 插件：
 1. 检查本机 Node.js 版本（需 >= 22.15.0）；
 2. 根据环境自动完成插件校验与安装（有 agy CLI 时运行受管安装 scripts/windows/manage.mjs install 或 agy plugin install，否则安装到 Antigravity 插件目录 ~/.gemini/config/plugins/agy-comfyui）；
 3. 安装完成后提醒我重载插件，并连接本机 ComfyUI（可用 examples/01-local-smoke.api.json 验证连通性）。
@@ -65,7 +65,7 @@
 
 **供 Antigravity / AI Agent 自动执行的标准步骤：**
 1. **检查运行环境**：确认 `node -v` 达到 `22.15.0` 以上，并检查是否存在 `agy`（`agy --version` / Windows `agy.exe --version`）。
-2. **获取仓库文件**：执行 `git clone https://github.com/zhu748/agy-comfyui.git`（或解压发布包 `agy-comfyui-0.0.1.zip`）。
+2. **获取仓库文件**：执行 `git clone https://github.com/zhu748/agy-comfyui.git`（或解压发布包 `agy-comfyui-0.0.2.zip`）。
 3. **执行校验并安装**：
    - 若环境已配置官方 `agy` CLI（推荐）：在仓库根目录运行
      ```bash
@@ -82,7 +82,7 @@
 
 #### A. Windows PowerShell 受管安装（推荐 Windows 用户）
 
-从 [GitHub Releases](https://github.com/zhu748/agy-comfyui/releases) 下载 `agy-comfyui-0.0.1.zip` 并解压到空目录（或直接克隆本仓库），在根目录打开 PowerShell：
+从 [GitHub Releases](https://github.com/zhu748/agy-comfyui/releases) 下载 `agy-comfyui-0.0.2.zip` 并解压到空目录（或直接克隆本仓库），在根目录打开 PowerShell：
 
 ```powershell
 # 1. 预先检查环境并校验插件清单与预编译产物（不写入配置）
@@ -213,7 +213,9 @@ node dist/scoped/configure.mjs --disable-notifications
 2. 确认 `valid:true` 和 `liveValidated:true`。调用 `comfyui_run_workflow` 时复用同一组设置，将计划中的 `planRevision`、`comfyUrl`、已保存工作流的 `workflowUpdatedAt` 分别传为 `expectedPlanRevision`、`expectedComfyUrl`、`expectedWorkflowUpdatedAt`，并提供稳定的 `idempotencyKey`。
 3. 收到 `WORKFLOW_PLAN_CHANGED` 时重新读取和校验。若响应已有任务 ID 或表明已预留、尝试上传，先查原键。收到异步任务 ID 后，用 `comfyui_wait_job` 等待该任务。
 
-原生计划凭据绑定当前视图和设备选择，切换设备或重启 MCP 后需要重新取得。随机 Seed 会在执行时按各项的有效范围生成。托管批次在创建时核对计划，实际派发时重新检查设备和节点策略。Load Area 使用所选分支内的媒体槽位，其他标量覆盖使用 `params`。
+原生计划凭据绑定当前视图和设备选择，切换设备或重启 MCP 后需要重新取得。随机 Seed 会在执行时按各项的有效范围生成。使用凭据创建的托管批次会保存每项所用节点声明的摘要。派发时声明变化会暂停批次，并在 `comfyui_batch_control({action:"get",batchId})` 的 `entries[].problem` 记录原因。重新校验该工作流后再安排未执行的条目。Load Area 使用所选分支内的媒体槽位，其他标量覆盖使用 `params`。
+
+模型校验按每项的实际参数和输出分支进行。优先使用节点公开的选择列表，只有无法从那里核对时才查询相关模型目录。`MODEL_INVENTORY_UNAVAILABLE` 表示目录证据不足，恢复读取后再校验。`MISSING_MODEL` 表示当前设备的选择列表或完整目录中没有该名称。
 
 ### 把保存后的参数同步到 ComfyUI
 
@@ -246,7 +248,7 @@ npm ci
 npm run typecheck    # TypeScript 类型检查
 npm test             # 编译产物并运行自动化测试
 npm run validate     # 插件目录与清单结构校验
-npm run package      # 生成 release/agy-comfyui-0.0.1.zip 与源码包及 SHA256SUMS.txt
+npm run package      # 生成 release/agy-comfyui-0.0.2.zip 与源码包及 SHA256SUMS.txt
 npm run verify       # 类型检查、测试、打包；分别解开安装包与源码包，核对哈希及 MCP 握手
 ```
 

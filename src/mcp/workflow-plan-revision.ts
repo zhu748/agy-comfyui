@@ -1,4 +1,4 @@
-import { createHash, createHmac } from "node:crypto";
+import { createHmac } from "node:crypto";
 import type { WorkflowParamSpec, WorkflowRecord } from "../shared/types.js";
 import type { planLoadArea } from "./workflow-load-area.js";
 
@@ -18,21 +18,6 @@ export type PlanOptions = DispatchOptions & {
   seedStrategy?: "fixed" | "increment" | "random";
   seedKey?: string;
 };
-
-export function planNodeClasses(graphs: ReadonlyArray<Record<string, any> | undefined>): string[] {
-  const classes = new Set<string>();
-  for (const graph of graphs) {
-    for (const node of Object.values(graph ?? {})) classes.add(node.class_type);
-  }
-  return [...classes].sort();
-}
-
-export function planCatalogStamp(classes: readonly string[], catalog: Record<string, unknown>) {
-  const hash = createHash("sha256");
-  for (const name of classes)
-    hash.update(JSON.stringify([name, Object.hasOwn(catalog, name) ? catalog[name] : null])).update("\n");
-  return hash.digest("hex");
-}
 
 const entries = (record: Record<string, unknown> = {}) =>
   Object.keys(record).sort().map(key => [key, record[key]]);

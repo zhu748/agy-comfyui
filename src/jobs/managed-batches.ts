@@ -11,7 +11,7 @@ import type { ComfyClient } from "../comfyui/client.js";
 import type { ComfyWsMonitor } from "../comfyui/ws-monitor.js";
 import { batchIdPattern, isBatchJobTerminal, managedJobIdPattern as jobIdPattern, readBatchTerminal } from "./batch-terminal.js";
 
-type StoredPlan = Omit<SubmitJobOptions, "signal" | "beforeDispatch" | "verifyCatalog" | "managedBatchId">;
+type StoredPlan = Omit<SubmitJobOptions, "signal" | "beforeDispatch" | "verifyCatalog" | "verifiedCatalog" | "managedBatchId">;
 class DispatchWithdrawn extends Error {}
 
 type Entry = {
@@ -204,6 +204,7 @@ export class ManagedBatches extends EventEmitter {
           batch.entries.length < 1 || batch.entries.length > MAX_ENTRIES ||
           batch.entries.some(e => !e || typeof e.jobId !== "string" ||
             !jobIdPattern.test(e.jobId) || !e.plan || e.plan.reservedJobId !== e.jobId ||
+            (e.plan.expectedCatalogStamp !== undefined && !/^[a-f0-9]{64}$/.test(e.plan.expectedCatalogStamp)) ||
             e.plan.studioScope !== batch.scope || e.plan.endpoint !== batch.endpoint) ||
           new Set(batch.entries.map(e => e.jobId)).size !== batch.entries.length)
         throw Error("批次计划不完整。");

@@ -65,7 +65,8 @@ export async function mock(opts = {}) {
         });
       }
       if (route === '/object_info' || route.startsWith('/object_info/')) {
-        if(opts.onObjectInfo) await opts.onObjectInfo(route);
+        if (opts.onObjectInfo) await opts.onObjectInfo(route, req, res);
+        if (res.writableEnded) return;
         const catalog = opts.objectInfo ?? {
           KSampler: { api_node: false },
           SaveImage: {},
@@ -76,7 +77,11 @@ export async function mock(opts = {}) {
         return send(res, Object.hasOwn(catalog, k) ? { [k]: catalog[k] } : {});
       }
       if (route === '/models') return send(res, ['checkpoints']);
-      if (route === '/models/checkpoints') return send(res, opts.checkpoints ?? ['fixture.safetensors']);
+      if (route.startsWith('/models/')) {
+        if (opts.onModels) await opts.onModels(route, req, res);
+        if (res.writableEnded) return;
+        if (route === '/models/checkpoints') return send(res, opts.checkpoints ?? ['fixture.safetensors']);
+      }
       let bytes = Buffer.alloc(0);
       if (req.method === 'POST') {
         const chunks = [];

@@ -32,3 +32,11 @@ export function isLegacyQueueAck(bytes: Uint8Array): boolean {
   // Stock ComfyUI returns an empty body; compatible wrappers may return {}.
   return !text || /^\{\s*\}$/.test(text);
 }
+
+export function targetedCancelAck(value: unknown, expectedPromptId: string): boolean | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+  const reply = value as Record<string, unknown>;
+  if (typeof reply.cancelled !== 'boolean' || (reply.error != null && reply.error !== false)) return;
+  if (['prompt_id', 'job_id'].some(key => Object.hasOwn(reply, key) && reply[key] !== expectedPromptId)) return;
+  return reply.cancelled;
+}

@@ -47,6 +47,8 @@ export async function startMockComfyServer(options = {}) {
   const pending = [];
   const history = {};
   const uploads = [];
+  const progressAfterHistory = new Map();
+  let gateNextProgress = false;
   let promptCounter = 1;
   let freeMemoryCalls = 0;
 
@@ -166,6 +168,8 @@ export async function startMockComfyServer(options = {}) {
     sendWsText(clientId, { type: "execution_cached", data: { prompt_id: promptId, nodes: [] } });
     sendWsText(clientId, { type: "executing", data: { prompt_id: promptId, node: firstNodeId } });
 
+    const gate = progressAfterHistory.get(promptId);
+    if (gate) await gate.promise;
     await new Promise((r) => setTimeout(r, modeConfig.stepDelayMs));
 
     if (modeConfig.holdRunningPromptId === promptId) {
@@ -395,6 +399,10 @@ export async function startMockComfyServer(options = {}) {
       const number = promptCounter++;
       const item = { promptId, clientId, number, prompt: body.prompt || {} };
       clientIdByPromptId.set(promptId, clientId);
+      if (gateNextProgress) {
+        progressAfterHistory.set(promptId, Promise.withResolvers());
+        gateNextProgress = false;
+      }
 
       if (modeConfig.holdRunningPromptId === "__NEXT__") {
         modeConfig.holdRunningPromptId = promptId;
@@ -445,6 +453,8 @@ export async function startMockComfyServer(options = {}) {
 
     if (req.method === "GET" && pathname.startsWith("/history/")) {
       const pid = decodeURIComponent(pathname.slice("/history/".length));
+      progressAfterHistory.get(pid)?.resolve();
+      progressAfterHistory.delete(pid);
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(history[pid] ? { [pid]: history[pid] } : {}));
       return;
@@ -599,6 +609,7 @@ export async function startMockComfyServer(options = {}) {
     uploads,
     objectInfo,
     getFreeMemoryCalls: () => freeMemoryCalls,
+    gateNextProgressOnExactHistory: () => { gateNextProgress = true; },
     setAutoComplete: (v) => {
       modeConfig.autoComplete = v;
     },
@@ -629,6 +640,8 @@ export async function startMockComfyServer(options = {}) {
       };
     },
     close: async () => {
+      for (const gate of progressAfterHistory.values()) gate.resolve();
+      progressAfterHistory.clear();
       for (const s of allSockets) s.destroy();
       allSockets.clear();
       socketsByClientId.clear();

@@ -26,6 +26,8 @@ export function jobReadbackFeedback(
     }
     if (evidence.source === "device_history" &&
       ["completed", "failed", "canceled"].includes(String(evidence.observedStatus))) {
+      if (evidence.observedStatus === "completed" && evidence.outputsPending === true && job.status !== "completed")
+        return t(lang, "successOutputsPending");
       if (readPartial && evidence.observedStatus === job.status)
         return t(lang, job.pendingTerminalOutputs ? "partialOutputsPending" : "partialOutputsChecked");
       if (!readPartial) return t(lang, "reconciled");

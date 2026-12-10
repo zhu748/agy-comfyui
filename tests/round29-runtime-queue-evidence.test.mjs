@@ -64,6 +64,8 @@ async function fixture(t, native, flags, nativeJobFields) {
 for (const { title, status, headers = json, body, legacy = false, invalidRead } of [
   {title:'targeted cancel accepts only a complete response', status:202, body:'{"cancelled":true}'},
   {title:'targeted cancel rejects a partial response', status:206, headers:{ ...json, 'content-range':'bytes 0-17/21' }, body:'{"cancelled":true}'},
+  {title:'targeted cancel rejects a contradictory response', status:200, body:'{"cancelled":true,"error":"cancel failed"}'},
+  {title:'targeted cancel rejects another prompt in the response', status:200, body:'{"cancelled":true,"prompt_id":"other"}'},
   {title:'legacy delete does not accept a JSON proxy error', status:200, body:'{"error":"proxy refused"}', legacy:true},
   {title:'legacy delete does not accept an HTML response', status:200, headers:{'content-type':'text/html'}, body:'{}', legacy:true},
   {title:'legacy delete does not accept a deferred response', status:202, body:'', legacy:true},
@@ -105,6 +107,24 @@ for (const { title, status, headers = json, body, legacy = false, invalidRead } 
     assert.ok(!f.device.requests.includes('POST /interrupt'));
   });
 }
+
+test('native cancellation with a broken acknowledgment uses exact interruption history once', async t => {
+  const f = await fixture(t, true, {});
+  const pid = f.job.promptId;
+  f.device.queue.get(pid).state = 'running';
+  f.opts.onCancelReply = (_route, _req, res) => {
+    f.device.finish(pid, {status:'error',notify:false,outputs:{}});
+    f.device.history.get(pid).status.messages = [['execution_interrupted', {prompt_id:pid}]];
+    res.writeHead(202,json).end('{"cancelled":true}');
+  };
+  const { job, receipt } = await f.cancel();
+  assert.equal(receipt.requestStatus,'unconfirmed');
+  assert.equal(receipt.verificationStatus,'confirmed');
+  assert.equal(receipt.reason,'target_terminal');
+  assert.equal(job.status,'canceled');
+  assert.equal(f.device.requests.filter(r=>r==='GET /history/'+pid).length,1);
+  assert.equal(f.device.cancelRoutes.length,1);
+});
 
 for (const [status, body] of [[200, ''], [204, ''], [200, '{}']]) {
   test('scoped legacy exact delete recognizes a compatible complete acknowledgment ' + status + ' ' + body, async t => {

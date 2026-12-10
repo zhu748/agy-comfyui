@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { mock, PNG } from './scoped/engine/mock.mjs';
+import { mock, PNG, until } from './scoped/engine/mock.mjs';
 
 const root=process.env.AGY_BUNDLE_DIR || fileURLToPath(new URL('..',import.meta.url));
 const catalog={
@@ -183,4 +184,74 @@ test('Load Area accepts only selected media slots and uploads a shared local fil
   assert.deepEqual(batch.entries.map(entry=>entry.submissionStatus),['accepted','accepted']);
   assert.deepEqual(device.posts.map(post=>[post.prompt[1].inputs.image,post.prompt[3].inputs.image]),
     Array.from({length:2},()=>['shared (1).png','shared (1).png']));
+});
+
+test('native batches consult fallback model lists for active variants only and reject incomplete evidence', {timeout:15000}, async t => {
+  let inventory = [];
+  let status = 200;
+  const models = 'GET /models/checkpoints';
+  const workflowJson = {
+    ...graph,
+    3: {class_type:'SaveImage', inputs:{...graph[2].inputs, format:'enum', 'format.ckpt_name':'wanted.safetensors'}},
+  };
+  const objectInfo = structuredClone(catalog);
+  objectInfo.SaveImage.input.optional = {format:['COMFY_DYNAMICCOMBO_V3',{options:[
+    {key:'enum',inputs:{required:{ckpt_name:[['wanted.safetensors']]}}},
+    {key:'folder',inputs:{required:{ckpt_name:['STRING']}}},
+  ]}]};
+  const {raw,call,device} = await fixture(t,{objectInfo,onModels:(_route,_req,res) =>
+    res.writeHead(status,{'content-type':'application/json'}).end(JSON.stringify(inventory)),
+  });
+  const request = {workflowJson, paramOverrides:[{}, {'3.format':'folder'}], includePlan:true};
+  const selected = await call('validate_workflow',{...request,outputNodes:['2']});
+  assert.equal(selected.valid,true,JSON.stringify(selected));
+  assert.equal(device.requests.filter(r=>r===models).length,0);
+
+  const missing = await call('validate_workflow',{...request,outputNodes:['3']});
+  assert.deepEqual(missing.executionPlan.batch.items.map(item=>item.valid),[true,false]);
+  assert.ok(missing.executionPlan.batch.items[1].issueCodes.includes('MISSING_MODEL'));
+  assert.equal(device.requests.filter(r=>r===models).length,1);
+
+  inventory = ['wanted.safetensors'];
+  status = 202;
+  const deferred = await call('validate_workflow',{...request,outputNodes:['3']});
+  assert.ok(deferred.executionPlan.batch.items[1].issueCodes.includes('MODEL_INVENTORY_UNAVAILABLE'));
+  const {includePlan: _includePlan,...intent} = request;
+  const args = {...intent,outputNodes:['3'],mode:'async',idempotencyKey:'active-model-evidence'};
+  const refused = await raw('run_workflow',args);
+  assert.equal(refused.isError,true);
+  assert.equal(unpack(refused).code,'MODEL_INVENTORY_UNAVAILABLE');
+  assert.equal((await call('find_submission',{idempotencyKey:args.idempotencyKey})).found,false);
+  assert.equal(device.posts.length,0);
+
+  status = 200;
+  const checked = await call('validate_workflow',{...request,outputNodes:['3']});
+  assert.ok(checked.executionPlan.planRevision);
+  await call('run_workflow',{...args,expectedPlanRevision:checked.executionPlan.planRevision});
+  assert.deepEqual(device.posts.map(row=>row.prompt[3].inputs['format.ckpt_name']),inventory.concat(inventory));
+});
+
+test('a paused managed plan preserves reviewed node declarations for later dispatch and retry', {timeout:15000}, async t => {
+  const objectInfo = structuredClone(catalog);
+  const {call,raw,device,home,workflowId} = await fixture(t,{objectInfo});
+  const intent = {workflowId,startPaused:true,outputNodes:['2']};
+  const checked = await call('validate_workflow',{...intent,includePlan:true});
+  assert.ok(checked.executionPlan.planRevision);
+  const staged = await call('run_workflow',{...intent,mode:'async',idempotencyKey:'managed-pinned-declaration',
+    expectedPlanRevision:checked.executionPlan.planRevision});
+  assert.equal(staged.batch.entries[0].status,'staged');
+  objectInfo.KSampler.input.required.steps[1].max = 20; // the frozen graph still passes ordinary policy
+  const batchId = staged.batch.id;
+  await call('batch_control',{action:'resume',batchId});
+  const stored = path.join(home,'native','managed-batches',batchId+'.json');
+  await until(()=>JSON.parse(readFileSync(stored,'utf8')).entries[0].dispatchFailed);
+  const {batch} = await call('batch_control',{action:'get',batchId});
+  assert.equal(batch.entries[0].status,'failed');
+  assert.equal(batch.paused,true);
+  assert.match(batch.entries[0].problem,/节点声明已变化/);
+  assert.equal(device.posts.length,0);
+  const retry = await raw('batch_control',{action:'retry_failed',batchId,jobId:staged.jobIds[0],confirm:true,idempotencyKey:'managed-stale-retry'});
+  assert.equal(retry.isError,true);
+  assert.equal(unpack(retry).code,'BATCH_RETRY_CATALOG_CHANGED');
+  assert.equal((await call('find_submission',{idempotencyKey:'managed-stale-retry'})).found,false);
 });

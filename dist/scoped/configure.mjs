@@ -1144,7 +1144,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { homedir } from "node:os";
 import { randomBytes } from "node:crypto";
-var VERSION = "0.0.1", KEY = /^[a-f0-9]{32}$/, fresh = () => randomBytes(16).toString("hex");
+var VERSION = "0.0.2", KEY = /^[a-f0-9]{32}$/, fresh = () => randomBytes(16).toString("hex");
 function dataHome() {
   return path.resolve(
     process.env.AGY_COMFY_HOME || path.join(

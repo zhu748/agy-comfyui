@@ -3874,7 +3874,7 @@ var require_websocket = __commonJS({
     var net = __require("net");
     var querystring = __require("querystring");
     var tls = __require("tls");
-    var { randomBytes: randomBytes6, createHash: createHash12 } = __require("crypto");
+    var { randomBytes: randomBytes6, createHash: createHash13 } = __require("crypto");
     var { Duplex, Readable } = __require("stream");
     var { URL: URL2 } = __require("url");
     var PerMessageDeflate2 = require_permessage_deflate();
@@ -4571,7 +4571,7 @@ var require_websocket = __commonJS({
           abortHandshake(websocket, socket, "Invalid Upgrade header");
           return;
         }
-        const digest2 = createHash12("sha1").update(key + GUID).digest("base64");
+        const digest2 = createHash13("sha1").update(key + GUID).digest("base64");
         if (res.headers["sec-websocket-accept"] !== digest2) {
           abortHandshake(websocket, socket, "Invalid Sec-WebSocket-Accept header");
           return;
@@ -4956,7 +4956,7 @@ var require_websocket_server = __commonJS({
     var EventEmitter6 = __require("events");
     var http2 = __require("http");
     var { Duplex } = __require("stream");
-    var { createHash: createHash12 } = __require("crypto");
+    var { createHash: createHash13 } = __require("crypto");
     var extension2 = require_extension();
     var PerMessageDeflate2 = require_permessage_deflate();
     var subprotocol2 = require_subprotocol();
@@ -5266,7 +5266,7 @@ var require_websocket_server = __commonJS({
           );
         }
         if (this._state > RUNNING) return abortHandshake(socket, 503);
-        const digest2 = createHash12("sha1").update(key + GUID).digest("base64");
+        const digest2 = createHash13("sha1").update(key + GUID).digest("base64");
         const headers = [
           "HTTP/1.1 101 Switching Protocols",
           "Upgrade: websocket",
@@ -5379,6 +5379,13 @@ function isLegacyQueueAck(bytes) {
   const text = Buffer.from(bytes).toString("utf8").trim();
   return !text || /^\{\s*\}$/.test(text);
 }
+function targetedCancelAck(value, expectedPromptId) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const reply = value;
+  if (typeof reply.cancelled !== "boolean" || reply.error != null && reply.error !== false) return;
+  if (["prompt_id", "job_id"].some((key) => Object.hasOwn(reply, key) && reply[key] !== expectedPromptId)) return;
+  return reply.cancelled;
+}
 
 // src/scoped/engine/transport.ts
 import { createHash } from "node:crypto";
@@ -5426,11 +5433,12 @@ var mediaMime = (n) => {
 function normalizedOutputFolder(v) {
   return typeof v === "string" ? v.replaceAll("\\", "/") : v ?? "";
 }
-function coherentMediaFields(ui) {
-  return ["images", "gifs", "audio", "videos"].every((key) => {
+var STANDARD_MEDIA_COLLECTIONS = ["images", "gifs", "videos", "audio", "audios"];
+function coherentMediaFields(ui, { allowImplicitOutputType = false, maxItems = 256 } = {}) {
+  return STANDARD_MEDIA_COLLECTIONS.every((key) => {
     if (!Object.hasOwn(ui, key)) return true;
     const descriptors = ui[key];
-    return Array.isArray(descriptors) && descriptors.length <= 256 && descriptors.every((v) => isObj(v) && safePart(v.filename) && safeSub(normalizedOutputFolder(v.subfolder)) && ["output", "temp", "input"].includes(v.type));
+    return Array.isArray(descriptors) && descriptors.length <= maxItems && descriptors.every((v) => isObj(v) && safePart(v.filename) && safeSub(normalizedOutputFolder(v.subfolder)) && (["output", "temp", "input"].includes(v.type) || allowImplicitOutputType && v.type == null));
   });
 }
 function outputs(nodeId, data) {
@@ -5658,7 +5666,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { homedir } from "node:os";
 import { randomBytes } from "node:crypto";
-var VERSION = "0.0.1";
+var VERSION = "0.0.2";
 var KEY = /^[a-f0-9]{32}$/;
 var fresh = () => randomBytes(16).toString("hex");
 function dataHome() {
@@ -6144,7 +6152,7 @@ var ManagedBatches = class extends EventEmitter {
       const stat = fs4.lstatSync(file2);
       if (!stat.isFile() || stat.size > MAX_BATCH_BYTES) throw Error("\u6279\u6B21\u8BA1\u5212\u4E0D\u53EF\u8BFB\u53D6\u3002");
       const batch = JSON.parse(fs4.readFileSync(file2, "utf8"));
-      if (!batch || batch.id !== id || typeof batch.scope !== "string" || typeof batch.title !== "string" || typeof batch.endpoint !== "string" || typeof batch.createdAt !== "string" || typeof batch.paused !== "boolean" || typeof batch.canceled !== "boolean" || !Array.isArray(batch.entries) || batch.entries.length < 1 || batch.entries.length > MAX_ENTRIES || batch.entries.some((e) => !e || typeof e.jobId !== "string" || !managedJobIdPattern.test(e.jobId) || !e.plan || e.plan.reservedJobId !== e.jobId || e.plan.studioScope !== batch.scope || e.plan.endpoint !== batch.endpoint) || new Set(batch.entries.map((e) => e.jobId)).size !== batch.entries.length)
+      if (!batch || batch.id !== id || typeof batch.scope !== "string" || typeof batch.title !== "string" || typeof batch.endpoint !== "string" || typeof batch.createdAt !== "string" || typeof batch.paused !== "boolean" || typeof batch.canceled !== "boolean" || !Array.isArray(batch.entries) || batch.entries.length < 1 || batch.entries.length > MAX_ENTRIES || batch.entries.some((e) => !e || typeof e.jobId !== "string" || !managedJobIdPattern.test(e.jobId) || !e.plan || e.plan.reservedJobId !== e.jobId || e.plan.expectedCatalogStamp !== void 0 && !/^[a-f0-9]{64}$/.test(e.plan.expectedCatalogStamp) || e.plan.studioScope !== batch.scope || e.plan.endpoint !== batch.endpoint) || new Set(batch.entries.map((e) => e.jobId)).size !== batch.entries.length)
         throw Error("\u6279\u6B21\u8BA1\u5212\u4E0D\u5B8C\u6574\u3002");
       return batch;
     } catch (error) {
@@ -7296,6 +7304,15 @@ var ComfyClient = class {
     const res = await this.requestRaw(route, init, timeoutMs, true, onDispatch, beforeDispatchSignal);
     return this.readJsonResponse(res, route, parse);
   }
+  async requestCompleteJson(route, signal, timeoutMs = 15e3, parse = JSON.parse) {
+    const response = await this.requestRaw(route, { signal }, timeoutMs);
+    if (response.ok && !isCompleteQueueReply(response)) {
+      await response.body?.cancel().catch(() => {
+      });
+      throw new ComfyClientError(`ComfyUI did not return a complete response on ${route}.`, response.status);
+    }
+    return this.readJsonResponse(response, route, parse, false);
+  }
   async readJsonResponse(res, route, parse = JSON.parse, allowEmpty = true) {
     const text = (await readBounded(res, res.ok ? 32 * 1024 * 1024 : 128 * 1024)).toString("utf8");
     let parsed = text;
@@ -7392,13 +7409,7 @@ var ComfyClient = class {
     const route = nodeType ? `/object_info/${encodeURIComponent(nodeType)}` : "/object_info";
     const revision = this.endpointRevision;
     const request = nodeType ? 0 : ++this.catalogRequest;
-    const response = await this.requestRaw(route, { signal }, 3e4);
-    if (response.ok && !isCompleteQueueReply(response)) {
-      await response.body?.cancel().catch(() => {
-      });
-      throw new ComfyClientError("ComfyUI did not return a complete node catalog.", response.status);
-    }
-    const info = await this.readJsonResponse(response, route, parseObjectInfoJson, false);
+    const info = await this.requestCompleteJson(route, signal, 3e4, parseObjectInfoJson);
     if (!info || typeof info !== "object" || Array.isArray(info))
       throw new ComfyClientError("Endpoint did not return a valid ComfyUI node catalog.");
     if (!nodeType && revision === this.endpointRevision) {
@@ -7414,16 +7425,22 @@ var ComfyClient = class {
     const current = this.latestCatalog;
     if (candidate && this.catalogReads.has(candidate) && current && performance.now() - current.at <= 3e3)
       return current.info;
-    return this.getObjectInfo(void 0, signal);
+    const loaded = await this.getObjectInfo(void 0, signal);
+    signal?.throwIfAborted();
+    return this.latestObservedCatalog(loaded);
+  }
+  /** A slower call must not displace a newer full catalog already observed. */
+  latestObservedCatalog(candidate) {
+    return this.catalogReads.has(candidate) && this.latestCatalog ? this.latestCatalog.info : candidate;
   }
   async getModelTypes(signal) {
-    const types = await this.requestJson("/models", { signal });
+    const types = await this.requestCompleteJson("/models", signal);
     if (!Array.isArray(types) || types.some((type) => typeof type !== "string"))
       throw new ComfyClientError("Endpoint did not return a valid ComfyUI model folder list.");
     return types;
   }
   async getModels(folder, signal) {
-    const models = await this.requestJson(`/models/${encodeURIComponent(folder)}`, { signal });
+    const models = await this.requestCompleteJson(`/models/${encodeURIComponent(folder)}`, signal);
     if (!Array.isArray(models) || models.some((model) => typeof model !== "string"))
       throw new ComfyClientError("Endpoint did not return a valid ComfyUI model list.");
     return models;
@@ -7441,13 +7458,7 @@ var ComfyClient = class {
     if (maxItems !== void 0 && (!Number.isSafeInteger(maxItems) || maxItems < 1))
       throw new Error("Invalid ComfyUI history limit.");
     const route = promptId ? `/history/${encodeURIComponent(promptId)}` : maxItems === void 0 ? "/history" : `/history?max_items=${maxItems}`;
-    const response = await this.requestRaw(route, { signal });
-    if (response.ok && !isCompleteQueueReply(response)) {
-      await response.body?.cancel().catch(() => {
-      });
-      throw new ComfyClientError("ComfyUI did not return a complete history response.", response.status);
-    }
-    const history = await this.readJsonResponse(response, route, JSON.parse, false);
+    const history = await this.requestCompleteJson(route, signal);
     if (!history || typeof history !== "object" || Array.isArray(history))
       throw new ComfyClientError("Endpoint did not return a valid ComfyUI history.");
     if (promptId) {
@@ -7533,7 +7544,7 @@ var ComfyClient = class {
     if (pending.length + running.length > 1 || live && guard.matchesRow?.(live) === false)
       throw new ComfyQueueIdentityError();
     if (pending.length) {
-      await this.queueMutation("/queue", { delete: [promptId] }, false, guard.beforeDispatch, guard.readSignal);
+      await this.queueMutation("/queue", { delete: [promptId] }, void 0, guard.beforeDispatch, guard.readSignal);
       return { action: "deleted_pending", requestStatus: "acknowledged" };
     }
     if (running.length) {
@@ -7544,12 +7555,13 @@ var ComfyClient = class {
   }
   /** The device checks the prompt ID at dispatch, even if it just finished. */
   async cancelRunningPrompt(promptId, beforeDispatch, signal) {
-    return this.queueMutation("/api/jobs/" + encodeURIComponent(promptId) + "/cancel", {}, true, beforeDispatch, signal);
+    return this.queueMutation("/api/jobs/" + encodeURIComponent(promptId) + "/cancel", {}, promptId, beforeDispatch, signal);
   }
   async clearPendingQueue(beforeDispatch, signal) {
-    await this.queueMutation("/queue", { clear: true }, false, beforeDispatch, signal);
+    await this.queueMutation("/queue", { clear: true }, void 0, beforeDispatch, signal);
   }
-  async queueMutation(route, body, targeted = false, beforeDispatch, beforeDispatchSignal) {
+  async queueMutation(route, body, targetedPromptId, beforeDispatch, beforeDispatchSignal) {
+    const targeted = targetedPromptId !== void 0;
     let dispatched = false;
     const noGlobal = targeted ? "\uFF1B\u672A\u8C03\u7528\u5168\u5C40\u4E2D\u65AD\u3002" : "";
     try {
@@ -7594,8 +7606,8 @@ var ComfyClient = class {
       } catch (cause) {
         throw new ComfyQueueMutationError("unconfirmed", "\u8BBE\u5907\u672A\u8FD4\u56DE\u6709\u6548\u7684\u5355\u4EFB\u52A1\u53D6\u6D88\u56DE\u6267\uFF1B\u672A\u8C03\u7528\u5168\u5C40\u4E2D\u65AD\u3002", status, cause);
       }
-      if (parsed && typeof parsed === "object" && "cancelled" in parsed && typeof parsed.cancelled === "boolean")
-        return parsed.cancelled;
+      const ack = targetedPromptId === void 0 ? void 0 : targetedCancelAck(parsed, targetedPromptId);
+      if (ack !== void 0) return ack;
       throw new ComfyQueueMutationError("unconfirmed", "\u8BBE\u5907\u672A\u8FD4\u56DE\u6709\u6548\u7684\u5355\u4EFB\u52A1\u53D6\u6D88\u56DE\u6267\uFF1B\u672A\u8C03\u7528\u5168\u5C40\u4E2D\u65AD\u3002", status);
     } catch (cause) {
       if (cause instanceof ComfyQueueMutationError) throw cause;
@@ -7605,7 +7617,7 @@ var ComfyClient = class {
     }
   }
   async interruptActive(promptId, beforeDispatch, signal) {
-    await this.queueMutation("/interrupt", promptId ? { prompt_id: promptId } : {}, false, beforeDispatch, signal);
+    await this.queueMutation("/interrupt", promptId ? { prompt_id: promptId } : {}, void 0, beforeDispatch, signal);
   }
   async freeMemory(unloadModels = true, freeMemory = true, guard = {}) {
     let dispatched = false, httpStatus;
@@ -9099,7 +9111,7 @@ async function assertNativeNodePolicy(graph, objectInfo, endpoint, options = {})
 
 // src/jobs/job-manager.ts
 var import_proper_lockfile6 = __toESM(require_proper_lockfile(), 1);
-import { createHash as createHash5, randomUUID as randomUUID2 } from "node:crypto";
+import { createHash as createHash6, randomUUID as randomUUID2 } from "node:crypto";
 import { EventEmitter as EventEmitter2 } from "node:events";
 import fs10 from "node:fs";
 import path10 from "node:path";
@@ -9136,6 +9148,147 @@ function pendingQueueOrder(rows) {
   };
 }
 
+// src/workflows/device-evidence.ts
+import { createHash as createHash4 } from "node:crypto";
+var MODEL_INPUT_TO_FOLDER = {
+  ckpt_name: ["checkpoints"],
+  unet_name: ["diffusion_models", "unet"],
+  diffusion_model: ["diffusion_models", "unet"],
+  vae_name: ["vae"],
+  lora_name: ["loras"],
+  clip_name: ["text_encoders", "clip"],
+  clip_name1: ["text_encoders", "clip"],
+  clip_name2: ["text_encoders", "clip"],
+  clip_name3: ["text_encoders", "clip"],
+  clip_name4: ["text_encoders", "clip"],
+  audio_encoder_name: ["audio_encoders"],
+  control_net_name: ["controlnet"],
+  model_name: ["upscale_models", "latent_upscale_models", "sams", "facerestore_models", "model_patches"],
+  style_model_name: ["style_models"],
+  gligen_name: ["gligen"],
+  hypernetwork_name: ["hypernetworks"],
+  photomaker_model_name: ["photomaker"],
+  ipadapter_file: ["ipadapter"]
+};
+var CLASS_INPUT_TO_FOLDER = {
+  CheckpointLoader: { ckpt_name: ["checkpoints"] },
+  unCLIPCheckpointLoader: { ckpt_name: ["checkpoints"] },
+  UNETLoader: { unet_name: ["diffusion_models", "unet"] },
+  VAELoader: { vae_name: ["vae"] },
+  CLIPLoader: { clip_name: ["text_encoders", "clip"] },
+  DualCLIPLoader: { clip_name1: ["text_encoders", "clip"], clip_name2: ["text_encoders", "clip"] },
+  TripleCLIPLoader: { clip_name1: ["text_encoders", "clip"], clip_name2: ["text_encoders", "clip"], clip_name3: ["text_encoders", "clip"] },
+  QuadrupleCLIPLoader: { clip_name1: ["text_encoders", "clip"], clip_name2: ["text_encoders", "clip"], clip_name3: ["text_encoders", "clip"], clip_name4: ["text_encoders", "clip"] },
+  CLIPVisionLoader: { clip_name: ["clip_vision"] },
+  AudioEncoderLoader: { audio_encoder_name: ["audio_encoders"] },
+  LoraLoader: { lora_name: ["loras"] },
+  LoraLoaderModelOnly: { lora_name: ["loras"] },
+  UpscaleModelLoader: { model_name: ["upscale_models"] },
+  LatentUpscaleModelLoader: { model_name: ["latent_upscale_models", "upscale_models"] },
+  ModelPatchLoader: { model_name: ["model_patches"] },
+  QwenImageDiffsynthControlnet: { model_name: ["model_patches"] },
+  ControlNetLoader: { control_net_name: ["controlnet"] },
+  DiffControlNetLoader: { control_net_name: ["controlnet"] },
+  StyleModelLoader: { style_model_name: ["style_models"] },
+  GLIGENLoader: { gligen_name: ["gligen"] },
+  HypernetworkLoader: { hypernetwork_name: ["hypernetworks"] },
+  PhotoMakerLoader: { photomaker_model_name: ["photomaker"] }
+};
+function getModelFoldersForInput(classType, inputName) {
+  const byClass = Object.hasOwn(CLASS_INPUT_TO_FOLDER, classType) ? CLASS_INPUT_TO_FOLDER[classType] : void 0;
+  if (byClass && Object.hasOwn(byClass, inputName)) return byClass[inputName];
+  return Object.hasOwn(MODEL_INPUT_TO_FOLDER, inputName) ? MODEL_INPUT_TO_FOLDER[inputName] : void 0;
+}
+function modelInput(classType, input, def, values) {
+  const { spec, dynamicPath } = resolveWorkflowInputSpec(def, input, (key) => Object.hasOwn(values, key) ? values[key] : void 0);
+  const name = dynamicPath && spec !== void 0 ? input.slice(input.lastIndexOf(".") + 1) : input;
+  const folders = getModelFoldersForInput(classType, name);
+  if (!folders) return;
+  let options;
+  if (Array.isArray(spec)) {
+    if (Array.isArray(spec[0])) options = spec[0];
+    else if (spec[0] === "COMBO") options = spec[1]?.options;
+  }
+  return { folders, choices: Array.isArray(options) ? options : void 0 };
+}
+function planNodeClasses(graphs) {
+  const classes = /* @__PURE__ */ new Set();
+  for (const graph of graphs) {
+    for (const node of Object.values(graph ?? {})) classes.add(node.class_type);
+  }
+  return [...classes].sort();
+}
+function planCatalogStamp(classes, catalog) {
+  const hash = createHash4("sha256");
+  for (const name of classes)
+    hash.update(JSON.stringify([name, Object.hasOwn(catalog, name) ? catalog[name] : null])).update("\n");
+  return hash.digest("hex");
+}
+function neededModelFoldersForGraph(apiPrompt, objectInfo) {
+  const folders = /* @__PURE__ */ new Set();
+  for (const node of Object.values(apiPrompt || {})) {
+    if (!node || typeof node !== "object") continue;
+    const classType = String(node.class_type || "");
+    if (!classType) continue;
+    const def = objectInfo && Object.hasOwn(objectInfo, classType) ? objectInfo[classType] : void 0;
+    const inputs = node.inputs || {};
+    for (const [inputName, value] of Object.entries(inputs)) {
+      if (typeof value !== "string" || !value.trim()) continue;
+      const model = modelInput(classType, inputName, def, inputs);
+      if (model && model.choices === void 0) {
+        for (const f of model.folders) folders.add(f);
+      }
+    }
+  }
+  return Array.from(folders);
+}
+async function readModelFolders(client, folders, signal) {
+  const models = {};
+  let next = 0;
+  const read = async () => {
+    while (next < folders.length) {
+      signal?.throwIfAborted();
+      const folder = folders[next++];
+      try {
+        models[folder] = await client.getModels(folder, signal);
+      } catch {
+        signal?.throwIfAborted();
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, folders.length) }, read));
+  return models;
+}
+function workflowModelProblem(node, inputName, value, evidence) {
+  if (typeof value !== "string" || !value.trim()) return;
+  const { id: nodeId, classType: nodeType, inputs, definition } = node;
+  const model = modelInput(nodeType, inputName, definition, inputs);
+  if (!model) return;
+  const { folders, choices } = model;
+  const issue = (code, message) => ({
+    issue: { severity: "error", code, nodeId, nodeType, inputName, message }
+  });
+  if (choices !== void 0) {
+    const { state } = resolveInstalledModelName(value, choices);
+    if (state === "exact") return;
+    if (state === "ambiguous")
+      return issue("AMBIGUOUS_MODEL_NAME", "More than one installed model spelling matches this input. Select one exact choice from the node's live model list.");
+    if (state === "separator_alias")
+      return issue("MODEL_NAME_REQUIRES_ADVERTISED_SPELLING", "Select the exact model name advertised by this input. The workflow's spelling does not match the live choice.");
+  } else {
+    const lists = folders.map((folder) => evidence.modelsByFolder?.[folder]).filter(Array.isArray);
+    const name = value.replaceAll("\\", "/");
+    if (safeComfyName(value) && lists.some((list) => list.some((item) => safeComfyName(item) && item.replaceAll("\\", "/") === name))) return;
+    if (evidence.requireModelEvidence && lists.length < folders.length)
+      return issue("MODEL_INVENTORY_UNAVAILABLE", `\u65E0\u6CD5\u4ECE\u5F53\u524D\u8BBE\u5907\u5B8C\u6574\u6838\u5BF9\u8282\u70B9 ${nodeId}.${inputName} \u7684\u6A21\u578B\u6E05\u5355\u3002`);
+    if (!lists.length) return;
+  }
+  return {
+    ...issue("MISSING_MODEL", `Model "${value}" for ${nodeType}.${inputName} not found in ComfyUI (${folders.join("/")}).`),
+    missing: { nodeId, inputName, value, modelType: folders[0] }
+  };
+}
+
 // src/shared/terminal-evidence.ts
 var record3 = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 function terminalEvidence(status, promptId) {
@@ -9158,7 +9311,7 @@ function terminalEvidence(status, promptId) {
 }
 
 // src/shared/text-output.ts
-import { createHash as createHash4 } from "node:crypto";
+import { createHash as createHash5 } from "node:crypto";
 var TEXT_OUTPUT_LIMITS = Object.freeze({ maxUnits: 8192, maxNodes: 20, chunkUnits: 2048 });
 var isHigh = (unit) => unit >= 55296 && unit <= 56319;
 var isLow = (unit) => unit >= 56320 && unit <= 57343;
@@ -9216,7 +9369,7 @@ function boundedRecord(jobId, entry) {
   const sourceUnits = typeof suppliedUnits === "number" && Number.isSafeInteger(suppliedUnits) && suppliedUnits >= retained.length ? suppliedUnits : void 0;
   const conflictingSnapshot = entry.conflictingSnapshot === true;
   const completeness = entry.completeness === "truncated" || retained.length > TEXT_OUTPUT_LIMITS.maxUnits || sourceUnits !== void 0 && sourceUnits > retained.length ? "truncated" : entry.completeness === "complete" ? "complete" : "unknown_legacy";
-  const revision = createHash4("sha256").update(JSON.stringify(["agy-text-node/v1", jobId, entry.nodeId, text, retained.length, completeness, sourceUnits ?? null, conflictingSnapshot])).digest("hex");
+  const revision = createHash5("sha256").update(JSON.stringify(["agy-text-node/v1", jobId, entry.nodeId, text, retained.length, completeness, sourceUnits ?? null, conflictingSnapshot])).digest("hex");
   const node = {
     nodeId: entry.nodeId,
     storedUnits: text.length,
@@ -9240,7 +9393,7 @@ function listTextOutputNodes(jobId, entries) {
   return nodes;
 }
 function textOutputCatalogRevision(jobId, nodes, nodeLossEvidence) {
-  return createHash4("sha256").update(JSON.stringify([
+  return createHash5("sha256").update(JSON.stringify([
     "agy-text-catalog/v1",
     jobId,
     nodes.slice(0, TEXT_OUTPUT_LIMITS.maxNodes).map((node) => node.revision),
@@ -9381,7 +9534,6 @@ var MAX_STEP_PREVIEW_BYTES = 1024 * 1024;
 var MAX_ARCHIVE_JOB_BYTES = 768 * 1024 * 1024;
 var MAX_ARCHIVE_FILE_BYTES = 256 * 1024 * 1024;
 var MAX_TERMINAL_OUTPUT_REFERENCES = 256;
-var STANDARD_MEDIA_COLLECTIONS = ["images", "gifs", "videos", "audio", "audios"];
 function checkedArchiveDir(dir, root) {
   const st = fs10.lstatSync(dir);
   if (!st.isDirectory() || st.isSymbolicLink() || assertPathAuthorized(dir, [root]) !== dir)
@@ -9523,10 +9675,7 @@ function terminalHistory(entry, promptId) {
   const evidence = terminalEvidence(entry?.status, promptId);
   if (!evidence) return;
   const outputs2 = entry?.outputs;
-  const outputMap = outputs2 && typeof outputs2 === "object" && !Array.isArray(outputs2) && // A standard collection that is present but not yet an array is not
-  // an empty result. Keep history recoverable instead of permanently
-  // publishing a partial archive (or sealing failed-job media readback).
-  Object.values(outputs2).every((value) => value && typeof value === "object" && !Array.isArray(value) && STANDARD_MEDIA_COLLECTIONS.every((field2) => !Object.hasOwn(value, field2) || Array.isArray(value[field2]))) ? outputs2 : void 0;
+  const outputMap = isObj(outputs2) && Object.values(outputs2).every((value) => isObj(value) && coherentMediaFields(value, { allowImplicitOutputType: true, maxItems: Infinity })) ? outputs2 : void 0;
   const status = evidence.outcome ?? (!entry?.status && outputMap ? "completed" : void 0);
   return { status, error: evidence.error, outputMap };
 }
@@ -10493,12 +10642,34 @@ var JobManager = class _JobManager extends EventEmitter2 {
     if (opts.endpoint && comfyUrl !== opts.endpoint) throw Error("\u8BF7\u5148\u8FDE\u63A5\u539F\u4EFB\u52A1\u6240\u7528\u7684 ComfyUI \u7AEF\u70B9\u3002");
     const catalog = await this.client.catalogForSubmit(opts.verifiedCatalog, signal);
     signal?.throwIfAborted();
-    opts.verifyCatalog?.(catalog);
+    const classes = opts.expectedCatalogStamp === void 0 ? void 0 : planNodeClasses([opts.prompt]);
+    const verifyObservedCatalog = () => {
+      if (!classes && !opts.verifyCatalog) return;
+      const current = this.client.latestObservedCatalog(catalog);
+      if (classes && planCatalogStamp(classes, current) !== opts.expectedCatalogStamp)
+        throw Error("\u6279\u6B21\u9879\u7684\u8282\u70B9\u58F0\u660E\u5DF2\u53D8\u5316\uFF0C\u672A\u63D0\u4EA4\u3002\u8BF7\u91CD\u65B0\u6821\u9A8C\u8BE5\u9879\u7684\u5DE5\u4F5C\u6D41\u3002");
+      opts.verifyCatalog?.(current);
+    };
+    verifyObservedCatalog();
     await this.ws.ready(5e3, signal);
     assertReadyToDispatch();
     await assertNativeNodePolicy(opts.prompt, catalog, comfyUrl, {
       mediaInputs: this.client.recentInputMedia(opts.studioScope)
     });
+    if (opts.managedBatchId || opts.requeuedFromJobId) {
+      const folders = neededModelFoldersForGraph(opts.prompt, catalog);
+      if (folders.length) {
+        const modelsByFolder = await readModelFolders(this.client, folders, signal);
+        const evidence = { modelsByFolder, requireModelEvidence: true };
+        for (const [id, { class_type: classType, inputs }] of Object.entries(opts.prompt)) {
+          const node = { id, classType, inputs, definition: catalog[classType] };
+          for (const [input, value] of Object.entries(inputs)) {
+            const problem = workflowModelProblem(node, input, value, evidence);
+            if (problem) throw Error(problem.issue.message);
+          }
+        }
+      }
+    }
     assertReadyToDispatch();
     const promptId = randomUUID2();
     const clientId = this.ws.getClientId();
@@ -10559,6 +10730,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
         beforeDispatchSignal: signal,
         beforeDispatch: () => {
           assertReadyToDispatch();
+          verifyObservedCatalog();
           opts.beforeDispatch?.();
           assertReadyToDispatch();
           this.store.reserveNewJob(job);
@@ -10900,6 +11072,28 @@ var JobManager = class _JobManager extends EventEmitter2 {
       if (isTerminal(live.status) || live.pendingPromptAck)
         throw Error("Job is no longer an acknowledged active target.");
     };
+    const verifyHistory = async () => {
+      const history = await this.client.getHistory(job.promptId, void 0, connection);
+      assertSame();
+      const found = Object.hasOwn(history, job.promptId);
+      if (found) {
+        await this.reconcileHistoryEntry(readLive(), history[job.promptId]);
+        assertSame();
+      }
+      return found;
+    };
+    const observeUnconfirmedWrite = async (receipt) => {
+      if (receipt.requestStatus !== "unconfirmed" || !sameEndpoint()) return;
+      try {
+        assertSame();
+        if (!isTerminal(readLive().status)) await verifyHistory();
+        if (isTerminal(readLive().status)) {
+          receipt.verificationStatus = "confirmed";
+          receipt.reason = "target_terminal";
+        }
+      } catch {
+      }
+    };
     const before = observation(job);
     let result;
     try {
@@ -10912,28 +11106,11 @@ var JobManager = class _JobManager extends EventEmitter2 {
       const receipt = mutationWriteFailure(target, error);
       if (receipt.requestStatus === "not_sent" && !sameEndpoint()) receipt.reason = "endpoint_changed";
       else if (receipt.requestStatus === "not_sent" && signal?.aborted) receipt.reason = "request_aborted";
-      if (receipt.requestStatus === "unconfirmed" && sameEndpoint()) {
-        this.store.syncIfModifiedExternally();
-        const live = readLive();
-        if (live.promptId === target.promptId && isTerminal(live.status)) {
-          receipt.verificationStatus = "confirmed";
-          receipt.reason = "target_terminal";
-        }
-      }
+      await observeUnconfirmedWrite(receipt);
       return { job: readLive(), error, receipt };
     }
     const requestStatus = result.requestStatus ?? (result.action === "not_found" ? "not_needed" : "acknowledged");
     const observe = (verificationStatus, reason) => ({ job: readLive(), receipt: { ...target, requestStatus, verificationStatus, reason } });
-    const verifyHistory = async () => {
-      const history = await this.client.getHistory(job.promptId);
-      assertSame();
-      const found = Object.hasOwn(history, job.promptId);
-      if (found) {
-        await this.reconcileHistoryEntry(readLive(), history[job.promptId]);
-        assertSame();
-      }
-      return found;
-    };
     const verifyQueue = async () => {
       const q = await this.client.getQueue();
       assertSame();
@@ -10967,6 +11144,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
             if (receipt.requestStatus === "rejected" && [404, 405, 501].includes(receipt.diagnostic?.httpStatus ?? 0))
               return observe("still_active", "target_still_active");
             if (receipt.requestStatus === "not_sent" && !sameEndpoint()) receipt.reason = "endpoint_changed";
+            await observeUnconfirmedWrite(receipt);
             return { job: readLive(), error, receipt };
           }
         } else {
@@ -11209,7 +11387,13 @@ var JobManager = class _JobManager extends EventEmitter2 {
       const evidence = await this.reconcileHistoryEntry(job, entry);
       request?.throwIfAborted();
       if (!sameTarget()) return changed;
-      return evidence?.status ? { status: "observed", source: "device_history", endpoint, observedStatus: evidence.status } : { status: "inconclusive", reason: evidence ? "history_outcome_unverified" : "history_not_bound", endpoint };
+      return evidence?.status ? {
+        status: "observed",
+        source: "device_history",
+        endpoint,
+        observedStatus: evidence.status,
+        ...evidence.outputsPending ? { outputsPending: true } : {}
+      } : { status: "inconclusive", reason: evidence ? "history_outcome_unverified" : "history_not_bound", endpoint };
     } catch {
       request?.throwIfAborted();
       return sameTarget() ? { status: "unavailable", reason: "device_read_failed", endpoint } : changed;
@@ -11374,7 +11558,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
     const refs = history.outputMap ? extractMediaRefsFromOutputMap(history.outputMap) : [];
     if (!history.outputMap || !coversObservedMedia(job, refs)) {
       this.recoverEnd(job);
-      return { status: history.status };
+      return { status: history.status, outputsPending: true };
     }
     await this.handlePromptSuccess(job, history.outputMap, refs);
     return { status: history.status };
@@ -11701,7 +11885,7 @@ function matchesBoundPrompt(job, row) {
   return job.comfyEndpointInferred ? provesNativePrompt(job, row, job.promptId) : matchesNativePrompt(job, row);
 }
 function mediaEvidenceKey(nodeId, ref) {
-  return createHash5("sha256").update(JSON.stringify([nodeId, ref.type, ref.subfolder, ref.filename])).digest("hex");
+  return createHash6("sha256").update(JSON.stringify([nodeId, ref.type, ref.subfolder, ref.filename])).digest("hex");
 }
 function observedMediaKeys(nodeId, output) {
   return extractMediaRefsFromOutputMap({ [nodeId]: output }, 32).map((ref) => mediaEvidenceKey(nodeId, ref));
@@ -11811,13 +11995,13 @@ function inferModelSummary(promptGraph) {
 }
 
 // src/merged/receipts.ts
-import { createHash as createHash6, randomBytes as randomBytes3 } from "node:crypto";
+import { createHash as createHash7, randomBytes as randomBytes3 } from "node:crypto";
 import { constants, promises as fs11 } from "node:fs";
 import path11 from "node:path";
 var MAX_CHUNK = 384 * 1024;
 var INLINE = 320 * 1024;
 var LIFETIME = 48 * 3600 * 1e3;
-var hex = (v) => createHash6("sha256").update(v).digest("hex");
+var hex = (v) => createHash7("sha256").update(v).digest("hex");
 var idOK = (id) => typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(id);
 var terminal2 = (j) => ["completed", "failed", "canceled"].includes(j.status);
 var denied = () => {
@@ -11993,13 +12177,13 @@ function projectJob(j) {
 }
 
 // src/mcp/catalog-page.ts
-import { createHash as createHash7 } from "node:crypto";
+import { createHash as createHash8 } from "node:crypto";
 var newestFirst = (a, b) => {
   const at = String(a.createdAt ?? ""), bt = String(b.createdAt ?? "");
   return at > bt ? -1 : at < bt ? 1 : String(a.id).localeCompare(String(b.id), "en");
 };
 function jobCatalogStamp(rows) {
-  const hash = createHash7("sha256").update("job-catalog-membership/v1");
+  const hash = createHash8("sha256").update("job-catalog-membership/v1");
   for (const row of rows) hash.update("\n").update(JSON.stringify([row.id, row.createdAt]));
   return hash.digest("hex");
 }
@@ -12192,12 +12376,12 @@ var EndpointGate = class {
 // src/scoped/service/runtime.ts
 import { EventEmitter as EventEmitter4 } from "node:events";
 import { spawn as spawn2 } from "node:child_process";
-import { createHash as createHash11, randomBytes as randomBytes4, createHmac } from "node:crypto";
+import { createHash as createHash12, randomBytes as randomBytes4, createHmac } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
 // src/scoped/engine/index.ts
 import { EventEmitter as EventEmitter3 } from "node:events";
-import { createHash as createHash9, randomUUID as randomUUID4 } from "node:crypto";
+import { createHash as createHash10, randomUUID as randomUUID4 } from "node:crypto";
 import { setTimeout as pause2 } from "node:timers/promises";
 
 // node_modules/ws/wrapper.mjs
@@ -12214,7 +12398,7 @@ var wrapper_default = import_websocket.default;
 // src/scoped/engine/store.ts
 import { mkdir, readFile, readdir, rename, open, unlink, lstat } from "node:fs/promises";
 import { resolve, join } from "node:path";
-import { randomUUID as randomUUID3, createHash as createHash8 } from "node:crypto";
+import { randomUUID as randomUUID3, createHash as createHash9 } from "node:crypto";
 
 // src/scoped/engine/types.ts
 var validNotificationTag = (v) => typeof v === "string" && /^[A-Za-z0-9_.:-]{1,145}$/.test(v);
@@ -12324,7 +12508,7 @@ var Store = class _Store {
   static async open(root, projectId) {
     const dir = join(
       resolve(root),
-      "engine-" + createHash8("sha256").update(projectId).digest("hex").slice(0, 24)
+      "engine-" + createHash9("sha256").update(projectId).digest("hex").slice(0, 24)
     );
     await mkdir(dir, { recursive: true, mode: 448 });
     if (!(await lstat(dir)).isDirectory()) throw Error("Invalid engine data directory.");
@@ -12498,7 +12682,7 @@ function fingerprint(s) {
       );
     return v;
   };
-  return createHash9("sha256").update(JSON.stringify(sorted(s))).digest("hex");
+  return createHash10("sha256").update(JSON.stringify(sorted(s))).digest("hex");
 }
 function checkGraph(graph) {
   if (!isObj(graph) || Array.isArray(graph.nodes) || !Object.keys(graph).length || Object.keys(graph).length > 2500)
@@ -13936,10 +14120,11 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
         64 * 1024
       );
       checkReadback();
-      if (!isObj(res) || typeof res.cancelled !== "boolean")
+      const ack = targetedCancelAck(res, pid);
+      if (ack === void 0)
         throw Error("ComfyUI did not confirm targeted cancellation.");
-      declined = res.cancelled === false;
-      if (res.cancelled && !done(s.job.status)) {
+      declined = !ack;
+      if (ack && !done(s.job.status)) {
         s.queuedCancel = before === "queued" && !witnessedRunning2(s);
         s.job.cancelRequested = true;
         this.changed(s, true);
@@ -14142,7 +14327,7 @@ function validReferenceName(name) {
 }
 
 // src/scoped/library/index.ts
-import { createHash as createHash10, randomUUID as randomUUID5 } from "node:crypto";
+import { createHash as createHash11, randomUUID as randomUUID5 } from "node:crypto";
 import { constants as constants2, closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync, readdirSync } from "node:fs";
 import { mkdir as mkdir2, readdir as readdir2, writeFile, lstat as lstat2, realpath } from "node:fs/promises";
 import { isAbsolute, join as join2, relative, sep } from "node:path";
@@ -14301,7 +14486,7 @@ var WorkflowLibrary = class _WorkflowLibrary {
     const workflows = rows.slice(offset, offset + limit).map(summaryOf);
     if (!indexEvidence) return { workflows, offset, total: rows.length };
     const ids = [...this.summaries.keys()].sort();
-    const digest2 = createHash10("sha256").update("guarded-workflow-index/v1");
+    const digest2 = createHash11("sha256").update("guarded-workflow-index/v1");
     for (const s of rows) digest2.update("\n").update(JSON.stringify(s));
     digest2.update("\n").update(JSON.stringify(ids));
     return { workflows, offset, total: rows.length, workflowIndex: { stamp: digest2.digest("hex"), ids } };
@@ -14334,7 +14519,7 @@ var WorkflowLibrary = class _WorkflowLibrary {
       }
       const graph = normalizeWorkflow(input.graph), ps = normalizedParameters(graph);
       const serialized = JSON.stringify(graph);
-      const s = { id: "wf_" + randomUUID5(), name, category, tags, createdAt: Date.now(), description, format: "api", nodeCount: Object.keys(graph).length, sha256: createHash10("sha256").update(serialized).digest("hex") };
+      const s = { id: "wf_" + randomUUID5(), name, category, tags, createdAt: Date.now(), description, format: "api", nodeCount: Object.keys(graph).length, sha256: createHash11("sha256").update(serialized).digest("hex") };
       const dir = join2(this.root, s.id);
       if (realpathSync(this.root) !== this.root)
         throw Error("\u5DE5\u4F5C\u6D41\u5E93\u8DEF\u5F84\u5DF2\u66F4\u6539\u3002");
@@ -14358,7 +14543,7 @@ var WorkflowLibrary = class _WorkflowLibrary {
   }
   source(id) {
     const s = this.meta(id), bytes = readText(this.root, [id, "workflow.json"], MAX_GRAPH_BYTES * 5);
-    if (createHash10("sha256").update(bytes).digest("hex") !== s.sha256)
+    if (createHash11("sha256").update(bytes).digest("hex") !== s.sha256)
       throw Error("\u5DE5\u4F5C\u6D41\u6587\u4EF6\u4E0E\u5BFC\u5165\u5FEB\u7167\u4E0D\u4E00\u81F4\uFF1B\u8BF7\u4ECE\u6E90\u7801\u91CD\u65B0\u5BFC\u5165\u65B0\u526F\u672C\u3002");
     return { summary: s, graph: normalizeWorkflow(JSON.parse(bytes)) };
   }
@@ -14471,7 +14656,7 @@ function uriSafeRelative(sub, name) {
   return path12.join(sub, name);
 }
 var policyFor = readOperator;
-var h = (s) => createHash11("sha256").update(s).digest("hex");
+var h = (s) => createHash12("sha256").update(s).digest("hex");
 var Runtime = class {
   constructor(base) {
     this.base = base;
@@ -14738,7 +14923,7 @@ var Runtime = class {
     const keys = jobs.filter((j) => j.outputs.length).map((j) => ({ id: "m_" + j.id, createdAt: projectedDate(j.finishedAt ?? j.createdAt), job: j })).sort(newestFirst);
     const rows = [];
     let total = 0;
-    const stamp = a.includeCatalogStamp === true && createHash11("sha256").update("legacy-output-catalog/v1");
+    const stamp = a.includeCatalogStamp === true && createHash12("sha256").update("legacy-output-catalog/v1");
     for (const { job } of keys) {
       const fullParams = query ? this.params(s, job) : void 0;
       const matchedJob = query && JSON.stringify([job.label, fullParams]).toLowerCase().includes(query);
@@ -15329,7 +15514,7 @@ var Runtime = class {
             media = stored;
           } else {
             media = await s.engine.readPreview(s.key, a.jobId);
-            frameId = createHash11("sha256").update(media.bytes).digest("hex");
+            frameId = createHash12("sha256").update(media.bytes).digest("hex");
             if (media.bytes.length > limit) {
               const k = ck + ":" + frameId;
               this.frames.delete(k);

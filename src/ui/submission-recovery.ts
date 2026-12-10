@@ -42,7 +42,8 @@ export function recordedRejection(data: unknown): SubmissionLookup | undefined {
 export function refusedBeforeSubmission(data: unknown): boolean {
   if (!data || typeof data !== "object") return false;
   const result = data as Record<string, unknown>;
-  return (result.code === "WORKFLOW_PLAN_CHANGED" || result.code === "INVALID_LOAD_AREA") &&
+  return (result.code === "WORKFLOW_PLAN_CHANGED" || result.code === "INVALID_LOAD_AREA" ||
+    result.code === "MODEL_INVENTORY_UNAVAILABLE" || result.code === "MISSING_MODEL") &&
     result.submitted === false && result.reservationRetained !== true && result.mediaUploadAttempted !== true &&
     result.pendingConfirmation !== true && result.jobIds === undefined;
 }

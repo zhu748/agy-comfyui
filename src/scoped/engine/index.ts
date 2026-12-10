@@ -1,5 +1,5 @@
 import { wirePromptSeeds } from "../../workflows/seed.js";
-import { isCompleteCreationReply, isPromptAcknowledgment } from '../../comfyui/queue-evidence.js';
+import { isCompleteCreationReply, isPromptAcknowledgment, targetedCancelAck } from '../../comfyui/queue-evidence.js';
 import { terminalEvidence } from '../../shared/terminal-evidence.js';
 import { EventEmitter } from 'node:events';
 import { createHash, randomUUID } from 'node:crypto';
@@ -1816,10 +1816,11 @@ export class JobEngine extends EventEmitter {
         64 * 1024,
       );
       checkReadback();
-      if (!isObj(res) || typeof res.cancelled !== 'boolean')
+      const ack = targetedCancelAck(res, pid);
+      if (ack === undefined)
         throw Error('ComfyUI did not confirm targeted cancellation.');
-      declined = res.cancelled === false;
-      if (res.cancelled && !done(s.job.status)) {
+      declined = !ack;
+      if (ack && !done(s.job.status)) {
         s.queuedCancel = before === 'queued' && !witnessedRunning(s);
         s.job.cancelRequested = true;
         this.changed(s, true);

@@ -1,6 +1,6 @@
 {
   "name": "agy-comfyui",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "Google Antigravity plugin for local ComfyUI Desktop: real-time WebSocket progress, async background jobs, Sidecar wakeup, workflow skill packs, and MCP Apps Studio UI.",
   "author": "zhu748",
   "homepage": "https://github.com/zhu748/agy-comfyui#readme",

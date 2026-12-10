@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -101,6 +102,41 @@ describe("AI-Control Optimizations", () => {
       "2": { class_type: "SaveImage", inputs: { images: ["1", 0] } },
     });
     assert.equal(device.requests.filter((r) => r === "GET /object_info").length - beforeAnalysis, 1);
+  });
+
+  test("native submission checks fresher observed declarations before reserving or posting", async (t) => {
+    const graph = {
+      1: {class_type:"EmptyImage", inputs:{width:64,height:64,batch_size:1,color:0}},
+      2: {class_type:"SaveImage", inputs:{images:["1",0],filename_prefix:"checked"}},
+    };
+    const catalog = {
+      EmptyImage: {input:{required:{width:["INT"],height:["INT"],batch_size:["INT"],color:["INT"]}},output:["IMAGE"],python_module:"nodes"},
+      SaveImage: {input:{required:{images:["IMAGE"],filename_prefix:["STRING"]}},output:[],output_node:true,python_module:"nodes"},
+    };
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-dispatch-catalog-"));
+    const device = await mock({objectInfo:catalog});
+    t.after(async () => { await device.stop(); fs.rmSync(root,{recursive:true,force:true}); });
+    const client = new ComfyClient(device.base), store = new PluginStore(root);
+    const ready = Promise.withResolvers(), admitted = Promise.withResolvers();
+    const ws = Object.assign(new EventEmitter(), {
+      async ready() { admitted.resolve(); await ready.promise; },
+      getStatus: () => ({connected:true}),
+      getClientId: () => "pinned-catalog-fixture",
+    });
+    const jobs = new JobManager(store, client, ws);
+    const verified = await client.getObjectInfo();
+    const submission = assert.rejects(jobs.submitWorkflow({prompt:graph,workflowName:"Proof fixture",mode:"async",noticePlan:null,
+      verifiedCatalog:verified, verifyCatalog:current=>{
+        if (current.EmptyImage.input.required.width[1]?.max !== undefined) throw Error("used catalog changed");
+      },
+    }), /used catalog changed/);
+    await admitted.promise;
+    catalog.EmptyImage.input.required.width = ["INT",{max:32}];
+    try { await client.getObjectInfo(); }
+    finally { ready.resolve(); }
+    await submission;
+    assert.equal(store.listJobs().length,0);
+    assert.equal(device.posts.length,0);
   });
 
   test("extractWorkflowParams, convertWorkflowToApi, LOCAL_NODE_CLASSES, and applyWorkflowParams cover modern nodes, linked video dims, V3 dotted fields, and integer dot rounding", () => {

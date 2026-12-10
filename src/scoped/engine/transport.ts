@@ -68,13 +68,16 @@ function normalizedOutputFolder(v: unknown) {
 }
 /** A malformed known media field cannot prove that terminal history is complete.
  * Other keys may be third-party UI/text data; do not invent a media schema for them. */
-export function coherentMediaFields(ui: Record<string, unknown>): boolean {
-  return ['images', 'gifs', 'audio', 'videos'].every(key => {
+export const STANDARD_MEDIA_COLLECTIONS = ['images', 'gifs', 'videos', 'audio', 'audios'];
+
+export function coherentMediaFields(ui: Record<string, unknown>,
+  { allowImplicitOutputType = false, maxItems = 256 } = {}): boolean {
+  return STANDARD_MEDIA_COLLECTIONS.every(key => {
     if (!Object.hasOwn(ui, key)) return true;
     const descriptors = ui[key];
-    return Array.isArray(descriptors) && descriptors.length <= 256 && descriptors.every((v: unknown) =>
+    return Array.isArray(descriptors) && descriptors.length <= maxItems && descriptors.every((v: unknown) =>
       isObj(v) && safePart(v.filename) && safeSub(normalizedOutputFolder(v.subfolder)) &&
-      ['output', 'temp', 'input'].includes(v.type));
+      (['output', 'temp', 'input'].includes(v.type) || allowImplicitOutputType && v.type == null));
   });
 }
 export function outputs(nodeId: string, data: unknown): OutputRef[] {

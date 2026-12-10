@@ -9,60 +9,15 @@ import type {
 import { sanitizeSlug } from "../config/paths.js";
 import { convertWorkflowToApi } from "./convert.js";
 import { detectWorkflowFormat, findApiWorkflowCycle, isApiLink } from "./graph.js";
-import { alignInstalledModelOptions, resolveInstalledModelName, safeComfyName } from "../scoped/library/graph.js";
-import { resolveWorkflowInputSpec } from "./input-schema.js";
+import { alignInstalledModelOptions } from "../scoped/library/graph.js";
+import { neededModelFoldersForGraph, readModelFolders, workflowModelProblem, type ModelEvidence } from "./device-evidence.js";
+export { neededModelFoldersForGraph };
 export { alignInstalledModelOptions };
 import { isWindowsDeviceName } from "./reference-name.js";
 import { enrichWorkflowParamsLive, extractWorkflowParams } from "./params.js";
 import { isKnownCoreMediaOutput, isKnownCoreOutput } from "./outputs.js";
 
 const OUTPUT_NODE_PATTERNS = /SaveImage|PreviewImage|SaveAnimated|SaveVideo|SaveAudio|PreviewAudio|VHS_VideoCombine/i;
-
-const MODEL_INPUT_TO_FOLDER: Record<string, string[]> = {
-  ckpt_name: ["checkpoints"],
-  unet_name: ["diffusion_models", "unet"],
-  diffusion_model: ["diffusion_models", "unet"],
-  vae_name: ["vae"],
-  lora_name: ["loras"],
-  clip_name: ["text_encoders", "clip"],
-  clip_name1: ["text_encoders", "clip"],
-  clip_name2: ["text_encoders", "clip"],
-  clip_name3: ["text_encoders", "clip"],
-  clip_name4: ["text_encoders", "clip"],
-  audio_encoder_name: ["audio_encoders"],
-  control_net_name: ["controlnet"],
-  model_name: ["upscale_models", "latent_upscale_models", "sams", "facerestore_models", "model_patches"],
-  style_model_name: ["style_models"],
-  gligen_name: ["gligen"],
-  hypernetwork_name: ["hypernetworks"],
-  photomaker_model_name: ["photomaker"],
-  ipadapter_file: ["ipadapter"],
-};
-
-const CLASS_INPUT_TO_FOLDER: Record<string, Record<string, string[]>> = {
-  CheckpointLoader: { ckpt_name: ["checkpoints"] },
-  unCLIPCheckpointLoader: { ckpt_name: ["checkpoints"] },
-  UNETLoader: { unet_name: ["diffusion_models", "unet"] },
-  VAELoader: { vae_name: ["vae"] },
-  CLIPLoader: { clip_name: ["text_encoders", "clip"] },
-  DualCLIPLoader: { clip_name1: ["text_encoders", "clip"], clip_name2: ["text_encoders", "clip"] },
-  TripleCLIPLoader: { clip_name1: ["text_encoders", "clip"], clip_name2: ["text_encoders", "clip"], clip_name3: ["text_encoders", "clip"] },
-  QuadrupleCLIPLoader: { clip_name1: ["text_encoders", "clip"], clip_name2: ["text_encoders", "clip"], clip_name3: ["text_encoders", "clip"], clip_name4: ["text_encoders", "clip"] },
-  CLIPVisionLoader: { clip_name: ["clip_vision"] },
-  AudioEncoderLoader: { audio_encoder_name: ["audio_encoders"] },
-  LoraLoader: { lora_name: ["loras"] },
-  LoraLoaderModelOnly: { lora_name: ["loras"] },
-  UpscaleModelLoader: { model_name: ["upscale_models"] },
-  LatentUpscaleModelLoader: { model_name: ["latent_upscale_models", "upscale_models"] },
-  ModelPatchLoader: { model_name: ["model_patches"] },
-  QwenImageDiffsynthControlnet: { model_name: ["model_patches"] },
-  ControlNetLoader: { control_net_name: ["controlnet"] },
-  DiffControlNetLoader: { control_net_name: ["controlnet"] },
-  StyleModelLoader: { style_model_name: ["style_models"] },
-  GLIGENLoader: { gligen_name: ["gligen"] },
-  HypernetworkLoader: { hypernetwork_name: ["hypernetworks"] },
-  PhotoMakerLoader: { photomaker_model_name: ["photomaker"] },
-};
 
 const DEFAULT_MODEL_FOLDERS = [
   "checkpoints",
@@ -82,50 +37,8 @@ const DEFAULT_MODEL_FOLDERS = [
   "model_patches",
 ];
 
-function getModelFoldersForInput(classType: string, inputName: string): string[] | undefined {
-  const byClass = Object.hasOwn(CLASS_INPUT_TO_FOLDER, classType) ? CLASS_INPUT_TO_FOLDER[classType] : undefined;
-  if (byClass && Object.hasOwn(byClass, inputName)) return byClass[inputName];
-  return Object.hasOwn(MODEL_INPUT_TO_FOLDER, inputName) ? MODEL_INPUT_TO_FOLDER[inputName] : undefined;
-}
-
-function declaredModelChoices(def: unknown, input: string, values: Record<string, unknown>): readonly unknown[] | undefined {
-  const { spec } = resolveWorkflowInputSpec(def, input, key => Object.hasOwn(values, key) ? values[key] : undefined);
-  if (!Array.isArray(spec)) return undefined;
-  const choices = Array.isArray(spec[0]) ? spec[0] : spec[0] === "COMBO" ? spec[1]?.options : undefined;
-  // A declared empty enum is definitive. Mixed choices may still contain
-  // string names; never replace the node's contract with a folder list.
-  return Array.isArray(choices) ? choices : undefined;
-}
-
-export interface AnalyzeContext {
+export interface AnalyzeContext extends ModelEvidence {
   objectInfo?: Record<string, any>;
-  modelsByFolder?: Record<string, string[]>;
-}
-
-/** Determine only the model folders needed to validate a specific API graph against objectInfo. */
-export function neededModelFoldersForGraph(
-  apiPrompt: Record<string, any>,
-  objectInfo?: Record<string, any>,
-): string[] {
-  const folders = new Set<string>();
-  for (const node of Object.values(apiPrompt || {})) {
-    if (!node || typeof node !== "object") continue;
-    const classType = String((node as any).class_type || "");
-    if (!classType) continue;
-    const def = objectInfo && Object.hasOwn(objectInfo, classType) ? objectInfo[classType] : undefined;
-    const inputs = (node as any).inputs || {};
-    for (const [inputName, value] of Object.entries(inputs)) {
-      if (typeof value !== "string") continue;
-      const mappedFolders = getModelFoldersForInput(classType, inputName);
-      if (!mappedFolders || mappedFolders.length === 0) continue;
-      const declared = declaredModelChoices(def, inputName, inputs);
-      // Do not query generic folders if this node explicitly declares zero choices.
-      if (declared === undefined) {
-        for (const f of mappedFolders) folders.add(f);
-      }
-    }
-  }
-  return Array.from(folders);
 }
 
 export async function gatherAnalyzeContextForWorkflow(
@@ -192,20 +105,7 @@ export async function gatherAnalyzeContext(
       targetFolders = ["checkpoints", "loras", "vae", "diffusion_models", "text_encoders", "clip_vision", "controlnet", "upscale_models"];
     }
   }
-  const modelsByFolder: Record<string, string[]> = {};
-  if (targetFolders.length > 0) {
-    await Promise.all(
-      targetFolders.map(async (folder) => {
-        try {
-          modelsByFolder[folder] = await client.getModels(folder, signal);
-        } catch {
-          signal?.throwIfAborted();
-          // ignore missing folders
-        }
-      }),
-    );
-  }
-  ctx.modelsByFolder = modelsByFolder;
+  ctx.modelsByFolder = await readModelFolders(client, targetFolders, signal);
   return ctx;
 }
 
@@ -288,51 +188,10 @@ export function validateWorkflow(
         continue;
       }
 
-      // Check local model file existence when live model lists are available
-      const modelFolders = getModelFoldersForInput(classType, inputName);
-      if (typeof value === "string" && value.trim() && modelFolders) {
-        // The node may customize /models or use a different folder alias. Its own live
-        // input choices are the executable contract, not the generic folder catalog.
-        const declared = declaredModelChoices(def, inputName, inputs);
-        const availableLists = modelFolders
-          .map((f) => ctx.modelsByFolder?.[f])
-          .filter((arr): arr is string[] => Array.isArray(arr));
-        if (declared !== undefined || availableLists.length > 0) {
-          const match = declared === undefined ? undefined : resolveInstalledModelName(value, declared);
-          const normalizedTarget = value.replaceAll("\\", "/");
-          const found = match
-            ? match.state === "exact"
-            : safeComfyName(value) && availableLists.some(list => list.some(item =>
-                safeComfyName(item) && item.replaceAll("\\", "/") === normalizedTarget));
-          if (!found) {
-            if (match?.state === "ambiguous" || match?.state === "separator_alias") {
-              const ambiguous = match.state === "ambiguous";
-              issues.push({
-                severity: "error",
-                code: ambiguous ? "AMBIGUOUS_MODEL_NAME" : "MODEL_NAME_REQUIRES_ADVERTISED_SPELLING",
-                nodeId, nodeType: classType, inputName,
-                message: ambiguous
-                  ? "More than one installed model spelling matches this input. Select one exact choice from the node's live model list."
-                  : "Select the exact model name advertised by this input. The workflow's spelling does not match the live choice.",
-              });
-              continue;
-            }
-            missingModels.push({
-              nodeId,
-              inputName,
-              value,
-              modelType: modelFolders[0],
-            });
-            issues.push({
-              severity: "error",
-              code: "MISSING_MODEL",
-              nodeId,
-              nodeType: classType,
-              inputName,
-              message: `Model "${value}" for ${classType}.${inputName} not found in ComfyUI (${modelFolders.join("/")}).`,
-            });
-          }
-        }
+      const model = workflowModelProblem({ id: nodeId, classType, inputs, definition: def }, inputName, value, ctx);
+      if (model) {
+        issues.push(model.issue);
+        if (model.missing) missingModels.push(model.missing);
       }
     }
   }

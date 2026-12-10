@@ -1,7 +1,7 @@
 {
   "server": {
     "name": "agy-comfyui",
-    "version": "0.0.1"
+    "version": "0.0.2"
   },
   "normalToolCount": 45,
   "tools": [
@@ -55,14 +55,14 @@
     {
       "uri": "ui://agy-comfyui/studio.html",
       "mime": "text/html;profile=mcp-app",
-      "bytes": 854381,
-      "sha256": "d30e7e53cb8248097041e0aab1531d88ee287ee5e65f9c04bd00a8886d9d7140"
+      "bytes": 854853,
+      "sha256": "999db25d053f25964db2f67f65062f460fdfbb80cf7c458814a4dc01085b5846"
     },
     {
       "uri": "ui://agy-comfyui/inline-card.html",
       "mime": "text/html;profile=mcp-app",
-      "bytes": 670744,
-      "sha256": "2735bcc10be4db6b287e1d66d29a39ad436c15eaae0f99918ea8704f2ec6ceb1"
+      "bytes": 671151,
+      "sha256": "492ca09c2e0688249ba43604669b11025febc2218d907be8933f92f3f06523c2"
     }
   ],
   "entrypoints": [
