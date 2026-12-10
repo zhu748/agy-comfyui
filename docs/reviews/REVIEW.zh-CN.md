@@ -1,5 +1,19 @@
 # agy-comfyui：AI 操作 ComfyUI 审查与修复报告
 
+## 第十五轮：核对画布连线、设备确认和节点选项
+
+基线 `525c481`。本轮沿原生 stdio → 在线节点目录 → 工作流转换/预检 → 队列核对与 Studio 控制重新审查，并交叉检查兼容引擎、Sidecar 生命周期、Windows 管理脚本、打包快照、CI 与说明。没有扩大节点、目录、网络或设备控制授权。
+
+| 影响 | 修复或新能力 | Agent / 操作人可核对什么 |
+| --- | --- | --- |
+| 画布中同类型的另一根线可被误当成本输入的线 | v0.4/v1 转图按目标节点 ID **和输入槽位**核对实际被追踪的连线。Reroute、Set/Get、旁路与展开子图也校验对应关系，不从互相矛盾的记录猜线。 | 校验提示纠正连线或从 ComfyUI 导出 API 图。无效画布不会保存、上传或进入设备队列。不是要求每根没有用到的旧线都参与执行。 |
+| Studio 等待确认时切换设备或视图，旧确认仍可能生效 | 清队列、中断和清历史必须有已显示的端点、相同的访问轮次和视图范围；缺少端点禁用。切换后旧确认失效，即使又切回同一地址，也需重新确认。 | 浏览器测试核对失效确认零写调用；新确认包含准确的 `expectedComfyUrl` 且只调用一次。不改变直接 MCP 客户端的接口。 |
+| 节点目录截断列表后看不到后面的可选项，且已保留 V3 分支的子选项可能撑大回复 | 精确类查询对传统、COMBO、V3 子枚举逐层限量并共享投影预算。新增同工具内只读 `choicePage`，支持指定分支、搜索和分页。 | 如 `{nodeType:"MediaWriter",choicePage:{path:["format","mp4","codec"],search:"264"}}`（示例类/键，实际以设备为准）。只查询本设备该类的 `/object_info/<class>`；不会发任务。返回总量、匹配量、漏显数和设备地址，不保证目录在两次查询间不变。 |
+| 多个已接管任务不在设备队列时，整批核对反复读完整队列 | 一次批量核对共享已验证的队列快照，仅对缺席项查各自历史；主动查单项仍能刷新实时队列。 | 同一场景（两项无历史且不在队列）由 3 次 `GET /queue` 降为 1 次；未知不变成取消或失败。不是 GPU 加速数据。 |
+
+协议对照：[ComfyUI 工作流 JSON](https://docs.comfy.org/specs/workflow_json)、[上游 V3 控件定义](https://github.com/Comfy-Org/ComfyUI/blob/master/comfy_api/latest/_io.py)、[官方节点中的嵌套动态选项](https://github.com/Comfy-Org/ComfyUI/blob/master/comfy_extras/nodes_images.py)。本轮环境与未测项见[测试记录](TEST_REPORT.md#第十五轮发行入口与只读设备回归)。
+
+
 ## 本轮审查 · 基线 `6a970cb`
 
 本轮沿实际调用链核对了宿主注册、模型可见工具、Studio、工作流预检、HTTP 与 WebSocket、批次提交、历史确认、媒体回读和 ComfyUI 的 userdata 同步。用官方 AGY CLI 和 ComfyUI 0.48.0 对照运行，逐项回归保存在现有测试目录。

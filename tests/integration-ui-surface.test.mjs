@@ -89,22 +89,45 @@ test('release inline card: never guesses a latest job; a new host result retires
   assert.deepEqual(errors,[]);
 });
 
-test('release device controls: cancel sends nothing, affirmative confirmation names the full scope and sends exactly once',opts,async t=>{
-  const {frame:f,calls,errors}=await fixture(t,'studio.html',async name=>name==='comfyui_ui_state'
-    ? {ws:{connected:true},settings:{language:'zh-CN'},jobs:[],assets:[],logs:[],workflows:[]}
+test('release device controls: no unbound or stale confirmation, and affirmative confirmation sends exactly once to the displayed endpoint',opts,async t=>{
+  const [a,b]=['http://127.0.0.1:8188','http://127.0.0.1:8189'];
+  let device;
+  const {frame:f,page,calls,errors}=await fixture(t,'studio.html',async name=>name==='comfyui_ui_state'
+    ? {activeComfyUrl:device,ws:{connected:true},settings:{language:'zh-CN'},jobs:[],assets:[],logs:[],workflows:[]}
     : {ok:true});
   const actions=()=>calls.filter(c=>c.name==='comfyui_ui_job_action');
-  for(const [open,confirm,action] of [['清空排队','确认清空全部排队任务','clear_pending_queue'],['中断当前','确认中断当前生成','interrupt_current']]) {
+  const cases=[['清空排队','确认清空全部排队任务','clear_pending_queue'],
+    ['中断当前','确认中断当前生成','interrupt_current'],['清空设备历史','确认清空设备历史','clear_history']];
+  for (const [open] of cases) assert.equal(await f.getByRole('button',{name:open,exact:true}).isDisabled(),true);
+  assert.equal(actions().length,0);
+  const switchDevice=async endpoint=>{
+    device=endpoint;
+    await page.evaluate(()=>document.querySelector('iframe').contentWindow.postMessage({
+      jsonrpc:'2.0',method:'ui/notifications/tool-result',params:{content:[{type:'text',text:'{}'}]},
+    },'*'));
+    await f.locator('.endpoint-tag').filter({hasText:endpoint}).waitFor();
+  };
+  await switchDevice(a);
+  await f.getByRole('button',{name:'清空排队',exact:true}).click();
+  await f.getByRole('dialog').getByText(a,{exact:true}).waitFor();
+  await switchDevice(b);
+  await f.getByRole('dialog').waitFor({state:'hidden'});
+  await f.getByText(/设备或 Studio 视图已切换。未发送控制请求/).waitFor();
+  await switchDevice(a);
+  assert.equal(await f.getByRole('dialog').count(),0,'returning to the old endpoint must not revive its confirmation');
+  assert.equal(actions().length,0);
+  for(const [open,confirm,action] of cases) {
     const before=actions().length;
     await f.getByRole('button',{name:open,exact:true}).click();
     await f.getByRole('dialog').getByText(/其他会话或本地客户端/).waitFor();
+    await f.getByRole('dialog').getByText(a,{exact:true}).waitFor();
     assert.equal(actions().length,before);
     await f.getByRole('button',{name:'返回，不执行'}).click();
     assert.equal(actions().length,before);
     await f.getByRole('button',{name:open,exact:true}).click();
     await f.getByRole('button',{name:confirm,exact:true}).click();
     await f.getByRole('dialog').waitFor({state:'hidden'});
-    assert.deepEqual(actions().slice(before).map(c=>c.arguments),[{action,confirm:true}]);
+    assert.deepEqual(actions().slice(before).map(c=>c.arguments),[{action,confirm:true,expectedComfyUrl:a}]);
   }
   assert.deepEqual(errors,[]);
 });

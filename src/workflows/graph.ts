@@ -179,16 +179,31 @@ function socketTypesMatch(a: SocketType, b: SocketType): boolean {
   return String(a).split(",").some(t => accepted.has(t.trim()));
 }
 
-export function resolveUiOrigin(
-  linkId: number | null | undefined,
+export function canvasLinkForInput(
+  node: UiNode,
+  slot: number,
+  linkMap: Map<number, UiGraphLink>,
+): UiGraphLink | undefined {
+  const linkId = node.inputs?.[slot]?.link;
+  if (linkId == null) return;
+  const link = linkMap.get(Number(linkId));
+  if (!link) throw Error(`Canvas link ${linkId} is missing or invalid. Export Workflow (API) from ComfyUI to resolve the graph.`);
+  if (link.targetNodeId !== String(node.id) || link.targetSlot !== slot)
+    throw Error(`Canvas link ${linkId} does not target node ${node.id} input slot ${slot}. Correct the connections in ComfyUI or export Workflow (API).`);
+  return link;
+}
+
+export function resolveUiInputOrigin(
+  node: UiNode,
+  inputSlot: number,
   nodeMap: Map<string, UiNode>,
   linkMap: Map<number, UiGraphLink>,
   setNodeMap: Map<string, UiNode[]>,
   visited = new Set<string>(),
 ): ResolvedOrigin | null {
-  if (linkId === null || linkId === undefined) return null;
-  const link = linkMap.get(Number(linkId));
-  if (!link) throw Error(`Canvas link ${linkId} is missing or invalid. Export Workflow (API) from ComfyUI to resolve the graph.`);
+  const link = canvasLinkForInput(node, inputSlot, linkMap);
+  if (!link) return null;
+  const linkId = link.id;
 
   const visitKey = `${link.originNodeId}:${link.originSlot}`;
   if (visited.has(visitKey))
@@ -218,7 +233,7 @@ export function resolveUiOrigin(
       : opposite && compatible(opposite)
         ? opposite
         : inputs.find(i => i.type === targetType) ?? inputs.find(compatible);
-    return resolveUiOrigin(passIn?.link, nodeMap, linkMap, setNodeMap, visited);
+    return passIn ? resolveUiInputOrigin(originNode, inputs.indexOf(passIn), nodeMap, linkMap, setNodeMap, visited) : null;
   }
 
   if (originNode.type === "PrimitiveNode") {
@@ -234,8 +249,7 @@ export function resolveUiOrigin(
   }
 
   if (originNode.type === "Reroute" || originNode.type === "Reroute (rgthree)") {
-    const passLink = originNode.inputs?.[0]?.link;
-    return resolveUiOrigin(passLink, nodeMap, linkMap, setNodeMap, visited);
+    return resolveUiInputOrigin(originNode, 0, nodeMap, linkMap, setNodeMap, visited);
   }
 
   if (originNode.type === "GetNode" || originNode.type === "easy getNode") {
@@ -248,7 +262,7 @@ export function resolveUiOrigin(
     const setterLink = setters[0].inputs?.[0]?.link;
     if (setterLink == null)
       throw Error(`Workflow node ${originNode.id} (${originNode.type}): setter "${varName}" has no linked value. Check the source in ComfyUI and export Workflow (API).`);
-    return resolveUiOrigin(setterLink, nodeMap, linkMap, setNodeMap, visited);
+    return resolveUiInputOrigin(setters[0], 0, nodeMap, linkMap, setNodeMap, visited);
   }
 
   return {

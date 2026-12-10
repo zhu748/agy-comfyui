@@ -1806,7 +1806,9 @@ export class JobManager extends EventEmitter {
           }
           continue;
         }
-        await this.reconcileSingleJob(job.id);
+        // A bulk sweep already checked this prompt against the validated
+        // queue snapshot. Only its exact history needs a follow-up read.
+        await this.reconcileSingleJob(job.id, false, false);
       }
     })().finally(() => {
       if (this.activeReconcile?.task === task) this.activeReconcile = undefined;

@@ -281,10 +281,10 @@ var require_polyfills = __commonJS({
       }
       function statFix(orig) {
         if (!orig) return orig;
-        return function(target, options, cb) {
-          if (typeof options === "function") {
-            cb = options;
-            options = null;
+        return function(target, options2, cb) {
+          if (typeof options2 === "function") {
+            cb = options2;
+            options2 = null;
           }
           function callback(er, stats) {
             if (stats) {
@@ -293,13 +293,13 @@ var require_polyfills = __commonJS({
             }
             if (cb) cb.apply(this, arguments);
           }
-          return options ? orig.call(fs25, target, options, callback) : orig.call(fs25, target, callback);
+          return options2 ? orig.call(fs25, target, options2, callback) : orig.call(fs25, target, callback);
         };
       }
       function statFixSync(orig) {
         if (!orig) return orig;
-        return function(target, options) {
-          var stats = options ? orig.call(fs25, target, options) : orig.call(fs25, target);
+        return function(target, options2) {
+          var stats = options2 ? orig.call(fs25, target, options2) : orig.call(fs25, target);
           if (stats) {
             if (stats.uid < 0) stats.uid += 4294967296;
             if (stats.gid < 0) stats.gid += 4294967296;
@@ -333,8 +333,8 @@ var require_legacy_streams = __commonJS({
         ReadStream,
         WriteStream
       };
-      function ReadStream(path28, options) {
-        if (!(this instanceof ReadStream)) return new ReadStream(path28, options);
+      function ReadStream(path28, options2) {
+        if (!(this instanceof ReadStream)) return new ReadStream(path28, options2);
         Stream.call(this);
         var self = this;
         this.path = path28;
@@ -344,11 +344,11 @@ var require_legacy_streams = __commonJS({
         this.flags = "r";
         this.mode = 438;
         this.bufferSize = 64 * 1024;
-        options = options || {};
-        var keys = Object.keys(options);
+        options2 = options2 || {};
+        var keys = Object.keys(options2);
         for (var index = 0, length = keys.length; index < length; index++) {
           var key2 = keys[index];
-          this[key2] = options[key2];
+          this[key2] = options2[key2];
         }
         if (this.encoding) this.setEncoding(this.encoding);
         if (this.start !== void 0) {
@@ -382,8 +382,8 @@ var require_legacy_streams = __commonJS({
           self._read();
         });
       }
-      function WriteStream(path28, options) {
-        if (!(this instanceof WriteStream)) return new WriteStream(path28, options);
+      function WriteStream(path28, options2) {
+        if (!(this instanceof WriteStream)) return new WriteStream(path28, options2);
         Stream.call(this);
         this.path = path28;
         this.fd = null;
@@ -392,11 +392,11 @@ var require_legacy_streams = __commonJS({
         this.encoding = "binary";
         this.mode = 438;
         this.bytesWritten = 0;
-        options = options || {};
-        var keys = Object.keys(options);
+        options2 = options2 || {};
+        var keys = Object.keys(options2);
         for (var index = 0, length = keys.length; index < length; index++) {
           var key2 = keys[index];
-          this[key2] = options[key2];
+          this[key2] = options2[key2];
         }
         if (this.start !== void 0) {
           if ("number" !== typeof this.start) {
@@ -528,14 +528,14 @@ var require_graceful_fs = __commonJS({
       fs26.createWriteStream = createWriteStream;
       var fs$readFile = fs26.readFile;
       fs26.readFile = readFile3;
-      function readFile3(path28, options, cb) {
-        if (typeof options === "function")
-          cb = options, options = null;
-        return go$readFile(path28, options, cb);
-        function go$readFile(path29, options2, cb2, startTime) {
-          return fs$readFile(path29, options2, function(err2) {
+      function readFile3(path28, options2, cb) {
+        if (typeof options2 === "function")
+          cb = options2, options2 = null;
+        return go$readFile(path28, options2, cb);
+        function go$readFile(path29, options3, cb2, startTime) {
+          return fs$readFile(path29, options3, function(err2) {
             if (err2 && (err2.code === "EMFILE" || err2.code === "ENFILE"))
-              enqueue([go$readFile, [path29, options2, cb2], err2, startTime || Date.now(), Date.now()]);
+              enqueue([go$readFile, [path29, options3, cb2], err2, startTime || Date.now(), Date.now()]);
             else {
               if (typeof cb2 === "function")
                 cb2.apply(this, arguments);
@@ -545,14 +545,14 @@ var require_graceful_fs = __commonJS({
       }
       var fs$writeFile = fs26.writeFile;
       fs26.writeFile = writeFile3;
-      function writeFile3(path28, data, options, cb) {
-        if (typeof options === "function")
-          cb = options, options = null;
-        return go$writeFile(path28, data, options, cb);
-        function go$writeFile(path29, data2, options2, cb2, startTime) {
-          return fs$writeFile(path29, data2, options2, function(err2) {
+      function writeFile3(path28, data, options2, cb) {
+        if (typeof options2 === "function")
+          cb = options2, options2 = null;
+        return go$writeFile(path28, data, options2, cb);
+        function go$writeFile(path29, data2, options3, cb2, startTime) {
+          return fs$writeFile(path29, data2, options3, function(err2) {
             if (err2 && (err2.code === "EMFILE" || err2.code === "ENFILE"))
-              enqueue([go$writeFile, [path29, data2, options2, cb2], err2, startTime || Date.now(), Date.now()]);
+              enqueue([go$writeFile, [path29, data2, options3, cb2], err2, startTime || Date.now(), Date.now()]);
             else {
               if (typeof cb2 === "function")
                 cb2.apply(this, arguments);
@@ -563,14 +563,14 @@ var require_graceful_fs = __commonJS({
       var fs$appendFile = fs26.appendFile;
       if (fs$appendFile)
         fs26.appendFile = appendFile;
-      function appendFile(path28, data, options, cb) {
-        if (typeof options === "function")
-          cb = options, options = null;
-        return go$appendFile(path28, data, options, cb);
-        function go$appendFile(path29, data2, options2, cb2, startTime) {
-          return fs$appendFile(path29, data2, options2, function(err2) {
+      function appendFile(path28, data, options2, cb) {
+        if (typeof options2 === "function")
+          cb = options2, options2 = null;
+        return go$appendFile(path28, data, options2, cb);
+        function go$appendFile(path29, data2, options3, cb2, startTime) {
+          return fs$appendFile(path29, data2, options3, function(err2) {
             if (err2 && (err2.code === "EMFILE" || err2.code === "ENFILE"))
-              enqueue([go$appendFile, [path29, data2, options2, cb2], err2, startTime || Date.now(), Date.now()]);
+              enqueue([go$appendFile, [path29, data2, options3, cb2], err2, startTime || Date.now(), Date.now()]);
             else {
               if (typeof cb2 === "function")
                 cb2.apply(this, arguments);
@@ -601,31 +601,31 @@ var require_graceful_fs = __commonJS({
       var fs$readdir = fs26.readdir;
       fs26.readdir = readdir3;
       var noReaddirOptionVersions = /^v[0-5]\./;
-      function readdir3(path28, options, cb) {
-        if (typeof options === "function")
-          cb = options, options = null;
-        var go$readdir = noReaddirOptionVersions.test(process.version) ? function go$readdir2(path29, options2, cb2, startTime) {
+      function readdir3(path28, options2, cb) {
+        if (typeof options2 === "function")
+          cb = options2, options2 = null;
+        var go$readdir = noReaddirOptionVersions.test(process.version) ? function go$readdir2(path29, options3, cb2, startTime) {
           return fs$readdir(path29, fs$readdirCallback(
             path29,
-            options2,
+            options3,
             cb2,
             startTime
           ));
-        } : function go$readdir2(path29, options2, cb2, startTime) {
-          return fs$readdir(path29, options2, fs$readdirCallback(
+        } : function go$readdir2(path29, options3, cb2, startTime) {
+          return fs$readdir(path29, options3, fs$readdirCallback(
             path29,
-            options2,
+            options3,
             cb2,
             startTime
           ));
         };
-        return go$readdir(path28, options, cb);
-        function fs$readdirCallback(path29, options2, cb2, startTime) {
+        return go$readdir(path28, options2, cb);
+        function fs$readdirCallback(path29, options3, cb2, startTime) {
           return function(err2, files) {
             if (err2 && (err2.code === "EMFILE" || err2.code === "ENFILE"))
               enqueue([
                 go$readdir,
-                [path29, options2, cb2],
+                [path29, options3, cb2],
                 err2,
                 startTime || Date.now(),
                 Date.now()
@@ -696,7 +696,7 @@ var require_graceful_fs = __commonJS({
         enumerable: true,
         configurable: true
       });
-      function ReadStream(path28, options) {
+      function ReadStream(path28, options2) {
         if (this instanceof ReadStream)
           return fs$ReadStream.apply(this, arguments), this;
         else
@@ -716,7 +716,7 @@ var require_graceful_fs = __commonJS({
           }
         });
       }
-      function WriteStream(path28, options) {
+      function WriteStream(path28, options2) {
         if (this instanceof WriteStream)
           return fs$WriteStream.apply(this, arguments), this;
         else
@@ -734,11 +734,11 @@ var require_graceful_fs = __commonJS({
           }
         });
       }
-      function createReadStream(path28, options) {
-        return new fs26.ReadStream(path28, options);
+      function createReadStream(path28, options2) {
+        return new fs26.ReadStream(path28, options2);
       }
-      function createWriteStream(path28, options) {
-        return new fs26.WriteStream(path28, options);
+      function createWriteStream(path28, options2) {
+        return new fs26.WriteStream(path28, options2);
       }
       var fs$open = fs26.open;
       fs26.open = open3;
@@ -815,14 +815,14 @@ var require_graceful_fs = __commonJS({
 // node_modules/retry/lib/retry_operation.js
 var require_retry_operation = __commonJS({
   "node_modules/retry/lib/retry_operation.js"(exports, module) {
-    function RetryOperation(timeouts, options) {
-      if (typeof options === "boolean") {
-        options = { forever: options };
+    function RetryOperation(timeouts, options2) {
+      if (typeof options2 === "boolean") {
+        options2 = { forever: options2 };
       }
       this._originalTimeouts = JSON.parse(JSON.stringify(timeouts));
       this._timeouts = timeouts;
-      this._options = options || {};
-      this._maxRetryTime = options && options.maxRetryTime || Infinity;
+      this._options = options2 || {};
+      this._maxRetryTime = options2 && options2.maxRetryTime || Infinity;
       this._fn = null;
       this._errors = [];
       this._attempts = 1;
@@ -947,17 +947,17 @@ var require_retry_operation = __commonJS({
 var require_retry = __commonJS({
   "node_modules/retry/lib/retry.js"(exports) {
     var RetryOperation = require_retry_operation();
-    exports.operation = function(options) {
-      var timeouts = exports.timeouts(options);
+    exports.operation = function(options2) {
+      var timeouts = exports.timeouts(options2);
       return new RetryOperation(timeouts, {
-        forever: options && options.forever,
-        unref: options && options.unref,
-        maxRetryTime: options && options.maxRetryTime
+        forever: options2 && options2.forever,
+        unref: options2 && options2.unref,
+        maxRetryTime: options2 && options2.maxRetryTime
       });
     };
-    exports.timeouts = function(options) {
-      if (options instanceof Array) {
-        return [].concat(options);
+    exports.timeouts = function(options2) {
+      if (options2 instanceof Array) {
+        return [].concat(options2);
       }
       var opts = {
         retries: 10,
@@ -966,8 +966,8 @@ var require_retry = __commonJS({
         maxTimeout: Infinity,
         randomize: false
       };
-      for (var key2 in options) {
-        opts[key2] = options[key2];
+      for (var key2 in options2) {
+        opts[key2] = options2[key2];
       }
       if (opts.minTimeout > opts.maxTimeout) {
         throw new Error("minTimeout is greater than maxTimeout");
@@ -976,7 +976,7 @@ var require_retry = __commonJS({
       for (var i = 0; i < opts.retries; i++) {
         timeouts.push(this.createTimeout(i, opts));
       }
-      if (options && options.forever && !timeouts.length) {
+      if (options2 && options2.forever && !timeouts.length) {
         timeouts.push(this.createTimeout(i, opts));
       }
       timeouts.sort(function(a, b) {
@@ -990,10 +990,10 @@ var require_retry = __commonJS({
       timeout = Math.min(timeout, opts.maxTimeout);
       return timeout;
     };
-    exports.wrap = function(obj, options, methods) {
-      if (options instanceof Array) {
-        methods = options;
-        options = null;
+    exports.wrap = function(obj, options2, methods) {
+      if (options2 instanceof Array) {
+        methods = options2;
+        options2 = null;
       }
       if (!methods) {
         methods = [];
@@ -1007,7 +1007,7 @@ var require_retry = __commonJS({
         var method = methods[i];
         var original = obj[method];
         obj[method] = function retryWrapper(original2) {
-          var op = exports.operation(options);
+          var op = exports.operation(options2);
           var args = Array.prototype.slice.call(arguments, 1);
           var callback = args.pop();
           args.push(function(err2) {
@@ -1023,7 +1023,7 @@ var require_retry = __commonJS({
             original2.apply(obj, args);
           });
         }.bind(obj, original);
-        obj[method].options = options;
+        obj[method].options = options2;
       }
     };
   }
@@ -1284,22 +1284,22 @@ var require_lockfile = __commonJS({
     var onExit = require_signal_exit();
     var mtimePrecision = require_mtime_precision();
     var locks10 = {};
-    function getLockFile(file3, options) {
-      return options.lockfilePath || `${file3}.lock`;
+    function getLockFile(file3, options2) {
+      return options2.lockfilePath || `${file3}.lock`;
     }
-    function resolveCanonicalPath(file3, options, callback) {
-      if (!options.realpath) {
+    function resolveCanonicalPath(file3, options2, callback) {
+      if (!options2.realpath) {
         return callback(null, path28.resolve(file3));
       }
-      options.fs.realpath(file3, callback);
+      options2.fs.realpath(file3, callback);
     }
-    function acquireLock(file3, options, callback) {
-      const lockfilePath = getLockFile(file3, options);
-      options.fs.mkdir(lockfilePath, (err2) => {
+    function acquireLock(file3, options2, callback) {
+      const lockfilePath = getLockFile(file3, options2);
+      options2.fs.mkdir(lockfilePath, (err2) => {
         if (!err2) {
-          return mtimePrecision.probe(lockfilePath, options.fs, (err3, mtime, mtimePrecision2) => {
+          return mtimePrecision.probe(lockfilePath, options2.fs, (err3, mtime, mtimePrecision2) => {
             if (err3) {
-              options.fs.rmdir(lockfilePath, () => {
+              options2.fs.rmdir(lockfilePath, () => {
               });
               return callback(err3);
             }
@@ -1309,55 +1309,55 @@ var require_lockfile = __commonJS({
         if (err2.code !== "EEXIST") {
           return callback(err2);
         }
-        if (options.stale <= 0) {
+        if (options2.stale <= 0) {
           return callback(Object.assign(new Error("Lock file is already being held"), { code: "ELOCKED", file: file3 }));
         }
-        options.fs.stat(lockfilePath, (err3, stat2) => {
+        options2.fs.stat(lockfilePath, (err3, stat2) => {
           if (err3) {
             if (err3.code === "ENOENT") {
-              return acquireLock(file3, { ...options, stale: 0 }, callback);
+              return acquireLock(file3, { ...options2, stale: 0 }, callback);
             }
             return callback(err3);
           }
-          if (!isLockStale(stat2, options)) {
+          if (!isLockStale(stat2, options2)) {
             return callback(Object.assign(new Error("Lock file is already being held"), { code: "ELOCKED", file: file3 }));
           }
-          removeLock(file3, options, (err4) => {
+          removeLock(file3, options2, (err4) => {
             if (err4) {
               return callback(err4);
             }
-            acquireLock(file3, { ...options, stale: 0 }, callback);
+            acquireLock(file3, { ...options2, stale: 0 }, callback);
           });
         });
       });
     }
-    function isLockStale(stat2, options) {
-      return stat2.mtime.getTime() < Date.now() - options.stale;
+    function isLockStale(stat2, options2) {
+      return stat2.mtime.getTime() < Date.now() - options2.stale;
     }
-    function removeLock(file3, options, callback) {
-      options.fs.rmdir(getLockFile(file3, options), (err2) => {
+    function removeLock(file3, options2, callback) {
+      options2.fs.rmdir(getLockFile(file3, options2), (err2) => {
         if (err2 && err2.code !== "ENOENT") {
           return callback(err2);
         }
         callback();
       });
     }
-    function updateLock(file3, options) {
+    function updateLock(file3, options2) {
       const lock2 = locks10[file3];
       if (lock2.updateTimeout) {
         return;
       }
-      lock2.updateDelay = lock2.updateDelay || options.update;
+      lock2.updateDelay = lock2.updateDelay || options2.update;
       lock2.updateTimeout = setTimeout(() => {
         lock2.updateTimeout = null;
-        options.fs.stat(lock2.lockfilePath, (err2, stat2) => {
-          const isOverThreshold = lock2.lastUpdate + options.stale < Date.now();
+        options2.fs.stat(lock2.lockfilePath, (err2, stat2) => {
+          const isOverThreshold = lock2.lastUpdate + options2.stale < Date.now();
           if (err2) {
             if (err2.code === "ENOENT" || isOverThreshold) {
               return setLockAsCompromised(file3, lock2, Object.assign(err2, { code: "ECOMPROMISED" }));
             }
             lock2.updateDelay = 1e3;
-            return updateLock(file3, options);
+            return updateLock(file3, options2);
           }
           const isMtimeOurs = lock2.mtime.getTime() === stat2.mtime.getTime();
           if (!isMtimeOurs) {
@@ -1371,8 +1371,8 @@ var require_lockfile = __commonJS({
             );
           }
           const mtime = mtimePrecision.getMtime(lock2.mtimePrecision);
-          options.fs.utimes(lock2.lockfilePath, mtime, mtime, (err3) => {
-            const isOverThreshold2 = lock2.lastUpdate + options.stale < Date.now();
+          options2.fs.utimes(lock2.lockfilePath, mtime, mtime, (err3) => {
+            const isOverThreshold2 = lock2.lastUpdate + options2.stale < Date.now();
             if (lock2.released) {
               return;
             }
@@ -1381,12 +1381,12 @@ var require_lockfile = __commonJS({
                 return setLockAsCompromised(file3, lock2, Object.assign(err3, { code: "ECOMPROMISED" }));
               }
               lock2.updateDelay = 1e3;
-              return updateLock(file3, options);
+              return updateLock(file3, options2);
             }
             lock2.mtime = mtime;
             lock2.lastUpdate = Date.now();
             lock2.updateDelay = null;
-            updateLock(file3, options);
+            updateLock(file3, options2);
           });
         });
       }, lock2.updateDelay);
@@ -1404,8 +1404,8 @@ var require_lockfile = __commonJS({
       }
       lock2.options.onCompromised(err2);
     }
-    function lock(file3, options, callback) {
-      options = {
+    function lock(file3, options2, callback) {
+      options2 = {
         stale: 1e4,
         update: null,
         realpath: true,
@@ -1414,20 +1414,20 @@ var require_lockfile = __commonJS({
         onCompromised: (err2) => {
           throw err2;
         },
-        ...options
+        ...options2
       };
-      options.retries = options.retries || 0;
-      options.retries = typeof options.retries === "number" ? { retries: options.retries } : options.retries;
-      options.stale = Math.max(options.stale || 0, 2e3);
-      options.update = options.update == null ? options.stale / 2 : options.update || 0;
-      options.update = Math.max(Math.min(options.update, options.stale / 2), 1e3);
-      resolveCanonicalPath(file3, options, (err2, file4) => {
+      options2.retries = options2.retries || 0;
+      options2.retries = typeof options2.retries === "number" ? { retries: options2.retries } : options2.retries;
+      options2.stale = Math.max(options2.stale || 0, 2e3);
+      options2.update = options2.update == null ? options2.stale / 2 : options2.update || 0;
+      options2.update = Math.max(Math.min(options2.update, options2.stale / 2), 1e3);
+      resolveCanonicalPath(file3, options2, (err2, file4) => {
         if (err2) {
           return callback(err2);
         }
-        const operation = retry.operation(options.retries);
+        const operation = retry.operation(options2.retries);
         operation.attempt(() => {
-          acquireLock(file4, options, (err3, mtime, mtimePrecision2) => {
+          acquireLock(file4, options2, (err3, mtime, mtimePrecision2) => {
             if (operation.retry(err3)) {
               return;
             }
@@ -1435,30 +1435,30 @@ var require_lockfile = __commonJS({
               return callback(operation.mainError());
             }
             const lock2 = locks10[file4] = {
-              lockfilePath: getLockFile(file4, options),
+              lockfilePath: getLockFile(file4, options2),
               mtime,
               mtimePrecision: mtimePrecision2,
-              options,
+              options: options2,
               lastUpdate: Date.now()
             };
-            updateLock(file4, options);
+            updateLock(file4, options2);
             callback(null, (releasedCallback) => {
               if (lock2.released) {
                 return releasedCallback && releasedCallback(Object.assign(new Error("Lock is already released"), { code: "ERELEASED" }));
               }
-              unlock(file4, { ...options, realpath: false }, releasedCallback);
+              unlock(file4, { ...options2, realpath: false }, releasedCallback);
             });
           });
         });
       });
     }
-    function unlock(file3, options, callback) {
-      options = {
+    function unlock(file3, options2, callback) {
+      options2 = {
         fs: fs25,
         realpath: true,
-        ...options
+        ...options2
       };
-      resolveCanonicalPath(file3, options, (err2, file4) => {
+      resolveCanonicalPath(file3, options2, (err2, file4) => {
         if (err2) {
           return callback(err2);
         }
@@ -1469,26 +1469,26 @@ var require_lockfile = __commonJS({
         lock2.updateTimeout && clearTimeout(lock2.updateTimeout);
         lock2.released = true;
         delete locks10[file4];
-        removeLock(file4, options, callback);
+        removeLock(file4, options2, callback);
       });
     }
-    function check2(file3, options, callback) {
-      options = {
+    function check2(file3, options2, callback) {
+      options2 = {
         stale: 1e4,
         realpath: true,
         fs: fs25,
-        ...options
+        ...options2
       };
-      options.stale = Math.max(options.stale || 0, 2e3);
-      resolveCanonicalPath(file3, options, (err2, file4) => {
+      options2.stale = Math.max(options2.stale || 0, 2e3);
+      resolveCanonicalPath(file3, options2, (err2, file4) => {
         if (err2) {
           return callback(err2);
         }
-        options.fs.stat(getLockFile(file4, options), (err3, stat2) => {
+        options2.fs.stat(getLockFile(file4, options2), (err3, stat2) => {
           if (err3) {
             return err3.code === "ENOENT" ? callback(null, false) : callback(err3);
           }
-          return callback(null, !isLockStale(stat2, options));
+          return callback(null, !isLockStale(stat2, options2));
         });
       });
     }
@@ -1497,9 +1497,9 @@ var require_lockfile = __commonJS({
     }
     onExit(() => {
       for (const file3 in locks10) {
-        const options = locks10[file3].options;
+        const options2 = locks10[file3].options;
         try {
-          options.fs.rmdirSync(getLockFile(file3, options));
+          options2.fs.rmdirSync(getLockFile(file3, options2));
         } catch (e) {
         }
       }
@@ -1560,13 +1560,13 @@ var require_adapter = __commonJS({
         return result3;
       };
     }
-    function toSyncOptions(options) {
-      options = { ...options };
-      options.fs = createSyncFs(options.fs || fs25);
-      if (typeof options.retries === "number" && options.retries > 0 || options.retries && typeof options.retries.retries === "number" && options.retries.retries > 0) {
+    function toSyncOptions(options2) {
+      options2 = { ...options2 };
+      options2.fs = createSyncFs(options2.fs || fs25);
+      if (typeof options2.retries === "number" && options2.retries > 0 || options2.retries && typeof options2.retries.retries === "number" && options2.retries.retries > 0) {
         throw Object.assign(new Error("Cannot use retries with the sync api"), { code: "ESYNC" });
       }
-      return options;
+      return options2;
     }
     module.exports = {
       toPromise,
@@ -1582,25 +1582,25 @@ var require_proper_lockfile = __commonJS({
     "use strict";
     var lockfile = require_lockfile();
     var { toPromise, toSync, toSyncOptions } = require_adapter();
-    async function lock(file3, options) {
-      const release = await toPromise(lockfile.lock)(file3, options);
+    async function lock(file3, options2) {
+      const release = await toPromise(lockfile.lock)(file3, options2);
       return toPromise(release);
     }
-    function lockSync(file3, options) {
-      const release = toSync(lockfile.lock)(file3, toSyncOptions(options));
+    function lockSync(file3, options2) {
+      const release = toSync(lockfile.lock)(file3, toSyncOptions(options2));
       return toSync(release);
     }
-    function unlock(file3, options) {
-      return toPromise(lockfile.unlock)(file3, options);
+    function unlock(file3, options2) {
+      return toPromise(lockfile.unlock)(file3, options2);
     }
-    function unlockSync(file3, options) {
-      return toSync(lockfile.unlock)(file3, toSyncOptions(options));
+    function unlockSync(file3, options2) {
+      return toSync(lockfile.unlock)(file3, toSyncOptions(options2));
     }
-    function check2(file3, options) {
-      return toPromise(lockfile.check)(file3, options);
+    function check2(file3, options2) {
+      return toPromise(lockfile.check)(file3, options2);
     }
-    function checkSync(file3, options) {
-      return toSync(lockfile.check)(file3, toSyncOptions(options));
+    function checkSync(file3, options2) {
+      return toSync(lockfile.check)(file3, toSyncOptions(options2));
     }
     module.exports = lock;
     module.exports.lock = lock;
@@ -5291,49 +5291,49 @@ var require_schemes = __commonJS({
       wsComponent.fragment = void 0;
       return wsComponent;
     }
-    function urnParse(urnComponent, options) {
+    function urnParse(urnComponent, options2) {
       if (!urnComponent.path) {
         urnComponent.error = "URN can not be parsed";
         return urnComponent;
       }
       const matches = urnComponent.path.match(URN_REG);
       if (matches && matches[0] === urnComponent.path) {
-        const scheme = options.scheme || urnComponent.scheme || "urn";
+        const scheme = options2.scheme || urnComponent.scheme || "urn";
         urnComponent.nid = matches[1].toLowerCase();
         urnComponent.nss = matches[2];
-        const urnScheme = `${scheme}:${options.nid || urnComponent.nid}`;
+        const urnScheme = `${scheme}:${options2.nid || urnComponent.nid}`;
         const schemeHandler = getSchemeHandler(urnScheme);
         urnComponent.path = void 0;
         if (schemeHandler) {
-          urnComponent = schemeHandler.parse(urnComponent, options);
+          urnComponent = schemeHandler.parse(urnComponent, options2);
         }
       } else {
         urnComponent.error = urnComponent.error || "URN can not be parsed.";
       }
       return urnComponent;
     }
-    function urnSerialize(urnComponent, options) {
+    function urnSerialize(urnComponent, options2) {
       if (urnComponent.nid === void 0) {
         throw new Error("URN without nid cannot be serialized");
       }
-      const scheme = options.scheme || urnComponent.scheme || "urn";
+      const scheme = options2.scheme || urnComponent.scheme || "urn";
       const nid = urnComponent.nid.toLowerCase();
-      const urnScheme = `${scheme}:${options.nid || nid}`;
+      const urnScheme = `${scheme}:${options2.nid || nid}`;
       const schemeHandler = getSchemeHandler(urnScheme);
       if (schemeHandler) {
-        urnComponent = schemeHandler.serialize(urnComponent, options);
+        urnComponent = schemeHandler.serialize(urnComponent, options2);
       }
       const uriComponent = urnComponent;
       const nss = urnComponent.nss;
-      uriComponent.path = `${nid || options.nid}:${nss}`;
-      options.skipEscape = true;
+      uriComponent.path = `${nid || options2.nid}:${nss}`;
+      options2.skipEscape = true;
       return uriComponent;
     }
-    function urnuuidParse(urnComponent, options) {
+    function urnuuidParse(urnComponent, options2) {
       const uuidComponent = urnComponent;
       uuidComponent.uuid = uuidComponent.nss;
       uuidComponent.nss = void 0;
-      if (!options.tolerant && (!uuidComponent.uuid || !isUUID(uuidComponent.uuid))) {
+      if (!options2.tolerant && (!uuidComponent.uuid || !isUUID(uuidComponent.uuid))) {
         uuidComponent.error = uuidComponent.error || "UUID is not valid.";
       }
       return uuidComponent;
@@ -5444,18 +5444,18 @@ var require_fast_uri = __commonJS({
       }
       return stringScheme;
     }
-    function normalize(uri2, options) {
+    function normalize(uri2, options2) {
       if (typeof uri2 === "string") {
         uri2 = /** @type {T} */
-        normalizeString(uri2, options);
+        normalizeString(uri2, options2);
       } else if (typeof uri2 === "object") {
         uri2 = /** @type {T} */
-        parse3(serialize(uri2, options), options);
+        parse3(serialize(uri2, options2), options2);
       }
       return uri2;
     }
-    function resolve2(baseURI, relativeURI, options) {
-      const schemelessOptions = options ? Object.assign({ scheme: "null" }, options) : { scheme: "null" };
+    function resolve2(baseURI, relativeURI, options2) {
+      const schemelessOptions = options2 ? Object.assign({ scheme: "null" }, options2) : { scheme: "null" };
       const {
         parsed: baseParsed,
         malformedAuthorityOrPort: baseMalformed,
@@ -5476,13 +5476,13 @@ var require_fast_uri = __commonJS({
         throw new Error(baseParsed.error || relativeParsed.error || "URI is malformed.");
       }
       const resolved = resolveComponent(baseParsed, relativeParsed, schemelessOptions, true);
-      const resolvedSchemeHandler = getSchemeHandler(options && options.scheme || resolved.scheme);
+      const resolvedSchemeHandler = getSchemeHandler(options2 && options2.scheme || resolved.scheme);
       const resolvedHost = resolved.host;
       const resolvedHostIsIP = resolvedHost !== void 0 && resolvedHost !== "" && (isIPv4(resolvedHost) || normalizeIPv6(resolvedHost).isIPV6);
-      if (hasForbiddenDomainHost(resolved, options || {}, resolvedSchemeHandler, resolvedHostIsIP)) {
+      if (hasForbiddenDomainHost(resolved, options2 || {}, resolvedSchemeHandler, resolvedHostIsIP)) {
         throw new Error(MALFORMED_HOST_ERROR);
       }
-      canonicalizeHost(resolved, options || {}, resolvedSchemeHandler, resolvedHostIsIP);
+      canonicalizeHost(resolved, options2 || {}, resolvedSchemeHandler, resolvedHostIsIP);
       const encodedASCIIHost = resolvedHost && resolvedHost.indexOf("%") !== -1 && !new RegExp("\\P{ASCII}", "u").test(resolvedHost);
       if (resolved.error && !encodedASCIIHost) {
         throw new Error(resolved.error);
@@ -5490,14 +5490,14 @@ var require_fast_uri = __commonJS({
       schemelessOptions.skipEscape = true;
       return serialize(resolved, schemelessOptions);
     }
-    function resolveComponent(base, relative2, options, skipNormalization) {
+    function resolveComponent(base, relative2, options2, skipNormalization) {
       const target = {};
       if (!skipNormalization) {
-        base = parse3(serialize(base, options), options);
-        relative2 = parse3(serialize(relative2, options), options);
+        base = parse3(serialize(base, options2), options2);
+        relative2 = parse3(serialize(relative2, options2), options2);
       }
-      options = options || {};
-      if (!options.tolerant && relative2.scheme) {
+      options2 = options2 || {};
+      if (!options2.tolerant && relative2.scheme) {
         target.scheme = relative2.scheme;
         target.userinfo = relative2.userinfo;
         target.host = relative2.host;
@@ -5544,9 +5544,9 @@ var require_fast_uri = __commonJS({
       target.fragment = relative2.fragment;
       return target;
     }
-    function equal(uriA, uriB, options) {
-      const normalizedA = normalizeComparableURI(uriA, options);
-      const normalizedB = normalizeComparableURI(uriB, options);
+    function equal(uriA, uriB, options2) {
+      const normalizedA = normalizeComparableURI(uriA, options2);
+      const normalizedB = normalizeComparableURI(uriB, options2);
       return normalizedA !== void 0 && normalizedB !== void 0 && normalizedA === normalizedB;
     }
     function serialize(cmpts, opts) {
@@ -5566,30 +5566,30 @@ var require_fast_uri = __commonJS({
         secure: cmpts.secure,
         error: ""
       };
-      const options = Object.assign({}, opts);
+      const options2 = Object.assign({}, opts);
       const uriTokens = [];
       if (component.scheme) {
         component.scheme = validateScheme(component.scheme);
       }
-      const schemeHandler = getSchemeHandler(options.scheme || component.scheme);
-      if (schemeHandler && schemeHandler.serialize) schemeHandler.serialize(component, options);
+      const schemeHandler = getSchemeHandler(options2.scheme || component.scheme);
+      if (schemeHandler && schemeHandler.serialize) schemeHandler.serialize(component, options2);
       const hasAuthority = component.userinfo !== void 0 || component.host !== void 0 || component.port !== void 0;
-      const schemelessReference = (component.scheme === void 0 || options.reference === "suffix") && !hasAuthority;
-      const pathNoScheme = !options.skipEscape && schemelessReference;
+      const schemelessReference = (component.scheme === void 0 || options2.reference === "suffix") && !hasAuthority;
+      const pathNoScheme = !options2.skipEscape && schemelessReference;
       if (component.path !== void 0) {
-        if (!options.skipEscape) {
+        if (!options2.skipEscape) {
           component.path = serializePathEncoding(component.path, pathNoScheme);
         } else {
           component.path = normalizePercentEncoding(component.path);
         }
       }
-      if (options.reference !== "suffix" && component.scheme) {
+      if (options2.reference !== "suffix" && component.scheme) {
         component.scheme = validateScheme(component.scheme);
         uriTokens.push(component.scheme, ":");
       }
       const authority = recomposeAuthority(component);
       if (authority !== void 0) {
-        if (options.reference !== "suffix") {
+        if (options2.reference !== "suffix") {
           uriTokens.push("//");
         }
         uriTokens.push(authority);
@@ -5599,7 +5599,7 @@ var require_fast_uri = __commonJS({
       }
       if (component.path !== void 0) {
         let s = component.path;
-        if (!options.absolutePath && (!schemeHandler || !schemeHandler.absolutePath)) {
+        if (!options2.absolutePath && (!schemeHandler || !schemeHandler.absolutePath)) {
           s = schemelessReference && s[0] !== "/" ? removeDotSegmentsRelative(s) : removeDotSegments(s);
         }
         if (schemelessReference) {
@@ -5648,12 +5648,12 @@ var require_fast_uri = __commonJS({
       const host = matches[4];
       return hasMalformedPercentEncoding(matches[3]) || host !== void 0 && !isIPLiteral(host) && hasMalformedPercentEncoding(host) || hasMalformedPercentEncoding(matches[6]) || hasMalformedPercentEncoding(matches[7]) || hasMalformedPercentEncoding(matches[8]);
     }
-    function canonicalizeHost(parsed, options, schemeHandler, isIP) {
-      if (hasForbiddenDomainHost(parsed, options, schemeHandler, isIP)) {
+    function canonicalizeHost(parsed, options2, schemeHandler, isIP) {
+      if (hasForbiddenDomainHost(parsed, options2, schemeHandler, isIP)) {
         parsed.error = parsed.error || MALFORMED_HOST_ERROR;
         return true;
       }
-      if (!options.unicodeSupport && (!schemeHandler || !schemeHandler.unicodeSupport) && parsed.host && !isIPLiteral(parsed.host) && (options.domainHost || schemeHandler && schemeHandler.domainHost) && isIP === false && nonSimpleDomain(parsed.host)) {
+      if (!options2.unicodeSupport && (!schemeHandler || !schemeHandler.unicodeSupport) && parsed.host && !isIPLiteral(parsed.host) && (options2.domainHost || schemeHandler && schemeHandler.domainHost) && isIP === false && nonSimpleDomain(parsed.host)) {
         let url2;
         try {
           url2 = new URL("http://" + parsed.host);
@@ -5669,16 +5669,16 @@ var require_fast_uri = __commonJS({
       }
       return false;
     }
-    function hasForbiddenDomainHost(parsed, options, schemeHandler, isIP) {
+    function hasForbiddenDomainHost(parsed, options2, schemeHandler, isIP) {
       return Boolean(
-        parsed.host && isIP === false && !isIPLiteral(parsed.host) && (options.domainHost || schemeHandler && schemeHandler.domainHost) && FORBIDDEN_DOMAIN_HOST_CHARACTER.test(parsed.host)
+        parsed.host && isIP === false && !isIPLiteral(parsed.host) && (options2.domainHost || schemeHandler && schemeHandler.domainHost) && FORBIDDEN_DOMAIN_HOST_CHARACTER.test(parsed.host)
       );
     }
     function isHostOnlyURL(url2) {
       return url2.username === "" && url2.password === "" && url2.port === "" && url2.pathname === "/" && url2.search === "" && url2.hash === "" && url2.hostname !== "";
     }
     function parseWithStatus(uri2, opts) {
-      const options = Object.assign({}, opts);
+      const options2 = Object.assign({}, opts);
       const parsed = {
         scheme: void 0,
         userinfo: void 0,
@@ -5695,9 +5695,9 @@ var require_fast_uri = __commonJS({
       let malformedIPLiteral = false;
       let malformedScheme = false;
       let isIP = false;
-      if (options.reference === "suffix") {
-        if (options.scheme) {
-          uri2 = options.scheme + ":" + uri2;
+      if (options2.reference === "suffix") {
+        if (options2.scheme) {
+          uri2 = options2.scheme + ":" + uri2;
         } else {
           uri2 = "//" + uri2;
         }
@@ -5776,19 +5776,19 @@ var require_fast_uri = __commonJS({
         } else {
           parsed.reference = "uri";
         }
-        if (options.reference && options.reference !== "suffix" && options.reference !== parsed.reference) {
-          parsed.error = parsed.error || "URI is not a " + options.reference + " reference.";
+        if (options2.reference && options2.reference !== "suffix" && options2.reference !== parsed.reference) {
+          parsed.error = parsed.error || "URI is not a " + options2.reference + " reference.";
         }
-        const schemeHandler = getSchemeHandler(options.scheme || parsed.scheme);
+        const schemeHandler = getSchemeHandler(options2.scheme || parsed.scheme);
         if (!malformedIPLiteral) {
-          malformedHost = canonicalizeHost(parsed, options, schemeHandler, isIP);
+          malformedHost = canonicalizeHost(parsed, options2, schemeHandler, isIP);
         }
         if (uri2.indexOf("%") !== -1 && parsed.host !== void 0 && !malformedIPLiteral) {
           let host = isIP ? parsed.host : normalizePercentEncoding(parsed.host, true);
           if (!isIP) {
             host = normalizePercentEncoding(host.toLowerCase());
           }
-          parsed.host = isIP || options.scheme !== "null" ? reescapeHostDelimiters(host, isIP) : host;
+          parsed.host = isIP || options2.scheme !== "null" ? reescapeHostDelimiters(host, isIP) : host;
         }
         if (!schemeHandler || schemeHandler && !schemeHandler.skipNormalize) {
           if (parsed.path) {
@@ -5802,7 +5802,7 @@ var require_fast_uri = __commonJS({
           }
         }
         if (schemeHandler && schemeHandler.parse) {
-          schemeHandler.parse(parsed, options);
+          schemeHandler.parse(parsed, options2);
           if (schemeHandler === SCHEMES.urn && parsed.nid === void 0) {
             malformedSchemeSpecific = true;
           }
@@ -6349,10 +6349,10 @@ var require_core = __commonJS({
     Ajv2.ValidationError = validation_error_1.default;
     Ajv2.MissingRefError = ref_error_1.default;
     exports.default = Ajv2;
-    function checkOptions(checkOpts, options, msg, log = "error") {
+    function checkOptions(checkOpts, options2, msg, log = "error") {
       for (const key2 in checkOpts) {
         const opt2 = key2;
-        if (opt2 in options)
+        if (opt2 in options2)
           this.logger[log](`${msg}: option ${key2}. ${checkOpts[opt2]}`);
       }
     }
@@ -9037,8 +9037,8 @@ var require_permessage_deflate = __commonJS({
        * @param {Object} [options.zlibInflateOptions] Options to pass to zlib on
        *     inflate
        */
-      constructor(options) {
-        this._options = options || {};
+      constructor(options2) {
+        this._options = options2 || {};
         this._threshold = this._options.threshold !== void 0 ? this._options.threshold : 1024;
         this._maxPayload = this._options.maxPayload | 0;
         this._isServer = !!this._options.isServer;
@@ -9621,16 +9621,16 @@ var require_receiver = __commonJS({
        * @param {Boolean} [options.skipUTF8Validation=false] Specifies whether or
        *     not to skip UTF-8 validation for text and close messages
        */
-      constructor(options = {}) {
+      constructor(options2 = {}) {
         super();
-        this._allowSynchronousEvents = options.allowSynchronousEvents !== void 0 ? options.allowSynchronousEvents : true;
-        this._binaryType = options.binaryType || BINARY_TYPES[0];
-        this._extensions = options.extensions || {};
-        this._isServer = !!options.isServer;
-        this._maxBufferedChunks = options.maxBufferedChunks | 0;
-        this._maxFragments = options.maxFragments | 0;
-        this._maxPayload = options.maxPayload | 0;
-        this._skipUTF8Validation = !!options.skipUTF8Validation;
+        this._allowSynchronousEvents = options2.allowSynchronousEvents !== void 0 ? options2.allowSynchronousEvents : true;
+        this._binaryType = options2.binaryType || BINARY_TYPES[0];
+        this._extensions = options2.extensions || {};
+        this._isServer = !!options2.isServer;
+        this._maxBufferedChunks = options2.maxBufferedChunks | 0;
+        this._maxFragments = options2.maxFragments | 0;
+        this._maxPayload = options2.maxPayload | 0;
+        this._skipUTF8Validation = !!options2.skipUTF8Validation;
         this[kWebSocket] = void 0;
         this._bufferedBytes = 0;
         this._buffers = [];
@@ -10278,15 +10278,15 @@ var require_sender = __commonJS({
        * @return {(Buffer|String)[]} The framed data
        * @public
        */
-      static frame(data, options) {
+      static frame(data, options2) {
         let mask;
         let merge2 = false;
         let offset = 2;
         let skipMasking = false;
-        if (options.mask) {
-          mask = options.maskBuffer || maskBuffer;
-          if (options.generateMask) {
-            options.generateMask(mask);
+        if (options2.mask) {
+          mask = options2.maskBuffer || maskBuffer;
+          if (options2.generateMask) {
+            options2.generateMask(mask);
           } else {
             if (randomPoolPointer === RANDOM_POOL_SIZE) {
               if (randomPool === void 0) {
@@ -10305,15 +10305,15 @@ var require_sender = __commonJS({
         }
         let dataLength;
         if (typeof data === "string") {
-          if ((!options.mask || skipMasking) && options[kByteLength] !== void 0) {
-            dataLength = options[kByteLength];
+          if ((!options2.mask || skipMasking) && options2[kByteLength] !== void 0) {
+            dataLength = options2[kByteLength];
           } else {
             data = Buffer.from(data);
             dataLength = data.length;
           }
         } else {
           dataLength = data.length;
-          merge2 = options.mask && options.readOnly && !skipMasking;
+          merge2 = options2.mask && options2.readOnly && !skipMasking;
         }
         let payloadLength = dataLength;
         if (dataLength >= 65536) {
@@ -10324,8 +10324,8 @@ var require_sender = __commonJS({
           payloadLength = 126;
         }
         const target = Buffer.allocUnsafe(merge2 ? dataLength + offset : offset);
-        target[0] = options.fin ? options.opcode | 128 : options.opcode;
-        if (options.rsv1) target[0] |= 64;
+        target[0] = options2.fin ? options2.opcode | 128 : options2.opcode;
+        if (options2.rsv1) target[0] |= 64;
         target[1] = payloadLength;
         if (payloadLength === 126) {
           target.writeUInt16BE(dataLength, 2);
@@ -10333,7 +10333,7 @@ var require_sender = __commonJS({
           target[2] = target[3] = 0;
           target.writeUIntBE(dataLength, 4, 6);
         }
-        if (!options.mask) {
+        if (!options2.mask) {
           return dataLength ? [target, data] : [target];
         }
         target[1] |= 128;
@@ -10383,7 +10383,7 @@ var require_sender = __commonJS({
             throw new TypeError("Second argument must be a string or a Uint8Array");
           }
         }
-        const options = {
+        const options2 = {
           [kByteLength]: buf.length,
           fin: true,
           generateMask: this._generateMask,
@@ -10394,9 +10394,9 @@ var require_sender = __commonJS({
           rsv1: false
         };
         if (this._state !== DEFAULT) {
-          this.enqueue([this.dispatch, buf, false, options, cb]);
+          this.enqueue([this.dispatch, buf, false, options2, cb]);
         } else {
-          this.sendFrame(_Sender.frame(buf, options), cb);
+          this.sendFrame(_Sender.frame(buf, options2), cb);
         }
       }
       /**
@@ -10424,7 +10424,7 @@ var require_sender = __commonJS({
         if (byteLength > 125) {
           throw new RangeError("The data size must not be greater than 125 bytes");
         }
-        const options = {
+        const options2 = {
           [kByteLength]: byteLength,
           fin: true,
           generateMask: this._generateMask,
@@ -10436,14 +10436,14 @@ var require_sender = __commonJS({
         };
         if (isBlob(data)) {
           if (this._state !== DEFAULT) {
-            this.enqueue([this.getBlobData, data, false, options, cb]);
+            this.enqueue([this.getBlobData, data, false, options2, cb]);
           } else {
-            this.getBlobData(data, false, options, cb);
+            this.getBlobData(data, false, options2, cb);
           }
         } else if (this._state !== DEFAULT) {
-          this.enqueue([this.dispatch, data, false, options, cb]);
+          this.enqueue([this.dispatch, data, false, options2, cb]);
         } else {
-          this.sendFrame(_Sender.frame(data, options), cb);
+          this.sendFrame(_Sender.frame(data, options2), cb);
         }
       }
       /**
@@ -10471,7 +10471,7 @@ var require_sender = __commonJS({
         if (byteLength > 125) {
           throw new RangeError("The data size must not be greater than 125 bytes");
         }
-        const options = {
+        const options2 = {
           [kByteLength]: byteLength,
           fin: true,
           generateMask: this._generateMask,
@@ -10483,14 +10483,14 @@ var require_sender = __commonJS({
         };
         if (isBlob(data)) {
           if (this._state !== DEFAULT) {
-            this.enqueue([this.getBlobData, data, false, options, cb]);
+            this.enqueue([this.getBlobData, data, false, options2, cb]);
           } else {
-            this.getBlobData(data, false, options, cb);
+            this.getBlobData(data, false, options2, cb);
           }
         } else if (this._state !== DEFAULT) {
-          this.enqueue([this.dispatch, data, false, options, cb]);
+          this.enqueue([this.dispatch, data, false, options2, cb]);
         } else {
-          this.sendFrame(_Sender.frame(data, options), cb);
+          this.sendFrame(_Sender.frame(data, options2), cb);
         }
       }
       /**
@@ -10509,10 +10509,10 @@ var require_sender = __commonJS({
        * @param {Function} [cb] Callback
        * @public
        */
-      send(data, options, cb) {
+      send(data, options2, cb) {
         const perMessageDeflate = this._extensions[PerMessageDeflate2.extensionName];
-        let opcode = options.binary ? 2 : 1;
-        let rsv1 = options.compress;
+        let opcode = options2.binary ? 2 : 1;
+        let rsv1 = options2.compress;
         let byteLength;
         let readOnly;
         if (typeof data === "string") {
@@ -10536,12 +10536,12 @@ var require_sender = __commonJS({
           rsv1 = false;
           opcode = 0;
         }
-        if (options.fin) this._firstFragment = true;
+        if (options2.fin) this._firstFragment = true;
         const opts = {
           [kByteLength]: byteLength,
-          fin: options.fin,
+          fin: options2.fin,
           generateMask: this._generateMask,
-          mask: options.mask,
+          mask: options2.mask,
           maskBuffer: this._maskBuffer,
           opcode,
           readOnly,
@@ -10582,8 +10582,8 @@ var require_sender = __commonJS({
        * @param {Function} [cb] Callback
        * @private
        */
-      getBlobData(blob, compress, options, cb) {
-        this._bufferedBytes += options[kByteLength];
+      getBlobData(blob, compress, options2, cb) {
+        this._bufferedBytes += options2[kByteLength];
         this._state = GET_BLOB_DATA;
         blob.arrayBuffer().then((arrayBuffer) => {
           if (this._socket.destroyed) {
@@ -10593,14 +10593,14 @@ var require_sender = __commonJS({
             process.nextTick(callCallbacks, this, err2, cb);
             return;
           }
-          this._bufferedBytes -= options[kByteLength];
+          this._bufferedBytes -= options2[kByteLength];
           const data = toBuffer(arrayBuffer);
           if (!compress) {
             this._state = DEFAULT;
-            this.sendFrame(_Sender.frame(data, options), cb);
+            this.sendFrame(_Sender.frame(data, options2), cb);
             this.dequeue();
           } else {
-            this.dispatch(data, compress, options, cb);
+            this.dispatch(data, compress, options2, cb);
           }
         }).catch((err2) => {
           process.nextTick(onError, this, err2, cb);
@@ -10629,15 +10629,15 @@ var require_sender = __commonJS({
        * @param {Function} [cb] Callback
        * @private
        */
-      dispatch(data, compress, options, cb) {
+      dispatch(data, compress, options2, cb) {
         if (!compress) {
-          this.sendFrame(_Sender.frame(data, options), cb);
+          this.sendFrame(_Sender.frame(data, options2), cb);
           return;
         }
         const perMessageDeflate = this._extensions[PerMessageDeflate2.extensionName];
-        this._bufferedBytes += options[kByteLength];
+        this._bufferedBytes += options2[kByteLength];
         this._state = DEFLATING;
-        perMessageDeflate.compress(data, options.fin, (_, buf) => {
+        perMessageDeflate.compress(data, options2.fin, (_, buf) => {
           if (this._socket.destroyed) {
             const err2 = new Error(
               "The socket was closed while data was being compressed"
@@ -10645,10 +10645,10 @@ var require_sender = __commonJS({
             callCallbacks(this, err2, cb);
             return;
           }
-          this._bufferedBytes -= options[kByteLength];
+          this._bufferedBytes -= options2[kByteLength];
           this._state = DEFAULT;
-          options.readOnly = false;
-          this.sendFrame(_Sender.frame(buf, options), cb);
+          options2.readOnly = false;
+          this.sendFrame(_Sender.frame(buf, options2), cb);
           this.dequeue();
         });
       }
@@ -10761,11 +10761,11 @@ var require_event_target = __commonJS({
        * @param {Boolean} [options.wasClean=false] Indicates whether or not the
        *     connection was cleanly closed
        */
-      constructor(type, options = {}) {
+      constructor(type, options2 = {}) {
         super(type);
-        this[kCode] = options.code === void 0 ? 0 : options.code;
-        this[kReason] = options.reason === void 0 ? "" : options.reason;
-        this[kWasClean] = options.wasClean === void 0 ? false : options.wasClean;
+        this[kCode] = options2.code === void 0 ? 0 : options2.code;
+        this[kReason] = options2.reason === void 0 ? "" : options2.reason;
+        this[kWasClean] = options2.wasClean === void 0 ? false : options2.wasClean;
       }
       /**
        * @type {Number}
@@ -10799,10 +10799,10 @@ var require_event_target = __commonJS({
        * @param {*} [options.error=null] The error that generated this event
        * @param {String} [options.message=''] The error message
        */
-      constructor(type, options = {}) {
+      constructor(type, options2 = {}) {
         super(type);
-        this[kError] = options.error === void 0 ? null : options.error;
-        this[kMessage] = options.message === void 0 ? "" : options.message;
+        this[kError] = options2.error === void 0 ? null : options2.error;
+        this[kMessage] = options2.message === void 0 ? "" : options2.message;
       }
       /**
        * @type {*}
@@ -10828,9 +10828,9 @@ var require_event_target = __commonJS({
        *     attributes via object members of the same name
        * @param {*} [options.data=null] The message content
        */
-      constructor(type, options = {}) {
+      constructor(type, options2 = {}) {
         super(type);
-        this[kData] = options.data === void 0 ? null : options.data;
+        this[kData] = options2.data === void 0 ? null : options2.data;
       }
       /**
        * @type {*}
@@ -10853,9 +10853,9 @@ var require_event_target = __commonJS({
        *     the listener would be automatically removed when invoked.
        * @public
        */
-      addEventListener(type, handler, options = {}) {
+      addEventListener(type, handler, options2 = {}) {
         for (const listener of this.listeners(type)) {
-          if (!options[kForOnEventAttribute] && listener[kListener] === handler && !listener[kForOnEventAttribute]) {
+          if (!options2[kForOnEventAttribute] && listener[kListener] === handler && !listener[kForOnEventAttribute]) {
             return;
           }
         }
@@ -10896,9 +10896,9 @@ var require_event_target = __commonJS({
         } else {
           return;
         }
-        wrapper[kForOnEventAttribute] = !!options[kForOnEventAttribute];
+        wrapper[kForOnEventAttribute] = !!options2[kForOnEventAttribute];
         wrapper[kListener] = handler;
-        if (options.once) {
+        if (options2.once) {
           this.once(type, wrapper);
         } else {
           this.on(type, wrapper);
@@ -11135,7 +11135,7 @@ var require_websocket = __commonJS({
        * @param {(String|String[])} [protocols] The subprotocols
        * @param {Object} [options] Connection options
        */
-      constructor(address, protocols, options) {
+      constructor(address, protocols, options2) {
         super();
         this._binaryType = BINARY_TYPES[0];
         this._closeCode = 1006;
@@ -11156,38 +11156,38 @@ var require_websocket = __commonJS({
           this._isServer = false;
           this._redirects = 0;
           if (protocols === void 0) {
-            if (!options || options.protocols === void 0) {
+            if (!options2 || options2.protocols === void 0) {
               protocols = [];
-            } else if (Array.isArray(options.protocols)) {
-              protocols = options.protocols;
+            } else if (Array.isArray(options2.protocols)) {
+              protocols = options2.protocols;
             } else {
-              protocols = [options.protocols];
+              protocols = [options2.protocols];
             }
           } else if (!Array.isArray(protocols)) {
             if (typeof protocols === "object" && protocols !== null) {
-              options = protocols;
-              if (options.protocols === void 0) {
+              options2 = protocols;
+              if (options2.protocols === void 0) {
                 protocols = [];
-              } else if (Array.isArray(options.protocols)) {
-                protocols = options.protocols;
+              } else if (Array.isArray(options2.protocols)) {
+                protocols = options2.protocols;
               } else {
-                protocols = [options.protocols];
+                protocols = [options2.protocols];
               }
             } else {
               protocols = [protocols];
             }
           }
-          options = initAsClient(this, address, protocols, options);
+          options2 = initAsClient(this, address, protocols, options2);
         } else {
           this._isServer = true;
         }
-        if (options.autoPong) {
+        if (options2.autoPong) {
           this._autoPong = true;
           this._autoPongComplete = () => autoPongComplete(this);
           this._pendingAutoPongs = 0;
-          this._maxPendingAutoPongs = options.maxPendingAutoPongs | 0;
+          this._maxPendingAutoPongs = options2.maxPendingAutoPongs | 0;
         }
-        this._closeTimeout = options.closeTimeout;
+        this._closeTimeout = options2.closeTimeout;
       }
       /**
        * For historical reasons, the custom "nodebuffer" type is used by the default
@@ -11288,18 +11288,18 @@ var require_websocket = __commonJS({
        *     not to skip UTF-8 validation for text and close messages
        * @private
        */
-      setSocket(socket, head, options) {
+      setSocket(socket, head, options2) {
         const receiver = new Receiver2({
-          allowSynchronousEvents: options.allowSynchronousEvents,
+          allowSynchronousEvents: options2.allowSynchronousEvents,
           binaryType: this.binaryType,
           extensions: this._extensions,
           isServer: this._isServer,
-          maxBufferedChunks: options.maxBufferedChunks,
-          maxFragments: options.maxFragments,
-          maxPayload: options.maxPayload,
-          skipUTF8Validation: options.skipUTF8Validation
+          maxBufferedChunks: options2.maxBufferedChunks,
+          maxFragments: options2.maxFragments,
+          maxPayload: options2.maxPayload,
+          skipUTF8Validation: options2.skipUTF8Validation
         });
-        const sender = new Sender2(socket, this._extensions, options.generateMask);
+        const sender = new Sender2(socket, this._extensions, options2.generateMask);
         this._receiver = receiver;
         this._sender = sender;
         this._socket = socket;
@@ -11477,13 +11477,13 @@ var require_websocket = __commonJS({
        * @param {Function} [cb] Callback which is executed when data is written out
        * @public
        */
-      send(data, options, cb) {
+      send(data, options2, cb) {
         if (this.readyState === _WebSocket.CONNECTING) {
           throw new Error("WebSocket is not open: readyState 0 (CONNECTING)");
         }
-        if (typeof options === "function") {
-          cb = options;
-          options = {};
+        if (typeof options2 === "function") {
+          cb = options2;
+          options2 = {};
         }
         if (typeof data === "number") data = data.toString();
         if (this.readyState !== _WebSocket.OPEN) {
@@ -11495,7 +11495,7 @@ var require_websocket = __commonJS({
           mask: !this._isServer,
           compress: true,
           fin: true,
-          ...options
+          ...options2
         };
         if (!this._extensions[PerMessageDeflate2.extensionName]) {
           opts.compress = false;
@@ -11589,7 +11589,7 @@ var require_websocket = __commonJS({
     WebSocket2.prototype.addEventListener = addEventListener;
     WebSocket2.prototype.removeEventListener = removeEventListener;
     module.exports = WebSocket2;
-    function initAsClient(websocket, address, protocols, options) {
+    function initAsClient(websocket, address, protocols, options2) {
       const opts = {
         allowSynchronousEvents: true,
         autoPong: true,
@@ -11603,7 +11603,7 @@ var require_websocket = __commonJS({
         perMessageDeflate: true,
         followRedirects: false,
         maxRedirects: 10,
-        ...options,
+        ...options2,
         socketPath: void 0,
         hostname: void 0,
         protocol: void 0,
@@ -11720,11 +11720,11 @@ var require_websocket = __commonJS({
           websocket._originalIpc = isIpcUrl;
           websocket._originalSecure = isSecure;
           websocket._originalHostOrSocketPath = isIpcUrl ? opts.socketPath : parsedUrl.host;
-          const headers = options && options.headers;
-          options = { ...options, headers: {} };
+          const headers = options2 && options2.headers;
+          options2 = { ...options2, headers: {} };
           if (headers) {
             for (const [key3, value] of Object.entries(headers)) {
-              options.headers[key3.toLowerCase()] = value;
+              options2.headers[key3.toLowerCase()] = value;
             }
           }
         } else if (websocket.listenerCount("redirect") === 0) {
@@ -11736,8 +11736,8 @@ var require_websocket = __commonJS({
             opts.auth = void 0;
           }
         }
-        if (opts.auth && !options.headers.authorization) {
-          options.headers.authorization = "Basic " + Buffer.from(opts.auth).toString("base64");
+        if (opts.auth && !options2.headers.authorization) {
+          options2.headers.authorization = "Basic " + Buffer.from(opts.auth).toString("base64");
         }
         try {
           req = websocket._req = request(opts);
@@ -11779,7 +11779,7 @@ var require_websocket = __commonJS({
             emitErrorAndClose(websocket, err2);
             return;
           }
-          initAsClient(websocket, addr, protocols, options);
+          initAsClient(websocket, addr, protocols, options2);
         } else if (!websocket.emit("unexpected-response", req, res)) {
           abortHandshake(
             websocket,
@@ -11870,16 +11870,16 @@ var require_websocket = __commonJS({
       websocket.emit("error", err2);
       websocket.emitClose();
     }
-    function netConnect(options) {
-      options.path = options.socketPath;
-      return net.connect(options);
+    function netConnect(options2) {
+      options2.path = options2.socketPath;
+      return net.connect(options2);
     }
-    function tlsConnect(options) {
-      options.path = void 0;
-      if (!options.servername && options.servername !== "") {
-        options.servername = net.isIP(options.host) ? "" : options.host;
+    function tlsConnect(options2) {
+      options2.path = void 0;
+      if (!options2.servername && options2.servername !== "") {
+        options2.servername = net.isIP(options2.host) ? "" : options2.host;
       }
-      return tls.connect(options);
+      return tls.connect(options2);
     }
     function abortHandshake(websocket, stream, message) {
       websocket._readyState = WebSocket2.CLOSING;
@@ -12053,10 +12053,10 @@ var require_stream = __commonJS({
         this.emit("error", err2);
       }
     }
-    function createWebSocketStream2(ws, options) {
+    function createWebSocketStream2(ws, options2) {
       let terminateOnDestroy = true;
       const duplex = new Duplex({
-        ...options,
+        ...options2,
         autoDestroy: false,
         emitClose: false,
         objectMode: false,
@@ -12233,9 +12233,9 @@ var require_websocket_server = __commonJS({
        *     class to use. It must be the `WebSocket` class or class that extends it
        * @param {Function} [callback] A listener for the `listening` event
        */
-      constructor(options, callback) {
+      constructor(options2, callback) {
         super();
-        options = {
+        options2 = {
           allowSynchronousEvents: true,
           autoPong: true,
           maxBufferedChunks: 256 * 1024,
@@ -12256,14 +12256,14 @@ var require_websocket_server = __commonJS({
           path: null,
           port: null,
           WebSocket: WebSocket2,
-          ...options
+          ...options2
         };
-        if (options.port == null && !options.server && !options.noServer || options.port != null && (options.server || options.noServer) || options.server && options.noServer) {
+        if (options2.port == null && !options2.server && !options2.noServer || options2.port != null && (options2.server || options2.noServer) || options2.server && options2.noServer) {
           throw new TypeError(
             'One and only one of the "port", "server", or "noServer" options must be specified'
           );
         }
-        if (options.port != null) {
+        if (options2.port != null) {
           this._server = http2.createServer((req, res) => {
             const body = http2.STATUS_CODES[426];
             res.writeHead(426, {
@@ -12273,13 +12273,13 @@ var require_websocket_server = __commonJS({
             res.end(body);
           });
           this._server.listen(
-            options.port,
-            options.host,
-            options.backlog,
+            options2.port,
+            options2.host,
+            options2.backlog,
             callback
           );
-        } else if (options.server) {
-          this._server = options.server;
+        } else if (options2.server) {
+          this._server = options2.server;
         }
         if (this._server) {
           const emitConnection = this.emit.bind(this, "connection");
@@ -12291,12 +12291,12 @@ var require_websocket_server = __commonJS({
             }
           });
         }
-        if (options.perMessageDeflate === true) options.perMessageDeflate = {};
-        if (options.clientTracking) {
+        if (options2.perMessageDeflate === true) options2.perMessageDeflate = {};
+        if (options2.clientTracking) {
           this.clients = /* @__PURE__ */ new Set();
           this._shouldEmitClose = false;
         }
-        this.options = options;
+        this.options = options2;
         this._state = RUNNING;
       }
       /**
@@ -14902,48 +14902,48 @@ var ZodString = class _ZodString2 extends ZodType {
       ...errorUtil.errToObj(message)
     });
   }
-  jwt(options) {
-    return this._addCheck({ kind: "jwt", ...errorUtil.errToObj(options) });
+  jwt(options2) {
+    return this._addCheck({ kind: "jwt", ...errorUtil.errToObj(options2) });
   }
-  ip(options) {
-    return this._addCheck({ kind: "ip", ...errorUtil.errToObj(options) });
+  ip(options2) {
+    return this._addCheck({ kind: "ip", ...errorUtil.errToObj(options2) });
   }
-  cidr(options) {
-    return this._addCheck({ kind: "cidr", ...errorUtil.errToObj(options) });
+  cidr(options2) {
+    return this._addCheck({ kind: "cidr", ...errorUtil.errToObj(options2) });
   }
-  datetime(options) {
-    if (typeof options === "string") {
+  datetime(options2) {
+    if (typeof options2 === "string") {
       return this._addCheck({
         kind: "datetime",
         precision: null,
         offset: false,
         local: false,
-        message: options
+        message: options2
       });
     }
     return this._addCheck({
       kind: "datetime",
-      precision: typeof options?.precision === "undefined" ? null : options?.precision,
-      offset: options?.offset ?? false,
-      local: options?.local ?? false,
-      ...errorUtil.errToObj(options?.message)
+      precision: typeof options2?.precision === "undefined" ? null : options2?.precision,
+      offset: options2?.offset ?? false,
+      local: options2?.local ?? false,
+      ...errorUtil.errToObj(options2?.message)
     });
   }
   date(message) {
     return this._addCheck({ kind: "date", message });
   }
-  time(options) {
-    if (typeof options === "string") {
+  time(options2) {
+    if (typeof options2 === "string") {
       return this._addCheck({
         kind: "time",
         precision: null,
-        message: options
+        message: options2
       });
     }
     return this._addCheck({
       kind: "time",
-      precision: typeof options?.precision === "undefined" ? null : options?.precision,
-      ...errorUtil.errToObj(options?.message)
+      precision: typeof options2?.precision === "undefined" ? null : options2?.precision,
+      ...errorUtil.errToObj(options2?.message)
     });
   }
   duration(message) {
@@ -14956,12 +14956,12 @@ var ZodString = class _ZodString2 extends ZodType {
       ...errorUtil.errToObj(message)
     });
   }
-  includes(value, options) {
+  includes(value, options2) {
     return this._addCheck({
       kind: "includes",
       value,
-      position: options?.position,
-      ...errorUtil.errToObj(options?.message)
+      position: options2?.position,
+      ...errorUtil.errToObj(options2?.message)
     });
   }
   startsWith(value, message) {
@@ -16245,7 +16245,7 @@ ZodObject.lazycreate = (shape, params) => {
 var ZodUnion = class extends ZodType {
   _parse(input2) {
     const { ctx } = this._processInputParams(input2);
-    const options = this._def.options;
+    const options2 = this._def.options;
     function handleResults(results) {
       for (const result3 of results) {
         if (result3.result.status === "valid") {
@@ -16266,7 +16266,7 @@ var ZodUnion = class extends ZodType {
       return INVALID;
     }
     if (ctx.common.async) {
-      return Promise.all(options.map(async (option) => {
+      return Promise.all(options2.map(async (option) => {
         const childCtx = {
           ...ctx,
           common: {
@@ -16287,7 +16287,7 @@ var ZodUnion = class extends ZodType {
     } else {
       let dirty = void 0;
       const issues = [];
-      for (const option of options) {
+      for (const option of options2) {
         const childCtx = {
           ...ctx,
           common: {
@@ -16417,9 +16417,9 @@ var ZodDiscriminatedUnion = class _ZodDiscriminatedUnion extends ZodType {
    * @param types an array of object schemas
    * @param params
    */
-  static create(discriminator, options, params) {
+  static create(discriminator, options2, params) {
     const optionsMap = /* @__PURE__ */ new Map();
-    for (const type of options) {
+    for (const type of options2) {
       const discriminatorValues = getDiscriminator(type.shape[discriminator]);
       if (!discriminatorValues.length) {
         throw new Error(`A discriminator value for key \`${discriminator}\` could not be extracted from all schema options`);
@@ -16434,7 +16434,7 @@ var ZodDiscriminatedUnion = class _ZodDiscriminatedUnion extends ZodType {
     return new _ZodDiscriminatedUnion({
       typeName: ZodFirstPartyTypeKind.ZodDiscriminatedUnion,
       discriminator,
-      options,
+      options: options2,
       optionsMap,
       ...processCreateParams(params)
     });
@@ -18762,12 +18762,12 @@ function $constructor(name, initializer3, proto, params) {
     inst._zod.traits.add(name);
     initializer3(inst, def);
     if (initialized) {
-      const own4 = Object.getPrototypeOf(inst);
+      const own5 = Object.getPrototypeOf(inst);
       const ctorProto = inst._zod.constr.prototype;
-      let up = own4;
+      let up = own5;
       while (up && up !== ctorProto)
         up = Object.getPrototypeOf(up);
-      const target = up ?? own4;
+      const target = up ?? own5;
       if (!initialized.has(target)) {
         initialized.add(target);
         members(target, protoMembers);
@@ -22125,20 +22125,20 @@ function leafPattern(schema) {
     return "(?!)";
   if (minimum !== void 0 || maximum !== void 0)
     return string({ minimum, maximum }).source;
-  const own4 = schema._zod.pattern;
-  return (isInt && own4 === number ? integer : own4)?.source;
+  const own5 = schema._zod.pattern;
+  return (isInt && own5 === number ? integer : own5)?.source;
 }
 function partPattern(schema) {
   const def = schema._zod.def;
-  const own4 = schema._zod.pattern?.source;
+  const own5 = schema._zod.pattern?.source;
   const inner = def.innerType ?? schema._zod.innerType;
   if (inner) {
     const before = inner._zod.pattern?.source;
     const after = partPattern(inner);
-    if (own4 && before && after && after !== before) {
-      return own4.replace(cleanRegex(before), () => cleanRegex(after));
+    if (own5 && before && after && after !== before) {
+      return own5.replace(cleanRegex(before), () => cleanRegex(after));
     }
-    return own4;
+    return own5;
   }
   if (def.options) {
     const sources = def.options.map(partPattern);
@@ -30239,14 +30239,14 @@ function compileValidator(schema, parser) {
     return parser;
   }
 }
-function compile(schema, options) {
+function compile(schema, options2) {
   try {
     const parser = compileFn(schema);
     const clone3 = withParser(schema, parser);
     clone3._zod.bag.validator = compileValidator(schema, parser);
     return clone3;
   } catch (err2) {
-    if (options?.strict)
+    if (options2?.strict)
       throw err2;
     return schema;
   }
@@ -30306,7 +30306,7 @@ function installCompiledUserMethods(target, source, parser) {
     };
   }
 }
-function compileFn(schema, options) {
+function compileFn(schema, options2) {
   let recursive2 = true;
   try {
     recursive2 = isRecursiveSchema(schema);
@@ -30322,12 +30322,12 @@ function compileFn(schema, options) {
     definite: true
   };
   const doc = new Doc(["input"]);
-  const outputAccessor = generateCheck(doc, ctx, schema, "input", !options?.assertOnly);
+  const outputAccessor = generateCheck(doc, ctx, schema, "input", !options2?.assertOnly);
   doc.write(outputAccessor === null ? `return true;` : `return ${outputAccessor};`);
   const constantNames = ["INVALID", ...ctx.constants.keys()];
   const constantValues = [INVALID2, ...ctx.constants.values()];
   const code = doc.content.join("\n");
-  const fullCode = options?.debug ? constantNames.length > 0 ? `// Constants: ${constantNames.join(", ")}
+  const fullCode = options2?.debug ? constantNames.length > 0 ? `// Constants: ${constantNames.join(", ")}
 ${code}` : code : "";
   const F = Function;
   const factoryCode = `return (input) => {
@@ -30340,7 +30340,7 @@ ${code}
   } catch (err2) {
     throw new ZodCompileUnsupportedError(`this schema (generated code failed to evaluate: ${err2.message})`);
   }
-  if (options?.debug) {
+  if (options2?.debug) {
     fn.code = fullCode;
   }
   fn.definite = ctx.definite;
@@ -31447,31 +31447,31 @@ function getTupleOptStart2(items, key2) {
 }
 function generateUnionCheck(doc, ctx, schema, accessor) {
   const def = schema._zod.def;
-  const options = def.options;
+  const options2 = def.options;
   if (def.discriminator) {
     return generateDiscriminatedUnionCheck(doc, ctx, def, accessor);
   }
   if (def.inclusive === false) {
     throw new ZodCompileUnsupportedError("exclusive unions (z.xor)");
   }
-  if (options.length === 0) {
+  if (options2.length === 0) {
     doc.write("return INVALID;");
     return accessor;
   }
-  if (options.length === 1) {
-    return generateCheck(doc, ctx, options[0], accessor);
+  if (options2.length === 1) {
+    return generateCheck(doc, ctx, options2[0], accessor);
   }
-  const allLiterals = options.every((opt2) => opt2._zod.def.type === "literal" && !opt2._zod.def.checks?.length);
+  const allLiterals = options2.every((opt2) => opt2._zod.def.type === "literal" && !opt2._zod.def.checks?.length);
   if (allLiterals) {
-    const values = new Set(options.flatMap((opt2) => opt2._zod.def.values));
+    const values = new Set(options2.flatMap((opt2) => opt2._zod.def.values));
     const valuesConst = addConstant(ctx, values);
     doc.write(`if (!${valuesConst}.has(${accessor})) return INVALID;`);
     return accessor;
   }
   const outputVar = newVar(ctx);
   doc.write(`let ${outputVar};`);
-  for (let i = 0; i < options.length; i++) {
-    const opt2 = options[i];
+  for (let i = 0; i < options2.length; i++) {
+    const opt2 = options2[i];
     if (i === 0) {
       doc.write(`${outputVar} = (() => {`);
     } else {
@@ -32542,26 +32542,26 @@ function _array(Class2, element, params) {
   });
 }
 // @__NO_SIDE_EFFECTS__
-function _union(Class2, options, params) {
+function _union(Class2, options2, params) {
   return new Class2({
     type: "union",
-    options,
+    options: options2,
     ...normalizeParams(params)
   });
 }
-function _xor(Class2, options, params) {
+function _xor(Class2, options2, params) {
   return new Class2({
     type: "union",
-    options,
+    options: options2,
     inclusive: false,
     ...normalizeParams(params)
   });
 }
 // @__NO_SIDE_EFFECTS__
-function _discriminatedUnion(Class2, discriminator, options, params) {
+function _discriminatedUnion(Class2, discriminator, options2, params) {
   return new Class2({
     type: "union",
-    options,
+    options: options2,
     discriminator,
     ...normalizeParams(params)
   });
@@ -33083,11 +33083,11 @@ Set the \`cycles\` parameter to \`"ref"\` to resolve cyclical schemas with defs.
     ctx.sharedDefsExtractedFor = ctx.external;
 }
 function compactTypeUnion(schema) {
-  const options = schema.anyOf;
-  if (!Array.isArray(options) || options.length === 0 || schema.type !== void 0)
+  const options2 = schema.anyOf;
+  if (!Array.isArray(options2) || options2.length === 0 || schema.type !== void 0)
     return;
   const types2 = [];
-  for (const option of options) {
+  for (const option of options2) {
     if (!option || typeof option !== "object")
       return;
     compactTypeUnion(option);
@@ -33791,14 +33791,14 @@ var objectProcessor = (schema, ctx, _json, params) => {
 var unionProcessor = (schema, ctx, json4, params) => {
   const def = schema._zod.def;
   const isExclusive = def.inclusive === false;
-  const options = def.options.map((x, i) => processSchema(x, ctx, {
+  const options2 = def.options.map((x, i) => processSchema(x, ctx, {
     ...params,
     path: [...params.path, isExclusive ? "oneOf" : "anyOf", i]
   }));
   if (isExclusive) {
-    json4.oneOf = options;
+    json4.oneOf = options2;
   } else {
-    json4.anyOf = options;
+    json4.anyOf = options2;
   }
 };
 var intersectionProcessor = (schema, ctx, json4, params) => {
@@ -36056,10 +36056,10 @@ var ZodUnion2 = /* @__PURE__ */ $constructor("ZodUnion", (inst, def) => {
   inst._zod.processJSONSchema = (ctx, json4, params) => unionProcessor(inst, ctx, json4, params);
   inst.options = def.options;
 });
-function union(options, params) {
+function union(options2, params) {
   return new ZodUnion2({
     type: "union",
-    options,
+    options: options2,
     ...util_exports.normalizeParams(params)
   });
 }
@@ -36069,10 +36069,10 @@ var ZodXor = /* @__PURE__ */ $constructor("ZodXor", (inst, def) => {
   inst._zod.processJSONSchema = (ctx, json4, params) => unionProcessor(inst, ctx, json4, params);
   inst.options = def.options;
 });
-function xor(options, params) {
+function xor(options2, params) {
   return new ZodXor({
     type: "union",
-    options,
+    options: options2,
     inclusive: false,
     ...util_exports.normalizeParams(params)
   });
@@ -36081,10 +36081,10 @@ var ZodDiscriminatedUnion2 = /* @__PURE__ */ $constructor("ZodDiscriminatedUnion
   ZodUnion2.init(inst, def);
   $ZodDiscriminatedUnion.init(inst, def);
 });
-function discriminatedUnion(discriminator, options, params) {
+function discriminatedUnion(discriminator, options2, params) {
   return new ZodDiscriminatedUnion2({
     type: "union",
-    options,
+    options: options2,
     discriminator,
     ...util_exports.normalizeParams(params)
   });
@@ -37316,13 +37316,13 @@ function convertSchema(schema, ctx) {
   let baseSchema = convertBaseSchema(schema, ctx);
   const hasExplicitType = schema.type || schema.enum !== void 0 || schema.const !== void 0;
   if (schema.anyOf && Array.isArray(schema.anyOf)) {
-    const options = schema.anyOf.map((s) => convertSchema(s, ctx));
-    const anyOfUnion = z.union(options);
+    const options2 = schema.anyOf.map((s) => convertSchema(s, ctx));
+    const anyOfUnion = z.union(options2);
     baseSchema = hasExplicitType ? z.intersection(baseSchema, anyOfUnion) : anyOfUnion;
   }
   if (schema.oneOf && Array.isArray(schema.oneOf)) {
-    const options = schema.oneOf.map((s) => convertSchema(s, ctx));
-    const oneOfUnion = z.xor(options);
+    const options2 = schema.oneOf.map((s) => convertSchema(s, ctx));
+    const oneOfUnion = z.xor(options2);
     baseSchema = hasExplicitType ? z.intersection(baseSchema, oneOfUnion) : oneOfUnion;
   }
   if (schema.allOf && Array.isArray(schema.allOf)) {
@@ -39042,17 +39042,17 @@ var defaultOptions = {
   nameStrategy: "ref",
   openAiAnyTypeName: "OpenAiAnyType"
 };
-var getDefaultOptions = (options) => typeof options === "string" ? {
+var getDefaultOptions = (options2) => typeof options2 === "string" ? {
   ...defaultOptions,
-  name: options
+  name: options2
 } : {
   ...defaultOptions,
-  ...options
+  ...options2
 };
 
 // node_modules/zod-to-json-schema/dist/esm/Refs.js
-var getRefs = (options) => {
-  const _options = getDefaultOptions(options);
+var getRefs = (options2) => {
+  const _options = getDefaultOptions(options2);
   const currentPath = _options.name !== void 0 ? [..._options.basePath, _options.definitionPath, _options.name] : _options.basePath;
   return {
     ..._options,
@@ -39789,17 +39789,17 @@ var primitiveMappings = {
 function parseUnionDef(def, refs) {
   if (refs.target === "openApi3")
     return asAnyOf(def, refs);
-  const options = def.options instanceof Map ? Array.from(def.options.values()) : def.options;
-  if (options.every((x) => x._def.typeName in primitiveMappings && (!x._def.checks || !x._def.checks.length))) {
-    const types2 = options.reduce((types3, x) => {
+  const options2 = def.options instanceof Map ? Array.from(def.options.values()) : def.options;
+  if (options2.every((x) => x._def.typeName in primitiveMappings && (!x._def.checks || !x._def.checks.length))) {
+    const types2 = options2.reduce((types3, x) => {
       const type = primitiveMappings[x._def.typeName];
       return type && !types3.includes(type) ? [...types3, type] : types3;
     }, []);
     return {
       type: types2.length > 1 ? types2 : types2[0]
     };
-  } else if (options.every((x) => x._def.typeName === "ZodLiteral" && !x.description)) {
-    const types2 = options.reduce((acc, x) => {
+  } else if (options2.every((x) => x._def.typeName === "ZodLiteral" && !x.description)) {
+    const types2 = options2.reduce((acc, x) => {
       const type = typeof x._def.value;
       switch (type) {
         case "string":
@@ -39818,19 +39818,19 @@ function parseUnionDef(def, refs) {
           return acc;
       }
     }, []);
-    if (types2.length === options.length) {
+    if (types2.length === options2.length) {
       const uniqueTypes = types2.filter((x, i, a) => a.indexOf(x) === i);
       return {
         type: uniqueTypes.length > 1 ? uniqueTypes : uniqueTypes[0],
-        enum: options.reduce((acc, x) => {
+        enum: options2.reduce((acc, x) => {
           return acc.includes(x._def.value) ? acc : [...acc, x._def.value];
         }, [])
       };
     }
-  } else if (options.every((x) => x._def.typeName === "ZodEnum")) {
+  } else if (options2.every((x) => x._def.typeName === "ZodEnum")) {
     return {
       type: "string",
-      enum: options.reduce((acc, x) => [
+      enum: options2.reduce((acc, x) => [
         ...acc,
         ...x._def.values.filter((x2) => !acc.includes(x2))
       ], [])
@@ -40239,21 +40239,21 @@ var addMeta = (def, refs, jsonSchema) => {
 };
 
 // node_modules/zod-to-json-schema/dist/esm/zodToJsonSchema.js
-var zodToJsonSchema = (schema, options) => {
-  const refs = getRefs(options);
-  let definitions2 = typeof options === "object" && options.definitions ? Object.entries(options.definitions).reduce((acc, [name2, schema2]) => ({
+var zodToJsonSchema = (schema, options2) => {
+  const refs = getRefs(options2);
+  let definitions2 = typeof options2 === "object" && options2.definitions ? Object.entries(options2.definitions).reduce((acc, [name2, schema2]) => ({
     ...acc,
     [name2]: parseDef(schema2._def, {
       ...refs,
       currentPath: [...refs.basePath, refs.definitionPath, name2]
     }, true) ?? parseAnyDef(refs)
   }), {}) : void 0;
-  const name = typeof options === "string" ? options : options?.nameStrategy === "title" ? void 0 : options?.name;
+  const name = typeof options2 === "string" ? options2 : options2?.nameStrategy === "title" ? void 0 : options2?.name;
   const main = parseDef(schema._def, name === void 0 ? refs : {
     ...refs,
     currentPath: [...refs.basePath, refs.definitionPath, name]
   }, false) ?? parseAnyDef(refs);
-  const title = typeof options === "object" && options.name !== void 0 && options.nameStrategy === "title" ? options.name : void 0;
+  const title = typeof options2 === "object" && options2.name !== void 0 && options2.nameStrategy === "title" ? options2.name : void 0;
   if (title !== void 0) {
     main.title = title;
   }
@@ -40639,11 +40639,11 @@ var Protocol = class {
         }
         await this.notification(notification, notificationOptions);
       },
-      sendRequest: async (r, resultSchema, options) => {
+      sendRequest: async (r, resultSchema, options2) => {
         if (abortController.signal.aborted) {
           throw new McpError(ErrorCode.ConnectionClosed, "Request was cancelled");
         }
-        const requestOptions = { ...options, relatedRequestId: request.id };
+        const requestOptions = { ...options2, relatedRequestId: request.id };
         if (relatedTaskId && !requestOptions.relatedTask) {
           requestOptions.relatedTask = { taskId: relatedTaskId };
         }
@@ -40815,11 +40815,11 @@ var Protocol = class {
    *
    * @experimental Use `client.experimental.tasks.requestStream()` to access this method.
    */
-  async *requestStream(request, resultSchema, options) {
-    const { task } = options ?? {};
+  async *requestStream(request, resultSchema, options2) {
+    const { task } = options2 ?? {};
     if (!task) {
       try {
-        const result3 = await this.request(request, resultSchema, options);
+        const result3 = await this.request(request, resultSchema, options2);
         yield { type: "result", result: result3 };
       } catch (error62) {
         yield {
@@ -40831,7 +40831,7 @@ var Protocol = class {
     }
     let taskId;
     try {
-      const createResult = await this.request(request, CreateTaskResultSchema, options);
+      const createResult = await this.request(request, CreateTaskResultSchema, options2);
       if (createResult.task) {
         taskId = createResult.task.taskId;
         yield { type: "taskCreated", task: createResult.task };
@@ -40839,11 +40839,11 @@ var Protocol = class {
         throw new McpError(ErrorCode.InternalError, "Task creation did not return a task");
       }
       while (true) {
-        const task2 = await this.getTask({ taskId }, options);
+        const task2 = await this.getTask({ taskId }, options2);
         yield { type: "taskStatus", task: task2 };
         if (isTerminal(task2.status)) {
           if (task2.status === "completed") {
-            const result3 = await this.getTaskResult({ taskId }, resultSchema, options);
+            const result3 = await this.getTaskResult({ taskId }, resultSchema, options2);
             yield { type: "result", result: result3 };
           } else if (task2.status === "failed") {
             yield {
@@ -40859,13 +40859,13 @@ var Protocol = class {
           return;
         }
         if (task2.status === "input_required") {
-          const result3 = await this.getTaskResult({ taskId }, resultSchema, options);
+          const result3 = await this.getTaskResult({ taskId }, resultSchema, options2);
           yield { type: "result", result: result3 };
           return;
         }
         const pollInterval = task2.pollInterval ?? this._options?.defaultTaskPollInterval ?? 1e3;
         await new Promise((resolve2) => setTimeout(resolve2, pollInterval));
-        options?.signal?.throwIfAborted();
+        options2?.signal?.throwIfAborted();
       }
     } catch (error62) {
       yield {
@@ -40879,8 +40879,8 @@ var Protocol = class {
    *
    * Do not use this method to emit notifications! Use notification() instead.
    */
-  request(request, resultSchema, options) {
-    const { relatedRequestId, resumptionToken, onresumptiontoken, task, relatedTask } = options ?? {};
+  request(request, resultSchema, options2) {
+    const { relatedRequestId, resumptionToken, onresumptiontoken, task, relatedTask } = options2 ?? {};
     return new Promise((resolve2, reject) => {
       const earlyReject = (error62) => {
         reject(error62);
@@ -40900,15 +40900,15 @@ var Protocol = class {
           return;
         }
       }
-      options?.signal?.throwIfAborted();
+      options2?.signal?.throwIfAborted();
       const messageId = this._requestMessageId++;
       const jsonrpcRequest = {
         ...request,
         jsonrpc: "2.0",
         id: messageId
       };
-      if (options?.onprogress) {
-        this._progressHandlers.set(messageId, options.onprogress);
+      if (options2?.onprogress) {
+        this._progressHandlers.set(messageId, options2.onprogress);
         jsonrpcRequest.params = {
           ...request.params,
           _meta: {
@@ -40948,7 +40948,7 @@ var Protocol = class {
         reject(error62);
       };
       this._responseHandlers.set(messageId, (response) => {
-        if (options?.signal?.aborted) {
+        if (options2?.signal?.aborted) {
           return;
         }
         if (response instanceof Error) {
@@ -40965,12 +40965,12 @@ var Protocol = class {
           reject(error62);
         }
       });
-      options?.signal?.addEventListener("abort", () => {
-        cancel(options?.signal?.reason);
+      options2?.signal?.addEventListener("abort", () => {
+        cancel(options2?.signal?.reason);
       });
-      const timeout = options?.timeout ?? DEFAULT_REQUEST_TIMEOUT_MSEC;
+      const timeout = options2?.timeout ?? DEFAULT_REQUEST_TIMEOUT_MSEC;
       const timeoutHandler = () => cancel(McpError.fromError(ErrorCode.RequestTimeout, "Request timed out", { timeout }));
-      this._setupTimeout(messageId, timeout, options?.maxTotalTimeout, timeoutHandler, options?.resetTimeoutOnProgress ?? false);
+      this._setupTimeout(messageId, timeout, options2?.maxTotalTimeout, timeoutHandler, options2?.resetTimeoutOnProgress ?? false);
       const relatedTaskId = relatedTask?.taskId;
       if (relatedTaskId) {
         const responseResolver = (response) => {
@@ -41003,42 +41003,42 @@ var Protocol = class {
    *
    * @experimental Use `client.experimental.tasks.getTask()` to access this method.
    */
-  async getTask(params, options) {
-    return this.request({ method: "tasks/get", params }, GetTaskResultSchema, options);
+  async getTask(params, options2) {
+    return this.request({ method: "tasks/get", params }, GetTaskResultSchema, options2);
   }
   /**
    * Retrieves the result of a completed task.
    *
    * @experimental Use `client.experimental.tasks.getTaskResult()` to access this method.
    */
-  async getTaskResult(params, resultSchema, options) {
-    return this.request({ method: "tasks/result", params }, resultSchema, options);
+  async getTaskResult(params, resultSchema, options2) {
+    return this.request({ method: "tasks/result", params }, resultSchema, options2);
   }
   /**
    * Lists tasks, optionally starting from a pagination cursor.
    *
    * @experimental Use `client.experimental.tasks.listTasks()` to access this method.
    */
-  async listTasks(params, options) {
-    return this.request({ method: "tasks/list", params }, ListTasksResultSchema, options);
+  async listTasks(params, options2) {
+    return this.request({ method: "tasks/list", params }, ListTasksResultSchema, options2);
   }
   /**
    * Cancels a specific task.
    *
    * @experimental Use `client.experimental.tasks.cancelTask()` to access this method.
    */
-  async cancelTask(params, options) {
-    return this.request({ method: "tasks/cancel", params }, CancelTaskResultSchema, options);
+  async cancelTask(params, options2) {
+    return this.request({ method: "tasks/cancel", params }, CancelTaskResultSchema, options2);
   }
   /**
    * Emits a notification, which is a one-way message that does not expect a response.
    */
-  async notification(notification, options) {
+  async notification(notification, options2) {
     if (!this._transport) {
       throw new Error("Not connected");
     }
     this.assertNotificationCapability(notification.method);
-    const relatedTaskId = options?.relatedTask?.taskId;
+    const relatedTaskId = options2?.relatedTask?.taskId;
     if (relatedTaskId) {
       const jsonrpcNotification2 = {
         ...notification,
@@ -41047,7 +41047,7 @@ var Protocol = class {
           ...notification.params,
           _meta: {
             ...notification.params?._meta || {},
-            [RELATED_TASK_META_KEY]: options.relatedTask
+            [RELATED_TASK_META_KEY]: options2.relatedTask
           }
         }
       };
@@ -41059,7 +41059,7 @@ var Protocol = class {
       return;
     }
     const debouncedMethods = this._options?.debouncedNotificationMethods ?? [];
-    const canDebounce = debouncedMethods.includes(notification.method) && !notification.params && !options?.relatedRequestId && !options?.relatedTask;
+    const canDebounce = debouncedMethods.includes(notification.method) && !notification.params && !options2?.relatedRequestId && !options2?.relatedTask;
     if (canDebounce) {
       if (this._pendingDebouncedNotifications.has(notification.method)) {
         return;
@@ -41074,19 +41074,19 @@ var Protocol = class {
           ...notification,
           jsonrpc: "2.0"
         };
-        if (options?.relatedTask) {
+        if (options2?.relatedTask) {
           jsonrpcNotification2 = {
             ...jsonrpcNotification2,
             params: {
               ...jsonrpcNotification2.params,
               _meta: {
                 ...jsonrpcNotification2.params?._meta || {},
-                [RELATED_TASK_META_KEY]: options.relatedTask
+                [RELATED_TASK_META_KEY]: options2.relatedTask
               }
             }
           };
         }
-        this._transport?.send(jsonrpcNotification2, options).catch((error62) => this._onerror(error62));
+        this._transport?.send(jsonrpcNotification2, options2).catch((error62) => this._onerror(error62));
       });
       return;
     }
@@ -41094,19 +41094,19 @@ var Protocol = class {
       ...notification,
       jsonrpc: "2.0"
     };
-    if (options?.relatedTask) {
+    if (options2?.relatedTask) {
       jsonrpcNotification = {
         ...jsonrpcNotification,
         params: {
           ...jsonrpcNotification.params,
           _meta: {
             ...jsonrpcNotification.params?._meta || {},
-            [RELATED_TASK_META_KEY]: options.relatedTask
+            [RELATED_TASK_META_KEY]: options2.relatedTask
           }
         }
       };
     }
-    await this._transport.send(jsonrpcNotification, options);
+    await this._transport.send(jsonrpcNotification, options2);
   }
   /**
    * Registers a handler to invoke when this protocol object receives a request with the given method.
@@ -41406,8 +41406,8 @@ var ExperimentalServerTasks = class {
    *
    * @experimental
    */
-  requestStream(request, resultSchema, options) {
-    return this._server.requestStream(request, resultSchema, options);
+  requestStream(request, resultSchema, options2) {
+    return this._server.requestStream(request, resultSchema, options2);
   }
   /**
    * Sends a sampling request and returns an AsyncGenerator that yields response messages.
@@ -41452,7 +41452,7 @@ var ExperimentalServerTasks = class {
    *
    * @experimental
    */
-  createMessageStream(params, options) {
+  createMessageStream(params, options2) {
     const clientCapabilities = this._server.getClientCapabilities();
     if ((params.tools || params.toolChoice) && !clientCapabilities?.sampling?.tools) {
       throw new Error("Client does not support sampling tools capability.");
@@ -41483,7 +41483,7 @@ var ExperimentalServerTasks = class {
     return this.requestStream({
       method: "sampling/createMessage",
       params
-    }, CreateMessageResultSchema, options);
+    }, CreateMessageResultSchema, options2);
   }
   /**
    * Sends an elicitation request and returns an AsyncGenerator that yields response messages.
@@ -41527,7 +41527,7 @@ var ExperimentalServerTasks = class {
    *
    * @experimental
    */
-  elicitInputStream(params, options) {
+  elicitInputStream(params, options2) {
     const clientCapabilities = this._server.getClientCapabilities();
     const mode = params.mode ?? "form";
     switch (mode) {
@@ -41548,7 +41548,7 @@ var ExperimentalServerTasks = class {
     return this.requestStream({
       method: "elicitation/create",
       params: normalizedParams
-    }, ElicitResultSchema, options);
+    }, ElicitResultSchema, options2);
   }
   /**
    * Gets the current status of a task.
@@ -41559,8 +41559,8 @@ var ExperimentalServerTasks = class {
    *
    * @experimental
    */
-  async getTask(taskId, options) {
-    return this._server.getTask({ taskId }, options);
+  async getTask(taskId, options2) {
+    return this._server.getTask({ taskId }, options2);
   }
   /**
    * Retrieves the result of a completed task.
@@ -41572,8 +41572,8 @@ var ExperimentalServerTasks = class {
    *
    * @experimental
    */
-  async getTaskResult(taskId, resultSchema, options) {
-    return this._server.getTaskResult({ taskId }, resultSchema, options);
+  async getTaskResult(taskId, resultSchema, options2) {
+    return this._server.getTaskResult({ taskId }, resultSchema, options2);
   }
   /**
    * Lists tasks with optional pagination.
@@ -41584,8 +41584,8 @@ var ExperimentalServerTasks = class {
    *
    * @experimental
    */
-  async listTasks(cursor, options) {
-    return this._server.listTasks(cursor ? { cursor } : void 0, options);
+  async listTasks(cursor, options2) {
+    return this._server.listTasks(cursor ? { cursor } : void 0, options2);
   }
   /**
    * Cancels a running task.
@@ -41595,8 +41595,8 @@ var ExperimentalServerTasks = class {
    *
    * @experimental
    */
-  async cancelTask(taskId, options) {
-    return this._server.cancelTask({ taskId }, options);
+  async cancelTask(taskId, options2) {
+    return this._server.cancelTask({ taskId }, options2);
   }
 };
 
@@ -41640,8 +41640,8 @@ var Server = class extends Protocol {
   /**
    * Initializes this server with the given name and version information.
    */
-  constructor(_serverInfo, options) {
-    super(options);
+  constructor(_serverInfo, options2) {
+    super(options2);
     this._serverInfo = _serverInfo;
     this._loggingLevels = /* @__PURE__ */ new Map();
     this.LOG_LEVEL_SEVERITY = new Map(LoggingLevelSchema.options.map((level, index) => [level, index]));
@@ -41649,9 +41649,9 @@ var Server = class extends Protocol {
       const currentLevel = this._loggingLevels.get(sessionId);
       return currentLevel ? this.LOG_LEVEL_SEVERITY.get(level) < this.LOG_LEVEL_SEVERITY.get(currentLevel) : false;
     };
-    this._capabilities = options?.capabilities ?? {};
-    this._instructions = options?.instructions;
-    this._jsonSchemaValidator = options?.jsonSchemaValidator ?? new AjvJsonSchemaValidator();
+    this._capabilities = options2?.capabilities ?? {};
+    this._instructions = options2?.instructions;
+    this._jsonSchemaValidator = options2?.jsonSchemaValidator ?? new AjvJsonSchemaValidator();
     this.setRequestHandler(InitializeRequestSchema, (request) => this._oninitialize(request));
     this.setNotificationHandler(InitializedNotificationSchema, () => this.oninitialized?.());
     if (this._capabilities.logging) {
@@ -41876,7 +41876,7 @@ var Server = class extends Protocol {
     return this.request({ method: "ping" }, EmptyResultSchema);
   }
   // Implementation
-  async createMessage(params, options) {
+  async createMessage(params, options2) {
     if (params.tools || params.toolChoice) {
       if (!this._clientCapabilities?.sampling?.tools) {
         throw new Error("Client does not support sampling tools capability.");
@@ -41906,9 +41906,9 @@ var Server = class extends Protocol {
       }
     }
     if (params.tools) {
-      return this.request({ method: "sampling/createMessage", params }, CreateMessageResultWithToolsSchema, options);
+      return this.request({ method: "sampling/createMessage", params }, CreateMessageResultWithToolsSchema, options2);
     }
-    return this.request({ method: "sampling/createMessage", params }, CreateMessageResultSchema, options);
+    return this.request({ method: "sampling/createMessage", params }, CreateMessageResultSchema, options2);
   }
   /**
    * Creates an elicitation request for the given parameters.
@@ -41917,7 +41917,7 @@ var Server = class extends Protocol {
    * @param options Optional request options.
    * @returns The result of the elicitation request.
    */
-  async elicitInput(params, options) {
+  async elicitInput(params, options2) {
     const mode = params.mode ?? "form";
     switch (mode) {
       case "url": {
@@ -41925,14 +41925,14 @@ var Server = class extends Protocol {
           throw new Error("Client does not support url elicitation.");
         }
         const urlParams = params;
-        return this.request({ method: "elicitation/create", params: urlParams }, ElicitResultSchema, options);
+        return this.request({ method: "elicitation/create", params: urlParams }, ElicitResultSchema, options2);
       }
       case "form": {
         if (!this._clientCapabilities?.elicitation?.form) {
           throw new Error("Client does not support form elicitation.");
         }
         const formParams = params.mode === "form" ? params : { ...params, mode: "form" };
-        const result3 = await this.request({ method: "elicitation/create", params: formParams }, ElicitResultSchema, options);
+        const result3 = await this.request({ method: "elicitation/create", params: formParams }, ElicitResultSchema, options2);
         if (result3.action === "accept" && result3.content && formParams.requestedSchema) {
           try {
             const validator = this._jsonSchemaValidator.getValidator(formParams.requestedSchema);
@@ -41959,7 +41959,7 @@ var Server = class extends Protocol {
    * @param options Optional notification options. Useful when the completion notification should be related to a prior request.
    * @returns A function that emits the completion notification when awaited.
    */
-  createElicitationCompletionNotifier(elicitationId, options) {
+  createElicitationCompletionNotifier(elicitationId, options2) {
     if (!this._clientCapabilities?.elicitation?.url) {
       throw new Error("Client does not support URL elicitation (required for notifications/elicitation/complete)");
     }
@@ -41968,10 +41968,10 @@ var Server = class extends Protocol {
       params: {
         elicitationId
       }
-    }, options);
+    }, options2);
   }
-  async listRoots(params, options) {
-    return this.request({ method: "roots/list", params }, ListRootsResultSchema, options);
+  async listRoots(params, options2) {
+    return this.request({ method: "roots/list", params }, ListRootsResultSchema, options2);
   }
   /**
    * Sends a logging message to the client, if connected.
@@ -42131,7 +42131,7 @@ function resolveMaxToolInputElements(value) {
   return value;
 }
 var McpServer = class {
-  constructor(serverInfo, options) {
+  constructor(serverInfo, options2) {
     this._registeredResources = {};
     this._registeredResourceTemplates = {};
     this._registeredTools = {};
@@ -42140,15 +42140,15 @@ var McpServer = class {
     this._completionHandlerInitialized = false;
     this._resourceHandlersInitialized = false;
     this._promptHandlersInitialized = false;
-    this.server = new Server(serverInfo, options);
-    this._maxToolInputElements = resolveMaxToolInputElements(options?.maxToolInputElements);
-    if (options?.capabilities?.tools) {
+    this.server = new Server(serverInfo, options2);
+    this._maxToolInputElements = resolveMaxToolInputElements(options2?.maxToolInputElements);
+    if (options2?.capabilities?.tools) {
       this.setToolRequestHandlers();
     }
-    if (options?.capabilities?.resources) {
+    if (options2?.capabilities?.resources) {
       this.setResourceRequestHandlers();
     }
-    if (options?.capabilities?.prompts) {
+    if (options2?.capabilities?.prompts) {
       this.setPromptRequestHandlers();
     }
   }
@@ -42940,8 +42940,8 @@ import process2 from "node:process";
 // node_modules/@modelcontextprotocol/sdk/dist/esm/shared/stdio.js
 var STDIO_DEFAULT_MAX_BUFFER_SIZE = 10 * 1024 * 1024;
 var ReadBuffer = class {
-  constructor(options) {
-    this._maxBufferSize = options?.maxBufferSize ?? STDIO_DEFAULT_MAX_BUFFER_SIZE;
+  constructor(options2) {
+    this._maxBufferSize = options2?.maxBufferSize ?? STDIO_DEFAULT_MAX_BUFFER_SIZE;
   }
   append(chunk2) {
     const newSize = (this._buffer?.length ?? 0) + chunk2.length;
@@ -42976,7 +42976,7 @@ function serializeMessage(message) {
 
 // node_modules/@modelcontextprotocol/sdk/dist/esm/server/stdio.js
 var StdioServerTransport = class {
-  constructor(_stdin = process2.stdin, _stdout = process2.stdout, options) {
+  constructor(_stdin = process2.stdin, _stdout = process2.stdout, options2) {
     this._stdin = _stdin;
     this._stdout = _stdout;
     this._started = false;
@@ -42993,7 +42993,7 @@ var StdioServerTransport = class {
     this._onerror = (error62) => {
       this.onerror?.(error62);
     };
-    this._readBuffer = new ReadBuffer({ maxBufferSize: options?.maxBufferSize });
+    this._readBuffer = new ReadBuffer({ maxBufferSize: options2?.maxBufferSize });
   }
   /**
    * Starts listening for messages on stdin.
@@ -43322,9 +43322,9 @@ async function probeComfyEndpoint(url2, timeoutMs = 1500) {
     clearTimeout(timer);
   }
 }
-async function discoverComfyEndpoints(options = {}) {
-  const timeoutMs = options.timeoutMs ?? 1200;
-  const allowRemote = options.allowRemote ?? false;
+async function discoverComfyEndpoints(options2 = {}) {
+  const timeoutMs = options2.timeoutMs ?? 1200;
+  const allowRemote = options2.allowRemote ?? false;
   const candidates = [];
   const seenUrls = /* @__PURE__ */ new Set();
   const pushCandidate = (rawUrl, source, meta3 = {}) => {
@@ -43344,11 +43344,11 @@ async function discoverComfyEndpoints(options = {}) {
     }
   };
   pushCandidate(process.env.COMFYUI_URL || process.env.COMFY_URL, "env");
-  for (const lock of readPortLocks(options.lockDirs)) {
+  for (const lock of readPortLocks(options2.lockDirs)) {
     pushCandidate(`http://127.0.0.1:${lock.port}`, "port_lock", lock);
   }
-  if (options.preferredUrl) {
-    pushCandidate(options.preferredUrl, "manual");
+  if (options2.preferredUrl) {
+    pushCandidate(options2.preferredUrl, "manual");
   }
   for (const port of COMMON_PORTS) {
     pushCandidate(`http://127.0.0.1:${port}`, "probe");
@@ -43375,8 +43375,8 @@ async function discoverComfyEndpoints(options = {}) {
   );
   return probed;
 }
-async function selectBestComfyEndpoint(options = {}) {
-  const candidates = await discoverComfyEndpoints(options);
+async function selectBestComfyEndpoint(options2 = {}) {
+  const candidates = await discoverComfyEndpoints(options2);
   const reachable = candidates.filter((c) => c.reachable);
   const priority = {
     port_lock: 0,
@@ -43386,8 +43386,8 @@ async function selectBestComfyEndpoint(options = {}) {
   };
   let preferred;
   try {
-    if (options.preferredUrl)
-      preferred = assertAllowedComfyUrl(options.preferredUrl, options.allowRemote);
+    if (options2.preferredUrl)
+      preferred = assertAllowedComfyUrl(options2.preferredUrl, options2.allowRemote);
   } catch {
   }
   reachable.sort(
@@ -43791,23 +43791,23 @@ var ComfyClient = class {
     }
     return JSON.parse((await readBounded(res, 32 * 1024 * 1024)).toString("utf8"));
   }
-  async queuePrompt(prompt, options) {
-    const promptId = options.promptId || randomUUID();
+  async queuePrompt(prompt, options2) {
+    const promptId = options2.promptId || randomUUID();
     const payload = {
-      prompt: wirePromptSeeds(prompt, options.catalog),
-      client_id: options.clientId,
+      prompt: wirePromptSeeds(prompt, options2.catalog),
+      client_id: options2.clientId,
       prompt_id: promptId
     };
-    if (options.front) payload.front = true;
-    if (options.outputNodes?.length) payload.partial_execution_targets = options.outputNodes;
-    if (options.extraData) {
-      payload.extra_data = options.extraData;
+    if (options2.front) payload.front = true;
+    if (options2.outputNodes?.length) payload.partial_execution_targets = options2.outputNodes;
+    if (options2.extraData) {
+      payload.extra_data = options2.extraData;
     }
     const res = await this.requestJson("/prompt", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload)
-    }, 15e3, JSON.parse, options.beforeDispatch);
+    }, 15e3, JSON.parse, options2.beforeDispatch);
     if (!res || typeof res.prompt_id !== "string" || !res.prompt_id.trim()) {
       throw new ComfyClientError(
         "ComfyUI did not acknowledge the prompt id; check job history before retrying."
@@ -43917,28 +43917,28 @@ var ComfyClient = class {
       })
     });
   }
-  async uploadMedia(buffer, filename, options = {}) {
+  async uploadMedia(buffer, filename, options2 = {}) {
     const endpoint = this.baseUrl;
     const selection = this.getEndpointSignal();
     const cleanName = path6.basename(filename);
-    if (/^agy-comfyui(?:[/\\]|$)/i.test(options.subfolder ?? ""))
+    if (/^agy-comfyui(?:[/\\]|$)/i.test(options2.subfolder ?? ""))
       throw Error("\u8BE5\u8F93\u5165\u76EE\u5F55\u7531\u65E7\u7248\u9694\u79BB\u5DE5\u4F5C\u5BA4\u7BA1\u7406\u3002");
-    if (!safePart(cleanName) || !safeSub(options.subfolder ?? ""))
+    if (!safePart(cleanName) || !safeSub(options2.subfolder ?? ""))
       throw new Error("Invalid upload filename or subfolder.");
     const mime = guessMimeType(cleanName);
     const form = new FormData();
     const blob = new Blob([new Uint8Array(buffer)], { type: mime });
     form.append("image", blob, cleanName);
-    form.append("type", options.type || "input");
-    form.append("overwrite", options.overwrite ? "true" : "false");
-    if (options.subfolder) {
-      form.append("subfolder", options.subfolder);
+    form.append("type", options2.type || "input");
+    form.append("overwrite", options2.overwrite ? "true" : "false");
+    if (options2.subfolder) {
+      form.append("subfolder", options2.subfolder);
     }
     const res = await this.requestRaw("/upload/image", {
       method: "POST",
       body: form,
-      signal: options.signal
-    }, 15e3, true, options.beforeDispatch);
+      signal: options2.signal
+    }, 15e3, true, options2.beforeDispatch);
     const text3 = (await readBounded(res, res.ok ? 32 * 1024 * 1024 : 128 * 1024)).toString("utf8");
     if (!res.ok) {
       throw new ComfyClientError(
@@ -43949,11 +43949,11 @@ var ComfyClient = class {
     }
     const result3 = JSON.parse(text3);
     const sub = result3.subfolder ?? "";
-    if (!safePart(result3.name) || !safeSub(sub) || sub !== (options.subfolder ?? "") || result3.type !== (options.type ?? "input"))
+    if (!safePart(result3.name) || !safeSub(sub) || sub !== (options2.subfolder ?? "") || result3.type !== (options2.type ?? "input"))
       throw Error("Invalid or unexpected ComfyUI upload receipt.");
     selection.throwIfAborted();
-    if (result3.type === "input" && options.studioScope && guessMimeType(result3.name) === mime) {
-      const relativePath = sub ? sub + "/" + result3.name : result3.name, scope = options.studioScope;
+    if (result3.type === "input" && options2.studioScope && guessMimeType(result3.name) === mime) {
+      const relativePath = sub ? sub + "/" + result3.name : result3.name, scope = options2.studioScope;
       await this.persistUploadReceipt({
         endpoint,
         scope,
@@ -43970,7 +43970,7 @@ var ComfyClient = class {
     };
   }
   /** Retrieve a bounded range from the original Comfy output, never buffer an oversized video. */
-  async viewOutputRange(ref, offset = 0, limit = 384 * 1024, options = {}) {
+  async viewOutputRange(ref, offset = 0, limit = 384 * 1024, options2 = {}) {
     if (!safePart(ref.filename) || !safeSub(ref.subfolder || "") || ref.type !== "output" || !Number.isSafeInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit < 1 || limit > 384 * 1024 || !Number.isSafeInteger(offset + limit))
       throw Error("\u65E0\u6548\u7684\u672C\u673A\u8F93\u51FA\u6216\u5206\u7247\u3002");
     const p = new URLSearchParams({
@@ -43980,12 +43980,12 @@ var ComfyClient = class {
     });
     const res = await this.requestRaw(
       "/view?" + p.toString(),
-      { headers: { Range: `bytes=${offset}-${offset + limit - 1}` }, signal: options.signal },
+      { headers: { Range: `bytes=${offset}-${offset + limit - 1}` }, signal: options2.signal },
       15e3
     );
     const revision = (proof) => createHash2("sha256").update(JSON.stringify(["device-output", this.baseUrl, ref.subfolder || "", ref.filename])).update(proof).digest("hex");
     const verifyRevision = async (current) => {
-      if (options.mediaRevision !== void 0 && current !== options.mediaRevision) {
+      if (options2.mediaRevision !== void 0 && current !== options2.mediaRevision) {
         await res.body?.cancel().catch(() => {
         });
         throw Error("\u5A92\u4F53\u7248\u672C\u5DF2\u53D8\u5316\u6216\u65E0\u6CD5\u6838\u5B9E\uFF1B\u8BF7\u4ECE\u9996\u5757\u91CD\u65B0\u8BFB\u53D6\u3002");
@@ -44080,13 +44080,13 @@ var ComfyClient = class {
   }
   /** Backpressured full output transfer. Callers must not publish the sink until
    * this resolves; a short body or interrupted write is not a complete file. */
-  async streamMedia(ref, options) {
-    const requested = options.maxBytes ?? MAX_MEDIA_BYTES;
+  async streamMedia(ref, options2) {
+    const requested = options2.maxBytes ?? MAX_MEDIA_BYTES;
     if (!Number.isSafeInteger(requested) || requested < 1)
       throw new Error("Invalid ComfyUI media byte limit.");
     const limit = Math.min(requested, MAX_MEDIA_BYTES);
     const endpointSignal = this.getEndpointSignal();
-    const signal = options.signal ? AbortSignal.any([options.signal, endpointSignal]) : endpointSignal;
+    const signal = options2.signal ? AbortSignal.any([options2.signal, endpointSignal]) : endpointSignal;
     signal.throwIfAborted();
     const { res, mimeType } = await this.fetchMedia(ref, {
       headers: { "Accept-Encoding": "identity" },
@@ -44116,7 +44116,7 @@ var ComfyClient = class {
         if (sizeBytes > limit) throw oversize();
         if (expected !== void 0 && sizeBytes > expected)
           throw new Error("ComfyUI media differs from its declared size.");
-        await options.write(value);
+        await options2.write(value);
       }
       signal.throwIfAborted();
       if (!sizeBytes || expected !== void 0 && sizeBytes !== expected)
@@ -44249,7 +44249,7 @@ var ComfyClient = class {
     signal.throwIfAborted();
     return content.toString("utf8");
   }
-  async saveUserDataFile(relPath, content, options = {}) {
+  async saveUserDataFile(relPath, content, options2 = {}) {
     const cleanSub = relPath.replace(/\\/g, "/").replace(/^\/+/, "").replace(/^workflows\//i, "");
     if (!cleanSub || cleanSub.includes("..") || !safeSub(path6.posix.dirname(cleanSub) === "." ? "" : path6.posix.dirname(cleanSub))) {
       throw new Error("Invalid userdata workflow filename.");
@@ -44266,17 +44266,17 @@ var ComfyClient = class {
     let res;
     try {
       res = await this.requestRaw(
-        `/api/userdata/${encodeURIComponent(normalizedRel)}${options.overwrite === false ? "?overwrite=false" : ""}`,
+        `/api/userdata/${encodeURIComponent(normalizedRel)}${options2.overwrite === false ? "?overwrite=false" : ""}`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: content,
-          signal: options.signal
+          signal: options2.signal
         },
         1e4,
         false,
         () => {
-          options.beforeDispatch?.();
+          options2.beforeDispatch?.();
           dispatched = true;
         }
       );
@@ -44297,7 +44297,7 @@ var ComfyClient = class {
     try {
       const receipt = JSON.parse((await readBounded(res, 8192)).toString("utf8"));
       selection.throwIfAborted();
-      options.signal?.throwIfAborted();
+      options2.signal?.throwIfAborted();
       if (typeof receipt === "string" && receipt.replace(/\\/g, "/") === normalizedRel) return normalizedRel;
     } catch {
     }
@@ -44328,9 +44328,9 @@ var isLow = (unit) => unit >= 56320 && unit <= 57343;
 var insidePair = (text3, offset) => offset > 0 && offset < text3.length && isHigh(text3.charCodeAt(offset - 1)) && isLow(text3.charCodeAt(offset));
 var cutAt = (text3, offset) => insidePair(text3, offset) ? offset - 1 : offset;
 var isTextOutputNodeId = (id2) => typeof id2 === "string" && /^[A-Za-z0-9._:-]{1,240}$/.test(id2) && ![".", "..", "__proto__", "prototype", "constructor"].includes(id2);
-function captureTextOutput(raw, options = {}) {
+function captureTextOutput(raw, options2 = {}) {
   const cap = TEXT_OUTPUT_LIMITS.maxUnits;
-  const sourceTruncated = options.sourceTruncated === true;
+  const sourceTruncated = options2.sourceTruncated === true;
   if (typeof raw === "string") {
     let end = cutAt(raw, Math.min(raw.length, cap));
     if (sourceTruncated && isHigh(raw.charCodeAt(end - 1))) end--;
@@ -44410,7 +44410,7 @@ function textOutputCatalogRevision(jobId, nodes, nodeLossEvidence) {
     nodeLossEvidence ?? null
   ])).digest("hex");
 }
-function readTextOutputChunk(jobId, entries, nodeId, options = {}) {
+function readTextOutputChunk(jobId, entries, nodeId, options2 = {}) {
   if (!isTextOutputNodeId(nodeId) || !Array.isArray(entries)) return { ok: false, code: "NOT_FOUND" };
   let record4;
   for (let i = 0; i < Math.min(entries.length, TEXT_OUTPUT_LIMITS.maxNodes); i++) {
@@ -44421,14 +44421,14 @@ function readTextOutputChunk(jobId, entries, nodeId, options = {}) {
   if (!record4) return { ok: false, code: "NOT_FOUND" };
   const { node: node2, text: text3 } = record4;
   const { revision, storedUnits } = node2;
-  if (options.expectedRevision !== void 0 && options.expectedRevision !== revision)
+  if (options2.expectedRevision !== void 0 && options2.expectedRevision !== revision)
     return { ok: false, code: "STALE_REVISION", revision, storedUnits };
-  const offset = options.offset ?? 0;
+  const offset = options2.offset ?? 0;
   if (!Number.isSafeInteger(offset) || offset < 0 || offset > storedUnits || insidePair(text3, offset)) {
     const validOffset = Number.isSafeInteger(offset) ? cutAt(text3, Math.max(0, Math.min(offset, storedUnits))) : 0;
     return { ok: false, code: "INVALID_OFFSET", revision, storedUnits, validOffset };
   }
-  const limit = Number.isSafeInteger(options.limit) ? Math.max(2, Math.min(options.limit, TEXT_OUTPUT_LIMITS.chunkUnits)) : TEXT_OUTPUT_LIMITS.chunkUnits;
+  const limit = Number.isSafeInteger(options2.limit) ? Math.max(2, Math.min(options2.limit, TEXT_OUTPUT_LIMITS.chunkUnits)) : TEXT_OUTPUT_LIMITS.chunkUnits;
   const end = cutAt(text3, Math.min(offset + limit, storedUnits));
   return { ok: true, ...node2, offset, text: text3.slice(offset, end), ...end < storedUnits ? { nextOffset: end } : {} };
 }
@@ -44524,18 +44524,18 @@ var ComfyWsMonitor = class extends EventEmitter2 {
       this.start();
     });
   }
-  constructor(options = {}) {
+  constructor(options2 = {}) {
     super();
-    this.clientId = options.clientId || randomUUID2();
-    this.allowRemote = options.allowRemote ?? false;
+    this.clientId = options2.clientId || randomUUID2();
+    this.allowRemote = options2.allowRemote ?? false;
     this.httpUrl = assertAllowedComfyUrl(
-      options.httpUrl || "http://127.0.0.1:8188",
+      options2.httpUrl || "http://127.0.0.1:8188",
       this.allowRemote
     );
-    this.maxReconnectDelayMs = options.maxReconnectDelayMs ?? 15e3;
-    this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 25e3;
-    this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? 5e3;
-    this.pongTimeoutMs = options.pongTimeoutMs ?? 1e4;
+    this.maxReconnectDelayMs = options2.maxReconnectDelayMs ?? 15e3;
+    this.heartbeatIntervalMs = options2.heartbeatIntervalMs ?? 25e3;
+    this.handshakeTimeoutMs = options2.handshakeTimeoutMs ?? 5e3;
+    this.pongTimeoutMs = options2.pongTimeoutMs ?? 1e4;
   }
   getClientId() {
     return this.clientId;
@@ -45257,10 +45257,19 @@ function socketTypesMatch(a, b) {
   const accepted = new Set(String(b).split(",").map((t) => t.trim()));
   return String(a).split(",").some((t) => accepted.has(t.trim()));
 }
-function resolveUiOrigin(linkId, nodeMap, linkMap, setNodeMap, visited = /* @__PURE__ */ new Set()) {
-  if (linkId === null || linkId === void 0) return null;
+function canvasLinkForInput(node2, slot, linkMap) {
+  const linkId = node2.inputs?.[slot]?.link;
+  if (linkId == null) return;
   const link2 = linkMap.get(Number(linkId));
   if (!link2) throw Error(`Canvas link ${linkId} is missing or invalid. Export Workflow (API) from ComfyUI to resolve the graph.`);
+  if (link2.targetNodeId !== String(node2.id) || link2.targetSlot !== slot)
+    throw Error(`Canvas link ${linkId} does not target node ${node2.id} input slot ${slot}. Correct the connections in ComfyUI or export Workflow (API).`);
+  return link2;
+}
+function resolveUiInputOrigin(node2, inputSlot, nodeMap, linkMap, setNodeMap, visited = /* @__PURE__ */ new Set()) {
+  const link2 = canvasLinkForInput(node2, inputSlot, linkMap);
+  if (!link2) return null;
+  const linkId = link2.id;
   const visitKey = `${link2.originNodeId}:${link2.originSlot}`;
   if (visited.has(visitKey))
     throw Error(`Canvas link ${linkId} contains a virtual cycle. Correct the connections and export the workflow again.`);
@@ -45277,7 +45286,7 @@ function resolveUiOrigin(linkId, nodeMap, linkMap, setNodeMap, visited = /* @__P
     const opposite = inputs[outSlot];
     const compatible2 = (input2) => socketTypesMatch(input2.type, outputType) && socketTypesMatch(input2.type, targetType);
     const passIn = targetType === "*" || targetType === "" ? opposite ?? inputs[0] : opposite && compatible2(opposite) ? opposite : inputs.find((i) => i.type === targetType) ?? inputs.find(compatible2);
-    return resolveUiOrigin(passIn?.link, nodeMap, linkMap, setNodeMap, visited);
+    return passIn ? resolveUiInputOrigin(originNode, inputs.indexOf(passIn), nodeMap, linkMap, setNodeMap, visited) : null;
   }
   if (originNode.type === "PrimitiveNode") {
     const widgets = originNode.widgets_values;
@@ -45291,8 +45300,7 @@ function resolveUiOrigin(linkId, nodeMap, linkMap, setNodeMap, visited = /* @__P
     throw Error(`Cannot resolve PrimitiveNode ${originNode.id}. Export Workflow (API) from ComfyUI to resolve the widget.`);
   }
   if (originNode.type === "Reroute" || originNode.type === "Reroute (rgthree)") {
-    const passLink = originNode.inputs?.[0]?.link;
-    return resolveUiOrigin(passLink, nodeMap, linkMap, setNodeMap, visited);
+    return resolveUiInputOrigin(originNode, 0, nodeMap, linkMap, setNodeMap, visited);
   }
   if (originNode.type === "GetNode" || originNode.type === "easy getNode") {
     const varName = Array.isArray(originNode.widgets_values) ? String(originNode.widgets_values[0] || "") : String(originNode.title || "");
@@ -45302,7 +45310,7 @@ function resolveUiOrigin(linkId, nodeMap, linkMap, setNodeMap, visited = /* @__P
     const setterLink = setters[0].inputs?.[0]?.link;
     if (setterLink == null)
       throw Error(`Workflow node ${originNode.id} (${originNode.type}): setter "${varName}" has no linked value. Check the source in ComfyUI and export Workflow (API).`);
-    return resolveUiOrigin(setterLink, nodeMap, linkMap, setNodeMap, visited);
+    return resolveUiInputOrigin(setters[0], 0, nodeMap, linkMap, setNodeMap, visited);
   }
   return {
     kind: "link",
@@ -45696,14 +45704,14 @@ function checkParam(p, v) {
   }
   return void 0;
 }
-function managedMedia(cls, field, value, options) {
+function managedMedia(cls, field, value, options2) {
   const kind = own2(pathClasses, cls) && own2(pathClasses[cls], field) ? pathClasses[cls][field] : void 0;
   if (!kind || !["image", "video", "audio"].includes(kind) || typeof value !== "string") return void 0;
   const managed = /^agy-comfyui[/\\]/i.test(value);
-  if (!managed) return options.deviceInputMedia?.some((r) => safeComfyName(value) && r.relativePath === value && (r.mime.startsWith(kind + "/") || kind === "audio" && r.mime.startsWith("video/"))) ? true : void 0;
+  if (!managed) return options2.deviceInputMedia?.some((r) => safeComfyName(value) && r.relativePath === value && (r.mime.startsWith(kind + "/") || kind === "audio" && r.mime.startsWith("video/"))) ? true : void 0;
   if (!safeComfyName(value) || value.includes("\\"))
     return false;
-  return !!options.uploadedMedia?.some((r) => r?.relativePath === value && typeof r.mime === "string" && (r.mime.startsWith(kind + "/") || kind === "audio" && r.mime.startsWith("video/")));
+  return !!options2.uploadedMedia?.some((r) => r?.relativePath === value && typeof r.mime === "string" && (r.mime.startsWith(kind + "/") || kind === "audio" && r.mime.startsWith("video/")));
 }
 function matchInstalledModel(value, choices) {
   if (!safeComfyName(value))
@@ -45745,7 +45753,7 @@ function alignInstalledModelOptions(graph2, info) {
   }
   return result3 ?? graph2;
 }
-function applyOverrides(raw, overrides2 = {}, info, options = {}) {
+function applyOverrides(raw, overrides2 = {}, info, options2 = {}) {
   let g = normalizeWorkflow(raw);
   if (!record2(overrides2) || Object.keys(overrides2).length > 256)
     throw Error("\u53C2\u6570\u8986\u76D6\u5FC5\u987B\u662F\u6700\u591A 256 \u9879\u7684\u5BF9\u8C61\u3002");
@@ -45774,7 +45782,7 @@ function applyOverrides(raw, overrides2 = {}, info, options = {}) {
   g = alignInstalledModelOptions(g, info);
   const finalByKey = new Map(normalizedParameters(g, info).map((p) => [p.key, p]));
   for (const k of Object.keys(overrides2)) {
-    const p = finalByKey.get(k) ?? byKey.get(k), n = g[p.nodeId], v = n.inputs[p.input], def = nodeSchema(info, n.class_type), { fields: fields2 } = schemaInputs(def, n.inputs), receipt = managedMedia(n.class_type, p.input, v, options);
+    const p = finalByKey.get(k) ?? byKey.get(k), n = g[p.nodeId], v = n.inputs[p.input], def = nodeSchema(info, n.class_type), { fields: fields2 } = schemaInputs(def, n.inputs), receipt = managedMedia(n.class_type, p.input, v, options2);
     const err2 = checkParam(p, v);
     if (err2)
       throw Error(p.key + "\uFF1A" + err2);
@@ -45788,7 +45796,7 @@ function applyOverrides(raw, overrides2 = {}, info, options = {}) {
   }
   return g;
 }
-function validateWorkflow(raw, info, options = {}) {
+function validateWorkflow(raw, info, options2 = {}) {
   const errors = [], warnings = [], add = (s) => {
     if (errors.length < 40)
       errors.push(s);
@@ -45804,7 +45812,7 @@ function validateWorkflow(raw, info, options = {}) {
     add("\u5F53\u524D ComfyUI \u7684 /object_info \u6CA1\u6709\u8FD4\u56DE\u6240\u7528\u8282\u70B9\uFF0C\u4E0D\u80FD\u6807\u8BB0\u4E3A\u5DF2\u9A8C\u8BC1\u3002");
   if (!liveValidated)
     warnings.push("\u672A\u6838\u5BF9\u8FD0\u884C\u4E2D ComfyUI \u7684 /object_info\uFF1B\u6B64\u7ED3\u679C\u4EC5\u4E3A\u9759\u6001\u68C0\u67E5\u3002");
-  const extra = new Set(options.trustedClasses ?? []);
+  const extra = new Set(options2.trustedClasses ?? []);
   const hasEdges = /* @__PURE__ */ new Map();
   let outputSeen = false, outputMeta = false;
   for (const [id2, n] of Object.entries(g)) {
@@ -45891,7 +45899,7 @@ function validateWorkflow(raw, info, options = {}) {
           add(loc + "\uFF1A\u5E38\u91CF\u4E0E\u672C\u673A\u58F0\u660E\u7684\u8054\u5408\u8F93\u5165\u7C7B\u578B\u4E0D\u5339\u914D\uFF1B\u590D\u6742\u5BF9\u8C61\u987B\u4F7F\u7528\u8282\u70B9\u8FDE\u7EBF\u3002");
       } else if (typeof type === "string" && !["INT", "FLOAT", "STRING", "BOOLEAN", "COMBO", "*", "ANY"].includes(type))
         add(loc + "\uFF1A" + type + " \u8F93\u5165\u9700\u8981\u8282\u70B9\u8FDE\u7EBF\u3002");
-      const receipt = managedMedia(cls, k, v, options);
+      const receipt = managedMedia(cls, k, v, options2);
       if (receipt === false)
         add(loc + "\uFF1A\u5F53\u524D\u5DE5\u4F5C\u5BA4\u6CA1\u6709\u8BE5\u5A92\u4F53\u7684\u6709\u6548\u4E0A\u4F20\u56DE\u6267\u3002");
       else if (liveValidated && fileSlot && k !== "filename_prefix" && !receipt && !choice)
@@ -45954,7 +45962,7 @@ async function readGrants() {
     throw e;
   }
 }
-async function checkNativeNodePolicy(graph2, objectInfo, endpoint, options = {}) {
+async function checkNativeNodePolicy(graph2, objectInfo, endpoint, options2 = {}) {
   const bad = (errors) => ({
     valid: false,
     liveValidated: false,
@@ -45974,7 +45982,7 @@ async function checkNativeNodePolicy(graph2, objectInfo, endpoint, options = {})
   }
   const result3 = validateWorkflow(graph2, objectInfo, {
     trustedClasses: grants,
-    deviceInputMedia: options.mediaInputs
+    deviceInputMedia: options2.mediaInputs
   });
   if (!record2(graph2)) return result3;
   const cloudNodes = /* @__PURE__ */ new Set();
@@ -46017,8 +46025,8 @@ async function checkNativeNodePolicy(graph2, objectInfo, endpoint, options = {})
     ...untrustedNodes.length ? { untrustedNodes } : {}
   };
 }
-async function assertNativeNodePolicy(graph2, objectInfo, endpoint, options = {}) {
-  const r = await checkNativeNodePolicy(graph2, objectInfo, endpoint, options);
+async function assertNativeNodePolicy(graph2, objectInfo, endpoint, options2 = {}) {
+  const r = await checkNativeNodePolicy(graph2, objectInfo, endpoint, options2);
   if (!r.valid)
     throw Error(
       "\u5DE5\u4F5C\u6D41\u672A\u901A\u8FC7\u672C\u673A\u6267\u884C\u7B56\u7565\uFF0C\u672A\u63D0\u4EA4\uFF1A" + r.errors.slice(0, 8).join("\uFF1B")
@@ -47127,7 +47135,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
       return this.store.getJob(job2.id) || live;
     }
   }
-  async waitForJob(jobId, options = {}) {
+  async waitForJob(jobId, options2 = {}) {
     this.store.syncIfModifiedExternally();
     const existing = this.store.getJob(jobId);
     if (!existing) {
@@ -47137,7 +47145,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
     if (isTerminal2(existing.status)) {
       return existing;
     }
-    const timeoutMs = options.timeoutMs ?? this.store.getSettings().defaultTimeoutSec * 1e3;
+    const timeoutMs = options2.timeoutMs ?? this.store.getSettings().defaultTimeoutSec * 1e3;
     return new Promise((resolve2, reject) => {
       let settled = false;
       let timer = null;
@@ -47155,7 +47163,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
             this.waitChecks.delete(jobId);
           }
         }
-        options.signal?.removeEventListener("abort", onAbort);
+        options2.signal?.removeEventListener("abort", onAbort);
       };
       const onDoneListener = (doneJob) => {
         if (settled) return;
@@ -47176,14 +47184,14 @@ var JobManager = class _JobManager extends EventEmitter3 {
       if (!this.waiters.has(jobId)) {
         this.waiters.set(jobId, /* @__PURE__ */ new Set());
       }
-      const waiter = { done: onDoneListener, progress: options.onProgress };
+      const waiter = { done: onDoneListener, progress: options2.onProgress };
       this.waiters.get(jobId).add(waiter);
-      if (options.signal) {
-        if (options.signal.aborted) {
+      if (options2.signal) {
+        if (options2.signal.aborted) {
           onAbort();
           return;
         }
-        options.signal.addEventListener("abort", onAbort, { once: true });
+        options2.signal.addEventListener("abort", onAbort, { once: true });
       }
       if (timeoutMs > 0) {
         timer = setTimeout(() => {
@@ -47265,14 +47273,14 @@ var JobManager = class _JobManager extends EventEmitter3 {
     };
     schedule(verifyUnresolved);
   }
-  async attachExternalJob(promptId, studioScope, name, options = {}) {
+  async attachExternalJob(promptId, studioScope, name, options2 = {}) {
     if (!studioScope || !/^[A-Za-z0-9_-]{8,128}$/.test(promptId)) throw Error("\u9700\u8981\u5F53\u524D\u4F1A\u8BDD\u4EE5\u53CA\u6709\u6548\u7684 ComfyUI prompt_id\u3002");
     const endpoint = this.client.getBaseUrl();
     const connection = this.client.getEndpointSignal?.();
     let associatedJobId;
     const assertEndpoint = () => {
-      options.signal?.throwIfAborted();
-      if (connection?.aborted || this.client.getBaseUrl() !== endpoint || options.stillSelected?.() === false) {
+      options2.signal?.throwIfAborted();
+      if (connection?.aborted || this.client.getBaseUrl() !== endpoint || options2.stillSelected?.() === false) {
         if (associatedJobId) readOwned(associatedJobId);
         throw new ExternalAttachSelectionError(associatedJobId);
       }
@@ -47288,7 +47296,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
     const readOwned = (id2) => {
       this.store.syncIfModifiedExternally();
       const latest2 = this.store.getJob(id2);
-      if (!latest2 || latest2.studioScope !== studioScope || latest2.promptId !== promptId || latest2.comfyUrl !== endpoint || options.stillSelected && latest2.comfyEndpointInferred)
+      if (!latest2 || latest2.studioScope !== studioScope || latest2.promptId !== promptId || latest2.comfyUrl !== endpoint || options2.stillSelected && latest2.comfyEndpointInferred)
         throw Error("\u65E0\u6CD5\u6838\u5BF9\u5DF2\u5173\u8054\u4EFB\u52A1\u7684\u5F53\u524D\u8EAB\u4EFD\u3002");
       return latest2;
     };
@@ -47297,7 +47305,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
     const known = this.store.getJobByPromptId(promptId, endpoint);
     if (known) {
       if (known.studioScope !== studioScope) throw Error("\u6B64 prompt_id \u5DF2\u5173\u8054\u5230\u5176\u4ED6\u4E0A\u4E0B\u6587\u3002");
-      if (options.stillSelected && known.comfyEndpointInferred)
+      if (options2.stillSelected && known.comfyEndpointInferred)
         throw Error("\u65E0\u6CD5\u6838\u5BF9\u5DF2\u5173\u8054\u4EFB\u52A1\u7684\u5F53\u524D\u8EAB\u4EFD\u3002");
       associatedJobId = known.id;
       await readOnSelection(() => this.reconcileSingleJob(known.id));
@@ -47478,14 +47486,14 @@ var JobManager = class _JobManager extends EventEmitter3 {
       };
     }
   }
-  async retryJob(jobId, overrideConversationId, options = {}) {
-    options.signal?.throwIfAborted();
+  async retryJob(jobId, overrideConversationId, options2 = {}) {
+    options2.signal?.throwIfAborted();
     this.store.syncIfModifiedExternally();
     const prev = this.store.getJob(jobId);
     if (!prev) {
       throw new Error(`Job "${jobId}" not found.`);
     }
-    if (prev.studioScope && options.studioScope && prev.studioScope !== options.studioScope)
+    if (prev.studioScope && options2.studioScope && prev.studioScope !== options2.studioScope)
       throw Error("\u5F53\u524D\u5DE5\u4F5C\u5BA4\u65E0\u6743\u91CD\u8BD5\u6B64\u4EFB\u52A1\u3002");
     if (!isTerminal2(prev.status))
       throw new Error(
@@ -47504,25 +47512,25 @@ var JobManager = class _JobManager extends EventEmitter3 {
       workflowName: prev.workflowName,
       mode: prev.mode,
       conversationId: overrideConversationId || prev.conversationId,
-      studioScope: prev.studioScope ?? options.studioScope,
-      reservedJobId: options.reservedJobId,
+      studioScope: prev.studioScope ?? options2.studioScope,
+      reservedJobId: options2.reservedJobId,
       paramsUsed: prev.paramsUsed,
       requeuedFromJobId: prev.id,
       outputNodes: prev.outputNodes,
       endpoint: prev.comfyUrl,
-      signal: options.signal,
-      verifiedCatalog: options.verifiedCatalog,
-      beforeDispatch: options.beforeDispatch
+      signal: options2.signal,
+      verifiedCatalog: options2.verifiedCatalog,
+      beforeDispatch: options2.beforeDispatch
     });
   }
-  async reconcileActiveJobs(options = {}) {
+  async reconcileActiveJobs(options2 = {}) {
     const endpoint = this.client.getBaseUrl();
     const selection = this.client.getEndpointSignal?.();
     const epoch = this.identityEpoch;
     const sameTarget = () => !selection?.aborted && epoch === this.identityEpoch && this.client.getBaseUrl() === endpoint;
     const previous = this.activeReconcile;
     if (previous?.endpoint === endpoint && previous.selection === selection && previous.epoch === epoch) {
-      if (!options.includeUnresolved || previous.includesUnresolved)
+      if (!options2.includeUnresolved || previous.includesUnresolved)
         return previous.task;
       if (!previous.followUp) {
         const followUp = async () => {
@@ -47539,7 +47547,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
         if (!sameTarget()) return;
         if (job2.pendingPromptAck && !isTerminal2(job2.status))
           this.watchMissingAck(job2);
-        if (job2.status === "unresolved" && options.includeUnresolved)
+        if (job2.status === "unresolved" && options2.includeUnresolved)
           await this.reconcileSingleJob(job2.id);
         else if (job2.historySignalAt && !isTerminal2(job2.status))
           this.recoverEnd(job2);
@@ -47600,12 +47608,12 @@ var JobManager = class _JobManager extends EventEmitter3 {
           }
           continue;
         }
-        await this.reconcileSingleJob(job2.id);
+        await this.reconcileSingleJob(job2.id, false, false);
       }
     })().finally(() => {
       if (this.activeReconcile?.task === task) this.activeReconcile = void 0;
     });
-    this.activeReconcile = { endpoint, selection, epoch, task, includesUnresolved: options.includeUnresolved === true };
+    this.activeReconcile = { endpoint, selection, epoch, task, includesUnresolved: options2.includeUnresolved === true };
     return task;
   }
   async reconcileSingleJob(jobId, ackAlreadyChecked = false, updateExternalQueue = true) {
@@ -48077,8 +48085,8 @@ var workflowTime = (v) => {
   return Number.isSafeInteger(n) && n >= 0 && n <= MAX_WORKFLOW_TIME ? n : 0;
 };
 var WorkflowVariantStoreError = class extends Error {
-  constructor(code, message, options) {
-    super(message, options);
+  constructor(code, message, options2) {
+    super(message, options2);
     this.code = code;
     this.name = "WorkflowVariantStoreError";
   }
@@ -48311,14 +48319,14 @@ var PluginStore = class {
     }
     return `${base}-${idx}`;
   }
-  upsertWorkflow(record4, options = {}) {
+  upsertWorkflow(record4, options2 = {}) {
     return this.change(() => {
       if (!/^[\p{L}\p{N}_-]{1,80}$/u.test(record4.id) || ["__proto__", "constructor", "prototype"].includes(record4.id))
         throw new Error("Invalid workflow identifier");
       const existing = Object.hasOwn(this.state.workflows, record4.id);
-      if (options.expectedUpdatedAt !== void 0 && (!existing || this.state.workflows[record4.id].updatedAt !== options.expectedUpdatedAt))
+      if (options2.expectedUpdatedAt !== void 0 && (!existing || this.state.workflows[record4.id].updatedAt !== options2.expectedUpdatedAt))
         throw new WorkflowRevisionConflictError(this.state.workflows[record4.id]?.updatedAt);
-      const id2 = existing && !options.overwrite ? this.resolveUniqueWorkflowId(record4.id) : record4.id;
+      const id2 = existing && !options2.overwrite ? this.resolveUniqueWorkflowId(record4.id) : record4.id;
       const prior = this.state.workflows[id2];
       const last = Math.max(this.workflowUpdatedAtFloor(), workflowTime(prior?.updatedAt));
       const writeTime = Math.max(Date.now(), workflowTime(record4.updatedAt), last + 1);
@@ -48326,7 +48334,7 @@ var PluginStore = class {
         throw Error("Cannot assign a newer workflow version; check the shared store's workflow timestamps.");
       const updatedAt = new Date(writeTime).toISOString();
       const saved = { ...record4, id: id2, updatedAt, skillId: `wf-${id2}` };
-      options.prepare?.(saved);
+      options2.prepare?.(saved);
       saved.updatedAt = updatedAt;
       atomicWriteJson(
         path11.join(this.paths.workflowsDir, `${id2}.json`),
@@ -48719,14 +48727,14 @@ var PluginStore = class {
       this.save();
     });
   }
-  deleteAsset(assetId, options) {
+  deleteAsset(assetId, options2) {
     return this.change(() => {
-      if (!options.confirm) {
+      if (!options2.confirm) {
         throw new Error("Deletion refused: explicit confirm=true is required.");
       }
       const existing = this.state.assets[assetId];
       if (!existing) return false;
-      if (options.deleteLocalFile && existing.localPath) {
+      if (options2.deleteLocalFile && existing.localPath) {
         if (isWithinDir(this.paths.outputsDir, existing.localPath) && fs11.existsSync(existing.localPath)) {
           const allowed = assertPathAuthorized(existing.localPath, [
             this.paths.outputsDir
@@ -50316,17 +50324,17 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
       this.drainRecoveryHistory();
     });
   }
-  async recover(options = {}) {
+  async recover(options2 = {}) {
     if (this.closed) return;
-    const coalesce = !options.target && !options.explicit;
+    const coalesce = !options2.target && !options2.explicit;
     const base = this.base;
     const { signal } = coalesce ? this.reconnectRecoveryAbort : this.recoveryAbort;
     const existing = coalesce ? this.checks.get(base) : void 0;
     if (existing?.signal === signal) return existing.promise;
-    const group = (options.target ? [options.target] : [...this.jobs.values()]).filter(
-      (s) => s.server === base && active(s) && !this.pendingHttp.has(s.job.id) && (options.scope === void 0 || s.job.scope === options.scope)
+    const group = (options2.target ? [options2.target] : [...this.jobs.values()]).filter(
+      (s) => s.server === base && active(s) && !this.pendingHttp.has(s.job.id) && (options2.scope === void 0 || s.job.scope === options2.scope)
     );
-    if (!group.length || options.offline && group.every((s) => s.job.status === "unknown")) return;
+    if (!group.length || options2.offline && group.every((s) => s.job.status === "unknown")) return;
     const current = () => !this.closed && this.base === base && !signal.aborted;
     const observed = new Map(group.map((s) => [s, this.revisions.get(s) ?? 0]));
     const unchanged = (s) => current() && active(s) && !this.pendingHttp.has(s.job.id) && observed.get(s) === (this.revisions.get(s) ?? 0) && !this.terminalChecks.has(s.job.id);
@@ -50375,7 +50383,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
           if (fromPrompt === void 0 && fromMarker === void 0) absent.add(s);
         }
       }
-      const uncertain = new Map(missing.filter((s) => !s.acknowledged && (!options.offline || s.job.status !== "unknown")).map((s) => [s.job.id, s]));
+      const uncertain = new Map(missing.filter((s) => !s.acknowledged && (!options2.offline || s.job.status !== "unknown")).map((s) => [s.job.id, s]));
       const legacy = (async () => {
         if (!uncertain.size || !this.early.size) return;
         const ids = [...this.early].filter(
@@ -50436,16 +50444,16 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
           }
         });
       };
-      const urgent = missing.filter((s) => options.target || s.job.status !== "unknown").map((s) => probe(s, false));
+      const urgent = missing.filter((s) => options2.target || s.job.status !== "unknown").map((s) => probe(s, false));
       const now = Date.now();
-      const archive = options.offline || options.target ? [] : missing.filter((s) => s.job.status === "unknown" && !this.archiveFlights.has(s) && (options.explicit || now - (this.archiveCheckedAt.get(s) ?? 0) >= ARCHIVE_RECHECK_MS)).sort((a, b) => (this.archiveCheckedAt.get(a) ?? 0) - (this.archiveCheckedAt.get(b) ?? 0) || b.job.createdAt - a.job.createdAt).slice(0, ARCHIVE_BATCH).map((s) => {
+      const archive = options2.offline || options2.target ? [] : missing.filter((s) => s.job.status === "unknown" && !this.archiveFlights.has(s) && (options2.explicit || now - (this.archiveCheckedAt.get(s) ?? 0) >= ARCHIVE_RECHECK_MS)).sort((a, b) => (this.archiveCheckedAt.get(a) ?? 0) - (this.archiveCheckedAt.get(b) ?? 0) || b.job.createdAt - a.job.createdAt).slice(0, ARCHIVE_BATCH).map((s) => {
         this.archiveFlights.add(s);
         return probe(s, true).finally(() => this.archiveFlights.delete(s));
       });
       const archived = Promise.all(archive);
-      if (!options.explicit) void archived.catch(() => {
+      if (!options2.explicit) void archived.catch(() => {
       });
-      await Promise.all([legacy, ...urgent, ...options.explicit ? [archived] : []]);
+      await Promise.all([legacy, ...urgent, ...options2.explicit ? [archived] : []]);
     })();
     const check2 = { promise: promise2, signal };
     if (coalesce) this.checks.set(base, check2);
@@ -50657,13 +50665,13 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
       })
     };
   }
-  async readOutput(scope, id2, ref, options) {
+  async readOutput(scope, id2, ref, options2) {
     const { file: file3, base, path: path28 } = this.output(scope, id2, ref);
     const { buffer } = await fetchBytes(
       base,
       path28,
-      { signal: options?.signal },
-      options?.maxBytes ?? 64 * 1024 * 1024,
+      { signal: options2?.signal },
+      options2?.maxBytes ?? 64 * 1024 * 1024,
       Math.max(2e4, this.httpMs)
     );
     return { bytes: buffer, mime: file3.mime, filename: file3.filename };
@@ -51004,9 +51012,9 @@ var WorkflowLibrary = class _WorkflowLibrary {
       throw Error("\u65E0\u6548\u7684\u53C2\u8003\u6587\u4EF6\u540D\u3002");
     return readText(this.root, [id2, "references", name], 256 * 1024);
   }
-  prepare(id2, overrides2 = {}, objectInfo, options) {
-    const workflow2 = this.get(id2), graph2 = applyOverrides(workflow2.graph, overrides2, objectInfo, options);
-    const validation = validateWorkflow(graph2, objectInfo, options);
+  prepare(id2, overrides2 = {}, objectInfo, options2) {
+    const workflow2 = this.get(id2), graph2 = applyOverrides(workflow2.graph, overrides2, objectInfo, options2);
+    const validation = validateWorkflow(graph2, objectInfo, options2);
     if (!validation.liveValidated || !validation.valid)
       throw Error((validation.errors.length ? validation.errors : validation.warnings).slice(0, 10).join(" "));
     return { graph: graph2, validation, workflow: workflow2 };
@@ -51345,11 +51353,11 @@ var Runtime = class {
       );
     const p = await policyFor(s.dir);
     signal?.throwIfAborted();
-    const options = {
+    const options2 = {
       trustedClasses: p.trustedClasses || [],
       uploadedMedia: (s.state.uploaded || []).filter((x) => x.baseUrl === s.state.settings.baseUrl)
     };
-    const graph2 = applyOverrides(w.graph, overrides2, info, options), v = validateWorkflow(graph2, info, options);
+    const graph2 = applyOverrides(w.graph, overrides2, info, options2), v = validateWorkflow(graph2, info, options2);
     const effective = Object.fromEntries(
       normalizedParameters(graph2, info).filter((x) => ["model", "seed", "width", "height", "steps", "batch"].includes(x.kind)).slice(0, 48).map((x) => [x.key, x.value])
     );
@@ -52725,9 +52733,9 @@ var StudioContexts = class {
   connection = privateKey();
   seed;
   attached = /* @__PURE__ */ new Map();
-  constructor(base = dataHome(), options = {}) {
+  constructor(base = dataHome(), options2 = {}) {
     this.base = path14.resolve(base);
-    this.nativeHost = options.nativeHost ?? process.env.AGY_COMFYUI_NATIVE_HOST === "1";
+    this.nativeHost = options2.nativeHost ?? process.env.AGY_COMFYUI_NATIVE_HOST === "1";
   }
   /** This metadata is authoritative only inside an operator-controlled host launch, never as a tool argument. */
   trustedConversationId(extra) {
@@ -53211,8 +53219,8 @@ var err = function(ind, msg, nt) {
     throw e;
   return e;
 };
-var inflt = function(dat, st, buf, dict) {
-  var sl = dat.length, dl = dict ? dict.length : 0, tbts = sl * 8;
+var inflt = function(dat, st, buf, dict2) {
+  var sl = dat.length, dl = dict2 ? dict2.length : 0, tbts = sl * 8;
   var noBuf = !buf, fst = st.i;
   var resize = noBuf || fst != 2;
   var final = st.f || 0, pos = st.p || 0, bt = st.b || 0, lm = st.l, dm = st.d, lbt = st.m, dbt = st.n;
@@ -53338,7 +53346,7 @@ var inflt = function(dat, st, buf, dict) {
           if (shift + bt < 0)
             err(3);
           for (; bt < dend; ++bt)
-            buf[bt] = dict[shift + bt];
+            buf[bt] = dict2[shift + bt];
         }
         for (; bt < end; ++bt)
           buf[bt] = buf[bt - dt];
@@ -53679,12 +53687,12 @@ var dopt = function(dat, opt2, pre, post, st) {
   if (!st) {
     st = { l: 1 };
     if (opt2.dictionary) {
-      var dict = opt2.dictionary.subarray(-32768);
-      var newDat = new u8(dict.length + dat.length);
-      newDat.set(dict);
-      newDat.set(dat, dict.length);
+      var dict2 = opt2.dictionary.subarray(-32768);
+      var newDat = new u8(dict2.length + dat.length);
+      newDat.set(dict2);
+      newDat.set(dat, dict2.length);
       dat = newDat;
-      st.w = dict.length;
+      st.w = dict2.length;
     }
   }
   return dflt(dat, opt2.level == null ? 6 : opt2.level, opt2.mem == null ? st.l ? Math.ceil(Math.max(8, Math.min(13, Math.log(dat.length))) * 1.5) : 20 : 12 + opt2.mem, pre, post, st);
@@ -54975,6 +54983,119 @@ async function readLocalNodeCandidates(endpoint, missing, signal) {
   }
 }
 
+// src/mcp/node-choice-page.ts
+var dict = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+var own3 = (v, k) => dict(v) && Object.hasOwn(v, k) ? v[k] : void 0;
+var dynamic = "COMFY_DYNAMICCOMBO_V3";
+function options(spec) {
+  if (!Array.isArray(spec)) return;
+  if (Array.isArray(spec[0])) return spec[0];
+  const list = own3(spec[1], "options");
+  if ((spec[0] === "COMBO" || spec[0] === dynamic) && Array.isArray(list)) return list;
+}
+var specIn = (inputs, key2) => own3(own3(inputs, "required"), key2) ?? own3(own3(inputs, "optional"), key2);
+function nodeChoicePage(def, query) {
+  const { path: path28, offset = 0, limit = 32 } = query;
+  if (!path28.length || path28.length % 2 === 0 || path28.length > 17)
+    return { code: "INVALID_CHOICE_PATH", error: "Use alternating input and branch keys, ending at an input." };
+  let spec = specIn(own3(def, "input"), path28[0]);
+  for (let i = 1; i < path28.length; i += 2) {
+    if (!Array.isArray(spec) || spec[0] !== dynamic)
+      return { code: "CHOICE_PATH_NOT_FOUND", error: "The parent is not a dynamic combo on this device." };
+    const key2 = path28[i];
+    let branch;
+    for (const b of options(spec) ?? []) {
+      if (own3(b, "key") !== key2) continue;
+      if (branch !== void 0) return { code: "AMBIGUOUS_CHOICE_PATH", error: "Duplicate dynamic branch key." };
+      branch = b;
+    }
+    spec = specIn(own3(branch, "inputs"), path28[i + 1]);
+  }
+  const all = options(spec);
+  if (!all) return { code: "CHOICE_LIST_UNAVAILABLE", error: "No declared choice list at that exact path on this device." };
+  const isDynamic = Array.isArray(spec) && spec[0] === dynamic;
+  const search = query.search?.toLowerCase();
+  const items = [];
+  let matched = 0, omittedCount = 0;
+  for (const v of all) {
+    const value = isDynamic ? own3(v, "key") : v;
+    const literal2 = typeof value === "string" || typeof value === "boolean" || typeof value === "number" && Number.isFinite(value);
+    if (search && (!literal2 || !String(value).toLowerCase().includes(search))) continue;
+    const at = matched++;
+    if (at < offset || at - offset >= limit) continue;
+    if (!literal2 || typeof value === "string" && Buffer.byteLength(value) > 1024) {
+      omittedCount++;
+      continue;
+    }
+    items.push(value);
+  }
+  return { choicePage: {
+    path: path28,
+    kind: isDynamic ? "dynamic_keys" : "enum",
+    total: all.length,
+    matched,
+    offset,
+    limit,
+    items,
+    omittedCount,
+    ...offset + limit < matched ? { nextOffset: offset + limit } : {}
+  } };
+}
+function projectNodeSchema(def, cap) {
+  let fieldsLeft = 1024, choicesLeft = 2048;
+  const top = /* @__PURE__ */ Object.create(null);
+  const nested = [];
+  function inputs(input2, prefix) {
+    if (!dict(input2)) return input2;
+    const out2 = { ...input2 };
+    for (const section of ["required", "optional"]) {
+      const group = input2[section];
+      if (!dict(group)) continue;
+      const projected = /* @__PURE__ */ Object.create(null);
+      for (const [name, spec] of Object.entries(group)) {
+        if (--fieldsLeft < 0) throw Error("FIELD_BUDGET");
+        const path28 = [...prefix, name];
+        const values = options(spec);
+        if (!Array.isArray(spec) || !values) {
+          projected[name] = spec;
+          continue;
+        }
+        const take = Math.min(cap, choicesLeft, values.length);
+        choicesLeft -= take;
+        if (take < values.length) {
+          if (prefix.length) nested.push({ path: path28, total: values.length });
+          else top[name] = values.length;
+        }
+        const kept = values.slice(0, take);
+        if (spec[0] === dynamic) {
+          for (let i = 0; i < kept.length; i++) {
+            const b = kept[i];
+            if (dict(b) && Object.hasOwn(b, "inputs")) {
+              if (prefix.length >= 16 || typeof b.key !== "string") throw Error("BRANCH_BUDGET");
+              kept[i] = { ...b, inputs: inputs(b.inputs, [...path28, b.key]) };
+            }
+          }
+        }
+        projected[name] = Array.isArray(spec[0]) ? [kept, ...spec.slice(1)] : [spec[0], { ...spec[1], options: kept }, ...spec.slice(2)];
+      }
+      out2[section] = projected;
+    }
+    return out2;
+  }
+  try {
+    const schema = dict(def) && Object.hasOwn(def, "input") ? { ...def, input: inputs(def.input, []) } : def;
+    const metadata = {
+      ...Object.keys(top).length ? { choicesTruncated: top } : {},
+      ...nested.length ? { nestedChoicesTruncated: nested } : {}
+    };
+    if (Buffer.byteLength(JSON.stringify({ schema, ...metadata }, null, 2)) <= 128 * 1024)
+      return { schema, metadata };
+  } catch (err2) {
+    if (!(err2 instanceof RangeError) && !(err2 instanceof Error && ["FIELD_BUDGET", "BRANCH_BUDGET"].includes(err2.message))) throw err2;
+  }
+  return { code: "NODE_SCHEMA_TOO_LARGE", error: "Node schema exceeds the readback budget. Use a smaller maxChoices or an exact choicePage path." };
+}
+
 // src/workflows/convert.ts
 var BUILTIN_WIDGET_FALLBACKS = {
   KSampler: ["seed", "seed:ctrl", "steps", "cfg", "sampler_name", "scheduler", "denoise"],
@@ -55137,7 +55258,7 @@ function positionalWidgetInputs(def, node2, values) {
         const value = values[cursor++];
         out2[key2] = value;
         const [type, rawOptions] = spec;
-        const options = isRecord(rawOptions) ? rawOptions : void 0;
+        const options2 = isRecord(rawOptions) ? rawOptions : void 0;
         if (type === DYNAMIC_COMBO_V3) {
           const wrapped = comboValue(value);
           const branch = selectedComboInputs(spec, wrapped?.value ?? value);
@@ -55145,8 +55266,8 @@ function positionalWidgetInputs(def, node2, values) {
           if (!wrapped) read2(branch, void 0, key2, depth + 1);
           continue;
         }
-        if (options?.control_after_generate === true || type === "INT" && CONTROL_WIDGET_INPUTS.has(name) && options?.control_after_generate !== false) cursor++;
-        if (options?.image_upload === true || options?.video_upload === true || options?.audio_upload === true) cursor++;
+        if (options2?.control_after_generate === true || type === "INT" && CONTROL_WIDGET_INPUTS.has(name) && options2?.control_after_generate !== false) cursor++;
+        if (options2?.image_upload === true || options2?.video_upload === true || options2?.audio_upload === true) cursor++;
       }
     }
   };
@@ -55213,8 +55334,18 @@ function flattenUiSubgraphs(rootGraph, subgraphsById = new Map(
   counters.links += rootGraph.links?.length ?? 0;
   if (counters.nodes > 5e3 || counters.links > 5e4)
     throw new Error("Workflow subgraph expansion exceeds the canvas limits. Export Workflow (API) from ComfyUI instead.");
-  indexUiNodes(rootGraph.nodes || []);
-  indexUiLinks(rootGraph);
+  const scopedNodes = indexUiNodes(rootGraph.nodes || []);
+  const scopedLinks = indexUiLinks(rootGraph);
+  for (const node2 of scopedNodes.values()) {
+    for (let slot = 0; slot < (node2.inputs?.length ?? 0); slot++) {
+      canvasLinkForInput(node2, slot, scopedLinks);
+    }
+  }
+  for (const link2 of scopedLinks.values()) {
+    const target = scopedNodes.get(link2.targetNodeId);
+    if (target && canvasLinkForInput(target, link2.targetSlot, scopedLinks)?.id !== link2.id)
+      throw Error(`Canvas link ${link2.id} has no matching socket at node ${target.id} input slot ${link2.targetSlot}. Correct the connections in ComfyUI or export Workflow (API).`);
+  }
   const nodes = (rootGraph.nodes || []).map((n) => ({
     ...n,
     inputs: n.inputs ? n.inputs.map((i) => ({ ...i })) : void 0,
@@ -55424,9 +55555,9 @@ function convertWorkflowToApi(rawWorkflow, objectInfo) {
         }
       }
     }
-    for (const inp of node2.inputs || []) {
+    for (const [slot, inp] of (node2.inputs || []).entries()) {
       if (inp.link === null || inp.link === void 0) continue;
-      const origin = resolveUiOrigin(inp.link, nodeMap, linkMap, setNodeMap);
+      const origin = resolveUiInputOrigin(node2, slot, nodeMap, linkMap, setNodeMap);
       if (!origin) continue;
       if (origin.kind === "literal") {
         inputs[inp.name] = origin.literalValue;
@@ -56157,11 +56288,11 @@ function lookupInputSpec(nodeDef, inputName, currentParams, nodeId) {
   let rootSpec = nodeDef?.input?.required?.[parts[0]] || nodeDef?.input?.optional?.[parts[0]];
   for (let i = 1; i < parts.length; i++) {
     if (!Array.isArray(rootSpec) || String(rootSpec[0] || "").toUpperCase() !== "COMFY_DYNAMICCOMBO_V3") return void 0;
-    const options = rootSpec[1]?.options;
-    if (!Array.isArray(options)) return void 0;
+    const options2 = rootSpec[1]?.options;
+    if (!Array.isArray(options2)) return void 0;
     const prefix = parts.slice(0, i).join(".");
     const parentVal = currentParams?.find((p) => p.nodeId === nodeId && p.inputName === prefix)?.currentValue;
-    const branch = options.find((opt2) => opt2?.key === parentVal);
+    const branch = options2.find((opt2) => opt2?.key === parentVal);
     if (!branch) return void 0;
     const childName = parts[i];
     rootSpec = branch.inputs?.required?.[childName] || branch.inputs?.optional?.[childName];
@@ -56178,19 +56309,19 @@ function enrichWorkflowParamsLive(params, objectInfo) {
     const enriched = { ...param };
     if (choices) enriched.choices = choices;
     else delete enriched.choices;
-    const options = spec[1];
+    const options2 = spec[1];
     for (const bound of ["min", "max", "step"]) {
-      const v = options?.[bound];
+      const v = options2?.[bound];
       if (typeof v === "number" && Number.isFinite(v) && (param.kind !== "seed" || Number.isSafeInteger(v)))
         enriched[bound] = v;
     }
     return enriched;
   });
 }
-function extractWorkflowTopology(apiPrompt, options = {}) {
-  const offset = typeof options.offset === "number" && Number.isFinite(options.offset) && options.offset > 0 ? Math.floor(options.offset) : 0;
-  const limit = typeof options.limit === "number" && Number.isFinite(options.limit) && options.limit > 0 ? Math.min(200, Math.floor(options.limit)) : 200;
-  const filter = options.classFilter?.trim().toLowerCase();
+function extractWorkflowTopology(apiPrompt, options2 = {}) {
+  const offset = typeof options2.offset === "number" && Number.isFinite(options2.offset) && options2.offset > 0 ? Math.floor(options2.offset) : 0;
+  const limit = typeof options2.limit === "number" && Number.isFinite(options2.limit) && options2.limit > 0 ? Math.min(200, Math.floor(options2.limit)) : 200;
+  const filter = options2.classFilter?.trim().toLowerCase();
   return Object.entries(apiPrompt || {}).filter(([, n]) => {
     if (!n || typeof n !== "object") return false;
     if (filter && !String(n.class_type || "").toLowerCase().includes(filter)) return false;
@@ -56223,11 +56354,11 @@ function resolveSeed(value, random) {
 function generateRandomSeed() {
   return randomInt(1, 2147483647);
 }
-function applyWorkflowParams(baseApiPrompt, paramSpecs, overrides2 = {}, options = {}) {
+function applyWorkflowParams(baseApiPrompt, paramSpecs, overrides2 = {}, options2 = {}) {
   const prompt = structuredClone(baseApiPrompt);
   const resolvedParams = {};
   const specByKey = new Map(paramSpecs.map((s) => [s.key, s]));
-  const rollSeed = (nodeId, inputName) => options.randomSeed ? options.randomSeed({ nodeId, nodeType: prompt[nodeId].class_type, inputName }) : generateRandomSeed();
+  const rollSeed = (nodeId, inputName) => options2.randomSeed ? options2.randomSeed({ nodeId, nodeType: prompt[nodeId].class_type, inputName }) : generateRandomSeed();
   for (const spec of paramSpecs) {
     const actual = prompt[spec.nodeId]?.inputs?.[spec.inputName];
     const val = actual ?? spec.currentValue ?? spec.defaultValue;
@@ -56551,36 +56682,36 @@ function enrichParamsWithObjectInfo(params, objectInfo) {
 function inferWorkflowCategory(apiPrompt, loadArea) {
   return loadArea.some((slot) => slot.mediaType === "video") || Object.values(apiPrompt).some((node2) => /Video|Wan|Hunyuan/i.test(String(node2?.class_type || ""))) ? "video" : loadArea.some((slot) => slot.mediaType === "image") ? "img2img" : Object.values(apiPrompt).some((node2) => /Audio/i.test(String(node2?.class_type || ""))) ? "audio" : "txt2img";
 }
-function buildWorkflowRecord(options) {
-  const converted = convertWorkflowToApi(options.executionWorkflow ?? options.rawWorkflow, options.objectInfo);
-  if (options.executionWorkflow && converted.format !== "api")
+function buildWorkflowRecord(options2) {
+  const converted = convertWorkflowToApi(options2.executionWorkflow ?? options2.rawWorkflow, options2.objectInfo);
+  if (options2.executionWorkflow && converted.format !== "api")
     throw Error("Preset api_prompt.json must contain a ComfyUI API graph.");
-  const format = options.executionWorkflow ? detectWorkflowFormat(options.rawWorkflow) : converted.format;
+  const format = options2.executionWorkflow ? detectWorkflowFormat(options2.rawWorkflow) : converted.format;
   const { apiPrompt } = converted;
   const extracted = extractWorkflowParams(apiPrompt);
-  const params = enrichParamsWithObjectInfo(extracted.params, options.objectInfo);
+  const params = enrichParamsWithObjectInfo(extracted.params, options2.objectInfo);
   const loadArea = extracted.loadArea;
   const now = (/* @__PURE__ */ new Date()).toISOString();
-  const sourceId = options.id;
-  const slug = sourceId && /^(?:[\p{L}\p{N}_-]{1,64}|[\p{L}\p{N}_-]{1,64}-[1-9][0-9]{0,13})$/u.test(sourceId) ? sourceId : sanitizeSlug(sourceId || options.name, "workflow");
+  const sourceId = options2.id;
+  const slug = sourceId && /^(?:[\p{L}\p{N}_-]{1,64}|[\p{L}\p{N}_-]{1,64}-[1-9][0-9]{0,13})$/u.test(sourceId) ? sourceId : sanitizeSlug(sourceId || options2.name, "workflow");
   const id2 = isWindowsDeviceName(slug) ? `wf-${slug}` : slug;
-  const inferredCategory = options.category || inferWorkflowCategory(apiPrompt, loadArea);
+  const inferredCategory = options2.category || inferWorkflowCategory(apiPrompt, loadArea);
   return {
     id: id2,
-    name: options.name,
+    name: options2.name,
     category: inferredCategory,
-    tags: options.tags || [inferredCategory, format],
-    description: options.description || `ComfyUI workflow (${format.toUpperCase()}, ${Object.keys(apiPrompt).length} nodes, ${params.length} parameters).`,
+    tags: options2.tags || [inferredCategory, format],
+    description: options2.description || `ComfyUI workflow (${format.toUpperCase()}, ${Object.keys(apiPrompt).length} nodes, ${params.length} parameters).`,
     sourceFormat: format,
     createdAt: now,
     updatedAt: now,
-    rawWorkflow: options.rawWorkflow,
+    rawWorkflow: options2.rawWorkflow,
     apiPrompt,
     params,
     loadArea,
     skillId: `wf-${id2}`,
-    verified: options.verified ?? false,
-    notes: options.notes
+    verified: options2.verified ?? false,
+    notes: options2.notes
   };
 }
 
@@ -56674,12 +56805,12 @@ var scalars = /* @__PURE__ */ new Set(["STRING", "INT", "FLOAT", "BOOLEAN"]);
 var pathSockets = /* @__PURE__ */ new Set(["filename_prefix", "ckpt_name", "unet_name", "diffusion_model", "vae_name", "lora_name", "clip_name", "clip_name1", "clip_name2", "clip_name3", "control_net_name", "model_name", "style_model_name", "gligen_name"]);
 var reserved = /* @__PURE__ */ new Set(["__proto__", "prototype", "constructor"]);
 var record3 = (x) => x !== null && typeof x === "object" && (Object.getPrototypeOf(x) === Object.prototype || Object.getPrototypeOf(x) === null);
-var own3 = (row, key2) => record3(row) && Object.hasOwn(row, key2) ? row[key2] : void 0;
+var own4 = (row, key2) => record3(row) && Object.hasOwn(row, key2) ? row[key2] : void 0;
 var isConnectionNodeId = (x) => typeof x === "string" && /^[A-Za-z0-9_:-]{1,96}$/.test(x) && !reserved.has(x);
 var isConnectionInputName = (x) => typeof x === "string" && x.length <= WORKFLOW_CONNECTION_LIMITS.identifierBytes && !reserved.has(x) && /^[\p{L}\p{N}_][\p{L}\p{N}_ .:-]*$/u.test(x) && Buffer.byteLength(x) <= WORKFLOW_CONNECTION_LIMITS.identifierBytes;
 var edge3 = (x) => Array.isArray(x) && x.length === 2 && isConnectionNodeId(x[0]) && Number.isSafeInteger(x[1]) && x[1] >= 0;
 function readNode(id2, value) {
-  const classType = own3(value, "class_type"), inputs = own3(value, "inputs");
+  const classType = own4(value, "class_type"), inputs = own4(value, "inputs");
   if (isConnectionNodeId(id2) && typeof classType === "string" && classType.length > 0 && classType.length <= 160 && record3(inputs))
     return { id: id2, classType, inputs };
 }
@@ -56740,20 +56871,20 @@ function descendants(graph2, root) {
   return seen;
 }
 function liveDef(catalog, node2) {
-  const definition = own3(catalog, node2.classType);
+  const definition = own4(catalog, node2.classType);
   return record3(definition) ? definition : void 0;
 }
 function reviewed(node2, def) {
   if (!LOCAL_NODE_CLASSES.has(node2.classType)) return false;
-  const moduleName = own3(def, "python_module");
+  const moduleName = own4(def, "python_module");
   if (typeof moduleName === "string" && moduleName.length > 256) return false;
   const trust = nodeTrustMetadata(def);
   return !trust.cloud && !trust.custom;
 }
 function inputDeclaration(def, inputName) {
-  const input2 = own3(def, "input");
+  const input2 = own4(def, "input");
   for (const section of ["required", "optional"]) {
-    const group = own3(input2, section);
+    const group = own4(input2, section);
     if (record3(group) && Object.hasOwn(group, inputName)) return { spec: group[inputName], required: section === "required" };
   }
 }
@@ -56765,9 +56896,9 @@ function currentInput(raw, node2, inputName, catalog) {
     return { state: "unknown" };
   }
   if (!edge3(value)) return { state: "invalid_link" };
-  const source = readNode(value[0], own3(raw, value[0]));
+  const source = readNode(value[0], own4(raw, value[0]));
   if (!source) return { state: "invalid_link" };
-  const outputs2 = own3(liveDef(catalog, source), "output");
+  const outputs2 = own4(liveDef(catalog, source), "output");
   if (Array.isArray(outputs2) && value[1] >= outputs2.length) return { state: "invalid_link" };
   return { state: "linked", sourceNodeId: value[0], sourceSlot: value[1] };
 }
@@ -56784,9 +56915,9 @@ function describePort(raw, node2, inputName, catalog) {
     return { ...result3, required: required2, declaration: "literal_only" };
   const type = Array.isArray(spec) ? spec[0] : void 0;
   const meta3 = Array.isArray(spec) ? spec[1] : void 0;
-  if (typeof type !== "string" || !types.has(type) || own3(def, "input_is_list") === true || ["is_list", "isList", "input_is_list", "rawLink", "lazy"].some((flag) => own3(meta3, flag) === true))
+  if (typeof type !== "string" || !types.has(type) || own4(def, "input_is_list") === true || ["is_list", "isList", "input_is_list", "rawLink", "lazy"].some((flag) => own4(meta3, flag) === true))
     return { ...result3, required: required2, declaration: "unknown_socket" };
-  if (scalars.has(type) && current.state !== "linked" && own3(meta3, "forceInput") !== true && own3(meta3, "defaultInput") !== true)
+  if (scalars.has(type) && current.state !== "linked" && own4(meta3, "forceInput") !== true && own4(meta3, "defaultInput") !== true)
     return { ...result3, required: required2, declaredType: type, declaration: "literal_only" };
   return { ...result3, required: required2, declaredType: type, declaration: "concrete" };
 }
@@ -56794,7 +56925,7 @@ function connectionEvidence(apiPrompt, request, catalog) {
   const limits = WORKFLOW_CONNECTION_LIMITS;
   const kind = request.inputName === void 0 ? "inputs" : "sources";
   const id2 = isConnectionNodeId(request.nodeId) ? request.nodeId : void 0;
-  const node2 = id2 ? readNode(id2, own3(apiPrompt, id2)) : void 0;
+  const node2 = id2 ? readNode(id2, own4(apiPrompt, id2)) : void 0;
   const graph2 = scanGraph(apiPrompt);
   let catalogState = "unavailable";
   if (record3(catalog)) for (const key2 in catalog) {
@@ -56830,9 +56961,9 @@ function connectionEvidence(apiPrompt, request, catalog) {
       }
     };
     include(node2.inputs);
-    const input2 = own3(liveDef(catalog, node2), "input");
-    include(own3(input2, "required"));
-    include(own3(input2, "optional"));
+    const input2 = own4(liveDef(catalog, node2), "input");
+    include(own4(input2, "required"));
+    include(own4(input2, "optional"));
     for (const name of names) items.push(describePort(apiPrompt, node2, name, catalog));
   } else if (node2 && isConnectionInputName(request.inputName)) {
     target = describePort(apiPrompt, node2, request.inputName, catalog);
@@ -56845,7 +56976,7 @@ function connectionEvidence(apiPrompt, request, catalog) {
           unclassifiedSources++;
           continue;
         }
-        const outputs2 = own3(def, "output"), isList = own3(def, "output_is_list");
+        const outputs2 = own4(def, "output"), isList = own4(def, "output_is_list");
         if (!Array.isArray(outputs2) || !Array.isArray(isList)) {
           unclassifiedSources++;
           continue;
@@ -56899,7 +57030,7 @@ function workflowConnectionView(apiPrompt, catalog, request) {
   const { targetNodeId, inputName, expectedRevision, revisionScope } = request;
   if (!isConnectionNodeId(targetNodeId) || inputName !== void 0 && !isConnectionInputName(inputName))
     return { ok: false, code: "INVALID_TARGET" };
-  if (!readNode(targetNodeId, own3(apiPrompt, targetNodeId)))
+  if (!readNode(targetNodeId, own4(apiPrompt, targetNodeId)))
     return { ok: false, code: "TARGET_NOT_FOUND" };
   const { evidenceRevision, nodeId: _id, ...projection } = projectWorkflowConnections(apiPrompt, { ...request, nodeId: targetNodeId }, catalog);
   const revision = viewRevision(revisionScope, evidenceRevision);
@@ -56912,7 +57043,7 @@ function prepareWorkflowEdgeVariant(apiPrompt, catalog, request) {
   const { targetNodeId, inputName, sourceNodeId, sourceSlot, expectedRevision, revisionScope } = request;
   if (!isConnectionNodeId(targetNodeId) || !isConnectionInputName(inputName) || !isConnectionNodeId(sourceNodeId) || !Number.isSafeInteger(sourceSlot) || sourceSlot < 0 || typeof expectedRevision !== "string" || !/^[a-f0-9]{64}$/.test(expectedRevision))
     return failEdge("INVALID_REQUEST");
-  const rawTarget = own3(apiPrompt, targetNodeId);
+  const rawTarget = own4(apiPrompt, targetNodeId);
   const targetNode = readNode(targetNodeId, rawTarget);
   if (!targetNode || !record3(apiPrompt) || !record3(rawTarget)) return failEdge("TARGET_NOT_FOUND");
   const { page: page2, allItems } = connectionEvidence(apiPrompt, { nodeId: targetNodeId, inputName }, catalog);
@@ -57015,13 +57146,13 @@ function parameterChoices(param, catalog) {
     if (!Array.isArray(spec)) return { source: "live" };
     const [type, metadata] = spec;
     if (Array.isArray(type)) return { source: "live", values: type };
-    const options = type === "COMBO" || type === "COMFY_DYNAMICCOMBO_V3" ? ownValue(metadata, "options") : void 0;
-    return Array.isArray(options) ? { source: "live", values: options, dynamicKeys: type === "COMFY_DYNAMICCOMBO_V3" } : { source: "live" };
+    const options2 = type === "COMBO" || type === "COMFY_DYNAMICCOMBO_V3" ? ownValue(metadata, "options") : void 0;
+    return Array.isArray(options2) ? { source: "live", values: options2, dynamicKeys: type === "COMFY_DYNAMICCOMBO_V3" } : { source: "live" };
   }
   return Array.isArray(param?.choices) ? { source: "saved", values: param.choices } : { source: catalog ? "unavailable" : void 0 };
 }
-function workflowParameterPage(params, options = {}, catalog) {
-  return projectParameterPage(params, options, catalog, WORKFLOW_PARAMETER_PAGE_LIMITS.limit, (param, row) => {
+function workflowParameterPage(params, options2 = {}, catalog) {
+  return projectParameterPage(params, options2, catalog, WORKFLOW_PARAMETER_PAGE_LIMITS.limit, (param, row) => {
     const enriched = { ...row };
     if (boundedLiteral(param.loadAreaSlot, WORKFLOW_PARAMETER_PAGE_LIMITS.identifierBytes)) {
       enriched.loadAreaSlot = param.loadAreaSlot;
@@ -57038,24 +57169,24 @@ function workflowParameterPage(params, options = {}, catalog) {
     return enriched;
   });
 }
-function projectParameterPage(params, options, catalog, maxRows, decorate) {
+function projectParameterPage(params, options2, catalog, maxRows, decorate) {
   const { identifierBytes, choiceBytes, searchLength } = WORKFLOW_PARAMETER_PAGE_LIMITS;
-  if (options.search !== void 0 && (typeof options.search !== "string" || options.search.length > searchLength))
+  if (options2.search !== void 0 && (typeof options2.search !== "string" || options2.search.length > searchLength))
     throw new RangeError("Workflow parameter search is too long.");
-  const search = options.search?.trim().toLowerCase();
-  const offset = pageInteger(options.offset, 0, 0);
-  const limit = pageInteger(options.limit, 16, 1, maxRows);
-  const choiceOffset = pageInteger(options.choiceOffset, 0, 0);
-  const choiceLimit = pageInteger(options.choiceLimit, 4, 1, WORKFLOW_PARAMETER_PAGE_LIMITS.choiceLimit);
-  if (options.exactKeys && options.exactKeys.length > WORKFLOW_EDITOR_LIMITS.exactKeyLimit)
+  const search = options2.search?.trim().toLowerCase();
+  const offset = pageInteger(options2.offset, 0, 0);
+  const limit = pageInteger(options2.limit, 16, 1, maxRows);
+  const choiceOffset = pageInteger(options2.choiceOffset, 0, 0);
+  const choiceLimit = pageInteger(options2.choiceLimit, 4, 1, WORKFLOW_PARAMETER_PAGE_LIMITS.choiceLimit);
+  if (options2.exactKeys && options2.exactKeys.length > WORKFLOW_EDITOR_LIMITS.exactKeyLimit)
     throw new RangeError("Too many exact workflow parameter keys.");
-  const exactKeys = options.exactKeys ? new Set(options.exactKeys) : void 0;
+  const exactKeys = options2.exactKeys ? new Set(options2.exactKeys) : void 0;
   const items = [];
   let total = 0;
   for (const param of params) {
     if (!param || typeof param !== "object") continue;
     if (exactKeys && !exactKeys.has(param?.key)) continue;
-    if (options.kind && options.kind !== param?.kind) continue;
+    if (options2.kind && options2.kind !== param?.kind) continue;
     const kind = typeof param?.kind === "string" && Object.hasOwn(semanticLabels, param.kind) ? param.kind : "unknown";
     const [semanticLabel, semanticLabelZh] = semanticLabels[kind];
     const valueType = valueTypes.has(param?.valueType) ? param.valueType : "unknown";
@@ -57074,7 +57205,7 @@ function projectParameterPage(params, options, catalog, maxRows, decorate) {
       row.choiceCount = choices.values.length;
       if (kind === "positive_prompt" || kind === "negative_prompt") {
         if (row.choiceCount) row.choiceValuesOmitted = "prompt";
-      } else if (options.includeChoices) {
+      } else if (options2.includeChoices) {
         const window = choices.values.slice(choiceOffset, choiceOffset + choiceLimit);
         const literals = choices.dynamicKeys ? window.map((option) => ownValue(option, "key")) : window;
         const available = literals.filter((value) => boundedLiteral(value, choiceBytes, true));
@@ -57115,8 +57246,8 @@ function editorValues(param, current, bytes) {
   }
   return values;
 }
-function workflowEditorParameterPage(params, options = {}, catalog, apiPrompt) {
-  return projectParameterPage(params, { ...options, includeChoices: false }, catalog, WORKFLOW_EDITOR_LIMITS.rows, (param, row) => {
+function workflowEditorParameterPage(params, options2 = {}, catalog, apiPrompt) {
+  return projectParameterPage(params, { ...options2, includeChoices: false }, catalog, WORKFLOW_EDITOR_LIMITS.rows, (param, row) => {
     const { semanticLabel, semanticLabelZh, choicePage: _choices, choiceValuesOmitted: _prompt, ...visible2 } = row;
     const active2 = activeEditorInput(param, apiPrompt);
     const editable = editableEditorInput(param, active2);
@@ -57146,13 +57277,13 @@ function workflowEditorValue(params, key2, apiPrompt) {
   if (!editableEditorInput(param, active2)) return void 0;
   return { key: key2, editable: true, ...editorValues(param, active2.current, WORKFLOW_EDITOR_LIMITS.valueBytes) };
 }
-function workflowEditorChoices(params, key2, options = {}, catalog, apiPrompt) {
+function workflowEditorChoices(params, key2, options2 = {}, catalog, apiPrompt) {
   const param = findEditorParam(params, key2);
   if (!param || !editableEditorInput(param, activeEditorInput(param, apiPrompt))) return void 0;
   const choices = parameterChoices(param, catalog);
   const total = choices.values?.length ?? 0;
-  const offset = pageInteger(options.offset, 0, 0);
-  const limit = pageInteger(options.limit, 16, 1, WORKFLOW_EDITOR_LIMITS.choiceLimit);
+  const offset = pageInteger(options2.offset, 0, 0);
+  const limit = pageInteger(options2.limit, 16, 1, WORKFLOW_EDITOR_LIMITS.choiceLimit);
   const source = choices.source ?? "unavailable";
   if (param.kind === "positive_prompt" || param.kind === "negative_prompt")
     return { key: key2, total, offset, limit, items: [], omittedCount: 0, source, ...total ? { choiceValuesOmitted: "prompt" } : {} };
@@ -57413,22 +57544,22 @@ function archivePath(name) {
     throw Error(`SecurityError: Unsafe path entry "${name.slice(0, 120)}" in preset zip.`);
   return norm;
 }
-function importWorkflowJson(store, rawWorkflow, options, ctx = {}) {
+function importWorkflowJson(store, rawWorkflow, options2, ctx = {}) {
   const draft = buildWorkflowRecord({
-    id: options.id,
-    name: options.name,
-    category: options.category,
-    tags: options.tags,
-    description: options.description,
+    id: options2.id,
+    name: options2.name,
+    category: options2.category,
+    tags: options2.tags,
+    description: options2.description,
     rawWorkflow,
-    executionWorkflow: options.executionWorkflow,
+    executionWorkflow: options2.executionWorkflow,
     objectInfo: ctx.objectInfo,
-    verified: options.verified,
-    notes: options.notes
+    verified: options2.verified,
+    notes: options2.notes
   });
-  const skillFiles = options.skillFiles ?? /* @__PURE__ */ new Map();
+  const skillFiles = options2.skillFiles ?? /* @__PURE__ */ new Map();
   const saved = store.upsertWorkflow(draft, {
-    overwrite: Boolean(options.overwrite),
+    overwrite: Boolean(options2.overwrite),
     prepare: (row) => preflightWorkflowSkillPack(store.paths.skillsDir, row.id, skillFiles.keys())
   });
   try {
@@ -57479,7 +57610,7 @@ function exportWorkflowPresetZip(store, workflowId) {
     buffer: Buffer.from(zipped)
   };
 }
-function importWorkflowPresetZip(store, zipBuffer, options = {}, ctx = {}) {
+function importWorkflowPresetZip(store, zipBuffer, options2 = {}, ctx = {}) {
   if (zipBuffer.length > MAX_ZIP_UNCOMPRESSED_BYTES)
     throw new Error("Preset ZIP too large");
   let advertised = 0;
@@ -57534,15 +57665,15 @@ function importWorkflowPresetZip(store, zipBuffer, options = {}, ctx = {}) {
     store,
     rawWorkflow,
     {
-      id: options.nameOverride ? void 0 : meta3.id,
-      name: options.nameOverride || meta3.name || meta3.id || "Imported Preset",
+      id: options2.nameOverride ? void 0 : meta3.id,
+      name: options2.nameOverride || meta3.name || meta3.id || "Imported Preset",
       category: meta3.category,
       tags: meta3.tags,
       description: meta3.description,
       notes: meta3.notes,
       executionWorkflow,
       skillFiles: skillEntries,
-      overwrite: options.overwrite
+      overwrite: options2.overwrite
     },
     ctx
   );
@@ -58094,9 +58225,9 @@ function buildManualCommands(info, branch, commit) {
     info.installMode === "managed" ? `\u5148\u9000\u51FA Antigravity \u5E76\u4ECE\u5176\u4ED6\u76EE\u5F55\u6267\u884C node "${path24.join(info.pluginRoot, "scripts", "windows", "manage.mjs")}" uninstall\uFF0C\u518D\u5728\u65B0\u89E3\u538B\u76EE\u5F55\u8FD0\u884C .\\Install.ps1${info.receiptSidecar ? " -WithSidecar" : ""}\uFF0C\u968F\u540E\u91CD\u8F7D Antigravity` : `\u5C06\u65B0\u7248\u672C\u76EE\u5F55\u8986\u76D6\u63D2\u4EF6\u76EE\u5F55\u540E\u91CD\u8F7D Antigravity`
   ];
 }
-async function checkPluginUpdate(options = {}) {
-  const info = detectInstallInfo(options.pluginRoot, options.dataDir);
-  const { branch, manifestUrl, customManifest, commitUrl } = resolveUpdateEndpoints(options);
+async function checkPluginUpdate(options2 = {}) {
+  const info = detectInstallInfo(options2.pluginRoot, options2.dataDir);
+  const { branch, manifestUrl, customManifest, commitUrl } = resolveUpdateEndpoints(options2);
   let remoteCommitSha;
   let remoteCommitMessage;
   let remoteCommitDate;
@@ -58152,7 +58283,7 @@ async function checkPluginUpdate(options = {}) {
     updateAvailable = true;
     updateReason = "commit_unknown";
     commitCheckNote ??= "\u5F53\u524D\u5B89\u88C5\u5305\u672A\u8BB0\u5F55\u6765\u6E90\u63D0\u4EA4\u3002\u786E\u8BA4\u66F4\u65B0\u53EF\u5B89\u88C5\u5E76\u8BB0\u5F55\u672C\u6B21\u6838\u5BF9\u7684\u63D0\u4EA4\u3002";
-  } else if (remoteCommitSha && options.branch !== void 0 && info.localBranch && info.localBranch !== branch) {
+  } else if (remoteCommitSha && options2.branch !== void 0 && info.localBranch && info.localBranch !== branch) {
     updateAvailable = true;
     updateReason = "branch_changed";
   } else if (info.localCommitSha && remoteCommitSha && remoteCommitSha !== info.localCommitSha.toLowerCase()) {
@@ -58175,7 +58306,7 @@ async function checkPluginUpdate(options = {}) {
     commitCheckNote ??= `\u6E05\u5355\u7248\u672C\u4E00\u81F4\uFF0C\u4F46\u63D0\u4EA4\u65E0\u6CD5\u6838\u5B9E\u3002\u8BF7\u91CD\u65B0\u68C0\u67E5 ${branch} \u5206\u652F\u3002`;
   }
   const checkedAt = (/* @__PURE__ */ new Date()).toISOString();
-  writeUpdateState(options.dataDir, { pluginRoot: info.pluginRoot, lastCheckedAt: checkedAt });
+  writeUpdateState(options2.dataDir, { pluginRoot: info.pluginRoot, lastCheckedAt: checkedAt });
   return {
     ok: true,
     repository: UPDATE_REPO_URL,
@@ -58312,13 +58443,13 @@ function findOfficialAgyCli(explicitPath) {
   return null;
 }
 var managedEntries = /* @__PURE__ */ new Set([...MANAGED_SYNC_ENTRIES, "sidecars"]);
-async function applyPluginUpdate(options = {}) {
-  if (options.confirm !== true) throw Error("\u6267\u884C\u63D2\u4EF6\u66F4\u65B0\u4F1A\u66FF\u6362\u5F53\u524D\u63D2\u4EF6\u6587\u4EF6\uFF0C\u8BF7\u4F20 confirm: true \u660E\u786E\u786E\u8BA4\u3002");
+async function applyPluginUpdate(options2 = {}) {
+  if (options2.confirm !== true) throw Error("\u6267\u884C\u63D2\u4EF6\u66F4\u65B0\u4F1A\u66FF\u6362\u5F53\u524D\u63D2\u4EF6\u6587\u4EF6\uFF0C\u8BF7\u4F20 confirm: true \u660E\u786E\u786E\u8BA4\u3002");
   let root;
   try {
-    root = resolvePluginRoot(options.pluginRoot);
+    root = resolvePluginRoot(options2.pluginRoot);
   } catch (error62) {
-    const target = process.env.AGY_COMFYUI_PLUGIN_ROOT?.trim() || options.pluginRoot;
+    const target = process.env.AGY_COMFYUI_PLUGIN_ROOT?.trim() || options2.pluginRoot;
     if (!target || !fs22.lstatSync(path24.join(target, BUNDLE_TRANSACTION_DIR), { throwIfNoEntry: false })?.isDirectory())
       throw error62;
     root = path24.resolve(target);
@@ -58331,17 +58462,17 @@ async function applyPluginUpdate(options = {}) {
   });
   try {
     recoverBundleSwap(root, managedEntries);
-    return await applyCheckedUpdate(options);
+    return await applyCheckedUpdate(options2);
   } finally {
     await release();
   }
 }
-async function applyCheckedUpdate(options) {
-  const check2 = await checkPluginUpdate(options);
-  const info = detectInstallInfo(check2.pluginRoot, options.dataDir);
-  const { archiveUrl } = resolveUpdateEndpoints(options);
+async function applyCheckedUpdate(options2) {
+  const check2 = await checkPluginUpdate(options2);
+  const info = detectInstallInfo(check2.pluginRoot, options2.dataDir);
+  const { archiveUrl } = resolveUpdateEndpoints(options2);
   const branch = check2.branch;
-  if (options.expectedCommitSha !== void 0 && (!COMMIT_ID.test(options.expectedCommitSha) || options.expectedCommitSha.toLowerCase() !== check2.remoteCommitSha))
+  if (options2.expectedCommitSha !== void 0 && (!COMMIT_ID.test(options2.expectedCommitSha) || options2.expectedCommitSha.toLowerCase() !== check2.remoteCommitSha))
     throw Error(`\u68C0\u6D4B\u540E ${branch} \u7684\u76EE\u6807\u63D0\u4EA4\u5DF2\u53D8\u5316\u6216\u65E0\u6CD5\u786E\u8BA4\uFF0C\u8BF7\u91CD\u65B0\u68C0\u6D4B\u540E\u518D\u66F4\u65B0\u3002`);
   const updateLabel = check2.remoteBuildKind === "experimental" ? "\u5B9E\u9A8C\u7248\u672C\u66F4\u65B0" : "\u63D2\u4EF6\u66F4\u65B0";
   if (check2.updateReason === "local_ahead") {
@@ -58389,7 +58520,7 @@ async function applyCheckedUpdate(options) {
       throw new Error("\u5F53\u524D Git \u5DE5\u4F5C\u533A\u5B58\u5728\u672A\u63D0\u4EA4\u7684\u672C\u5730\u4FEE\u6539\uFF0C\u5DF2\u4E2D\u6B62\u66F4\u65B0\uFF1B\u8BF7\u5148\u63D0\u4EA4\u66F4\u6539\u6216\u59A5\u5584\u4FDD\u5B58\u540E\u6062\u590D\u5E72\u51C0\u7684\u5DE5\u4F5C\u533A\u3002");
     }
     const switching = info.localBranch !== branch;
-    if (switching && options.branch === void 0) {
+    if (switching && options2.branch === void 0) {
       throw new Error(`\u5F53\u524D\u4F4D\u4E8E\u5206\u652F "${info.localBranch}"\uFF0C\u8BF7\u660E\u786E\u9009\u62E9\u8981\u66F4\u65B0\u7684\u5206\u652F\u3002`);
     }
     runGit(info.pluginRoot, ["fetch", "--no-tags", "origin", `refs/heads/${branch}`], 3e4);
@@ -58430,7 +58561,7 @@ async function applyCheckedUpdate(options) {
     const newVersion = validateExtractedPluginDir(info.pluginRoot);
     const newSha = runGit(info.pluginRoot, ["rev-parse", "HEAD"], 5e3);
     const now = (/* @__PURE__ */ new Date()).toISOString();
-    writeUpdateState(options.dataDir, {
+    writeUpdateState(options2.dataDir, {
       pluginRoot: info.pluginRoot,
       installedVersion: newVersion,
       installedCommitSha: newSha,
@@ -58472,12 +58603,12 @@ async function applyCheckedUpdate(options) {
     }
     atomicWriteJson(path24.join(stageDir, BUILD_ORIGIN), { version: stagedVersion, commit: remoteCommitSha, branch, dirty: false });
     if (info.installMode === "managed") {
-      const agyCli = findOfficialAgyCli(options.agyBin);
+      const agyCli = findOfficialAgyCli(options2.agyBin);
       const oldManage = path24.join(info.pluginRoot, "scripts", "windows", "manage.mjs");
       const newManage = path24.join(stageDir, "scripts", "windows", "manage.mjs");
       const sidecarFlag = info.receiptSidecar ? ["--with-sidecar"] : [];
       const stageManualResult = (message) => {
-        const updatesRoot = options.dataDir ? path24.join(options.dataDir, "updates") : path24.join(os4.tmpdir(), "agy-comfyui-updates");
+        const updatesRoot = options2.dataDir ? path24.join(options2.dataDir, "updates") : path24.join(os4.tmpdir(), "agy-comfyui-updates");
         fs22.mkdirSync(updatesRoot, { recursive: true });
         const stagedPersistent = fs22.mkdtempSync(path24.join(updatesRoot, `update-${stagedVersion}-`));
         fs22.cpSync(stageDir, stagedPersistent, { recursive: true });
@@ -58528,7 +58659,7 @@ async function applyCheckedUpdate(options) {
         if (checked.installed !== true || checked.version !== info.currentVersion || checked.integrity !== "verified") {
           throw Error("\u65E0\u6CD5\u6838\u9A8C\u5F53\u524D\u53D7\u7BA1\u7248\u672C\uFF0C\u672A\u5378\u8F7D\u3002");
         }
-        const updatesRoot = path24.join(options.dataDir || path24.join(os4.homedir(), ".gemini", "agy-comfyui"), "updates");
+        const updatesRoot = path24.join(options2.dataDir || path24.join(os4.homedir(), ".gemini", "agy-comfyui"), "updates");
         const backup = snapshotManagedInstall(info.pluginRoot, updatesRoot);
         const common = { env: extraEnv, encoding: "utf8", timeout: 12e4, windowsHide: true };
         managedHandoff(backup, () => {
@@ -58549,7 +58680,7 @@ async function applyCheckedUpdate(options) {
           }
         });
         const now2 = (/* @__PURE__ */ new Date()).toISOString();
-        writeUpdateState(options.dataDir, {
+        writeUpdateState(options2.dataDir, {
           pluginRoot: info.pluginRoot,
           installedVersion: stagedVersion,
           installedCommitSha: check2.remoteCommitSha,
@@ -58583,7 +58714,7 @@ async function applyCheckedUpdate(options) {
     }
     swapBundleEntries(info.pluginRoot, stageDir, managedEntries, entriesToSync);
     const now = (/* @__PURE__ */ new Date()).toISOString();
-    writeUpdateState(options.dataDir, {
+    writeUpdateState(options2.dataDir, {
       pluginRoot: info.pluginRoot,
       installedVersion: stagedVersion,
       installedCommitSha: check2.remoteCommitSha,
@@ -59014,7 +59145,7 @@ function summarizeParameterEffects(base, configured, selected2, redactedSeeds) {
     ...selected2 ? { retainedChangedInputCount, excludedChangedInputCount: changedInputCount - retainedChangedInputCount } : {}
   };
 }
-function configuredPrompt(base, specs2, values = {}, options) {
+function configuredPrompt(base, specs2, values = {}, options2) {
   values = { ...values };
   for (const friendly of ["positive_prompt", "negative_prompt", "prompt"]) {
     if (!Object.hasOwn(values, friendly) || specs2.some((s) => s.key === friendly || friendly === "prompt" && s.kind === "positive_prompt")) continue;
@@ -59035,7 +59166,7 @@ function configuredPrompt(base, specs2, values = {}, options) {
     } else if (!specs2.some((s) => s.key === key2 || s.loadAreaSlot === key2 || s.inputName === key2 || key2 === "prompt" && s.kind === "positive_prompt"))
       throw Error("\u672A\u77E5\u5DE5\u4F5C\u6D41\u53C2\u6570\uFF1A" + key2 + "\u3002\u8BF7\u7528 get_workflow \u67E5\u770B\u53EF\u7528\u53C2\u6570\u3002");
   }
-  return applyWorkflowParams(base, specs2, values, options);
+  return applyWorkflowParams(base, specs2, values, options2);
 }
 function effectiveVariant(row, catalog, outputNodes) {
   if (row.issue || !row.configured) return row;
@@ -59287,10 +59418,10 @@ function registerComfyTools(server, ctx) {
     const interrupted = deviceChanged();
     return { ok: !interrupted && !failed.length, found: files.length, imported, skipped, failed, interrupted };
   }
-  async function saveUserDataWorkflow(workflowId, options, signal) {
-    const { filename, format = "original", overwrite, expectedWorkflowUpdatedAt } = options;
+  async function saveUserDataWorkflow(workflowId, options2, signal) {
+    const { filename, format = "original", overwrite, expectedWorkflowUpdatedAt } = options2;
     const comfyUrl = ctx.client.getBaseUrl();
-    const mismatch = endpointMismatch(options.expectedComfyUrl, comfyUrl);
+    const mismatch = endpointMismatch(options2.expectedComfyUrl, comfyUrl);
     if (mismatch) return mismatch;
     ctx.store.syncIfModifiedExternally();
     const wf = expectedWorkflowUpdatedAt === void 0 ? ctx.store.getWorkflow(workflowId) : pinnedWorkflow(ctx.store, expectedWorkflowUpdatedAt, workflowId, false, false);
@@ -60012,23 +60143,30 @@ function registerComfyTools(server, ctx) {
     "comfyui_list_nodes",
     {
       title: "Search Installed ComfyUI Nodes",
-      description: "Search installed ComfyUI node types and custom nodes with bounded results. Use nextOffset to continue or nodeType for the exact schema of one node (long enum lists capped via maxChoices).",
+      description: "Search installed ComfyUI node types and custom nodes with bounded results. Use nextOffset to continue; nodeType returns one bounded schema. Use choicePage with nodeType to search/page an input\u2019s exact enum or dynamic branch keys.",
       inputSchema: external_exports.strictObject({
         search: external_exports.string().optional().describe("Substring match against node type, display name, or category"),
         category: external_exports.string().optional().describe("Exact or prefix category filter"),
-        nodeType: external_exports.string().optional().describe("If provided, fetch full schema of this exact single node type"),
+        nodeType: external_exports.string().optional().describe("Fetch a bounded schema or choice page for this exact node class"),
+        choicePage: external_exports.strictObject({
+          path: external_exports.array(external_exports.string().min(1).max(256)).min(1).max(17).describe('Exact input name, then alternating selected dynamic branch key and child input, e.g. ["format","mp4","codec"]. Dots in names are literal.'),
+          search: external_exports.string().max(256).optional(),
+          offset: external_exports.number().int().min(0).max(1e6).optional(),
+          limit: external_exports.number().int().min(1).max(64).optional()
+        }).optional().describe("Return only this live choice list (32 entries by default), even beyond maxChoices; no execution."),
         maxChoices: external_exports.number().int().min(0).max(500).optional().describe("When querying nodeType, cap each input enum/combo list to at most N items (default 50; pass 0 for type-only schema, or use comfyui_list_models for paginated filenames)."),
         offset: external_exports.number().int().min(0).max(1e6).optional().default(0),
         limit: external_exports.number().int().min(1).max(150).optional().default(40)
       })
     },
-    async ({ search, category, nodeType, maxChoices, offset, limit }) => {
+    async ({ search, category, nodeType, maxChoices, choicePage, offset, limit }, extra) => {
+      if (choicePage && !nodeType) return jsonTextResult({ code: "NODE_TYPE_REQUIRED", error: "choicePage needs an exact nodeType." }, [], true);
       const serial = epoch.value;
       const checkCatalogEndpoint = () => {
         if (serial !== epoch.value) throw Error("\u8BFB\u53D6\u8282\u70B9\u671F\u95F4\u8FDE\u63A5\u5DF2\u5207\u6362\uFF1B\u8BF7\u91CD\u8BD5\u67E5\u770B\u5F53\u524D\u8BBE\u5907\u7684\u8282\u70B9\u3002");
       };
       if (nodeType) {
-        const info = await ctx.client.getObjectInfo(nodeType);
+        const info = await ctx.client.getObjectInfo(nodeType, extra.signal);
         checkCatalogEndpoint();
         if (!info || typeof info !== "object" || Array.isArray(info)) {
           return jsonTextResult({ code: "CATALOG_UNAVAILABLE", error: "ComfyUI did not return a node catalog." }, [], true);
@@ -60038,34 +60176,16 @@ function registerComfyTools(server, ctx) {
           nodeType,
           error: "This exact node type is not installed on the current ComfyUI endpoint. Search for its classType or display name using search."
         }, [], true);
-        const cap = maxChoices ?? 50;
         const rawDef = info[nodeType];
-        const choicesTruncated = {};
-        let outDef = rawDef;
-        if (rawDef && typeof rawDef === "object" && rawDef.input && typeof rawDef.input === "object") {
-          const cloned = structuredClone(rawDef);
-          for (const section of ["required", "optional"]) {
-            const fields2 = cloned.input?.[section];
-            if (!fields2 || typeof fields2 !== "object") continue;
-            for (const [fname, fspec] of Object.entries(fields2)) {
-              if (!Array.isArray(fspec)) continue;
-              if (Array.isArray(fspec[0]) && fspec[0].length > cap) {
-                choicesTruncated[fname] = fspec[0].length;
-                fspec[0] = fspec[0].slice(0, cap);
-              } else if ((fspec[0] === "COMBO" || fspec[0] === "COMFY_DYNAMICCOMBO_V3") && fspec[1] && typeof fspec[1] === "object" && Array.isArray(fspec[1].options) && fspec[1].options.length > cap) {
-                choicesTruncated[fname] = fspec[1].options.length;
-                fspec[1].options = fspec[1].options.slice(0, cap);
-              }
-            }
-          }
-          outDef = cloned;
+        if (choicePage) {
+          const page2 = nodeChoicePage(rawDef, choicePage);
+          return jsonTextResult({ ...page2, nodeType, comfyUrl: ctx.client.getBaseUrl() }, [], !!page2.code);
         }
-        return jsonTextResult({
-          [nodeType]: outDef,
-          ...Object.keys(choicesTruncated).length > 0 ? { choicesTruncated } : {}
-        });
+        const result3 = projectNodeSchema(rawDef, maxChoices ?? 50);
+        if (result3.code) return jsonTextResult({ code: result3.code, error: result3.error, nodeType }, [], true);
+        return jsonTextResult({ [nodeType]: result3.schema, ...result3.metadata });
       }
-      const all = await ctx.client.getObjectInfo();
+      const all = await ctx.client.getObjectInfo(void 0, extra.signal);
       checkCatalogEndpoint();
       if (!all || typeof all !== "object" || Array.isArray(all)) {
         return jsonTextResult({ code: "CATALOG_UNAVAILABLE", error: "ComfyUI did not return a node catalog." }, [], true);
@@ -62964,8 +63084,8 @@ function combinedRegistry(server, broker, ctx) {
 }
 
 // src/mcp/server.ts
-function createComfyMcpRuntime(options = {}) {
-  const store = new PluginStore(options.dataDir);
+function createComfyMcpRuntime(options2 = {}) {
+  const store = new PluginStore(options2.dataDir);
   const settings = store.getSettings();
   const client = new ComfyClient(settings.comfyUrl, settings.allowRemote);
   client.setUploadReceiptsFile(path27.join(store.paths.dataDir, "upload-receipts.json"));

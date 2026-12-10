@@ -26,7 +26,7 @@ const COMPLEX_UI_WORKFLOW = {
     { id: 4, type: "SetNode", mode: 0, widgets_values: ["pos_cond"], inputs: [{ name: "CONDITIONING", link: 12 }] },
     { id: 5, type: "GetNode", mode: 0, widgets_values: ["pos_cond"] },
     { id: 6, type: "Reroute", mode: 0, inputs: [{ name: "", link: 13 }] },
-    { id: 7, type: "CLIPTextEncode", mode: 0, title: "Negative", widgets_values: ["blurry, watermark"], inputs: [{ name: "clip", link: 11 }] },
+    { id: 7, type: "CLIPTextEncode", mode: 0, title: "Negative", widgets_values: ["blurry, watermark"], inputs: [{ name: "clip", link: 21 }] },
     { id: 8, type: "EmptyLatentImage", mode: 0, widgets_values: [1024, 1024, 1], inputs: [] },
     {
       id: 9,
@@ -59,6 +59,7 @@ const COMPLEX_UI_WORKFLOW = {
     [18, 9, 0, 10, 0, "LATENT"],
     [19, 1, 2, 10, 1, "VAE"],
     [20, 10, 0, 13, 0, "IMAGE"],
+    [21, 1, 1, 7, 0, "CLIP"], // Second consumer of the same CLIP output, distinct cable.
   ],
 };
 
@@ -88,6 +89,9 @@ describe("Workflow Graph Conversion, Params, Validation, SkillPacks & Zip Securi
     assert.equal(apiPrompt["6"], undefined);
     assert.equal(apiPrompt["12"], undefined);
     assert.equal(apiPrompt["14"], undefined);
+
+    assert.deepEqual(apiPrompt["3"].inputs.clip, ["1", 1]);
+    assert.deepEqual(apiPrompt["7"].inputs.clip, ["1", 1]);
 
     // Primitive literal resolved
     assert.equal(apiPrompt["3"].inputs.text, "minimalist studio watch photo");

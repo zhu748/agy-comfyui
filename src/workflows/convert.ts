@@ -1,9 +1,10 @@
 import {
+  canvasLinkForInput,
   identifyWorkflowSource,
   indexUiLinks,
   indexUiNodes,
   isNonExecutableUiNodeType,
-  resolveUiOrigin,
+  resolveUiInputOrigin,
   normalizeUiLink,
   type UiLinkTuple,
   type UiNode,
@@ -289,8 +290,21 @@ function flattenUiSubgraphs(
 
   // Check IDs before expanding/reassigning them: collisions here otherwise vanish
   // in the flattened output while their links may be wired to the wrong node.
-  indexUiNodes(rootGraph.nodes || []);
-  indexUiLinks(rootGraph);
+  const scopedNodes = indexUiNodes(rootGraph.nodes || []);
+  const scopedLinks = indexUiLinks(rootGraph);
+  // Expansion rewrites socket pointers from the link table. Before doing so,
+  // check both representations so it cannot silently adopt an orphan cable or
+  // conceal a stale pointer. Subgraph boundary targets are not real UiNodes.
+  for (const node of scopedNodes.values()) {
+    for (let slot = 0; slot < (node.inputs?.length ?? 0); slot++) {
+      canvasLinkForInput(node, slot, scopedLinks);
+    }
+  }
+  for (const link of scopedLinks.values()) {
+    const target = scopedNodes.get(link.targetNodeId);
+    if (target && canvasLinkForInput(target, link.targetSlot, scopedLinks)?.id !== link.id)
+      throw Error(`Canvas link ${link.id} has no matching socket at node ${target.id} input slot ${link.targetSlot}. Correct the connections in ComfyUI or export Workflow (API).`);
+  }
 
   const nodes: UiNode[] = (rootGraph.nodes || []).map((n) => ({
     ...n,
@@ -545,9 +559,9 @@ export function convertWorkflowToApi(
     }
 
     // 2. Resolve graph links (these override any local widget value for linked sockets)
-    for (const inp of node.inputs || []) {
+    for (const [slot, inp] of (node.inputs || []).entries()) {
       if (inp.link === null || inp.link === undefined) continue;
-      const origin = resolveUiOrigin(inp.link, nodeMap, linkMap, setNodeMap);
+      const origin = resolveUiInputOrigin(node, slot, nodeMap, linkMap, setNodeMap);
       if (!origin) continue;
       if (origin.kind === "literal") {
         inputs[inp.name] = origin.literalValue;

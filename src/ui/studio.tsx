@@ -308,18 +308,33 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [lightboxAsset, setLightboxAsset] = useState<AssetRecord | null>(null);
   const [lightboxDataUrl, setLightboxDataUrl] = useState<string | null>(null);
   type DeviceAction = 'clear_pending_queue' | 'interrupt_current' | 'clear_history';
-  const [deviceRequest, setDeviceRequest] = useState<{ action: DeviceAction; url?: string } | null>(null);
+  const [deviceRequest, setDeviceRequest] = useState<{ action: DeviceAction; url: string; visit: number; scope: number } | null>(null);
   const deviceAction = deviceRequest?.action;
-  const confirmDeviceAction = (action: DeviceAction) =>
-    setDeviceRequest({ action, url: studioEndpoint(telemetry.current) });
+  const deviceCanConfirm = !!studioEndpoint(state)?.trim();
+  const confirmDeviceAction = (action: DeviceAction) => {
+    const url = studioEndpoint(telemetry.current);
+    if (!url?.trim() || deviceBusy.current) return;
+    setDeviceRequest({ action, url, visit: deviceVisit.current, scope: scopeEpoch.current });
+  };
+  const currentDeviceRequest = (request: NonNullable<typeof deviceRequest>) =>
+    request.visit === deviceVisit.current && request.scope === scopeEpoch.current &&
+    request.url === studioEndpoint(telemetry.current);
+  const retireDeviceRequest = () => {
+    setDeviceRequest(null);
+    setStatusBanner(lang === "en" ? "The device or Studio view changed. No request was sent. Review the device and confirm again."
+      : "设备或 Studio 视图已切换。未发送控制请求；请核对设备后重新确认。");
+  };
   const deviceDialog = useRef<HTMLDialogElement>(null);
   const deviceBusy = useRef(false);
   useEffect(() => {
     const dialog = deviceDialog.current;
     if (!dialog) return;
-    if (deviceAction && !dialog.open) dialog.showModal();
+    if (deviceRequest && !currentDeviceRequest(deviceRequest)) {
+      if (dialog.open) dialog.close();
+      retireDeviceRequest();
+    } else if (deviceAction && !dialog.open) dialog.showModal();
     else if (!deviceAction && dialog.open) dialog.close();
-  }, [deviceAction]);
+  }, [deviceRequest, state]);
   const [forgetId,setForgetId]=useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
@@ -1512,7 +1527,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                     : "interruptRisk",
               )}
             </p>
-            {deviceRequest?.url && <p class="muted">{deviceRequest.url}</p>}
+            <p class="muted">{deviceRequest?.url}</p>
             <div class="row" style={{ justifyContent: "flex-end" }}>
               <button class="btn" autoFocus onClick={() => setDeviceRequest(null)}>
                 {t(lang, "goBack")}
@@ -1521,12 +1536,13 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                 class="btn danger"
                 onClick={async () => {
                   if (deviceBusy.current || !deviceRequest) return;
+                  if (!currentDeviceRequest(deviceRequest)) { retireDeviceRequest(); return; }
                   const { action, url } = deviceRequest;
                   deviceBusy.current = true;
                   setDeviceRequest(null);
                   try {
                     queuePeek.invalidate();
-                    await runJobAction(action, { confirm: true, ...(url ? { expectedComfyUrl: url } : {}) });
+                    await runJobAction(action, { confirm: true, expectedComfyUrl: url });
                   } finally {
                     deviceBusy.current = false;
                   }
@@ -1594,11 +1610,11 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
             <span class="toolbar-sep" aria-hidden="true" />
 
             <div class="toolbar-group">
-              <button class="btn sm" onClick={() => confirmDeviceAction("clear_pending_queue")}>
+              <button class="btn sm" disabled={!deviceCanConfirm} onClick={() => confirmDeviceAction("clear_pending_queue")}>
                 <IconTrash size={12} />
                 {t(lang, "clearQueue")}
               </button>
-              <button class="btn danger sm" onClick={() => confirmDeviceAction("interrupt_current")}>
+              <button class="btn danger sm" disabled={!deviceCanConfirm} onClick={() => confirmDeviceAction("interrupt_current")}>
                 <IconStop size={11} />
                 {t(lang, "interruptNow")}
               </button>
@@ -1766,7 +1782,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                   <IconList size={12} />
                   {t(lang, "peekQueue")}
                 </button>
-                <button class="btn sm" onClick={() => confirmDeviceAction("clear_history")}>
+                <button class="btn sm" disabled={!deviceCanConfirm} onClick={() => confirmDeviceAction("clear_history")}>
                   <IconTrash size={12} />
                   {t(lang, "clearHistory")}
                 </button>

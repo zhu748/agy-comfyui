@@ -163,3 +163,43 @@ test('a newer explicit connect beats startup discovery without stranding persist
   assert.equal((await f.call('get_settings')).settings.comfyUrl, device.base);
   assert.equal(device.posts[0].prompt[1].inputs.width, 128);
 });
+
+test('stdio resolves exact dynamic branch choices without reading siblings or posting a prompt', { timeout: 15000 }, async t => {
+  const mode = codec => ({key:'format.with.dots', inputs:{optional:{codec}}});
+  const schema = { MediaWriter:{input:{required:{
+    format:['COMFY_DYNAMICCOMBO_V3',{options:[
+      mode(['COMBO',{options:['a1','a2','b1','a3']}]),
+      {key:'other',inputs:{required:{codec:[['sibling-only']]}}},
+    ]}],
+    quality:['INT'],
+  }}} };
+  const dev = await mock({objectInfo:schema});
+  t.after(() => dev.stop());
+  const f = await setup(t); await f.start();
+  await f.call('connect', {url:dev.base, autoDetect:false});
+  const exact = await f.call('list_nodes', {nodeType:'MediaWriter', maxChoices:1});
+  const branch = exact.MediaWriter.input.required.format[1].options[0];
+  assert.deepEqual(branch.inputs.optional.codec[1].options,['a1']);
+  assert.deepEqual(exact.choicesTruncated,{format:2});
+  const path = ['format','format.with.dots','codec'];
+  assert.deepEqual(exact.nestedChoicesTruncated,[{path,total:4}]);
+  const page = async (path, extra={}) => f.call('list_nodes',{nodeType:'MediaWriter',choicePage:{path,...extra}});
+  const out = await page(path,{search:'A', limit:2});
+  assert.equal(out.comfyUrl,dev.base);
+  assert.deepEqual(out.choicePage,{path,kind:'enum',total:4,matched:3,offset:0,limit:2,items:['a1','a2'],omittedCount:0,nextOffset:2});
+  assert.deepEqual((await page(path,{search:'a',offset:2,limit:2})).choicePage.items,['a3']);
+  assert.deepEqual((await page(['format'],{offset:1})).choicePage.items,['other']);
+  assert.deepEqual((await page(['format','other','codec'])).choicePage.items,['sibling-only']);
+  assert.deepEqual((await page(path,{search:'not-in-list'})).choicePage.items,[]);
+  for(const [args,code] of [
+    [{choicePage:{path}},'NODE_TYPE_REQUIRED'],
+    [{nodeType:'MediaWriter',choicePage:{path:['format','other']}},'INVALID_CHOICE_PATH'],
+    [{nodeType:'MediaWriter',choicePage:{path:['quality']}},'CHOICE_LIST_UNAVAILABLE'],
+    [{nodeType:'MediaWriter',choicePage:{path:['format','unavailable','codec']}},'CHOICE_LIST_UNAVAILABLE'],
+  ]) {
+    const result=await f.raw('list_nodes',args);
+    assert.equal(result.isError,true); assert.equal(f.unpack(result).code,code);
+  }
+  assert.equal(dev.posts.length,0);
+  assert.ok(!dev.requests.includes('GET /object_info'), 'exact query never needs the complete catalog');
+});

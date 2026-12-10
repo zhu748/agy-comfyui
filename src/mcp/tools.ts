@@ -32,6 +32,7 @@ import type { JobManager } from "../jobs/job-manager.js";
 import { ExternalAttachSelectionError, extractMediaRefsFromOutputMap, isTerminal } from "../jobs/job-manager.js";
 import { logger } from "../shared/logger.js";
 import { formatJobTextView } from "../shared/job-text-view.js";
+import { nodeChoicePage, projectNodeSchema } from "./node-choice-page.js";
 import { jobTextViewSchema } from "./job-text-schema.js";
 import type { ComfyJob, PluginSettings, WorkflowRecord } from "../shared/types.js";
 import { WorkflowRevisionConflictError, WorkflowVariantStoreError, type PluginStore } from "../store/store.js";
@@ -1531,23 +1532,29 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Search Installed ComfyUI Nodes",
       description:
-        "Search installed ComfyUI node types and custom nodes with bounded results. Use nextOffset to continue or nodeType for the exact schema of one node (long enum lists capped via maxChoices).",
+        "Search installed ComfyUI node types and custom nodes with bounded results. Use nextOffset to continue; nodeType returns one bounded schema. Use choicePage with nodeType to search/page an input’s exact enum or dynamic branch keys.",
       inputSchema: z.strictObject({
         search: z.string().optional().describe("Substring match against node type, display name, or category"),
         category: z.string().optional().describe("Exact or prefix category filter"),
-        nodeType: z.string().optional().describe("If provided, fetch full schema of this exact single node type"),
+        nodeType: z.string().optional().describe("Fetch a bounded schema or choice page for this exact node class"),
+        choicePage: z.strictObject({
+          path: z.array(z.string().min(1).max(256)).min(1).max(17).describe('Exact input name, then alternating selected dynamic branch key and child input, e.g. ["format","mp4","codec"]. Dots in names are literal.'),
+          search: z.string().max(256).optional(), offset: z.number().int().min(0).max(1000000).optional(),
+          limit: z.number().int().min(1).max(64).optional(),
+        }).optional().describe("Return only this live choice list (32 entries by default), even beyond maxChoices; no execution."),
         maxChoices: z.number().int().min(0).max(500).optional().describe("When querying nodeType, cap each input enum/combo list to at most N items (default 50; pass 0 for type-only schema, or use comfyui_list_models for paginated filenames)."),
         offset:z.number().int().min(0).max(1000000).optional().default(0),
         limit: z.number().int().min(1).max(150).optional().default(40),
       }),
     },
-    async ({ search, category, nodeType, maxChoices, offset,limit }) => {
+    async ({ search, category, nodeType, maxChoices, choicePage, offset,limit }, extra) => {
+      if (choicePage && !nodeType) return jsonTextResult({code:"NODE_TYPE_REQUIRED", error:"choicePage needs an exact nodeType."}, [], true);
       const serial = epoch.value;
       const checkCatalogEndpoint = () => {
         if (serial !== epoch.value) throw Error("读取节点期间连接已切换；请重试查看当前设备的节点。");
       };
       if (nodeType) {
-        const info = await ctx.client.getObjectInfo(nodeType);
+        const info = await ctx.client.getObjectInfo(nodeType, extra.signal);
         checkCatalogEndpoint();
         if (!info || typeof info !== "object" || Array.isArray(info)) {
           return jsonTextResult({ code: "CATALOG_UNAVAILABLE", error: "ComfyUI did not return a node catalog." }, [], true);
@@ -1556,40 +1563,16 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           code: "NODE_NOT_FOUND", nodeType,
           error: "This exact node type is not installed on the current ComfyUI endpoint. Search for its classType or display name using search.",
         }, [], true);
-        const cap = maxChoices ?? 50;
         const rawDef = info[nodeType];
-        const choicesTruncated: Record<string, number> = {};
-        let outDef = rawDef;
-        if (rawDef && typeof rawDef === "object" && rawDef.input && typeof rawDef.input === "object") {
-          const cloned = structuredClone(rawDef);
-          for (const section of ["required", "optional"] as const) {
-            const fields = cloned.input?.[section];
-            if (!fields || typeof fields !== "object") continue;
-            for (const [fname, fspec] of Object.entries<any>(fields)) {
-              if (!Array.isArray(fspec)) continue;
-              if (Array.isArray(fspec[0]) && fspec[0].length > cap) {
-                choicesTruncated[fname] = fspec[0].length;
-                fspec[0] = fspec[0].slice(0, cap);
-              } else if (
-                (fspec[0] === "COMBO" || fspec[0] === "COMFY_DYNAMICCOMBO_V3") &&
-                fspec[1] &&
-                typeof fspec[1] === "object" &&
-                Array.isArray(fspec[1].options) &&
-                fspec[1].options.length > cap
-              ) {
-                choicesTruncated[fname] = fspec[1].options.length;
-                fspec[1].options = fspec[1].options.slice(0, cap);
-              }
-            }
-          }
-          outDef = cloned;
+        if (choicePage) {
+          const page = nodeChoicePage(rawDef, choicePage);
+          return jsonTextResult({...page, nodeType, comfyUrl:ctx.client.getBaseUrl()}, [], !!page.code);
         }
-        return jsonTextResult({
-          [nodeType]: outDef,
-          ...(Object.keys(choicesTruncated).length > 0 ? { choicesTruncated } : {}),
-        });
+        const result = projectNodeSchema(rawDef, maxChoices ?? 50);
+        if (result.code) return jsonTextResult({code:result.code, error:result.error, nodeType}, [], true);
+        return jsonTextResult({[nodeType]:result.schema, ...result.metadata});
       }
-      const all = await ctx.client.getObjectInfo();
+      const all = await ctx.client.getObjectInfo(undefined, extra.signal);
       checkCatalogEndpoint();
       if (!all || typeof all !== "object" || Array.isArray(all)) {
         return jsonTextResult({ code: "CATALOG_UNAVAILABLE", error: "ComfyUI did not return a node catalog." }, [], true);

@@ -116,8 +116,9 @@ test('Studio previews and preflights the same batch options, never rounds an exa
 
 test('Studio Clear reports a refused preflight and failed readback without claiming the queue was cleared',opts,async t=>{
   const operations=[];
+  const endpoint='http://127.0.0.1:8188';
   const {f,errors}=await fixture(t,'studio.html',async(name,args)=>{
-    if(name==='comfyui_ui_state')return reply(state());
+    if(name==='comfyui_ui_state')return reply(state({activeComfyUrl:endpoint}));
     if(name==='comfyui_ui_job_action'){
       operations.push(args);
       if(operations.length===1)return receiptError({receipt:{requestStatus:'not_sent',verificationStatus:'not_checked'}});
@@ -133,7 +134,7 @@ test('Studio Clear reports a refused preflight and failed readback without claim
   await clear.click();await confirm.click();
   await f.getByText(/回读失败，不能确认操作结果/).waitFor();
   assert.equal(await f.getByText(/已清空|回读确认本次选中的任务/).count(),0);
-  assert.deepEqual(operations,Array.from({length:2},()=>({action:'clear_pending_queue',confirm:true})));
+  assert.deepEqual(operations,Array.from({length:2},()=>({action:'clear_pending_queue',confirm:true,expectedComfyUrl:endpoint})));
   assert.deepEqual(errors,[]);
 });
 

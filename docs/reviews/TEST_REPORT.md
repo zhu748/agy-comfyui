@@ -1,3 +1,28 @@
+# 第十五轮：发行入口与只读设备回归
+
+**基线：** `525c481`。Linux，Node.js 24.22.3；真实 MCP 客户端通过 stdio 启动仓库的发行入口。Chromium 158.0.8127.0 打开构建出的 HTML，MCP Apps 宿主由测试桥模拟；ComfyUI 响应由回环 HTTP/WS 夹具提供。以下不是 Windows Desktop、GPU 或已登录 AGY 对话的结果。
+
+| 入口 | 本轮核对的行为 |
+| --- | --- |
+| `comfyui_list_nodes` | 精确查询、按分支取值、续页、搜索未命中和错误路径；含点号的键保持原样，数字和布尔值不转为字符串。只读精确类的目录，不发生成。单测另验全局投影预算、不修改原始定义、超大条目和重复分支。 |
+| stdio 校验、导入、运行 | 同类型的错误目标/槽位不会被借线；无效图不存入库，未见上传或 POST /prompt。保留真实扇出语义：两个消费者可从同一输出取值，但各自的线 ID、目标与槽位必须一致。 |
+| stdio 连接恢复和按 ID 查任务 | 启动时的队列快照只读一次，按任务读取各自历史；在队列内的项仍有排名，历史已完成项仍返回文本。无队列、无历史不冒称终态。调用单项实时核对后能观测到任务转为运行中。 |
+| 发行版 Studio 与任务卡 | `integration-ui-surface.test.mjs` 与 `ui-plan-r6.test.mjs` 共 23 项全部通过。涵盖无设备、确认期间端点变化与切回、明确再确认时只发一次且限定所示端点。 |
+| 官方 CLI | 官方 Linux 版 Antigravity CLI 1.5.28 在隔离配置用 `agy plugin validate --strict --json` 查验插件，0 条问题。未登录 Google 账号。 |
+
+**公共画布对照（仅离线转换）**：对固定提交 `122c445307a8af3e48d1e62e95e75b7bfa521ece` 的 [SD 3.5](https://github.com/Comfy-Org/workflow_templates/blob/122c445307a8af3e48d1e62e95e75b7bfa521ece/templates/sd3.5_simple_example.json)、[SDXL Turbo](https://github.com/Comfy-Org/workflow_templates/blob/122c445307a8af3e48d1e62e95e75b7bfa521ece/templates/sdxlturbo_example.json) 和 [Image Channels 子图](https://github.com/Comfy-Org/workflow_templates/blob/122c445307a8af3e48d1e62e95e75b7bfa521ece/blueprints/image_channels.json) 运行转换器，分别产生 7、9、1 个 API 节点，输出与基线一致。含不支持的代理控件或位置映射的样本仍与基线一样要求导出 API 图。这不是模型执行或图像质量验证。
+
+**完整门禁**：类型检查、构建、测试、官方严格清单校验、生成安装/源码 ZIP、逐文件哈希与公共运行文件一致性、两份解包后的 MCP 握手均通过。全套 524 项：514 通过、10 条件跳过、0 失败。随后单独向安装生命周期夹具传入官方 CLI：这 10 项中的一项实际通过，核对到隔离配置下的安装、已装 stdio 握手、工具、UI 资源和卸载。其余 9 项依赖历史原始包、旧 broker 或未受管检出，未作为通过。此次未连接真实 ComfyUI 或 GPU，未验证实际 Windows、PowerShell、账号通知或已登录的原生宿主。
+
+四个定向文件（`mcp-model-reliability`、`node-choice-limits`、`workflow-canvas-link-identity`、`jobs-bulk-reconcile`）共 12 项通过。全套首跑还发现四项旧测试共用的手写正例重复使用了同一根线；保留其预期的两个 CLIP 消费者并补齐第二根线后，重新跑全套。可复验：
+
+```bash
+npm ci
+AGY_REQUIRE_CLI=1 AGY_CLI=/path/to/agy AGY_TEST_CLI=/path/to/agy AGY_CHROMIUM=/path/to/chromium npm run verify
+```
+
+---
+
 # 本轮 AGY 与 ComfyUI 验收 · 基线 `6a970cb`
 
 环境为 Linux，Node.js 24.22.3，Chromium 156.0.8078.79，官方 Antigravity CLI 1.5.28，官方 ComfyUI 0.48.0（`96489a7`，PyTorch CPU）。两个 ComfyUI 实例使用独立的用户和输出目录。验收工作流采用无需模型的本地节点。

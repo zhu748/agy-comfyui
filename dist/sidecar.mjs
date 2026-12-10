@@ -10130,7 +10130,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
           }
           continue;
         }
-        await this.reconcileSingleJob(job.id);
+        await this.reconcileSingleJob(job.id, false, false);
       }
     })().finally(() => {
       if (this.activeReconcile?.task === task) this.activeReconcile = void 0;
