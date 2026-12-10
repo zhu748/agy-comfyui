@@ -341,8 +341,9 @@ export function validateWorkflow(
 export function enrichParamsWithObjectInfo(
   params: WorkflowParamSpec[],
   objectInfo?: Record<string, any>,
+  apiPrompt?: Record<string, unknown>,
 ): WorkflowParamSpec[] {
-  return enrichWorkflowParamsLive(params, objectInfo);
+  return enrichWorkflowParamsLive(params, objectInfo, apiPrompt);
 }
 
 export function inferWorkflowCategory(apiPrompt: Record<string, any>, loadArea: WorkflowLoadAreaSlot[]): string {
@@ -374,7 +375,7 @@ export function buildWorkflowRecord(options: {
   const format = options.executionWorkflow ? detectWorkflowFormat(options.rawWorkflow) : converted.format;
   const { apiPrompt } = converted;
   const extracted = extractWorkflowParams(apiPrompt);
-  const params = enrichParamsWithObjectInfo(extracted.params, options.objectInfo);
+  const params = enrichParamsWithObjectInfo(extracted.params, options.objectInfo, apiPrompt);
   const loadArea: WorkflowLoadAreaSlot[] = extracted.loadArea;
   const now = new Date().toISOString();
   // A duplicate workflow can have a suffix past the 64-char base slug.

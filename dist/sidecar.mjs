@@ -5450,7 +5450,7 @@ function promptErrorSummary(v) {
   const summary = safeError(v.error?.message || v.error?.type || "Invalid workflow");
   return issues.length ? summary.slice(0, 130) + " (nodes: " + issues.slice(0, 4).join("; ") + ")" : summary;
 }
-async function fetchBytes(base, path16, init, cap, timeoutMs) {
+async function fetchBytes(base, path16, init, cap, timeoutMs, expectFullMedia = false) {
   if (!path16.startsWith("/") || path16.startsWith("//")) throw Error("Invalid Comfy route.");
   const u = new URL(path16, base);
   if (u.origin !== base) throw Error("Nonlocal route.");
@@ -5471,10 +5471,28 @@ async function fetchBytes(base, path16, init, cap, timeoutMs) {
     }
     throw new HttpError(res.status, path16.split("?")[0], msg);
   }
+  if (expectFullMedia) {
+    await rejectNonMediaResponse(res);
+    if (res.status !== 200 || res.headers.has("content-range")) {
+      await res.body?.cancel().catch(() => {
+      });
+      throw Error("ComfyUI did not return a complete media response.");
+    }
+  }
+  const buffer = await capped(res, cap);
+  if (expectFullMedia && !buffer.length) throw Error("ComfyUI returned an empty media response.");
   return {
-    buffer: await capped(res, cap),
+    buffer,
     type: (res.headers.get("content-type") ?? "").split(";")[0]
   };
+}
+async function rejectNonMediaResponse(res) {
+  const type = (res.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+  if (type === "text/html" || type === "application/xhtml+xml" || type === "application/json" || type.endsWith("+json")) {
+    await res.body?.cancel().catch(() => {
+    });
+    throw Error("ComfyUI returned a document instead of media.");
+  }
 }
 async function capped(res, cap) {
   if (Number(res.headers.get("content-length")) > cap) {
@@ -12576,7 +12594,8 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
       path16,
       { signal: options?.signal },
       options?.maxBytes ?? 64 * 1024 * 1024,
-      Math.max(2e4, this.httpMs)
+      Math.max(2e4, this.httpMs),
+      true
     );
     return { bytes: buffer, mime: file2.mime, filename: file2.filename };
   }
@@ -12586,20 +12605,23 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
       throw Error("Invalid range; request at most 4 MiB.");
     const timeout = AbortSignal.timeout(this.httpMs);
     const res = await fetch(base + path16, {
-      headers: { range: "bytes=" + start + "-" + end },
+      headers: { range: "bytes=" + start + "-" + end, "accept-encoding": "identity" },
       credentials: "omit",
       redirect: "error",
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout
     });
     if (res.status !== 206) {
+      if (res.status === 200) await rejectNonMediaResponse(res);
       await res.body?.cancel().catch(() => {
       });
       if (res.status === 200) throw new OutputRangeUnsupported("ComfyUI does not support media byte ranges.");
       if (res.status === 416) throw Error("Requested byte offset is outside the output file.");
       throw new HttpError(res.status, "/view");
     }
+    await rejectNonMediaResponse(res);
     const m = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(res.headers.get("content-range") ?? "");
-    if (!m || Number(m[1]) !== start || Number(m[2]) < start || Number(m[2]) > end || !Number.isSafeInteger(+m[3]) || +m[3] <= +m[2]) {
+    const encoding = res.headers.get("content-encoding")?.toLowerCase();
+    if (!m || Number(m[1]) !== start || Number(m[2]) < start || !Number.isSafeInteger(+m[3]) || Number(m[2]) !== Math.min(end, Number(m[3]) - 1) || encoding && encoding !== "identity") {
       await res.body?.cancel().catch(() => {
       });
       throw Error("ComfyUI did not return the requested safe byte range.");
@@ -14300,6 +14322,7 @@ var BINARY_PREVIEW_IMAGE = 1;
 var BINARY_TEXT = 3;
 var BINARY_PREVIEW_IMAGE_WITH_METADATA = 4;
 var MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024;
+var MAX_PREVIEW_METADATA_BYTES = 64 * 1024;
 var MAX_BINARY_TEXT_READ_BYTES = TEXT_OUTPUT_LIMITS.maxUnits * 3 + 4;
 var promptIdPattern = /^[A-Za-z0-9_-]{1,128}$/;
 var validNodeStates = /* @__PURE__ */ new Set(["pending", "running", "finished", "error"]);
@@ -14797,15 +14820,11 @@ var ComfyWsMonitor = class extends EventEmitter5 {
     const eventType = buf.readUInt32BE(0);
     if (eventType === BINARY_PREVIEW_IMAGE) {
       const imageType = buf.readUInt32BE(4);
-      const mimeType = imageType === 2 ? "image/png" : "image/jpeg";
+      const mimeType = imageType === 2 ? "image/png" : imageType === 1 ? "image/jpeg" : void 0;
+      const promptId = this.unambiguous();
       const data = buf.subarray(8);
-      if (data.length > 0) {
-        this.emit("preview", {
-          promptId: this.unambiguous(),
-          mimeType,
-          data
-        });
-      }
+      if (promptId && mimeType && imageMime(data) === mimeType)
+        this.emit("preview", { promptId, mimeType, data });
       return;
     }
     if (eventType === BINARY_TEXT) {
@@ -14837,7 +14856,7 @@ var ComfyWsMonitor = class extends EventEmitter5 {
     }
     if (eventType === BINARY_PREVIEW_IMAGE_WITH_METADATA) {
       const metaLen = buf.readUInt32BE(4);
-      if (buf.length < 8 + metaLen) return;
+      if (!metaLen || metaLen > MAX_PREVIEW_METADATA_BYTES || buf.length <= 8 + metaLen) return;
       let metadata = {};
       try {
         metadata = JSON.parse(
@@ -14849,25 +14868,13 @@ var ComfyWsMonitor = class extends EventEmitter5 {
       if (!metadata || typeof metadata !== "object" || Array.isArray(metadata))
         return;
       const data = buf.subarray(8 + metaLen);
-      const rawType = String(
-        metadata.image_type || metadata.mime_type || "image/jpeg"
-      ).toLowerCase();
-      const mimeType = rawType === "png" || rawType === "2" || rawType === "image/png" ? "image/png" : rawType.startsWith("image/") ? rawType : "image/jpeg";
-      if (!["image/png", "image/jpeg", "image/webp", "image/gif"].includes(
-        mimeType
-      ))
-        return;
-      const promptId = typeof metadata.prompt_id === "string" ? metadata.prompt_id : this.unambiguous();
-      const nodeId = typeof metadata.display_node_id === "string" ? metadata.display_node_id : typeof metadata.node_id === "string" ? metadata.node_id : void 0;
-      if (data.length > 0) {
-        this.emit("preview", {
-          promptId,
-          nodeId,
-          mimeType,
-          data,
-          metadata
-        });
-      }
+      const declared = metadata.image_type ?? metadata.mime_type;
+      const rawType = typeof declared === "string" ? declared.toLowerCase() : declared;
+      const mimeType = rawType === "png" || rawType === "2" || rawType === 2 ? "image/png" : rawType === "jpeg" || rawType === "jpg" || rawType === "1" || rawType === 1 ? "image/jpeg" : rawType;
+      const promptId = metadata.prompt_id;
+      if (typeof promptId !== "string" || !promptIdPattern.test(promptId) || typeof mimeType !== "string" || imageMime(data) !== mimeType) return;
+      const nodeId = isTextOutputNodeId(metadata.display_node_id) ? metadata.display_node_id : isTextOutputNodeId(metadata.node_id) ? metadata.node_id : void 0;
+      this.emit("preview", { promptId, nodeId, mimeType, data, metadata });
     }
   }
 };

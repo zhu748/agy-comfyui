@@ -17,6 +17,7 @@ import {
   mediaMime,
   outputs,
   parsePreview,
+  rejectNonMediaResponse,
   safeError,
   safePart,
 } from './transport.js';
@@ -1565,7 +1566,7 @@ export class JobEngine extends EventEmitter {
   async readOutput(scope: string, id: string, ref: string, options?: { maxBytes?: number; signal?: AbortSignal }): Promise<BytesMedia> {
     const { file, base, path } = this.output(scope, id, ref);
     const { buffer } = await fetchBytes(
-      base, path, { signal: options?.signal }, options?.maxBytes ?? 64 * 1024 * 1024, Math.max(20000, this.httpMs),
+      base, path, { signal: options?.signal }, options?.maxBytes ?? 64 * 1024 * 1024, Math.max(20000, this.httpMs), true,
     );
     return { bytes: buffer, mime: file.mime, filename: file.filename };
   }
@@ -1588,25 +1589,28 @@ export class JobEngine extends EventEmitter {
       throw Error('Invalid range; request at most 4 MiB.');
     const timeout = AbortSignal.timeout(this.httpMs);
     const res = await fetch(base + path, {
-      headers: { range: 'bytes=' + start + '-' + end },
+      headers: { range: 'bytes=' + start + '-' + end, 'accept-encoding': 'identity' },
       credentials: 'omit',
       redirect: 'error',
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
     if (res.status !== 206) {
+      if (res.status === 200) await rejectNonMediaResponse(res);
       await res.body?.cancel().catch(() => {});
       if (res.status === 200) throw new OutputRangeUnsupported('ComfyUI does not support media byte ranges.');
       if (res.status === 416) throw Error('Requested byte offset is outside the output file.');
       throw new HttpError(res.status, '/view');
     }
+    await rejectNonMediaResponse(res);
     const m = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(res.headers.get('content-range') ?? '');
+    const encoding = res.headers.get('content-encoding')?.toLowerCase();
     if (
       !m ||
       Number(m[1]) !== start ||
       Number(m[2]) < start ||
-      Number(m[2]) > end ||
       !Number.isSafeInteger(+m[3]) ||
-      +m[3] <= +m[2]
+      Number(m[2]) !== Math.min(end, Number(m[3]) - 1) ||
+      (encoding && encoding !== 'identity')
     ) {
       await res.body?.cancel().catch(() => {});
       throw Error('ComfyUI did not return the requested safe byte range.');

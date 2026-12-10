@@ -380,7 +380,9 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
               entryEvidence:'local_records_only',
               nextStep:'仅为本地保留记录，不是实时队列。reservation_only 或 unconfirmed 不能证明未提交；请保留原键和任务 ID，不要自动重跑。'}:{})});
         }
-        return old?.found?text({found:true,jobIds:[old.job.id],job:projectJob(old.job)}):text({found:false,jobIds:[]});
+        return old?.found?text({found:true,jobIds:[old.job.id],job:projectJob(old.job),
+          ...(old.job.status==='submitting'||old.job.status==='unknown'?{pendingConfirmation:true}:{})})
+          :text({found:false,jobIds:[]});
       }
       if(retryNative){
         const jobId=z.string().trim().min(1).max(128).parse(raw.jobId), key=raw.idempotencyKey;

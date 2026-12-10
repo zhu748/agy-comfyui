@@ -12676,7 +12676,7 @@ function promptErrorSummary(v) {
   const summary = safeError(v.error?.message || v.error?.type || "Invalid workflow");
   return issues.length ? summary.slice(0, 130) + " (nodes: " + issues.slice(0, 4).join("; ") + ")" : summary;
 }
-async function fetchBytes(base, path28, init, cap, timeoutMs) {
+async function fetchBytes(base, path28, init, cap, timeoutMs, expectFullMedia = false) {
   if (!path28.startsWith("/") || path28.startsWith("//")) throw Error("Invalid Comfy route.");
   const u = new URL(path28, base);
   if (u.origin !== base) throw Error("Nonlocal route.");
@@ -12697,10 +12697,28 @@ async function fetchBytes(base, path28, init, cap, timeoutMs) {
     }
     throw new HttpError(res.status, path28.split("?")[0], msg);
   }
+  if (expectFullMedia) {
+    await rejectNonMediaResponse(res);
+    if (res.status !== 200 || res.headers.has("content-range")) {
+      await res.body?.cancel().catch(() => {
+      });
+      throw Error("ComfyUI did not return a complete media response.");
+    }
+  }
+  const buffer = await capped(res, cap);
+  if (expectFullMedia && !buffer.length) throw Error("ComfyUI returned an empty media response.");
   return {
-    buffer: await capped(res, cap),
+    buffer,
     type: (res.headers.get("content-type") ?? "").split(";")[0]
   };
+}
+async function rejectNonMediaResponse(res) {
+  const type = (res.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+  if (type === "text/html" || type === "application/xhtml+xml" || type === "application/json" || type.endsWith("+json")) {
+    await res.body?.cancel().catch(() => {
+    });
+    throw Error("ComfyUI returned a document instead of media.");
+  }
 }
 async function capped(res, cap) {
   if (Number(res.headers.get("content-length")) > cap) {
@@ -18762,12 +18780,12 @@ function $constructor(name, initializer3, proto, params) {
     inst._zod.traits.add(name);
     initializer3(inst, def);
     if (initialized) {
-      const own5 = Object.getPrototypeOf(inst);
+      const own6 = Object.getPrototypeOf(inst);
       const ctorProto = inst._zod.constr.prototype;
-      let up = own5;
+      let up = own6;
       while (up && up !== ctorProto)
         up = Object.getPrototypeOf(up);
-      const target = up ?? own5;
+      const target = up ?? own6;
       if (!initialized.has(target)) {
         initialized.add(target);
         members(target, protoMembers);
@@ -20823,14 +20841,14 @@ var $ZodObject = /* @__PURE__ */ $constructor("$ZodObject", (inst, def) => {
     const shape = zod.def.shape;
     const propValues = {};
     for (const key2 in shape) {
-      const field = shape[key2]._zod;
-      if (field.values) {
+      const field2 = shape[key2]._zod;
+      if (field2.values) {
         if (!Object.prototype.hasOwnProperty.call(propValues, key2)) {
           assignProp(propValues, key2, /* @__PURE__ */ new Set());
         }
-        for (const v of field.values)
+        for (const v of field2.values)
           propValues[key2].add(v);
-        if (field.optin !== void 0)
+        if (field2.optin !== void 0)
           propValues[key2].add(void 0);
       }
     }
@@ -22125,20 +22143,20 @@ function leafPattern(schema) {
     return "(?!)";
   if (minimum !== void 0 || maximum !== void 0)
     return string({ minimum, maximum }).source;
-  const own5 = schema._zod.pattern;
-  return (isInt && own5 === number ? integer : own5)?.source;
+  const own6 = schema._zod.pattern;
+  return (isInt && own6 === number ? integer : own6)?.source;
 }
 function partPattern(schema) {
   const def = schema._zod.def;
-  const own5 = schema._zod.pattern?.source;
+  const own6 = schema._zod.pattern?.source;
   const inner = def.innerType ?? schema._zod.innerType;
   if (inner) {
     const before = inner._zod.pattern?.source;
     const after = partPattern(inner);
-    if (own5 && before && after && after !== before) {
-      return own5.replace(cleanRegex(before), () => cleanRegex(after));
+    if (own6 && before && after && after !== before) {
+      return own6.replace(cleanRegex(before), () => cleanRegex(after));
     }
-    return own5;
+    return own6;
   }
   if (def.options) {
     const sources = def.options.map(partPattern);
@@ -33768,8 +33786,8 @@ var objectProcessor = (schema, ctx, _json, params) => {
   }
   const requiredKeys = [];
   for (const key2 of Object.keys(shape)) {
-    const field = def.shape[key2];
-    if (ctx.io === "input" ? inputOptin(field) === void 0 : field._zod.optout === void 0) {
+    const field2 = def.shape[key2];
+    if (ctx.io === "input" ? inputOptin(field2) === void 0 : field2._zod.optout === void 0) {
       requiredKeys.push(key2);
     }
   }
@@ -42409,11 +42427,11 @@ var McpServer = class {
       return EMPTY_COMPLETION_RESULT;
     }
     const promptShape = getObjectShape(prompt.argsSchema);
-    const field = promptShape?.[request.params.argument.name];
-    if (!isCompletable(field)) {
+    const field2 = promptShape?.[request.params.argument.name];
+    if (!isCompletable(field2)) {
       return EMPTY_COMPLETION_RESULT;
     }
-    const completer = getCompleter(field);
+    const completer = getCompleter(field2);
     if (!completer) {
       return EMPTY_COMPLETION_RESULT;
     }
@@ -42686,8 +42704,8 @@ var McpServer = class {
     };
     this._registeredPrompts[name] = registeredPrompt;
     if (argsSchema) {
-      const hasCompletable = Object.values(argsSchema).some((field) => {
-        const inner = field instanceof ZodOptional2 ? field._def?.innerType : field;
+      const hasCompletable = Object.values(argsSchema).some((field2) => {
+        const inner = field2 instanceof ZodOptional2 ? field2._def?.innerType : field2;
         return isCompletable(inner);
       });
       if (hasCompletable) {
@@ -42896,9 +42914,9 @@ function promptArgumentsFromSchema(schema) {
   const shape = getObjectShape(schema);
   if (!shape)
     return [];
-  return Object.entries(shape).map(([name, field]) => {
-    const description = getSchemaDescription(field);
-    const isOptional = isSchemaOptional(field);
+  return Object.entries(shape).map(([name, field2]) => {
+    const description = getSchemaDescription(field2);
+    const isOptional = isSchemaOptional(field2);
     return {
       name,
       description,
@@ -44492,6 +44510,7 @@ var BINARY_PREVIEW_IMAGE = 1;
 var BINARY_TEXT = 3;
 var BINARY_PREVIEW_IMAGE_WITH_METADATA = 4;
 var MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024;
+var MAX_PREVIEW_METADATA_BYTES = 64 * 1024;
 var MAX_BINARY_TEXT_READ_BYTES = TEXT_OUTPUT_LIMITS.maxUnits * 3 + 4;
 var promptIdPattern = /^[A-Za-z0-9_-]{1,128}$/;
 var validNodeStates = /* @__PURE__ */ new Set(["pending", "running", "finished", "error"]);
@@ -44989,15 +45008,11 @@ var ComfyWsMonitor = class extends EventEmitter2 {
     const eventType = buf.readUInt32BE(0);
     if (eventType === BINARY_PREVIEW_IMAGE) {
       const imageType = buf.readUInt32BE(4);
-      const mimeType = imageType === 2 ? "image/png" : "image/jpeg";
+      const mimeType = imageType === 2 ? "image/png" : imageType === 1 ? "image/jpeg" : void 0;
+      const promptId = this.unambiguous();
       const data = buf.subarray(8);
-      if (data.length > 0) {
-        this.emit("preview", {
-          promptId: this.unambiguous(),
-          mimeType,
-          data
-        });
-      }
+      if (promptId && mimeType && imageMime(data) === mimeType)
+        this.emit("preview", { promptId, mimeType, data });
       return;
     }
     if (eventType === BINARY_TEXT) {
@@ -45029,7 +45044,7 @@ var ComfyWsMonitor = class extends EventEmitter2 {
     }
     if (eventType === BINARY_PREVIEW_IMAGE_WITH_METADATA) {
       const metaLen = buf.readUInt32BE(4);
-      if (buf.length < 8 + metaLen) return;
+      if (!metaLen || metaLen > MAX_PREVIEW_METADATA_BYTES || buf.length <= 8 + metaLen) return;
       let metadata = {};
       try {
         metadata = JSON.parse(
@@ -45041,25 +45056,13 @@ var ComfyWsMonitor = class extends EventEmitter2 {
       if (!metadata || typeof metadata !== "object" || Array.isArray(metadata))
         return;
       const data = buf.subarray(8 + metaLen);
-      const rawType = String(
-        metadata.image_type || metadata.mime_type || "image/jpeg"
-      ).toLowerCase();
-      const mimeType = rawType === "png" || rawType === "2" || rawType === "image/png" ? "image/png" : rawType.startsWith("image/") ? rawType : "image/jpeg";
-      if (!["image/png", "image/jpeg", "image/webp", "image/gif"].includes(
-        mimeType
-      ))
-        return;
-      const promptId = typeof metadata.prompt_id === "string" ? metadata.prompt_id : this.unambiguous();
-      const nodeId = typeof metadata.display_node_id === "string" ? metadata.display_node_id : typeof metadata.node_id === "string" ? metadata.node_id : void 0;
-      if (data.length > 0) {
-        this.emit("preview", {
-          promptId,
-          nodeId,
-          mimeType,
-          data,
-          metadata
-        });
-      }
+      const declared = metadata.image_type ?? metadata.mime_type;
+      const rawType = typeof declared === "string" ? declared.toLowerCase() : declared;
+      const mimeType = rawType === "png" || rawType === "2" || rawType === 2 ? "image/png" : rawType === "jpeg" || rawType === "jpg" || rawType === "1" || rawType === 1 ? "image/jpeg" : rawType;
+      const promptId = metadata.prompt_id;
+      if (typeof promptId !== "string" || !promptIdPattern.test(promptId) || typeof mimeType !== "string" || imageMime(data) !== mimeType) return;
+      const nodeId = isTextOutputNodeId(metadata.display_node_id) ? metadata.display_node_id : isTextOutputNodeId(metadata.node_id) ? metadata.node_id : void 0;
+      this.emit("preview", { promptId, nodeId, mimeType, data, metadata });
     }
   }
 };
@@ -45752,8 +45755,8 @@ function checkParam(p, v) {
   }
   return void 0;
 }
-function managedMedia(cls, field, value, options2) {
-  const kind = own2(pathClasses, cls) && own2(pathClasses[cls], field) ? pathClasses[cls][field] : void 0;
+function managedMedia(cls, field2, value, options2) {
+  const kind = own2(pathClasses, cls) && own2(pathClasses[cls], field2) ? pathClasses[cls][field2] : void 0;
   if (!kind || !["image", "video", "audio"].includes(kind) || typeof value !== "string") return void 0;
   const managed = /^agy-comfyui[/\\]/i.test(value);
   if (!managed) return options2.deviceInputMedia?.some((r) => safeComfyName(value) && r.relativePath === value && (r.mime.startsWith(kind + "/") || kind === "audio" && r.mime.startsWith("video/"))) ? true : void 0;
@@ -48096,11 +48099,11 @@ function extractMediaRefsFromOutputMap(outputs2) {
   for (const [nodeId, nodeOut] of Object.entries(outputs2 || {})) {
     if (!nodeOut || typeof nodeOut !== "object") continue;
     const first = ["images", "gifs", "videos", "audio", "audios"];
-    for (const field of [
+    for (const field2 of [
       ...first,
       ...Object.keys(nodeOut).filter((k) => k !== "text" && !first.includes(k))
     ]) {
-      const items = nodeOut[field];
+      const items = nodeOut[field2];
       if (!Array.isArray(items)) continue;
       for (const item of items) {
         if (!item || typeof item !== "object" || typeof item.filename !== "string")
@@ -49088,9 +49091,9 @@ function parseJobTextView(value) {
   const request = {};
   for (const key2 of Reflect.ownKeys(value)) {
     if (typeof key2 !== "string") return invalid();
-    const field = Object.getOwnPropertyDescriptor(value, key2);
-    if (!field?.enumerable || !("value" in field)) return invalid();
-    const candidate = field.value;
+    const field2 = Object.getOwnPropertyDescriptor(value, key2);
+    if (!field2?.enumerable || !("value" in field2)) return invalid();
+    const candidate = field2.value;
     switch (key2) {
       case "kind":
         if (candidate !== void 0 && candidate !== "catalog" && candidate !== "chunk") return invalid();
@@ -50792,7 +50795,8 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
       path28,
       { signal: options2?.signal },
       options2?.maxBytes ?? 64 * 1024 * 1024,
-      Math.max(2e4, this.httpMs)
+      Math.max(2e4, this.httpMs),
+      true
     );
     return { bytes: buffer, mime: file3.mime, filename: file3.filename };
   }
@@ -50802,20 +50806,23 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
       throw Error("Invalid range; request at most 4 MiB.");
     const timeout = AbortSignal.timeout(this.httpMs);
     const res = await fetch(base + path28, {
-      headers: { range: "bytes=" + start + "-" + end },
+      headers: { range: "bytes=" + start + "-" + end, "accept-encoding": "identity" },
       credentials: "omit",
       redirect: "error",
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout
     });
     if (res.status !== 206) {
+      if (res.status === 200) await rejectNonMediaResponse(res);
       await res.body?.cancel().catch(() => {
       });
       if (res.status === 200) throw new OutputRangeUnsupported("ComfyUI does not support media byte ranges.");
       if (res.status === 416) throw Error("Requested byte offset is outside the output file.");
       throw new HttpError(res.status, "/view");
     }
+    await rejectNonMediaResponse(res);
     const m = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(res.headers.get("content-range") ?? "");
-    if (!m || Number(m[1]) !== start || Number(m[2]) < start || Number(m[2]) > end || !Number.isSafeInteger(+m[3]) || +m[3] <= +m[2]) {
+    const encoding = res.headers.get("content-encoding")?.toLowerCase();
+    if (!m || Number(m[1]) !== start || Number(m[2]) < start || !Number.isSafeInteger(+m[3]) || Number(m[2]) !== Math.min(end, Number(m[3]) - 1) || encoding && encoding !== "identity") {
       await res.body?.cancel().catch(() => {
       });
       throw Error("ComfyUI did not return the requested safe byte range.");
@@ -54217,10 +54224,43 @@ async function guardedUiAction(k, a, sessionKey, broker, extra) {
       if (!Number.isInteger(count) || count < 1 || count > 8) throw Error("\u6279\u6B21\u6570\u5E94\u4E3A 1\u20138\u3002");
       if (count > 1 && key2.length > 126) throw Error("\u65E7\u5DE5\u4F5C\u6D41\u7684\u6279\u91CF\u5E42\u7B49\u952E\u6700\u591A 126 \u4E2A\u5B57\u7B26\uFF1B\u672A\u63D0\u4EA4\u3002");
       const jobs = [];
+      const entries = [];
+      const stopped = (index, reason, detail) => ({
+        ...result2({
+          ok: false,
+          code: "LEGACY_BATCH_STOPPED",
+          error: "\u65E7\u5DE5\u4F5C\u6D41\u6279\u6B21\u672A\u7EE7\u7EED\u6D3E\u53D1\uFF1B\u8BF7\u6838\u5BF9\u5DF2\u6709\u4EFB\u52A1 ID \u6216\u672C\u8F6E\u6761\u76EE\u4F7F\u7528\u7684\u539F\u5E42\u7B49\u952E\uFF0C\u4E0D\u8981\u91CD\u65B0\u8FD0\u884C\u6574\u4E2A\u6279\u6B21\u3002",
+          reason,
+          detail,
+          job: jobs[0],
+          jobs,
+          jobIds: jobs.map((job2) => job2.id),
+          entries,
+          batchCount: count,
+          stoppedIndex: index,
+          notAttemptedInThisCall: count - index - 1
+        }),
+        isError: true
+      });
       for (let i = 0; i < count; i++) {
         extra.signal.throwIfAborted();
-        const r = await call("run_workflow", { workflowId: wid, overrides: a.params || {}, mode: "async", idempotencyKey: i ? key2 + ":" + i : key2 });
-        jobs.push(projectJob(r.job));
+        const idempotencyKey = i ? key2 + ":" + i : key2;
+        try {
+          const r = await call("run_workflow", { workflowId: wid, overrides: a.params || {}, mode: "async", idempotencyKey });
+          extra.signal.throwIfAborted();
+          if (typeof r.job?.id !== "string" || !uuid5.test(r.job.id))
+            throw Error("\u65E7\u5DE5\u4F5C\u5BA4\u6CA1\u6709\u8FD4\u56DE\u53EF\u6838\u5BF9\u7684\u4EFB\u52A1 ID\u3002");
+          const job2 = projectJob(r.job);
+          jobs.push(job2);
+          entries.push({ index: i, idempotencyKey, jobId: job2.id, lastRecordedStatus: job2.status });
+          if (count > 1 && (r.job.status === "submitting" || !["queued", "running", "completed"].includes(job2.status)))
+            return stopped(i, job2.status === "unresolved" || r.job.status === "submitting" ? "job_unconfirmed" : "job_stopped");
+        } catch (error62) {
+          extra.signal.throwIfAborted();
+          if (count === 1) throw error62;
+          entries.push({ index: i, idempotencyKey });
+          return stopped(i, "reply_unavailable", String(error62 instanceof Error ? error62.message : error62).slice(0, 420));
+        }
       }
       return result2({ ok: true, job: jobs[0], jobs, batchCount: count });
     }
@@ -54279,9 +54319,9 @@ function selected(store, kind) {
 }
 function withinNamedRoot(store, candidate, except) {
   store.syncIfModifiedExternally();
-  for (const [k, field] of Object.entries(directoryFields)) {
+  for (const [k, field2] of Object.entries(directoryFields)) {
     if (k === except) continue;
-    const p = store.getSettings()[field];
+    const p = store.getSettings()[field2];
     if (!p) continue;
     if (isWithinDir(path16.resolve(p), candidate)) return true;
     try {
@@ -54533,6 +54573,20 @@ async function getNativeMedia(store, jobId, scope, opts) {
       if (e.code !== "ENOENT") throw e;
     }
   }
+  return withVerifiedNativeDeviceOutput(store, j, o, opts, (client, signal) => client.viewOutputRange(o, opts.offset, opts.limit, { mediaRevision: opts.mediaRevision, signal }));
+}
+async function readNativeDeviceInlineMedia(store, job2, outputId, device, maxBytes, signal) {
+  const output2 = visible(store, job2).find((o) => o.id === outputId);
+  if (!output2) throw Error("\u672A\u627E\u5230\u5C5E\u4E8E\u6B64\u4EFB\u52A1\u7684\u672C\u673A\u8BBE\u5907\u8F93\u51FA\u3002");
+  return withVerifiedNativeDeviceOutput(
+    store,
+    job2,
+    output2,
+    { device, signal },
+    (client, selected2) => client.viewMedia(output2, maxBytes, selected2)
+  );
+}
+async function withVerifiedNativeDeviceOutput(store, j, o, opts, read2) {
   const currentUrl = () => {
     if (opts.device) return opts.device.getBaseUrl();
     store.syncIfModifiedExternally();
@@ -54556,7 +54610,7 @@ async function getNativeMedia(store, jobId, scope, opts) {
     (r) => r.type === o.type && r.filename === o.filename && r.subfolder === o.subfolder
   ))
     throw Error("\u539F\u8BBE\u5907\u7684\u5386\u53F2\u672A\u786E\u8BA4\u6B64\u4EFB\u52A1\u8F93\u51FA\u3002");
-  const part = await client.viewOutputRange(o, opts.offset, opts.limit, { mediaRevision: opts.mediaRevision, signal });
+  const part = await read2(client, signal);
   assertSelected();
   return part;
 }
@@ -54700,7 +54754,7 @@ async function readNativeCompletion(store, receipt, includeImage = false) {
 }
 
 // src/mcp/tools.ts
-import { createHmac as createHmac5, randomBytes as randomBytes10, randomUUID as randomUUID12 } from "node:crypto";
+import { createHmac as createHmac6, randomBytes as randomBytes10, randomUUID as randomUUID12 } from "node:crypto";
 
 // src/workflows/outputs.ts
 function listOutputNodes(prompt, catalog) {
@@ -55116,6 +55170,7 @@ async function readLocalNodeCandidates(endpoint, missing, signal) {
 }
 
 // src/mcp/node-choice-page.ts
+import { createHmac as createHmac5 } from "node:crypto";
 var dict = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 var own3 = (v, k) => dict(v) && Object.hasOwn(v, k) ? v[k] : void 0;
 var dynamic = "COMFY_DYNAMICCOMBO_V3";
@@ -55126,33 +55181,48 @@ function options(spec) {
   if ((spec[0] === "COMBO" || spec[0] === dynamic) && Array.isArray(list)) return list;
 }
 var specIn = (inputs, key2) => own3(own3(inputs, "required"), key2) ?? own3(own3(inputs, "optional"), key2);
-function nodeChoicePage(def, query) {
+function nodeChoicePage(def, query, scope) {
   const { path: path28, offset = 0, limit = 32 } = query;
+  const stale = () => ({
+    code: "NODE_CHOICES_CHANGED",
+    error: "This choice list, exact path, search, or device changed. Drop the previous page and read again from offset 0."
+  });
   if (!path28.length || path28.length % 2 === 0 || path28.length > 17)
     return { code: "INVALID_CHOICE_PATH", error: "Use alternating input and branch keys, ending at an input." };
   let spec = specIn(own3(def, "input"), path28[0]);
   for (let i = 1; i < path28.length; i += 2) {
     if (!Array.isArray(spec) || spec[0] !== dynamic)
-      return { code: "CHOICE_PATH_NOT_FOUND", error: "The parent is not a dynamic combo on this device." };
+      return query.expectedRevision ? stale() : { code: "CHOICE_PATH_NOT_FOUND", error: "The parent is not a dynamic combo on this device." };
     const key2 = path28[i];
     let branch;
     for (const b of options(spec) ?? []) {
       if (own3(b, "key") !== key2) continue;
-      if (branch !== void 0) return { code: "AMBIGUOUS_CHOICE_PATH", error: "Duplicate dynamic branch key." };
+      if (branch !== void 0) return query.expectedRevision ? stale() : { code: "AMBIGUOUS_CHOICE_PATH", error: "Duplicate dynamic branch key." };
       branch = b;
     }
     spec = specIn(own3(branch, "inputs"), path28[i + 1]);
   }
   const all = options(spec);
-  if (!all) return { code: "CHOICE_LIST_UNAVAILABLE", error: "No declared choice list at that exact path on this device." };
+  if (!all) return query.expectedRevision ? stale() : { code: "CHOICE_LIST_UNAVAILABLE", error: "No declared choice list at that exact path on this device." };
   const isDynamic = Array.isArray(spec) && spec[0] === dynamic;
   const search = query.search?.toLowerCase();
+  const fingerprint2 = scope && createHmac5("sha256", scope.key).update(JSON.stringify([
+    "node-choice-page/v1",
+    scope.endpoint,
+    scope.epoch,
+    scope.nodeType,
+    path28,
+    search ?? "",
+    isDynamic,
+    all.length
+  ]));
   const items = [];
   let matched = 0, omittedCount = 0;
   for (const v of all) {
     const value = isDynamic ? own3(v, "key") : v;
     const literal2 = typeof value === "string" || typeof value === "boolean" || typeof value === "number" && Number.isFinite(value);
     if (search && (!literal2 || !String(value).toLowerCase().includes(search))) continue;
+    if (fingerprint2) fingerprint2.update("\n").update(literal2 ? JSON.stringify(value) : "null");
     const at = matched++;
     if (at < offset || at - offset >= limit) continue;
     if (!literal2 || typeof value === "string" && Buffer.byteLength(value) > 1024) {
@@ -55161,6 +55231,8 @@ function nodeChoicePage(def, query) {
     }
     items.push(value);
   }
+  const revision = fingerprint2?.digest("hex");
+  if (query.expectedRevision && query.expectedRevision !== revision) return stale();
   return { choicePage: {
     path: path28,
     kind: isDynamic ? "dynamic_keys" : "enum",
@@ -55170,6 +55242,7 @@ function nodeChoicePage(def, query) {
     limit,
     items,
     omittedCount,
+    ...revision ? { revision } : {},
     ...offset + limit < matched ? { nextOffset: offset + limit } : {}
   } };
 }
@@ -55717,6 +55790,66 @@ function convertWorkflowToApi(rawWorkflow, objectInfo) {
   return { format: "ui", apiPrompt };
 }
 
+// src/workflows/input-schema.ts
+var own4 = (value, key2) => value !== null && typeof value === "object" && !Array.isArray(value) && Object.hasOwn(value, key2) ? value[key2] : void 0;
+var field = (inputs, name) => own4(own4(inputs, "required"), name) ?? own4(own4(inputs, "optional"), name);
+var DYNAMIC = "COMFY_DYNAMICCOMBO_V3";
+var MAX_BRANCHES = 2048;
+var MAX_DEPTH = 6;
+function resolveWorkflowInputSpec(definition, inputName, readInput) {
+  let schema = own4(definition, "input");
+  let remaining = inputName;
+  let prefix = "";
+  let dynamicPath = false;
+  if (inputName.length > 256) return { dynamicPath };
+  for (let depth = 0; depth <= MAX_DEPTH; depth++) {
+    const spec = field(schema, remaining);
+    if (spec !== void 0) return { spec, dynamicPath };
+    const dot = remaining.indexOf(".");
+    if (dot <= 0 || dot === remaining.length - 1) break;
+    const name = remaining.slice(0, dot);
+    const selector = field(schema, name);
+    if (!Array.isArray(selector) || selector[0] !== DYNAMIC) break;
+    dynamicPath = true;
+    const selected2 = readInput(prefix + name);
+    const options2 = own4(selector[1], "options");
+    if (typeof selected2 !== "string" || !Array.isArray(options2) || options2.length > MAX_BRANCHES) break;
+    let branch;
+    for (const option of options2) {
+      if (own4(option, "key") !== selected2) continue;
+      if (branch !== void 0) return { dynamicPath };
+      branch = option;
+    }
+    schema = own4(branch, "inputs");
+    prefix += name + ".";
+    remaining = remaining.slice(dot + 1);
+  }
+  return { dynamicPath };
+}
+function parameterInputLookup(params, catalog, apiPrompt) {
+  let savedByNode;
+  return (param) => {
+    const definition = own4(catalog, param.nodeType);
+    if (typeof param.inputName !== "string" || definition === void 0) return { dynamicPath: false };
+    return resolveWorkflowInputSpec(definition, param.inputName, (name) => {
+      if (apiPrompt) {
+        const node2 = own4(apiPrompt, param.nodeId);
+        return own4(node2, "class_type") === param.nodeType ? own4(own4(node2, "inputs"), name) : void 0;
+      }
+      if (!savedByNode) {
+        savedByNode = /* @__PURE__ */ new Map();
+        for (const candidate of params) {
+          if (!candidate || typeof candidate !== "object") continue;
+          const row = savedByNode.get(candidate.nodeId) ?? /* @__PURE__ */ new Map();
+          if (!row.has(candidate.inputName)) row.set(candidate.inputName, candidate.currentValue);
+          savedByNode.set(candidate.nodeId, row);
+        }
+      }
+      return savedByNode.get(param.nodeId)?.get(name);
+    });
+  };
+}
+
 // src/workflows/params.ts
 import { randomInt } from "node:crypto";
 var SAMPLER_NODE_TYPES = /* @__PURE__ */ new Set([
@@ -55773,8 +55906,8 @@ function promptFields(classType) {
   if (classType === "CLIPTextEncodeSDXL") return ["text_g", "text_l"];
   return ["text"];
 }
-function promptKey(negative, field) {
-  return field === "text" ? negative ? "negative_prompt" : "positive_prompt" : `${negative ? "negative" : "positive"}_${field}`;
+function promptKey(negative, field2) {
+  return field2 === "text" ? negative ? "negative_prompt" : "positive_prompt" : `${negative ? "negative" : "positive"}_${field2}`;
 }
 function extractWorkflowParams(apiPrompt) {
   const params = [];
@@ -55782,9 +55915,9 @@ function extractWorkflowParams(apiPrompt) {
   const roles = promptRoles(apiPrompt);
   const connectedPromptKeys = /* @__PURE__ */ new Set();
   for (const [id2, role] of roles)
-    for (const field of promptFields(apiPrompt[id2].class_type))
-      if (typeof apiPrompt[id2].inputs[field] === "string")
-        connectedPromptKeys.add(promptKey(role.has("negative"), field));
+    for (const field2 of promptFields(apiPrompt[id2].class_type))
+      if (typeof apiPrompt[id2].inputs[field2] === "string")
+        connectedPromptKeys.add(promptKey(role.has("negative"), field2));
   let imgIdx = 0;
   let vidIdx = 0;
   let audIdx = 0;
@@ -55829,21 +55962,21 @@ function extractWorkflowParams(apiPrompt) {
       const isNegative = role?.has("negative") ?? (/(?:^|[^a-z0-9])neg(?:ative)?(?:$|[^a-z0-9])/.test(titleLower) || titleLower.includes("\u8D1F") || titleLower.includes("\u53CD\u5411"));
       const kind = isNegative ? "negative_prompt" : "positive_prompt";
       const textFields = promptFields(classType);
-      for (const field of textFields) {
-        if (typeof inputs[field] !== "string") continue;
-        const preferred = promptKey(isNegative, field);
+      for (const field2 of textFields) {
+        if (typeof inputs[field2] !== "string") continue;
+        const preferred = promptKey(isNegative, field2);
         params.push({
-          key: claimKey(preferred, nodeId, field, !role && connectedPromptKeys.has(preferred)),
-          label: `${isNegative ? "Negative" : "Positive"} Prompt (${field})`,
+          key: claimKey(preferred, nodeId, field2, !role && connectedPromptKeys.has(preferred)),
+          label: `${isNegative ? "Negative" : "Positive"} Prompt (${field2})`,
           labelZh: isNegative ? "\u53CD\u5411\u63D0\u793A\u8BCD" : "\u6B63\u5411\u63D0\u793A\u8BCD",
           kind,
           valueType: "string",
           nodeId,
           nodeType: classType,
           nodeTitle: title,
-          inputName: field,
-          defaultValue: inputs[field],
-          currentValue: inputs[field]
+          inputName: field2,
+          defaultValue: inputs[field2],
+          currentValue: inputs[field2]
         });
       }
       if (typeof inputs.guidance === "number") {
@@ -55959,15 +56092,15 @@ function extractWorkflowParams(apiPrompt) {
       }
     }
     if (/Tiled/i.test(classType)) {
-      for (const [field, pref, label, labelZh, min, max2] of [
+      for (const [field2, pref, label, labelZh, min, max2] of [
         ["tile_size", "tile_size", "Tile Size", "\u5206\u5757\u5927\u5C0F", 64, 4096],
         ["overlap", "tile_overlap", "Tile Overlap", "\u5206\u5757\u91CD\u53E0", 0, 1024],
         ["temporal_size", "temporal_size", "Temporal Tile Size", "\u65F6\u5E8F\u5206\u5757\u5927\u5C0F", 8, 512],
         ["temporal_overlap", "temporal_overlap", "Temporal Overlap", "\u65F6\u5E8F\u91CD\u53E0", 0, 256]
       ]) {
-        if (typeof inputs[field] === "number") {
+        if (typeof inputs[field2] === "number") {
           params.push({
-            key: claimKey(pref, nodeId, field),
+            key: claimKey(pref, nodeId, field2),
             label,
             labelZh,
             kind: "number",
@@ -55975,9 +56108,9 @@ function extractWorkflowParams(apiPrompt) {
             nodeId,
             nodeType: classType,
             nodeTitle: title,
-            inputName: field,
-            defaultValue: inputs[field],
-            currentValue: inputs[field],
+            inputName: field2,
+            defaultValue: inputs[field2],
+            currentValue: inputs[field2],
             min,
             max: max2,
             step: 8
@@ -55986,7 +56119,7 @@ function extractWorkflowParams(apiPrompt) {
       }
     }
     if (/Audio/i.test(classType)) {
-      for (const [field, pref, label, labelZh, vt, min, max2] of [
+      for (const [field2, pref, label, labelZh, vt, min, max2] of [
         ["duration", "duration", "Audio Duration", "\u97F3\u9891\u65F6\u957F (\u79D2)", "number", 0.01, 600],
         ["seconds", "duration", "Audio Duration", "\u97F3\u9891\u65F6\u957F (\u79D2)", "number", 0.01, 600],
         ["sample_rate", "sample_rate", "Sample Rate", "\u91C7\u6837\u7387", "integer", 1e3, 192e3],
@@ -55994,9 +56127,9 @@ function extractWorkflowParams(apiPrompt) {
         ["seconds_start", "seconds_start", "Start Seconds", "\u8D77\u59CB\u65F6\u95F4 (\u79D2)", "number", 0, 600],
         ["seconds_total", "seconds_total", "Total Seconds", "\u603B\u65F6\u957F (\u79D2)", "number", 0.01, 600]
       ]) {
-        if (typeof inputs[field] === "number") {
+        if (typeof inputs[field2] === "number") {
           params.push({
-            key: claimKey(pref, nodeId, field),
+            key: claimKey(pref, nodeId, field2),
             label,
             labelZh,
             kind: "number",
@@ -56004,9 +56137,9 @@ function extractWorkflowParams(apiPrompt) {
             nodeId,
             nodeType: classType,
             nodeTitle: title,
-            inputName: field,
-            defaultValue: inputs[field],
-            currentValue: inputs[field],
+            inputName: field2,
+            defaultValue: inputs[field2],
+            currentValue: inputs[field2],
             min,
             max: max2
           });
@@ -56154,13 +56287,13 @@ function extractWorkflowParams(apiPrompt) {
       }
     }
     if (/LoraLoader/i.test(classType)) {
-      for (const [field, pref, label, labelZh] of [
+      for (const [field2, pref, label, labelZh] of [
         ["strength_model", "lora_strength_model", "LoRA Model Strength", "LoRA \u6A21\u578B\u6743\u91CD"],
         ["strength_clip", "lora_strength_clip", "LoRA CLIP Strength", "LoRA CLIP \u6743\u91CD"]
       ]) {
-        if (typeof inputs[field] === "number") {
+        if (typeof inputs[field2] === "number") {
           params.push({
-            key: claimKey(pref, nodeId, field),
+            key: claimKey(pref, nodeId, field2),
             label,
             labelZh,
             kind: "number",
@@ -56168,9 +56301,9 @@ function extractWorkflowParams(apiPrompt) {
             nodeId,
             nodeType: classType,
             nodeTitle: title,
-            inputName: field,
-            defaultValue: inputs[field],
-            currentValue: inputs[field],
+            inputName: field2,
+            defaultValue: inputs[field2],
+            currentValue: inputs[field2],
             min: -10,
             max: 10,
             step: 0.05
@@ -56179,14 +56312,14 @@ function extractWorkflowParams(apiPrompt) {
       }
     }
     if (/ControlNetApply/i.test(classType)) {
-      for (const [field, pref, label, labelZh, maxVal] of [
+      for (const [field2, pref, label, labelZh, maxVal] of [
         ["strength", "controlnet_strength", "ControlNet Strength", "ControlNet \u5F3A\u5EA6", 2],
         ["start_percent", "controlnet_start", "ControlNet Start", "ControlNet \u8D77\u59CB\u6BD4\u4F8B", 1],
         ["end_percent", "controlnet_end", "ControlNet End", "ControlNet \u7ED3\u675F\u6BD4\u4F8B", 1]
       ]) {
-        if (typeof inputs[field] === "number") {
+        if (typeof inputs[field2] === "number") {
           params.push({
-            key: claimKey(pref, nodeId, field),
+            key: claimKey(pref, nodeId, field2),
             label,
             labelZh,
             kind: "number",
@@ -56194,9 +56327,9 @@ function extractWorkflowParams(apiPrompt) {
             nodeId,
             nodeType: classType,
             nodeTitle: title,
-            inputName: field,
-            defaultValue: inputs[field],
-            currentValue: inputs[field],
+            inputName: field2,
+            defaultValue: inputs[field2],
+            currentValue: inputs[field2],
             min: 0,
             max: maxVal,
             step: 0.05
@@ -56424,30 +56557,16 @@ function resolveChoicesFromObjectInfoSpec(spec) {
   }
   return void 0;
 }
-function lookupInputSpec(nodeDef, inputName, currentParams, nodeId) {
-  const direct = nodeDef?.input?.required?.[inputName] || nodeDef?.input?.optional?.[inputName];
-  if (direct) return direct;
-  if (!inputName.includes(".")) return void 0;
-  const parts = inputName.split(".");
-  let rootSpec = nodeDef?.input?.required?.[parts[0]] || nodeDef?.input?.optional?.[parts[0]];
-  for (let i = 1; i < parts.length; i++) {
-    if (!Array.isArray(rootSpec) || String(rootSpec[0] || "").toUpperCase() !== "COMFY_DYNAMICCOMBO_V3") return void 0;
-    const options2 = rootSpec[1]?.options;
-    if (!Array.isArray(options2)) return void 0;
-    const prefix = parts.slice(0, i).join(".");
-    const parentVal = currentParams?.find((p) => p.nodeId === nodeId && p.inputName === prefix)?.currentValue;
-    const branch = options2.find((opt2) => opt2?.key === parentVal);
-    if (!branch) return void 0;
-    const childName = parts[i];
-    rootSpec = branch.inputs?.required?.[childName] || branch.inputs?.optional?.[childName];
-  }
-  return rootSpec;
-}
-function enrichWorkflowParamsLive(params, objectInfo) {
+function enrichWorkflowParamsLive(params, objectInfo, apiPrompt) {
   if (!objectInfo) return params;
+  const lookup = parameterInputLookup(params, objectInfo, apiPrompt);
   return params.map((param) => {
-    const nodeDef = Object.hasOwn(objectInfo, param.nodeType) ? objectInfo[param.nodeType] : void 0;
-    const spec = lookupInputSpec(nodeDef, param.inputName, params, param.nodeId);
+    const { spec, dynamicPath } = lookup(param);
+    if (!Array.isArray(spec) && !dynamicPath) return param;
+    if (dynamicPath) {
+      const { choices: _choices, min: _min, max: _max, step: _step, ...rest } = param;
+      param = rest;
+    }
     if (!Array.isArray(spec)) return param;
     const choices = resolveChoicesFromObjectInfoSpec(spec);
     const enriched = { ...param };
@@ -56832,8 +56951,8 @@ function validateWorkflow2(rawWorkflow, ctx = {}) {
     apiPrompt
   };
 }
-function enrichParamsWithObjectInfo(params, objectInfo) {
-  return enrichWorkflowParamsLive(params, objectInfo);
+function enrichParamsWithObjectInfo(params, objectInfo, apiPrompt) {
+  return enrichWorkflowParamsLive(params, objectInfo, apiPrompt);
 }
 function inferWorkflowCategory(apiPrompt, loadArea) {
   return loadArea.some((slot) => slot.mediaType === "video") || Object.values(apiPrompt).some((node2) => /Video|Wan|Hunyuan/i.test(String(node2?.class_type || ""))) ? "video" : loadArea.some((slot) => slot.mediaType === "image") ? "img2img" : Object.values(apiPrompt).some((node2) => /Audio/i.test(String(node2?.class_type || ""))) ? "audio" : "txt2img";
@@ -56845,7 +56964,7 @@ function buildWorkflowRecord(options2) {
   const format = options2.executionWorkflow ? detectWorkflowFormat(options2.rawWorkflow) : converted.format;
   const { apiPrompt } = converted;
   const extracted = extractWorkflowParams(apiPrompt);
-  const params = enrichParamsWithObjectInfo(extracted.params, options2.objectInfo);
+  const params = enrichParamsWithObjectInfo(extracted.params, options2.objectInfo, apiPrompt);
   const loadArea = extracted.loadArea;
   const now = (/* @__PURE__ */ new Date()).toISOString();
   const sourceId = options2.id;
@@ -56961,12 +57080,12 @@ var scalars = /* @__PURE__ */ new Set(["STRING", "INT", "FLOAT", "BOOLEAN"]);
 var pathSockets = /* @__PURE__ */ new Set(["filename_prefix", "ckpt_name", "unet_name", "diffusion_model", "vae_name", "lora_name", "clip_name", "clip_name1", "clip_name2", "clip_name3", "control_net_name", "model_name", "style_model_name", "gligen_name"]);
 var reserved = /* @__PURE__ */ new Set(["__proto__", "prototype", "constructor"]);
 var record3 = (x) => x !== null && typeof x === "object" && (Object.getPrototypeOf(x) === Object.prototype || Object.getPrototypeOf(x) === null);
-var own4 = (row, key2) => record3(row) && Object.hasOwn(row, key2) ? row[key2] : void 0;
+var own5 = (row, key2) => record3(row) && Object.hasOwn(row, key2) ? row[key2] : void 0;
 var isConnectionNodeId = (x) => typeof x === "string" && /^[A-Za-z0-9_:-]{1,96}$/.test(x) && !reserved.has(x);
 var isConnectionInputName = (x) => typeof x === "string" && x.length <= WORKFLOW_CONNECTION_LIMITS.identifierBytes && !reserved.has(x) && /^[\p{L}\p{N}_][\p{L}\p{N}_ .:-]*$/u.test(x) && Buffer.byteLength(x) <= WORKFLOW_CONNECTION_LIMITS.identifierBytes;
 var edge = (x) => isApiLink(x) && isConnectionNodeId(x[0]);
 function readNode(id2, value) {
-  const classType = own4(value, "class_type"), inputs = own4(value, "inputs");
+  const classType = own5(value, "class_type"), inputs = own5(value, "inputs");
   if (isConnectionNodeId(id2) && typeof classType === "string" && classType.length > 0 && classType.length <= 160 && record3(inputs))
     return { id: id2, classType, inputs };
 }
@@ -57027,20 +57146,20 @@ function descendants(graph2, root) {
   return seen;
 }
 function liveDef(catalog, node2) {
-  const definition = own4(catalog, node2.classType);
+  const definition = own5(catalog, node2.classType);
   return record3(definition) ? definition : void 0;
 }
 function reviewed(node2, def) {
   if (!LOCAL_NODE_CLASSES.has(node2.classType)) return false;
-  const moduleName = own4(def, "python_module");
+  const moduleName = own5(def, "python_module");
   if (typeof moduleName === "string" && moduleName.length > 256) return false;
   const trust = nodeTrustMetadata(def);
   return !trust.cloud && !trust.custom;
 }
 function inputDeclaration(def, inputName) {
-  const input2 = own4(def, "input");
+  const input2 = own5(def, "input");
   for (const section of ["required", "optional"]) {
-    const group = own4(input2, section);
+    const group = own5(input2, section);
     if (record3(group) && Object.hasOwn(group, inputName)) return { spec: group[inputName], required: section === "required" };
   }
 }
@@ -57052,9 +57171,9 @@ function currentInput(raw, node2, inputName, catalog) {
     return { state: "unknown" };
   }
   if (!edge(value)) return { state: "invalid_link" };
-  const source = readNode(value[0], own4(raw, value[0]));
+  const source = readNode(value[0], own5(raw, value[0]));
   if (!source) return { state: "invalid_link" };
-  const outputs2 = own4(liveDef(catalog, source), "output");
+  const outputs2 = own5(liveDef(catalog, source), "output");
   if (Array.isArray(outputs2) && value[1] >= outputs2.length) return { state: "invalid_link" };
   return { state: "linked", sourceNodeId: value[0], sourceSlot: value[1] };
 }
@@ -57063,17 +57182,17 @@ function describePort(raw, node2, inputName, catalog) {
   const result3 = { inputName, current };
   const def = liveDef(catalog, node2);
   if (!def) return { ...result3, declaration: "unknown_catalog" };
-  const field = inputDeclaration(def, inputName);
-  if (!field) return { ...result3, declaration: "not_declared" };
-  const { required: required2, spec } = field;
+  const field2 = inputDeclaration(def, inputName);
+  if (!field2) return { ...result3, declaration: "not_declared" };
+  const { required: required2, spec } = field2;
   if (!reviewed(node2, def)) return { ...result3, required: required2, declaration: "unknown_node_policy" };
   if (pathSockets.has(inputName) || node2.classType === "LoadVideo" && (inputName === "file" || inputName === "video") || node2.classType === "LoadAudio" && inputName === "audio" || (node2.classType === "LoadImage" || node2.classType === "LoadImageMask") && inputName === "image")
     return { ...result3, required: required2, declaration: "literal_only" };
   const type = Array.isArray(spec) ? spec[0] : void 0;
   const meta3 = Array.isArray(spec) ? spec[1] : void 0;
-  if (typeof type !== "string" || !types.has(type) || own4(def, "is_input_list") === true || own4(def, "input_is_list") === true || ["is_list", "isList", "input_is_list", "rawLink", "lazy"].some((flag) => own4(meta3, flag) === true))
+  if (typeof type !== "string" || !types.has(type) || own5(def, "is_input_list") === true || own5(def, "input_is_list") === true || ["is_list", "isList", "input_is_list", "rawLink", "lazy"].some((flag) => own5(meta3, flag) === true))
     return { ...result3, required: required2, declaration: "unknown_socket" };
-  if (scalars.has(type) && current.state !== "linked" && own4(meta3, "forceInput") !== true && own4(meta3, "defaultInput") !== true)
+  if (scalars.has(type) && current.state !== "linked" && own5(meta3, "forceInput") !== true && own5(meta3, "defaultInput") !== true)
     return { ...result3, required: required2, declaredType: type, declaration: "literal_only" };
   return { ...result3, required: required2, declaredType: type, declaration: "concrete" };
 }
@@ -57081,7 +57200,7 @@ function connectionEvidence(apiPrompt, request, catalog) {
   const limits = WORKFLOW_CONNECTION_LIMITS;
   const kind = request.inputName === void 0 ? "inputs" : "sources";
   const id2 = isConnectionNodeId(request.nodeId) ? request.nodeId : void 0;
-  const node2 = id2 ? readNode(id2, own4(apiPrompt, id2)) : void 0;
+  const node2 = id2 ? readNode(id2, own5(apiPrompt, id2)) : void 0;
   const graph2 = scanGraph(apiPrompt);
   let catalogState = "unavailable";
   if (record3(catalog)) for (const key2 in catalog) {
@@ -57117,9 +57236,9 @@ function connectionEvidence(apiPrompt, request, catalog) {
       }
     };
     include(node2.inputs);
-    const input2 = own4(liveDef(catalog, node2), "input");
-    include(own4(input2, "required"));
-    include(own4(input2, "optional"));
+    const input2 = own5(liveDef(catalog, node2), "input");
+    include(own5(input2, "required"));
+    include(own5(input2, "optional"));
     for (const name of names) items.push(describePort(apiPrompt, node2, name, catalog));
   } else if (node2 && isConnectionInputName(request.inputName)) {
     target = describePort(apiPrompt, node2, request.inputName, catalog);
@@ -57132,7 +57251,7 @@ function connectionEvidence(apiPrompt, request, catalog) {
           unclassifiedSources++;
           continue;
         }
-        const outputs2 = own4(def, "output"), isList = own4(def, "output_is_list");
+        const outputs2 = own5(def, "output"), isList = own5(def, "output_is_list");
         if (!Array.isArray(outputs2) || !Array.isArray(isList)) {
           unclassifiedSources++;
           continue;
@@ -57186,7 +57305,7 @@ function workflowConnectionView(apiPrompt, catalog, request) {
   const { targetNodeId, inputName, expectedRevision, revisionScope } = request;
   if (!isConnectionNodeId(targetNodeId) || inputName !== void 0 && !isConnectionInputName(inputName))
     return { ok: false, code: "INVALID_TARGET" };
-  if (!readNode(targetNodeId, own4(apiPrompt, targetNodeId)))
+  if (!readNode(targetNodeId, own5(apiPrompt, targetNodeId)))
     return { ok: false, code: "TARGET_NOT_FOUND" };
   const { evidenceRevision, nodeId: _id, ...projection } = projectWorkflowConnections(apiPrompt, { ...request, nodeId: targetNodeId }, catalog);
   const revision = viewRevision(revisionScope, evidenceRevision);
@@ -57199,7 +57318,7 @@ function prepareWorkflowEdgeVariant(apiPrompt, catalog, request) {
   const { targetNodeId, inputName, sourceNodeId, sourceSlot, expectedRevision, revisionScope } = request;
   if (!isConnectionNodeId(targetNodeId) || !isConnectionInputName(inputName) || !isConnectionNodeId(sourceNodeId) || !Number.isSafeInteger(sourceSlot) || sourceSlot < 0 || typeof expectedRevision !== "string" || !/^[a-f0-9]{64}$/.test(expectedRevision))
     return failEdge("INVALID_REQUEST");
-  const rawTarget = own4(apiPrompt, targetNodeId);
+  const rawTarget = own5(apiPrompt, targetNodeId);
   const targetNode = readNode(targetNodeId, rawTarget);
   if (!targetNode || !record3(apiPrompt) || !record3(rawTarget)) return failEdge("TARGET_NOT_FOUND");
   const { page: page2, allItems } = connectionEvidence(apiPrompt, { nodeId: targetNodeId, inputName }, catalog);
@@ -57284,40 +57403,29 @@ function boundedLiteral(value, bytes, allowEmpty = false) {
 function ownValue(object4, key2) {
   return object4 !== null && typeof object4 === "object" && Object.hasOwn(object4, key2) ? object4[key2] : void 0;
 }
-function parameterInputSpec(param, catalog) {
-  if (catalog && typeof param?.nodeType === "string" && typeof param.inputName === "string") {
-    const input2 = ownValue(ownValue(catalog, param.nodeType), "input");
-    for (const section of ["required", "optional"]) {
-      const fields2 = ownValue(input2, section);
-      if (fields2 !== null && typeof fields2 === "object" && Object.hasOwn(fields2, param.inputName))
-        return { spec: ownValue(fields2, param.inputName) };
-    }
-  }
-  return void 0;
-}
-function parameterChoices(param, catalog) {
-  const input2 = parameterInputSpec(param, catalog);
-  if (input2) {
-    const { spec } = input2;
+function parameterChoices(param, input2, catalog) {
+  const { spec, dynamicPath } = input2;
+  if (spec !== void 0) {
     if (!Array.isArray(spec)) return { source: "live" };
     const [type, metadata] = spec;
     if (Array.isArray(type)) return { source: "live", values: type };
     const options2 = type === "COMBO" || type === "COMFY_DYNAMICCOMBO_V3" ? ownValue(metadata, "options") : void 0;
     return Array.isArray(options2) ? { source: "live", values: options2, dynamicKeys: type === "COMFY_DYNAMICCOMBO_V3" } : { source: "live" };
   }
+  if (dynamicPath) return { source: "unavailable" };
   return Array.isArray(param?.choices) ? { source: "saved", values: param.choices } : { source: catalog ? "unavailable" : void 0 };
 }
-function workflowParameterPage(params, options2 = {}, catalog) {
-  return projectParameterPage(params, options2, catalog, WORKFLOW_PARAMETER_PAGE_LIMITS.limit, (param, row) => {
+function workflowParameterPage(params, options2 = {}, catalog, apiPrompt) {
+  return projectParameterPage(params, options2, catalog, apiPrompt, WORKFLOW_PARAMETER_PAGE_LIMITS.limit, (param, row, input2) => {
     const enriched = { ...row };
     if (boundedLiteral(param.loadAreaSlot, WORKFLOW_PARAMETER_PAGE_LIMITS.identifierBytes)) {
       enriched.loadAreaSlot = param.loadAreaSlot;
     }
-    const spec = parameterInputSpec(param, catalog)?.spec;
+    const { spec, dynamicPath } = input2;
     const metadata = Array.isArray(spec) ? spec[1] : void 0;
     for (const bound of ["min", "max", "step"]) {
       const live = ownValue(metadata, bound);
-      const n = live === void 0 ? param[bound] : live;
+      const n = live === void 0 && !dynamicPath ? param[bound] : live;
       if (typeof n === "number" && Number.isFinite(n) && (!(param.kind === "seed" || Number.isInteger(n)) || Number.isSafeInteger(n))) {
         enriched[bound] = n;
       }
@@ -57325,7 +57433,7 @@ function workflowParameterPage(params, options2 = {}, catalog) {
     return enriched;
   });
 }
-function projectParameterPage(params, options2, catalog, maxRows, decorate) {
+function projectParameterPage(params, options2, catalog, apiPrompt, maxRows, decorate) {
   const { identifierBytes, choiceBytes, searchLength } = WORKFLOW_PARAMETER_PAGE_LIMITS;
   if (options2.search !== void 0 && (typeof options2.search !== "string" || options2.search.length > searchLength))
     throw new RangeError("Workflow parameter search is too long.");
@@ -57338,6 +57446,7 @@ function projectParameterPage(params, options2, catalog, maxRows, decorate) {
     throw new RangeError("Too many exact workflow parameter keys.");
   const exactKeys = options2.exactKeys ? new Set(options2.exactKeys) : void 0;
   const items = [];
+  const findInput = parameterInputLookup(params, catalog, apiPrompt);
   let total = 0;
   for (const param of params) {
     if (!param || typeof param !== "object") continue;
@@ -57346,16 +57455,17 @@ function projectParameterPage(params, options2, catalog, maxRows, decorate) {
     const kind = typeof param?.kind === "string" && Object.hasOwn(semanticLabels, param.kind) ? param.kind : "unknown";
     const [semanticLabel, semanticLabelZh] = semanticLabels[kind];
     const valueType = valueTypes.has(param?.valueType) ? param.valueType : "unknown";
-    if (search && ![kind, valueType, semanticLabel, semanticLabelZh, ...identifiers.map((field) => param?.[field])].some((term) => typeof term === "string" && term.toLowerCase().includes(search))) continue;
+    if (search && ![kind, valueType, semanticLabel, semanticLabelZh, ...identifiers.map((field2) => param?.[field2])].some((term) => typeof term === "string" && term.toLowerCase().includes(search))) continue;
     const index = total++;
     if (index < offset || items.length >= limit) continue;
     const row = { kind, valueType, semanticLabel, semanticLabelZh };
-    for (const field of identifiers) {
-      const literal2 = param?.[field];
-      if (boundedLiteral(literal2, identifierBytes)) row[field] = literal2;
-      else (row.omittedIdentifiers ??= []).push(field);
+    for (const field2 of identifiers) {
+      const literal2 = param?.[field2];
+      if (boundedLiteral(literal2, identifierBytes)) row[field2] = literal2;
+      else (row.omittedIdentifiers ??= []).push(field2);
     }
-    const choices = parameterChoices(param, catalog);
+    const input2 = findInput(param);
+    const choices = parameterChoices(param, input2, catalog);
     if (choices.source) row.choiceSource = choices.source;
     if (choices.values) {
       row.choiceCount = choices.values.length;
@@ -57375,7 +57485,7 @@ function projectParameterPage(params, options2, catalog, maxRows, decorate) {
         };
       }
     }
-    items.push(decorate(param, row));
+    items.push(decorate(param, row, input2));
   }
   const end = offset + items.length;
   return { total, offset, limit, ...end < total ? { nextOffset: end } : {}, items };
@@ -57403,19 +57513,19 @@ function editorValues(param, current, bytes) {
   return values;
 }
 function workflowEditorParameterPage(params, options2 = {}, catalog, apiPrompt) {
-  return projectParameterPage(params, { ...options2, includeChoices: false }, catalog, WORKFLOW_EDITOR_LIMITS.rows, (param, row) => {
+  return projectParameterPage(params, { ...options2, includeChoices: false }, catalog, apiPrompt, WORKFLOW_EDITOR_LIMITS.rows, (param, row, input2) => {
     const { semanticLabel, semanticLabelZh, choicePage: _choices, choiceValuesOmitted: _prompt, ...visible2 } = row;
     const active2 = activeEditorInput(param, apiPrompt);
-    const editable = editableEditorInput(param, active2);
+    const editable = editableEditorInput(param, active2) && (!input2.dynamicPath || input2.spec !== void 0);
     const result3 = { ...visible2, editable, label: semanticLabel, labelZh: semanticLabelZh };
     if (!editable) return result3;
     Object.assign(result3, editorValues(param, active2.current, WORKFLOW_EDITOR_LIMITS.pageValueBytes));
     if (boundedLiteral(param.loadAreaSlot, WORKFLOW_PARAMETER_PAGE_LIMITS.identifierBytes)) result3.loadAreaSlot = param.loadAreaSlot;
-    const spec = parameterInputSpec(param, catalog)?.spec;
+    const { spec, dynamicPath } = input2;
     const metadata = Array.isArray(spec) ? spec[1] : void 0;
     for (const bound of ["min", "max", "step"]) {
       const live = ownValue(metadata, bound);
-      const n = live === void 0 ? param[bound] : live;
+      const n = live === void 0 && !dynamicPath ? param[bound] : live;
       if (typeof n === "number" && Number.isFinite(n) && (!(param.kind === "seed" || Number.isInteger(n)) || Number.isSafeInteger(n)))
         result3[bound] = n;
     }
@@ -57436,7 +57546,8 @@ function workflowEditorValue(params, key2, apiPrompt) {
 function workflowEditorChoices(params, key2, options2 = {}, catalog, apiPrompt) {
   const param = findEditorParam(params, key2);
   if (!param || !editableEditorInput(param, activeEditorInput(param, apiPrompt))) return void 0;
-  const choices = parameterChoices(param, catalog);
+  const input2 = parameterInputLookup(params, catalog, apiPrompt)(param);
+  const choices = parameterChoices(param, input2, catalog);
   const total = choices.values?.length ?? 0;
   const offset = pageInteger(options2.offset, 0, 0);
   const limit = pageInteger(options2.limit, 16, 1, WORKFLOW_EDITOR_LIMITS.choiceLimit);
@@ -57665,11 +57776,11 @@ import path20 from "node:path";
 var MAX_ZIP_UNCOMPRESSED_BYTES = 20 * 1024 * 1024;
 var MAX_ZIP_ENTRIES = 512;
 var PRESET_ROOT_FILES = /* @__PURE__ */ new Set(["meta.json", "workflow.json", "api_prompt.json"]);
-function presetText(bytes, field) {
+function presetText(bytes, field2) {
   try {
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: field.startsWith("skill/") }).decode(bytes);
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: field2.startsWith("skill/") }).decode(bytes);
   } catch {
-    throw Error(`Preset ${field} must be valid UTF-8 text.`);
+    throw Error(`Preset ${field2} must be valid UTF-8 text.`);
   }
 }
 function readPresetMeta(bytes) {
@@ -59630,7 +59741,7 @@ function registerComfyTools(server, ctx) {
       signal.throwIfAborted();
       const wf = pinnedWorkflow(ctx.store, expected, workflowId, false, false);
       const identity2 = { ok: true, id: wf.id, updatedAt: wf.updatedAt };
-      const catalogueToken = (scope, evidence) => createHmac5("sha256", editorRevisionKey).update(JSON.stringify([wf.id, wf.updatedAt, scope, evidence])).digest("hex");
+      const catalogueToken = (scope, evidence) => createHmac6("sha256", editorRevisionKey).update(JSON.stringify([wf.id, wf.updatedAt, scope, evidence])).digest("hex");
       if (view.kind === "parameters") {
         const parameterPage = workflowEditorParameterPage(wf.params, { ...view, kind: view.parameterKind }, void 0, wf.apiPrompt);
         const loadArea = wf.loadArea.slice(0, 32).flatMap(({ slotId, mediaType, label, nodeId, nodeType, inputName }) => [slotId, nodeId, nodeType, inputName].every((s) => typeof s === "string" && s.length <= 160 && s.length > 0) ? [{ slotId, mediaType, label: String(label ?? "").slice(0, 100), nodeId, nodeType, inputName }] : []);
@@ -59700,7 +59811,7 @@ function registerComfyTools(server, ctx) {
       issues: [...inspected.issues.map((i) => i.code === "MISSING_MODEL" ? { ...i, severity: "error" } : i), ...policy.errors.map((message) => ({ severity: "error", code: "LOCAL_POLICY", message })), ...policy.warnings.map((message) => ({ severity: "warning", code: "LOCAL_POLICY", message }))]
     };
   };
-  const revisionScopeForConnections = (id2, updatedAt, serial, endpoint, wantCatalog) => createHmac5("sha256", editorRevisionKey).update(JSON.stringify(["workflow-connections", id2, updatedAt, serial, endpoint, wantCatalog])).digest("hex");
+  const revisionScopeForConnections = (id2, updatedAt, serial, endpoint, wantCatalog) => createHmac6("sha256", editorRevisionKey).update(JSON.stringify(["workflow-connections", id2, updatedAt, serial, endpoint, wantCatalog])).digest("hex");
   async function durableEdgeDraft(proposedGraph, catalog, endpoint, id2, name) {
     let draft;
     try {
@@ -60325,7 +60436,7 @@ function registerComfyTools(server, ctx) {
     "comfyui_list_nodes",
     {
       title: "Search Installed ComfyUI Nodes",
-      description: "Search installed ComfyUI node types and custom nodes with bounded results. Use nextOffset to continue; nodeType returns one bounded schema. Use choicePage with nodeType to search/page an input\u2019s exact enum or dynamic branch keys.",
+      description: "Search installed ComfyUI node types and custom nodes with bounded results. Use nextOffset to continue; nodeType returns one bounded schema. Use choicePage with nodeType to search/page an input\u2019s exact enum or dynamic branch keys. For later choice pages, reuse the returned revision as expectedRevision to avoid mixing catalogs.",
       inputSchema: external_exports.strictObject({
         search: external_exports.string().optional().describe("Substring match against node type, display name, or category"),
         category: external_exports.string().optional().describe("Exact or prefix category filter"),
@@ -60334,7 +60445,8 @@ function registerComfyTools(server, ctx) {
           path: external_exports.array(external_exports.string().min(1).max(256)).min(1).max(17).describe('Exact input name, then alternating selected dynamic branch key and child input, e.g. ["format","mp4","codec"]. Dots in names are literal.'),
           search: external_exports.string().max(256).optional(),
           offset: external_exports.number().int().min(0).max(1e6).optional(),
-          limit: external_exports.number().int().min(1).max(64).optional()
+          limit: external_exports.number().int().min(1).max(64).optional(),
+          expectedRevision: external_exports.string().regex(/^[a-f0-9]{64}$/).optional().describe("Reuse choicePage.revision with the same node, exact path and search before combining pages. On NODE_CHOICES_CHANGED, restart at offset 0.")
         }).optional().describe("Return only this live choice list (32 entries by default), even beyond maxChoices; no execution."),
         maxChoices: external_exports.number().int().min(0).max(500).optional().describe("When querying nodeType, cap each input enum/combo list to at most N items (default 50; pass 0 for type-only schema, or use comfyui_list_models for paginated filenames)."),
         offset: external_exports.number().int().min(0).max(1e6).optional().default(0),
@@ -60343,9 +60455,10 @@ function registerComfyTools(server, ctx) {
     },
     async ({ search, category, nodeType, maxChoices, choicePage, offset, limit }, extra) => {
       if (choicePage && !nodeType) return jsonTextResult({ code: "NODE_TYPE_REQUIRED", error: "choicePage needs an exact nodeType." }, [], true);
-      const serial = epoch.value;
+      const serial = epoch.value, endpoint = ctx.client.getBaseUrl(), selection = ctx.client.getEndpointSignal();
       const checkCatalogEndpoint = () => {
-        if (serial !== epoch.value) throw Error("\u8BFB\u53D6\u8282\u70B9\u671F\u95F4\u8FDE\u63A5\u5DF2\u5207\u6362\uFF1B\u8BF7\u91CD\u8BD5\u67E5\u770B\u5F53\u524D\u8BBE\u5907\u7684\u8282\u70B9\u3002");
+        if (selection.aborted || endpoint !== ctx.client.getBaseUrl() || serial !== epoch.value)
+          throw Error("\u8BFB\u53D6\u8282\u70B9\u671F\u95F4\u8FDE\u63A5\u5DF2\u5207\u6362\uFF1B\u8BF7\u91CD\u8BD5\u67E5\u770B\u5F53\u524D\u8BBE\u5907\u7684\u8282\u70B9\u3002");
       };
       if (nodeType) {
         const info = await ctx.client.getObjectInfo(nodeType, extra.signal);
@@ -60354,14 +60467,14 @@ function registerComfyTools(server, ctx) {
           return jsonTextResult({ code: "CATALOG_UNAVAILABLE", error: "ComfyUI did not return a node catalog." }, [], true);
         }
         if (!Object.hasOwn(info, nodeType)) return jsonTextResult({
-          code: "NODE_NOT_FOUND",
+          code: choicePage?.expectedRevision ? "NODE_CHOICES_CHANGED" : "NODE_NOT_FOUND",
           nodeType,
-          error: "This exact node type is not installed on the current ComfyUI endpoint. Search for its classType or display name using search."
+          error: choicePage?.expectedRevision ? "This node is no longer reported on this device. Drop the previous choice page and search for the current node." : "This exact node type is not installed on the current ComfyUI endpoint. Search for its classType or display name using search."
         }, [], true);
         const rawDef = info[nodeType];
         if (choicePage) {
-          const page2 = nodeChoicePage(rawDef, choicePage);
-          return jsonTextResult({ ...page2, nodeType, comfyUrl: ctx.client.getBaseUrl() }, [], !!page2.code);
+          const page2 = nodeChoicePage(rawDef, choicePage, { key: editorRevisionKey, endpoint, epoch: serial, nodeType });
+          return jsonTextResult({ ...page2, nodeType, comfyUrl: endpoint }, [], !!page2.code);
         }
         const result3 = projectNodeSchema(rawDef, maxChoices ?? 50);
         if (result3.code) return jsonTextResult({ code: result3.code, error: result3.error, nodeType }, [], true);
@@ -60656,7 +60769,7 @@ function registerComfyTools(server, ctx) {
           id: wf.id,
           updatedAt: wf.updatedAt,
           catalogState: !wantCatalog ? "not_requested" : available ? "available" : "unavailable",
-          parameterPage: workflowParameterPage(wf.params, parameterView, available ? info : void 0)
+          parameterPage: workflowParameterPage(wf.params, parameterView, available ? info : void 0, wf.apiPrompt)
         };
         const encoded = JSON.stringify(payload);
         return { structuredContent: payload, content: [{ type: "text", text: encoded.length <= 2e4 ? encoded : "\u672C\u9875\u9009\u9879\u8F83\u591A\uFF0C\u5B8C\u6574\u7ED3\u679C\u89C1 structuredContent.parameterPage\u3002\u4EC5\u652F\u6301\u6587\u672C\u7684\u5BA2\u6237\u7AEF\u53EF\u7F29\u5C0F limit / choiceLimit\uFF0C\u6309 nextOffset \u9010\u9875\u67E5\u770B\u3002" }] };
@@ -60669,7 +60782,7 @@ function registerComfyTools(server, ctx) {
       extra.signal.throwIfAborted();
       if (serial !== epoch.value) throw Error("\u8BFB\u53D6\u5DE5\u4F5C\u6D41\u671F\u95F4\u8FDE\u63A5\u5DF2\u5207\u6362\uFF1B\u8BF7\u91CD\u8BD5\u67E5\u770B\u5F53\u524D\u8BBE\u5907\u7684\u53C2\u6570\u3002");
       const liveCatalogAvailable = !!objectInfo && typeof objectInfo === "object" && !Array.isArray(objectInfo) && Object.keys(objectInfo).length > 0;
-      const params = liveChoices && liveCatalogAvailable ? enrichWorkflowParamsLive(wf.params, objectInfo) : wf.params;
+      const params = liveChoices && liveCatalogAvailable ? enrichWorkflowParamsLive(wf.params, objectInfo, wf.apiPrompt) : wf.params;
       const wantTopology = Boolean(includeTopology || topologyOffset !== void 0 || topologyLimit !== void 0 || topologyClassFilter !== void 0);
       const topologyFilter = topologyClassFilter?.trim().toLowerCase();
       const matchingTopologyTotal = wantTopology ? Object.values(wf.apiPrompt || {}).filter((n) => n && typeof n === "object" && (!topologyFilter || String(n.class_type || "").toLowerCase().includes(topologyFilter))).length : 0;
@@ -61991,10 +62104,10 @@ function registerComfyTools(server, ctx) {
         }
       } else {
         const owner2 = targetAsset ? ctx.store.getJob(targetAsset.jobId) : fallbackJob;
-        if (!owner2?.comfyUrl || owner2.comfyUrl !== ctx.client.getBaseUrl())
-          return jsonTextResult({ error: "\u672A\u627E\u5230\u672C\u5730\u5F52\u6863\uFF0C\u4E14\u65E0\u6CD5\u786E\u8BA4\u5F53\u524D\u7AEF\u70B9\u662F\u539F\u751F\u6210\u8BBE\u5907\uFF1B\u672A\u8BFB\u53D6\u5176\u4ED6\u5B9E\u4F8B\u7684\u540C\u540D\u8D44\u4EA7\u3002" }, [], true);
+        if (!owner2 || !visibleJob(owner2))
+          return jsonTextResult({ error: "\u672A\u627E\u5230\u6B64\u4EFB\u52A1\u7684\u672C\u5730\u5F52\u6863\u6216\u5DF2\u786E\u8BA4\u7684\u6240\u5C5E\u8BBE\u5907\uFF1B\u672A\u8BFB\u53D6\u540C\u540D\u8D44\u4EA7\u3002" }, [], true);
         try {
-          const viewed = await ctx.client.viewMedia(media, MAX_APP_MEDIA_BYTES, extra.signal);
+          const viewed = await readNativeDeviceInlineMedia(ctx.store, owner2, media.id, ctx.client, MAX_APP_MEDIA_BYTES, extra.signal);
           mimeType = viewed.mimeType || mimeType;
           buffer = viewed.buffer;
         } catch (error62) {
@@ -62898,7 +63011,12 @@ function combinedRegistry(server, broker, ctx) {
               } : {}
             });
           }
-          return old2?.found ? text2({ found: true, jobIds: [old2.job.id], job: projectJob(old2.job) }) : text2({ found: false, jobIds: [] });
+          return old2?.found ? text2({
+            found: true,
+            jobIds: [old2.job.id],
+            job: projectJob(old2.job),
+            ...old2.job.status === "submitting" || old2.job.status === "unknown" ? { pendingConfirmation: true } : {}
+          }) : text2({ found: false, jobIds: [] });
         }
         if (retryNative) {
           const jobId = external_exports.string().trim().min(1).max(128).parse(raw.jobId), key3 = raw.idempotencyKey;

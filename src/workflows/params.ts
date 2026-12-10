@@ -1,4 +1,5 @@
 import { promptRoles, textNodes } from "./conditioning.js";
+import { parameterInputLookup } from "./input-schema.js";
 import { isApiLink } from "./graph.js";
 import { isSeedInput, seedInteger, seedValue, type SeedTarget } from "./seed.js";
 import { randomInt } from "node:crypto";
@@ -783,34 +784,20 @@ function resolveChoicesFromObjectInfoSpec(spec: unknown): string[] | undefined {
   return undefined;
 }
 
-function lookupInputSpec(nodeDef: any, inputName: string, currentParams?: readonly WorkflowParamSpec[], nodeId?: string): unknown {
-  const direct = nodeDef?.input?.required?.[inputName] || nodeDef?.input?.optional?.[inputName];
-  if (direct) return direct;
-  if (!inputName.includes(".")) return undefined;
-  const parts = inputName.split(".");
-  let rootSpec = nodeDef?.input?.required?.[parts[0]] || nodeDef?.input?.optional?.[parts[0]];
-  for (let i = 1; i < parts.length; i++) {
-    if (!Array.isArray(rootSpec) || String(rootSpec[0] || "").toUpperCase() !== "COMFY_DYNAMICCOMBO_V3") return undefined;
-    const options = rootSpec[1]?.options;
-    if (!Array.isArray(options)) return undefined;
-    const prefix = parts.slice(0, i).join(".");
-    const parentVal = currentParams?.find((p) => p.nodeId === nodeId && p.inputName === prefix)?.currentValue;
-    const branch = options.find((opt: any) => opt?.key === parentVal);
-    if (!branch) return undefined;
-    const childName = parts[i];
-    rootSpec = branch.inputs?.required?.[childName] || branch.inputs?.optional?.[childName];
-  }
-  return rootSpec;
-}
-
 export function enrichWorkflowParamsLive(
   params: WorkflowParamSpec[],
   objectInfo?: Record<string, any>,
+  apiPrompt?: Record<string, unknown>,
 ): WorkflowParamSpec[] {
   if (!objectInfo) return params;
+  const lookup = parameterInputLookup(params, objectInfo, apiPrompt);
   return params.map((param) => {
-    const nodeDef = Object.hasOwn(objectInfo, param.nodeType) ? objectInfo[param.nodeType] : undefined;
-    const spec = lookupInputSpec(nodeDef, param.inputName, params, param.nodeId);
+    const { spec, dynamicPath } = lookup(param);
+    if (!Array.isArray(spec) && !dynamicPath) return param;
+    if (dynamicPath) {
+      const { choices: _choices, min: _min, max: _max, step: _step, ...rest } = param;
+      param = rest;
+    }
     if (!Array.isArray(spec)) return param;
     const choices = resolveChoicesFromObjectInfoSpec(spec);
     const enriched = { ...param };

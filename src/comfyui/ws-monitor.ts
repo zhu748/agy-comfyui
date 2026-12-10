@@ -5,12 +5,14 @@ import { logger } from "../shared/logger.js";
 import { isTextOutputNodeId, TEXT_OUTPUT_LIMITS } from "../shared/text-output.js";
 import type { WsStatusSnapshot } from "../shared/types.js";
 import { assertAllowedComfyUrl } from "./discovery.js";
+import { imageMime } from "../scoped/engine/transport.js";
 
 // ComfyUI protocol.py BinaryEventTypes
 const BINARY_PREVIEW_IMAGE = 1;
 const BINARY_TEXT = 3;
 const BINARY_PREVIEW_IMAGE_WITH_METADATA = 4;
 const MAX_WS_MESSAGE_BYTES = 16 * 1024 * 1024;
+const MAX_PREVIEW_METADATA_BYTES = 64 * 1024;
 // A UTF-16 unit needs at most three UTF-8 bytes; leave room to detect a
 // complete boundary and disclose that any undisclosed bytes existed.
 const MAX_BINARY_TEXT_READ_BYTES = TEXT_OUTPUT_LIMITS.maxUnits * 3 + 4;
@@ -658,15 +660,11 @@ export class ComfyWsMonitor extends EventEmitter {
 
     if (eventType === BINARY_PREVIEW_IMAGE) {
       const imageType = buf.readUInt32BE(4);
-      const mimeType = imageType === 2 ? "image/png" : "image/jpeg";
+      const mimeType = imageType === 2 ? "image/png" : imageType === 1 ? "image/jpeg" : undefined;
+      const promptId = this.unambiguous();
       const data = buf.subarray(8);
-      if (data.length > 0) {
-        this.emit("preview", {
-          promptId: this.unambiguous(),
-          mimeType,
-          data,
-        });
-      }
+      if (promptId && mimeType && imageMime(data) === mimeType)
+        this.emit("preview", { promptId, mimeType, data });
       return;
     }
 
@@ -700,7 +698,7 @@ export class ComfyWsMonitor extends EventEmitter {
 
     if (eventType === BINARY_PREVIEW_IMAGE_WITH_METADATA) {
       const metaLen = buf.readUInt32BE(4);
-      if (buf.length < 8 + metaLen) return;
+      if (!metaLen || metaLen > MAX_PREVIEW_METADATA_BYTES || buf.length <= 8 + metaLen) return;
       let metadata: Record<string, unknown> = {};
       try {
         metadata = JSON.parse(
@@ -712,40 +710,19 @@ export class ComfyWsMonitor extends EventEmitter {
       if (!metadata || typeof metadata !== "object" || Array.isArray(metadata))
         return;
       const data = buf.subarray(8 + metaLen);
-      const rawType = String(
-        metadata.image_type || metadata.mime_type || "image/jpeg",
-      ).toLowerCase();
-      const mimeType =
-        rawType === "png" || rawType === "2" || rawType === "image/png"
-          ? "image/png"
-          : rawType.startsWith("image/")
-            ? rawType
-            : "image/jpeg";
-      if (
-        !["image/png", "image/jpeg", "image/webp", "image/gif"].includes(
-          mimeType,
-        )
-      )
-        return;
-      const promptId =
-        typeof metadata.prompt_id === "string"
-          ? metadata.prompt_id
-          : this.unambiguous();
-      const nodeId =
-        typeof metadata.display_node_id === "string"
-          ? metadata.display_node_id
-          : typeof metadata.node_id === "string"
-            ? metadata.node_id
-            : undefined;
-      if (data.length > 0) {
-        this.emit("preview", {
-          promptId,
-          nodeId,
-          mimeType,
-          data,
-          metadata,
-        });
-      }
+      const declared = metadata.image_type ?? metadata.mime_type;
+      const rawType = typeof declared === "string" ? declared.toLowerCase() : declared;
+      const mimeType = rawType === "png" || rawType === "2" || rawType === 2 ? "image/png"
+        : rawType === "jpeg" || rawType === "jpg" || rawType === "1" || rawType === 1 ? "image/jpeg"
+        : rawType;
+      // The official metadata frame carries its own identity; only the
+      // genuinely legacy type-1 frame can fall back to observed running state.
+      const promptId = metadata.prompt_id;
+      if (typeof promptId !== "string" || !promptIdPattern.test(promptId) ||
+        typeof mimeType !== "string" || imageMime(data) !== mimeType) return;
+      const nodeId = isTextOutputNodeId(metadata.display_node_id) ? metadata.display_node_id
+        : isTextOutputNodeId(metadata.node_id) ? metadata.node_id : undefined;
+      this.emit("preview", { promptId, nodeId, mimeType, data, metadata });
     }
   }
 }

@@ -186,8 +186,10 @@ test('stdio resolves exact dynamic branch choices without reading siblings or po
   const page = async (path, extra={}) => f.call('list_nodes',{nodeType:'MediaWriter',choicePage:{path,...extra}});
   const out = await page(path,{search:'A', limit:2});
   assert.equal(out.comfyUrl,dev.base);
-  assert.deepEqual(out.choicePage,{path,kind:'enum',total:4,matched:3,offset:0,limit:2,items:['a1','a2'],omittedCount:0,nextOffset:2});
-  assert.deepEqual((await page(path,{search:'a',offset:2,limit:2})).choicePage.items,['a3']);
+  const {revision,...choicePage}=out.choicePage;
+  assert.match(revision,/^[a-f0-9]{64}$/);
+  assert.deepEqual(choicePage,{path,kind:'enum',total:4,matched:3,offset:0,limit:2,items:['a1','a2'],omittedCount:0,nextOffset:2});
+  assert.deepEqual((await page(path,{search:'a',offset:2,limit:2,expectedRevision:revision})).choicePage.items,['a3']);
   assert.deepEqual((await page(['format'],{offset:1})).choicePage.items,['other']);
   assert.deepEqual((await page(['format','other','codec'])).choicePage.items,['sibling-only']);
   assert.deepEqual((await page(path,{search:'not-in-list'})).choicePage.items,[]);

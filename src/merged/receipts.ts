@@ -265,8 +265,28 @@ export async function getNativeMedia(
       if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
     }
   }
-  // If archiving failed temporarily or exceeded its memory budget, the original
-  // local output remains readable. Do not probe another device, arbitrary URLs, input or temp files.
+  return withVerifiedNativeDeviceOutput(store,j,o,opts,(client,signal)=>
+    client.viewOutputRange(o,opts.offset,opts.limit,{mediaRevision:opts.mediaRevision,signal}));
+}
+
+/** Studio's bounded full-file fallback carries the same history evidence as
+ * the model-facing chunked reader. The caller already authorizes the job. */
+export async function readNativeDeviceInlineMedia(
+  store:PluginStore, job:ComfyJob, outputId:string, device:ComfyClient, maxBytes:number, signal?:AbortSignal,
+) {
+  const output=visible(store,job).find(o=>o.id===outputId);
+  if(!output)throw Error("未找到属于此任务的本机设备输出。");
+  return withVerifiedNativeDeviceOutput(store,job,output,{device,signal},
+    (client,selected)=>client.viewMedia(output,maxBytes,selected));
+}
+
+async function withVerifiedNativeDeviceOutput<T>(
+  store:PluginStore, j:ComfyJob, o:JobOutputMedia,
+  opts:{device?:ComfyClient;signal?:AbortSignal},
+  read:(client:ComfyClient, signal:AbortSignal|undefined)=>Promise<T>,
+):Promise<T> {
+  // Only the original local device and a history-confirmed formal output;
+  // input/temp files and a matching filename alone never authorize fallback.
   const currentUrl = () => {
     if (opts.device) return opts.device.getBaseUrl();
     store.syncIfModifiedExternally();
@@ -305,7 +325,7 @@ export async function getNativeMedia(
     )
   )
     throw Error("原设备的历史未确认此任务输出。");
-  const part = await client.viewOutputRange(o, opts.offset, opts.limit, {mediaRevision:opts.mediaRevision,signal});
+  const part = await read(client, signal);
   assertSelected();
   return part;
 }

@@ -20,6 +20,9 @@ function InlineJobCard() {
   const selectRef = useRef<(id: string, data?: ComfyJob, watchProof?: string, initialProgressOnly?:boolean) => void>(() => {});
   const targetRef = useRef("");
   const targetVisit = useRef(0);
+  // A result from an action started before a restricted watch response may
+  // arrive later. Do not let it update the progress-only surface.
+  const access = useRef({ progressOnly: false, epoch: 0 });
   const actionLock = useRef(false);
   const rerunLedger = useRef<RetryLedger>(new Map());
   const [busy, setBusy] = useState(false);
@@ -42,7 +45,16 @@ function InlineJobCard() {
     let proof: string | undefined;
     let revision: number | undefined;
     let failures = 0;
-    let readOnly = false;
+    const setWatchAccess = (limited: boolean) => {
+      if (limited !== access.current.progressOnly) {
+        access.current = { progressOnly: limited, epoch: access.current.epoch + 1 };
+      }
+      setProgressOnly(limited);
+      if (limited) {
+        setOutputMedia(null);
+        setActionMessage(null);
+      }
+    };
     const stopWatch = () => {
       generation++;
       controller?.abort();
@@ -78,7 +90,7 @@ function InlineJobCard() {
       // The invocation can already have delivered a verified terminal result.
       // No progress call is needed and a callback error must not imply it failed.
       if (current?.id === id && ["completed", "failed", "canceled"].includes(current.status)) {
-        if (!readOnly) void loadMedia(current);
+        if (!access.current.progressOnly) void loadMedia(current);
         return;
       }
       const watch = async (first: boolean) => {
@@ -101,9 +113,7 @@ function InlineJobCard() {
           if (!alive()) return;
           if (res.job?.id !== id) throw new Error("宿主返回了不同的任务编号；未展示该结果。");
           failures = 0;
-          readOnly = !!res.progressOnly;
-          if (readOnly) setOutputMedia(null);
-          setProgressOnly(readOnly);
+          setWatchAccess(res.progressOnly === true);
           revision = Number.isInteger(res.revision) ? res.revision : undefined;
           // A job-scoped result can refresh the meter, not replace the original
           // job data or confer access to previews, assets or controls.
@@ -146,8 +156,7 @@ function InlineJobCard() {
         proof = undefined;
         revision = undefined;
         failures = 0;
-        readOnly = false;
-        setProgressOnly(false);
+        setWatchAccess(false);
         targetRef.current = id;
         setWs(null);
         setConfirmOpen(false);
@@ -159,7 +168,7 @@ function InlineJobCard() {
         setJob(data);
         if (data.status !== "completed") setOutputMedia(null);
       }
-      if(initialProgressOnly){readOnly=true;setProgressOnly(true);setOutputMedia(null);}
+      if (initialProgressOnly) setWatchAccess(true);
       if (watchProof) proof = watchProof;
       start();
     };
@@ -231,12 +240,12 @@ function InlineJobCard() {
   };
 
   const handleAction = async (action: "cancel" | "recheck") => {
-    if (!appRef.current || !job || progressOnly || actionLock.current) return;
+    if (!appRef.current || !job || access.current.progressOnly || actionLock.current) return;
     actionLock.current = true;
     setBusy(true);
     const target = job.id;
-    const visit = targetVisit.current;
-    const isCurrent = () => targetRef.current === target && targetVisit.current === visit;
+    const visit = targetVisit.current, epoch = access.current.epoch;
+    const isCurrent = () => targetRef.current === target && targetVisit.current === visit && access.current.epoch === epoch;
     setActionMessage(null);
     try {
       const res =

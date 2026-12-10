@@ -4,18 +4,12 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { crc32, inflateSync } from 'node:zlib';
 import { pathToFileURL } from 'node:url';
+import { loopbackEndpoint } from './loopback.mjs';
 
 const usage = [
   'node scripts/windows/host-proof.mjs prepare http://127.0.0.1:8188',
   'node scripts/windows/host-proof.mjs check URL NONCE JOB_ID PROMPT_ID',
 ].join('\n');
-function endpoint(raw) {
-  if (!/^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::[1-9][0-9]{0,4})?(?:\/api)?\/?$/.test(raw))
-    throw Error('需要本机回环 HTTP 地址，可带 /api；不接受远程地址或凭据。');
-  const url=new URL(raw);
-  if(url.hostname==='localhost') url.hostname='127.0.0.1';
-  return url.href.replace(/\/$/,'');
-}
 const nonceOK = value => typeof value==='string' && /^[a-f\d]{32}$/.test(value);
 function graph(nonce) {
   return {
@@ -24,15 +18,15 @@ function graph(nonce) {
   };
 }
 export function prepare(url,nonce=randomUUID().replaceAll('-','')) {
-  assert.ok(nonceOK(nonce)); const base=endpoint(url);
+  assert.ok(nonceOK(nonce)); const base=loopbackEndpoint(url);
   return [
     '在已登录的 Antigravity 对话中粘贴以下请求。仅在同意在本机生成一张小图时运行：',
     '',
     '只用已安装的 agy-comfyui 插件工具；不要使用终端、浏览器、HTTP 客户端、其他插件或启动新的 ComfyUI。',
     '如果对应工具不可用、授权被拒绝或端点不同，停止并报告原因，不要用替代手段。',
-    '请用 comfyui_connect 明确连接 '+base+'（autoDetect:false）；用 comfyui_validate_workflow 的 workflowJson 验证这张图，includePlan:true。',
+    '请用 comfyui_connect 明确连接 '+base+'（autoDetect:false）；成功且返回地址完全一致时，用 comfyui_validate_workflow 的 workflowJson 验证这张图，includePlan:true、expectedComfyUrl 为上述地址。',
     JSON.stringify(graph(nonce)),
-    '只在验证成功、计划中的设备与上述地址相同后，用同一 workflowJson、expectedComfyUrl、mode:"async" 和 idempotencyKey:"host-'+nonce+'" 调用 comfyui_run_workflow 一次。',
+    '只在 valid:true、liveValidated:true 且计划中的设备与上述地址相同后，用同一 workflowJson、expectedComfyUrl、mode:"async" 和 idempotencyKey:"host-'+nonce+'" 调用 comfyui_run_workflow 一次。',
     '用返回的 jobId 调用 comfyui_wait_job 等待原任务，再用 comfyui_get_outputs({jobId,includeImageBlocks:false}) 及该行的 jobId/outputId 调用 comfyui_get_media({jobId,outputId,limit:24}) 核对 PNG。超时或回信不明不要重跑，也不要删除任务。',
     '返回 jobId、ComfyUI promptId、状态和文件名。保留本次宿主的工具调用记录，勿发提示词、令牌或其他任务。',
     '', '独立核对时使用：node scripts/windows/host-proof.mjs check '+base+' '+nonce+' JOB_ID PROMPT_ID',
@@ -84,7 +78,7 @@ function verifyCard(png) {
   }
 }
 export async function check(raw,nonce,jobId,promptId) {
-  const base=endpoint(raw);
+  const base=loopbackEndpoint(raw);
   requireProof(nonceOK(nonce)&&/^job_[a-f\d]{32}$/.test(jobId)&&/^[a-zA-Z0-9_-]{1,128}$/.test(promptId),'验收标识格式不符。');
   const history=JSON.parse((await bounded(base+'/history/'+promptId,2*1024*1024)).toString());
   const row=Object.hasOwn(history,promptId)?history[promptId]:null;

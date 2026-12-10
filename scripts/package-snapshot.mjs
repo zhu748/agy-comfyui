@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { lstat, readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { deflateRawSync } from 'node:zlib';
@@ -17,11 +18,28 @@ export function preparePackageEntry(bytes) {
 
 // Called only with the packager's own fixed paths. Keep the first common-file
 // snapshot so the source release embeds exactly the runtime bytes verified.
-export async function gatherPackageEntries(root,relative,snapshot) {
+// In a Git checkout, a recursive package root such as docs/reviews or tests
+// can also contain a developer's transcripts, local fixtures or scratch files.
+// Reject unknown entries *before reading their contents*. Do not silently omit
+// a new module: staging it is the explicit decision to ship that path.
+export async function gitPackagePaths(root) {
+  try { await lstat(path.join(root,'.git')); }
+  catch(e) { if(e.code==='ENOENT') return; throw e; } // e.g. a clean extracted source archive
+  const paths=new Set();
+  for(const name of execFileSync('git',['-C',root,'ls-files','--cached','-z'],{encoding:'utf8'}).split('\0')){
+    if(!name) continue;
+    let prefix='';
+    for(const part of name.split('/')) { prefix=prefix?prefix+'/'+part:part;paths.add(prefix); }
+  }
+  return paths;
+}
+export async function gatherPackageEntries(root,relative,snapshot,allowed) {
+  if(allowed && !allowed.has(relative))
+    throw Error('Untracked release input: '+JSON.stringify(relative)+'. Move it out of the package roots, or stage it if it is intended for release.');
   if (snapshot.has(relative)) return;
   const full=path.join(root,relative), st=await lstat(full);
   if (st.isSymbolicLink()) throw Error('Refusing symlink '+relative);
   if (st.isDirectory()) {
-    for (const e of await readdir(full)) await gatherPackageEntries(root,relative+'/'+e,snapshot);
+    for (const e of await readdir(full)) await gatherPackageEntries(root,relative+'/'+e,snapshot,allowed);
   } else if (st.isFile()) snapshot.set(relative,preparePackageEntry(await readFile(full)));
 }

@@ -2,7 +2,7 @@
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { gatherPackageEntries, preparePackageEntry } from './package-snapshot.mjs';
+import { gatherPackageEntries, preparePackageEntry, gitPackagePaths } from './package-snapshot.mjs';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 const root = fileURLToPath(new URL('..', import.meta.url)),
@@ -71,8 +71,8 @@ async function pack(filename, snapshot) {
 }
 // Read/hash/compress common entries once. Besides reducing work, this ensures
 // both output archives install the same bytes if a local file changes mid-build.
-const snapshot=new Map();
-for (const p of common) await gatherPackageEntries(root,p,snapshot);
+const allowed=await gitPackagePaths(root), snapshot=new Map();
+for (const p of common) await gatherPackageEntries(root,p,snapshot,allowed);
 const originPath='dist/build-origin.json';
 // A rebuilt ZIP records the checkout it was built from. Repacking an extracted
 // source ZIP has no Git proof for its current contents.
@@ -87,6 +87,8 @@ try {
       snapshot.set(originPath,preparePackageEntry(Buffer.from(JSON.stringify({version:ver,commit,branch,dirty},null,2)+'\n')));
   }
 } catch { /* Building from an extracted source package requires no Git. */ }
+const sources=new Map(snapshot);
+for (const p of sourceOnly) await gatherPackageEntries(root,p,sources,allowed);
+// A rejected source-only entry must not replace last run's install ZIP.
 await pack('agy-comfyui-' + ver + '.zip', snapshot);
-for (const p of sourceOnly) await gatherPackageEntries(root,p,snapshot);
-await pack('agy-comfyui-' + ver + '-source.zip', snapshot);
+await pack('agy-comfyui-' + ver + '-source.zip', sources);

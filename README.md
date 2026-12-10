@@ -20,7 +20,7 @@
 ### 3. 精细任务控制、托管批次与参数扫描
 - **精准 Seed 与输出分支控制**：支持 64 位精确大 Seed（推荐传十进制字符串）、多采样器统一随机/联动（`seedKey: "__ALL__"`），以及勾选特定输出节点（`outputNodes`）。
 - **按节点读生成文字**：对 OCR、字幕或描述节点，先用 `comfyui_get_job({jobId,textView:{kind:"catalog"}})` 查已留存节点，再按版本分片读取。不会因此重跑，且会区分留存完整、截断和旧记录未知。
-- **按节点查真实选项**：`comfyui_list_nodes({nodeType,choicePage:{path:["format","mp4","codec"],search:"264"}})` 只返回所选分支的可用值，可按 `nextOffset` 续页。不需要先保存工作流，也不会发起生成。
+- **按节点查真实选项**：`comfyui_list_nodes({nodeType,choicePage:{path:["format","mp4","codec"],search:"264"}})` 只返回所选分支的可用值；翻页时将上一页的 `choicePage.revision` 传为 `expectedRevision`，以免混用不同设备、分支或变动后的选项。不需要先保存工作流，也不会发起生成。
 - **大型模板按需编辑**：Studio 先显示一页参数；需要时再查看某个键的当前值、实时选项或输出分支，不因打开模板就发送生成请求。
 - **按审核版本运行**：原生模板可用 `get_workflow.parameterView` 分页找参数和候选值；运行时回传模板的 `expectedWorkflowUpdatedAt`，模板已改就先重新审核，不会静默改用新图。
 - **固定已核对的设备**：将 `executionPlan.comfyUrl` 原样传为 `expectedComfyUrl`，使运行只使用本次校验的地址。设备控制也接受同一约束。新地址连接失败时，`comfyui_connect` 会返回 `attemptedUrl`，并在 `url` 保留当前设备。
@@ -115,7 +115,7 @@ agy plugin validate --strict .
 agy plugin install .
 ```
 
-从开发检出安装时，可以先用 `npm run package` 生成安装包。官方 CLI 安装目录时会复制目录内的文件，因此应将解压后的安装包目录作为安装目标，避免把 `.git`、测试产物和开发依赖带入插件目录。
+从开发检出安装时，可以先用 `npm run package` 生成安装包。Git 检出中的发行输入目录若含未跟踪的文件，打包会停止；只暂存确实需要发布的文件，把草稿移到发行目录之外。无 Git 的源码目录请使用干净的解压副本。官方 CLI 安装目录时会复制目录内的文件，因此应将解压后的安装包目录作为安装目标，避免把 `.git`、测试产物和开发依赖带入插件目录。
 
 #### C. 通用 MCP 客户端接入（stdio）
 

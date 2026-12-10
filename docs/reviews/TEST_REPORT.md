@@ -1,3 +1,34 @@
+# 第十八轮：发行包、设备和真实宿主分开验收
+
+基线 `eca280b640fe1d7e3cc89657bf02313bf1752183`。从 295 个跟踪条目盘点入口：92 个 `src/` 项（含库说明）、15 个 `scripts/` 文件、130 个测试／夹具条目、7 个预构建文件，另核对清单、工作流示例和文档。以下是**按调用链的分区审查，既有逐项实测，也有静态抽查**，不等于逐行证明所有分支。独立小组的测试选择重叠，不能将其通过数相加。
+
+### 本轮覆盖矩阵
+
+| 来源 / 控制面 | 检查与验证 | 仍未证明 |
+| --- | --- | --- |
+| `src/mcp/` 的 server、tools、scoped-registry、scoped-calls、call-scope、ui-bridge、分页与票据；`src/merged/` 的 context、guarded-ui、projection、receipts、submissions、目录和节点策略 | SDK 经编译后的 MCP 入口核对 45 个公开工具、2 个应用资源与原生／旧会话分派。逐项回归 `round18-mcp-{node-choices,legacy-batch,studio-media}`：固定有序选项，变更在页外也拒绝旧标记；不同分支即使选项相同也不能串用；旧批次分别在第二项确定失败、确认不明、预检拒绝时停止（设备 POST 2／2／1），保留查询键。远端缩略图复用文件名但本次历史不符时零 `/view`；原始设备历史恢复才可读取，归档仍可离线读取。 | 兼容仓、原生仓不是同一项分布式事务；设备上相同名称的文件可被外部程序原地覆盖，历史描述无法证明以后每个字节不变。 |
+| `src/workflows/`、`src/scoped/library/`、`src/comfyui/discovery.ts` | 检查画布/API 转换、Seed、条件路径、输出裁剪、可连接端口、预设／Skill 往返及发现路由。动态参数专测 `round18-workflow-branch-choices` 覆盖 730 个选项、未知/重名/连线选择器、离线回退、保护旧参数不被就地改写。真实 SaveVideo 声明通过编译 MCP 和 Studio 工具查询得到 MP4/AV1 的两个编码选项与 CRF 上限 63；没有渲染视频来伪造该证据。 | 静态图检查不证明模型可运行；任意自定义节点、V3 动态插槽、GUI 私有序列化和前端脚本不在已验证范围。 |
+| `src/comfyui/{client,ws-monitor,queue-readback,system-stats}.ts`、`src/jobs/`、`src/store/`、`src/shared/`、兼容 `src/scoped/engine/` | 核对设备选择、队列/历史、重连、幂等预留、批次暂停、归档锁、文本上限和持久化。新 WS 用例通过真实回环连接检验元数据标识、图像签名、仅一个执行者/多执行者的旧帧；旧引擎读媒体拒绝伪成功页面、空整文件、矛盾或有编码的范围。旧引擎另在官方 CPU 实跑 64×48 PNG：一次历史，373 字节分成 17 段重建一致。 | 这不是 GPU 实际采样预览、逐像素认证所有图像、断电/磁盘损坏恢复或跨片文件版本锁定。 |
+| `src/scoped/{service,configure,contracts,hook}`、`src/sidecar/main.ts`、`src/hooks/main.ts`、`src/config/` | 核对旧 Broker 权限、原会话关联、配置写锁、通知票据/回执、可选 Sidecar、更新备份/恢复；经进程夹具走 Sidecar 和 Hooks，编译 Hook 的会话去重与指引回归。更新回滚与保留用户文件有现成故障测试。 | 本轮没有真实 AgentAPI 向原登录对话送达；旧正式包缺失的跨代安装和旧 broker 并存场景不计通过。 |
+| `src/ui/`、Studio/inline-card HTML 和资源桥接 | 实际 Chromium 测试失效更新检查、分支和提交固定、权限降级时迟到的撤销回执、旧批次准确查停下条目且不重发。另走已编译 Studio → stdio → 回环 WS，抽查队列、模板分页与修订、预览/输出、文本和恢复。 | Chromium 中宿主由夹具提供，不是 Antigravity 窗口；Windows 剪贴板、文件打开、所有双语文案及无障碍仍未完整人工验收。 |
+| `Install.ps1/Uninstall.ps1`、`scripts/{install*,uninstall*,build,test,package*,validate-plugin,windows/*,verify/*}`、清单、CI、`docs/`、`examples/`、`rules/`、`skills/` | 官方 Linux agy 1.5.28 在隔离 profile 对含／不含 watcher 的安装包校验、安装、探测和卸载；回归真实 `/api` 地址和原生数据根绑定。实际打包器遇到源码目录一个未跟踪的合成便笺时退出；预先放置的两个输出哨兵哈希均不变。两 ZIP 共用文件字节、逐项散列、分别解包握手；示例/规则/Skill 与真实工具清单对照。第三方声明仍是 105 个包、82 份去重声明。 | Git 输入检查只在 Git 检出中有效，不能判断已跟踪文件中有没有不应发布的内容；并非两个写入的事务。Windows/PowerShell 5.1 原机安装、真实旧 ZIP 和任意未受管安装仍是条件项。 |
+
+### 三类实际调用者与可重复验证
+
+1. **发行入口 → 官方 ComfyUI 成功，不是 AGY 代理发起。** `tests/real/selected-outputs.mjs` 启动隔离的 [ComfyUI 0.48.0](https://github.com/Comfy-Org/ComfyUI/tree/96489a738aa2b10cf8505d63348543d5d9e0595a)，CPU、无第三方节点，对照 `/api/object_info/SaveAudioAdvanced`：MP3 首、续页与设备一致，MP3 标记用于 Opus 时明确拒绝，保存模板中 Opus 的五个质量选项逐一相等，设备历史仍为 0。随后真实运行被选取的两条输出支路，核对同键重放不重复、未选分支不在设备记录中；后端停止后读回 **683 字节 PNG／8,890 字节 FLAC**，与先前设备字节一致。另一条标记色卡核实了 `host-proof check` 的设备侧功能；SDK 提交并不是 AGY 提交。
+2. **官方 AGY 真实回合尝试：认证前置条件未满足。** 只使用临时 profile 和官方 CLI 安装，从 `agy plugin list --json` 核对启用路径。一个隔离的真实 CPU 后端已监听；已装包的 `prepare` 生成该次随机请求，交 `agy --print` 发起。CLI 返回 `status=ERROR`、认证错误、0 回合；外层限时为 20 秒，设备历史 **0 → 0**。没有宿主工具记录，没有从设备生成内容返回原对话。没有索要或导入账号凭据。随后**单独**指向同一官方已装目录执行上一项 SDK 验证，并卸载临时插件，两者不混作一次成功。
+3. **要真正关闭联合验收门槛**：在已安装插件、已登录 AGY 且能访问本机 ComfyUI 的机器执行 [宿主验收准备](../host/WINDOWS.md#windows--本机真实环境验收)，在真实 AGY 对话中使用 `host-proof prepare` 输出的请求。由插件完成连接、在线预检、一次提交、等待和结果媒体回读；再以相同 nonce、`jobId`、`promptId` 只读核对设备记录和像素。**同一回合的工具记录和设备证据都吻合才算通过。** 不能用两种调用者拼出成功；不需提供登录凭据、会话内容或整个设备历史。
+
+**验证记录：** Node 24.22.3，开启 Chromium 158、官方 agy 1.5.28、真实 CPU 节点声明检查的完整 `npm run verify`：**587 项，578 通过、0 失败、9 条件跳过**（旧正式包、旧 Broker 和未受管上游输入未提供）。编译、类型、独立解包校验都通过；本轮没有在 Windows 或最低支持 Node 22.15.0 上重跑全库。首轮整合测试发现旧夹具只塞了一个零字节却声称是 PNG，并假定任务不明时仍会发无主预览。保留并发/重置场景，改用真实 1×1 PNG，断言未知归属的帧根本不分发；相关三份测试 19/19。发行包工作目录分开验证，不把仓库源码直接运行等同安装验收。
+
+```bash
+AGY_REQUIRE_CLI=1 AGY_CLI=/path/to/agy AGY_TEST_CLI=/path/to/agy AGY_CHROMIUM=/path/to/chromium npm run verify
+node tests/real/selected-outputs.mjs /path/to/ComfyUI /path/to/its/venv/bin/python
+# 可选：AGY_ROUND18_REAL_URL 指向本人隔离的 ComfyUI，可在默认测试内复核 SaveVideo 的实际节点声明。
+```
+
+---
+
 # 第十七轮：全仓矩阵与联合宿主验收
 
 **已验证**：在基线 `f29b781` 上完成本轮代码审查、修复及复验。Linux Node 24.22.3、Chromium 158、官方 AGY CLI 1.5.28：全量 `npm run verify` 共 **568 项，559 通过，0 失败，9 条件跳过**；含 7 份新测试文件、20 项回归，另有不在默认套件中执行的独立真实 CPU 程序。类型检查、编译、清单、两份 ZIP 的逐项哈希、共同文件字节和独立解包 MCP 握手通过。首次并行集成遇到两处任务身份/兼容状态断言失败，修正后在同一构建上复测，未放宽原断言。

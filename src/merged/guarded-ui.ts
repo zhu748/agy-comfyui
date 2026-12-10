@@ -64,10 +64,36 @@ export async function guardedUiAction(k:string,a:Obj,sessionKey:string,broker:Br
       const count=a.batchCount??1,key=a.idempotencyKey||randomUUID();
       if(!Number.isInteger(count)||count<1||count>8)throw Error('批次数应为 1–8。');
       if(count>1&&key.length>126)throw Error('旧工作流的批量幂等键最多 126 个字符；未提交。');
-      const jobs=[];
+      const jobs:Obj[]=[];
+      const entries:{index:number;idempotencyKey:string;jobId?:string;lastRecordedStatus?:string}[]=[];
+      const stopped=(index:number,reason:string,detail?:string)=>({
+        ...result({ok:false,code:'LEGACY_BATCH_STOPPED',
+          error:'旧工作流批次未继续派发；请核对已有任务 ID 或本轮条目使用的原幂等键，不要重新运行整个批次。',
+          reason,detail,job:jobs[0],jobs,jobIds:jobs.map(job=>job.id),entries,batchCount:count,
+          stoppedIndex:index,notAttemptedInThisCall:count-index-1}),
+        isError:true,
+      });
       for(let i=0;i<count;i++){
         extra.signal.throwIfAborted();
-        const r=await call('run_workflow',{workflowId:wid,overrides:a.params||{},mode:'async',idempotencyKey:i?key+':'+i:key});jobs.push(projectJob(r.job));
+        const idempotencyKey=i?key+':'+i:key;
+        try {
+          const r=await call('run_workflow',{workflowId:wid,overrides:a.params||{},mode:'async',idempotencyKey});
+          extra.signal.throwIfAborted();
+          if(typeof r.job?.id!=='string' || !uuid.test(r.job.id))
+            throw Error('旧工作室没有返回可核对的任务 ID。');
+          const job=projectJob(r.job);
+          jobs.push(job);
+          entries.push({index:i,idempotencyKey,jobId:job.id,lastRecordedStatus:job.status});
+          // Old engines can return a durable job with an uncertain acknowledgment
+          // (or a known failure) as a successful RPC. Neither permits the next POST.
+          if(count>1 && (r.job.status==='submitting' || !['queued','running','completed'].includes(job.status)))
+            return stopped(i,job.status==='unresolved'||r.job.status==='submitting'?'job_unconfirmed':'job_stopped');
+        } catch(error) {
+          extra.signal.throwIfAborted();
+          if(count===1)throw error;
+          entries.push({index:i,idempotencyKey});
+          return stopped(i,'reply_unavailable',String(error instanceof Error?error.message:error).slice(0,420));
+        }
       }
       return result({ok:true,job:jobs[0],jobs,batchCount:count});
     }

@@ -12,7 +12,7 @@ import { ComfyWsMonitor } from "../.test-dist/comfyui/ws-monitor.js";
 import { JobManager } from "../.test-dist/jobs/job-manager.js";
 import { probeComfyEndpoint } from "../.test-dist/comfyui/discovery.js";
 import { assertPathAuthorized } from "../.test-dist/config/paths.js";
-import { startMockComfyServer } from "./mock-comfyui.mjs";
+import { startMockComfyServer, TINY_PNG } from "./mock-comfyui.mjs";
 process.env.AGY_COMFYUI_NO_POINTER = "1";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const graph = {
@@ -210,7 +210,7 @@ test("cancel missing from queue reconciles authoritative history; cannot retry/c
   assert.equal(done.status, "completed");
   assert.equal(store.getJob(submit.id).outputs[0].filename, "recovered.png");
 });
-test("unlabelled previews cannot cross concurrent or reconnected contexts", (t) => {
+test("unlabelled legacy previews are dropped across concurrent or reset contexts", () => {
   const w = new ComfyWsMonitor(),
     seen = [];
   w.on("preview", (e) => seen.push(e.promptId));
@@ -218,16 +218,17 @@ test("unlabelled previews cannot cross concurrent or reconnected contexts", (t) 
     w.handleTextMessage(
       JSON.stringify({ type: "execution_start", data: { prompt_id: id } }),
     );
-  const frame = Buffer.alloc(9);
-  frame.writeUInt32BE(1);
-  frame.writeUInt32BE(2, 4);
+  const header = Buffer.alloc(8);
+  header.writeUInt32BE(1);
+  header.writeUInt32BE(2, 4);
+  const frame = Buffer.concat([header, TINY_PNG]);
   start("a");
   w.handleBinaryMessage(frame);
   start("b");
   w.handleBinaryMessage(frame);
   w.stop();
   w.handleBinaryMessage(frame);
-  assert.deepEqual(seen, ["a", undefined, undefined]);
+  assert.deepEqual(seen, ["a"]);
 });
 
 test("API-prefix discovery is read-only and an ambiguous write error is never replayed", async (t) => {

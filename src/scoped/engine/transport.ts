@@ -131,6 +131,7 @@ export async function fetchBytes(
   init: RequestInit,
   cap: number,
   timeoutMs: number,
+  expectFullMedia = false,
 ): Promise<{ buffer: Buffer; type: string }> {
   // path is internal; every public method builds it from fixed routes and encoded, validated scalars.
   if (!path.startsWith('/') || path.startsWith('//')) throw Error('Invalid Comfy route.');
@@ -152,10 +153,29 @@ export async function fetchBytes(
     }
     throw new HttpError(res.status, path.split('?')[0], msg);
   }
+  if (expectFullMedia) {
+    await rejectNonMediaResponse(res);
+    if (res.status !== 200 || res.headers.has('content-range')) {
+      await res.body?.cancel().catch(() => {});
+      throw Error('ComfyUI did not return a complete media response.');
+    }
+  }
+  const buffer = await capped(res, cap);
+  if (expectFullMedia && !buffer.length) throw Error('ComfyUI returned an empty media response.');
   return {
-    buffer: await capped(res, cap),
+    buffer,
     type: (res.headers.get('content-type') ?? '').split(';')[0],
   };
+}
+/** Reject proxy/login and JSON error documents without relying on filename or
+ * guessing at raw bytes. Older devices may omit the type or return octet-stream. */
+export async function rejectNonMediaResponse(res: Response): Promise<void> {
+  const type = (res.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
+  if (type === 'text/html' || type === 'application/xhtml+xml' ||
+      type === 'application/json' || type.endsWith('+json')) {
+    await res.body?.cancel().catch(() => {});
+    throw Error('ComfyUI returned a document instead of media.');
+  }
 }
 async function capped(res: Response, cap: number): Promise<Buffer> {
   if (Number(res.headers.get('content-length')) > cap) {

@@ -52,3 +52,31 @@ export function workflowIntentIdentity(
       : value,
   );
 }
+
+export type LegacyBatchStop = {
+  stoppedIndex: number;
+  notAttempted: number;
+  stoppedKey: string;
+  stoppedJobId?: string;
+  jobIds: string[];
+};
+
+/** A legacy batch submits sequentially and uses a distinct key for each
+ * entry. Recover the stopped entry, never mistake entry zero for the batch. */
+export function legacyBatchStop(data: unknown, key: string, count: number): LegacyBatchStop | undefined {
+  if (!data || typeof data !== "object" || !Number.isInteger(count) || count < 2 || count > 8) return;
+  const result = data as Record<string,unknown>, index = result.stoppedIndex;
+  if (result.code !== "LEGACY_BATCH_STOPPED" || result.batchCount !== count ||
+      typeof index !== "number" || !Number.isInteger(index) || index < 0 || index >= count ||
+      result.notAttemptedInThisCall !== count-index-1 || !Array.isArray(result.entries) || result.entries.length !== index+1) return;
+  const ids:string[] = [];
+  const entryKey = (i:number) => i ? `${key}:${i}` : key;
+  for (let i=0;i<=index;i++) {
+    const item=result.entries[i];
+    if (!item || item.index !== i || item.idempotencyKey !== entryKey(i)) return;
+    if (i===index && item.jobId===undefined) break;
+    if (typeof item.jobId !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(item.jobId) || ids.includes(item.jobId)) return;
+    ids.push(item.jobId);
+  }
+  return {stoppedIndex:index,notAttempted:count-index-1,stoppedKey:entryKey(index),stoppedJobId:ids[index],jobIds:ids};
+}

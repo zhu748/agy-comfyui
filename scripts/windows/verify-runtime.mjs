@@ -17,6 +17,8 @@ export async function verifyRuntime(stage, expectedVersion) {
     cfg.env?.AGY_COMFYUI_NATIVE_HOST !== "1"
   )
     throw Error("Expected one canonical local stdio entrypoint in mcp_config.json.");
+  if (cfg.env?.AGY_COMFYUI_PLUGIN_DATA !== "${PLUGIN_DATA}")
+    throw Error("Expected AGY_COMFYUI_PLUGIN_DATA to bind the host's ${PLUGIN_DATA} in mcp_config.json.");
   const configuredEntry = cfg.args[0].replace("${PLUGIN_ROOT}", stage);
   const dir = await mkdtemp(path.join(tmpdir(), "agy-runtime-preflight-"));
   const env = {
@@ -29,6 +31,7 @@ export async function verifyRuntime(stage, expectedVersion) {
     XDG_CACHE_HOME: dir,
     XDG_DATA_HOME: dir,
     AGY_COMFYUI_NATIVE_HOST: cfg.env.AGY_COMFYUI_NATIVE_HOST,
+    AGY_COMFYUI_PLUGIN_DATA: path.join(dir, "plugin-data"),
     AGY_COMFYUI_PREFLIGHT: "1",
     AGY_COMFYUI_NO_POINTER: "1",
     AGY_COMFYUI_DATA_DIR: path.join(dir, "shared"),

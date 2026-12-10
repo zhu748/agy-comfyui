@@ -14,7 +14,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { listDirectoryModels,nativeUploadPath,readNativeUpload,readWorkflowFile } from "../merged/directory-policy.js";
-import { nativeOutputPath } from "../merged/receipts.js";
+import { nativeOutputPath, readNativeDeviceInlineMedia } from "../merged/receipts.js";
 import { waitForStudioChange } from '../merged/ui-events.js';
 import { studioWorkflowRow } from "./studio-workflow-summary.js";
 import { queueAttachPromptId, queueAttachReceipts } from "./queue-attach-receipt.js";
@@ -1532,7 +1532,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Search Installed ComfyUI Nodes",
       description:
-        "Search installed ComfyUI node types and custom nodes with bounded results. Use nextOffset to continue; nodeType returns one bounded schema. Use choicePage with nodeType to search/page an input’s exact enum or dynamic branch keys.",
+        "Search installed ComfyUI node types and custom nodes with bounded results. Use nextOffset to continue; nodeType returns one bounded schema. Use choicePage with nodeType to search/page an input’s exact enum or dynamic branch keys. For later choice pages, reuse the returned revision as expectedRevision to avoid mixing catalogs.",
       inputSchema: z.strictObject({
         search: z.string().optional().describe("Substring match against node type, display name, or category"),
         category: z.string().optional().describe("Exact or prefix category filter"),
@@ -1541,6 +1541,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           path: z.array(z.string().min(1).max(256)).min(1).max(17).describe('Exact input name, then alternating selected dynamic branch key and child input, e.g. ["format","mp4","codec"]. Dots in names are literal.'),
           search: z.string().max(256).optional(), offset: z.number().int().min(0).max(1000000).optional(),
           limit: z.number().int().min(1).max(64).optional(),
+          expectedRevision: z.string().regex(/^[a-f0-9]{64}$/).optional().describe("Reuse choicePage.revision with the same node, exact path and search before combining pages. On NODE_CHOICES_CHANGED, restart at offset 0."),
         }).optional().describe("Return only this live choice list (32 entries by default), even beyond maxChoices; no execution."),
         maxChoices: z.number().int().min(0).max(500).optional().describe("When querying nodeType, cap each input enum/combo list to at most N items (default 50; pass 0 for type-only schema, or use comfyui_list_models for paginated filenames)."),
         offset:z.number().int().min(0).max(1000000).optional().default(0),
@@ -1549,9 +1550,10 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     },
     async ({ search, category, nodeType, maxChoices, choicePage, offset,limit }, extra) => {
       if (choicePage && !nodeType) return jsonTextResult({code:"NODE_TYPE_REQUIRED", error:"choicePage needs an exact nodeType."}, [], true);
-      const serial = epoch.value;
+      const serial = epoch.value, endpoint = ctx.client.getBaseUrl(), selection = ctx.client.getEndpointSignal();
       const checkCatalogEndpoint = () => {
-        if (serial !== epoch.value) throw Error("读取节点期间连接已切换；请重试查看当前设备的节点。");
+        if (selection.aborted || endpoint !== ctx.client.getBaseUrl() || serial !== epoch.value)
+          throw Error("读取节点期间连接已切换；请重试查看当前设备的节点。");
       };
       if (nodeType) {
         const info = await ctx.client.getObjectInfo(nodeType, extra.signal);
@@ -1560,13 +1562,14 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           return jsonTextResult({ code: "CATALOG_UNAVAILABLE", error: "ComfyUI did not return a node catalog." }, [], true);
         }
         if (!Object.hasOwn(info, nodeType)) return jsonTextResult({
-          code: "NODE_NOT_FOUND", nodeType,
-          error: "This exact node type is not installed on the current ComfyUI endpoint. Search for its classType or display name using search.",
+          code: choicePage?.expectedRevision ? "NODE_CHOICES_CHANGED" : "NODE_NOT_FOUND", nodeType,
+          error: choicePage?.expectedRevision ? "This node is no longer reported on this device. Drop the previous choice page and search for the current node." :
+            "This exact node type is not installed on the current ComfyUI endpoint. Search for its classType or display name using search.",
         }, [], true);
         const rawDef = info[nodeType];
         if (choicePage) {
-          const page = nodeChoicePage(rawDef, choicePage);
-          return jsonTextResult({...page, nodeType, comfyUrl:ctx.client.getBaseUrl()}, [], !!page.code);
+          const page = nodeChoicePage(rawDef, choicePage,{key:editorRevisionKey,endpoint,epoch:serial,nodeType});
+          return jsonTextResult({...page, nodeType, comfyUrl:endpoint}, [], !!page.code);
         }
         const result = projectNodeSchema(rawDef, maxChoices ?? 50);
         if (result.code) return jsonTextResult({code:result.code, error:result.error, nodeType}, [], true);
@@ -1860,7 +1863,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         const available = !!info && typeof info === "object" && !Array.isArray(info) && Object.keys(info).length > 0;
         const payload={ id:wf.id, updatedAt:wf.updatedAt,
           catalogState: !wantCatalog ? "not_requested" : available ? "available" : "unavailable",
-          parameterPage: workflowParameterPage(wf.params, parameterView, available ? info : undefined) };
+          parameterPage: workflowParameterPage(wf.params, parameterView, available ? info : undefined, wf.apiPrompt) };
         const encoded=JSON.stringify(payload);
         return { structuredContent:payload,content:[{ type:"text" as const,text:encoded.length<=20000 ? encoded :
           "本页选项较多，完整结果见 structuredContent.parameterPage。仅支持文本的客户端可缩小 limit / choiceLimit，按 nextOffset 逐页查看。" }] };
@@ -1874,7 +1877,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       extra.signal.throwIfAborted();
       if (serial !== epoch.value) throw Error("读取工作流期间连接已切换；请重试查看当前设备的参数。");
       const liveCatalogAvailable = !!objectInfo && typeof objectInfo === "object" && !Array.isArray(objectInfo) && Object.keys(objectInfo).length > 0;
-      const params = liveChoices && liveCatalogAvailable ? enrichWorkflowParamsLive(wf.params, objectInfo) : wf.params;
+      const params = liveChoices && liveCatalogAvailable ? enrichWorkflowParamsLive(wf.params, objectInfo, wf.apiPrompt) : wf.params;
       const wantTopology = Boolean(includeTopology || topologyOffset !== undefined || topologyLimit !== undefined || topologyClassFilter !== undefined);
       const topologyFilter = topologyClassFilter?.trim().toLowerCase();
       const matchingTopologyTotal = wantTopology
@@ -3218,13 +3221,12 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         }
       } else {
         const owner = targetAsset ? ctx.store.getJob(targetAsset.jobId) : fallbackJob;
-        // Filenames are not globally unique; never reuse one on another ComfyUI instance.
-        if (!owner?.comfyUrl || owner.comfyUrl !== ctx.client.getBaseUrl())
-          return jsonTextResult({ error: "未找到本地归档，且无法确认当前端点是原生成设备；未读取其他实例的同名资产。" }, [], true);
+        if (!owner || !visibleJob(owner))
+          return jsonTextResult({ error: "未找到此任务的本地归档或已确认的所属设备；未读取同名资产。" }, [], true);
         try {
           // Preview is not an archive download. Enforce the inline cap during
           // the transfer, not after buffering an entire video just to reject it.
-          const viewed = await ctx.client.viewMedia(media, MAX_APP_MEDIA_BYTES, extra.signal);
+          const viewed = await readNativeDeviceInlineMedia(ctx.store,owner,media.id,ctx.client,MAX_APP_MEDIA_BYTES,extra.signal);
           mimeType = viewed.mimeType || mimeType;
           buffer = viewed.buffer;
         } catch (error) {

@@ -1,5 +1,7 @@
 // Projection of ComfyUI /object_info/<class>. No cached or workflow-supplied
 // schema, arbitrary property traversal, graph mutation, or prompt submission.
+import { createHmac } from 'node:crypto';
+
 type Dict = Record<string, unknown>;
 const dict = (v: unknown): v is Dict => !!v && typeof v === 'object' && !Array.isArray(v);
 const own = (v: unknown, k: string) => dict(v) && Object.hasOwn(v, k) ? v[k] : undefined;
@@ -13,42 +15,55 @@ function options(spec: unknown): readonly unknown[] | undefined {
 const specIn = (inputs: unknown, key: string) =>
   own(own(inputs, 'required'), key) ?? own(own(inputs, 'optional'), key);
 
-export type ChoicePage = {path: string[]; offset?: number; limit?: number; search?: string};
+export type ChoicePage = {path: string[]; offset?: number; limit?: number; search?: string; expectedRevision?: string};
+type ChoiceScope = { key: Buffer; endpoint: string; epoch: number; nodeType: string };
 
-export function nodeChoicePage(def: unknown, query: ChoicePage) {
+export function nodeChoicePage(def: unknown, query: ChoicePage, scope?: ChoiceScope) {
   const {path, offset = 0, limit = 32} = query;
+  const stale=()=>({code:'NODE_CHOICES_CHANGED',
+    error:'This choice list, exact path, search, or device changed. Drop the previous page and read again from offset 0.'});
   if (!path.length || path.length % 2 === 0 || path.length > 17)
     return {code: 'INVALID_CHOICE_PATH', error: 'Use alternating input and branch keys, ending at an input.'};
   let spec = specIn(own(def, 'input'), path[0]);
   for (let i = 1; i < path.length; i += 2) {
     if (!Array.isArray(spec) || spec[0] !== dynamic)
-      return {code: 'CHOICE_PATH_NOT_FOUND', error: 'The parent is not a dynamic combo on this device.'};
+      return query.expectedRevision ? stale() : {code: 'CHOICE_PATH_NOT_FOUND', error: 'The parent is not a dynamic combo on this device.'};
     const key = path[i];
     let branch: unknown;
     for (const b of options(spec) ?? []) {
       if (own(b, 'key') !== key) continue;
-      if (branch !== undefined) return {code: 'AMBIGUOUS_CHOICE_PATH', error: 'Duplicate dynamic branch key.'};
+      if (branch !== undefined) return query.expectedRevision ? stale() : {code: 'AMBIGUOUS_CHOICE_PATH', error: 'Duplicate dynamic branch key.'};
       branch = b;
     }
     spec = specIn(own(branch, 'inputs'), path[i + 1]);
   }
   const all = options(spec);
-  if (!all) return {code: 'CHOICE_LIST_UNAVAILABLE', error: 'No declared choice list at that exact path on this device.'};
+  if (!all) return query.expectedRevision ? stale() : {code: 'CHOICE_LIST_UNAVAILABLE', error: 'No declared choice list at that exact path on this device.'};
   const isDynamic = Array.isArray(spec) && spec[0] === dynamic;
   const search = query.search?.toLowerCase();
+  // Hash only the projected stream for this exact query. Unrelated branch
+  // declarations are not evidence, while a change outside the current page
+  // can change what a continuation would return. Delimit each JSON literal.
+  const fingerprint = scope && createHmac('sha256', scope.key).update(JSON.stringify([
+    'node-choice-page/v1',scope.endpoint,scope.epoch,scope.nodeType,path,search??'',isDynamic,all.length,
+  ]));
   const items: (string | number | boolean)[] = [];
   let matched = 0, omittedCount = 0;
   for (const v of all) {
     const value = isDynamic ? own(v, 'key') : v;
     const literal = typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value));
     if (search && (!literal || !String(value).toLowerCase().includes(search))) continue;
+    if (fingerprint) fingerprint.update('\n').update(literal ? JSON.stringify(value) : 'null');
     const at = matched++;
     if (at < offset || at - offset >= limit) continue;
     if (!literal || typeof value === 'string' && Buffer.byteLength(value) > 1024) { omittedCount++; continue; }
     items.push(value);
   }
+  const revision = fingerprint?.digest('hex');
+  if (query.expectedRevision && query.expectedRevision !== revision) return stale();
   return {choicePage: {path, kind: isDynamic ? 'dynamic_keys' : 'enum', total: all.length, matched,
-    offset, limit, items, omittedCount, ...(offset + limit < matched ? {nextOffset:offset + limit} : {})}};
+    offset, limit, items, omittedCount, ...(revision ? {revision} : {}),
+    ...(offset + limit < matched ? {nextOffset:offset + limit} : {})}};
 }
 
 /** Only visit retained dynamic branches; never deep-clone discarded enumerations. */

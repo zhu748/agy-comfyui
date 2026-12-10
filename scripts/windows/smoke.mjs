@@ -10,9 +10,10 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
+import { loopbackEndpoint } from "./loopback.mjs";
 
 const bundle = fileURLToPath(new URL("../../", import.meta.url));
-const usage = "node scripts/windows/smoke.mjs [--url http://127.0.0.1:8188] [--generate]";
+const usage = "node scripts/windows/smoke.mjs [--url http://127.0.0.1:8188[/api]] [--generate]";
 const check = (condition, reason) => {
   if (!condition) throw Error(reason);
 };
@@ -32,16 +33,7 @@ function options(argv) {
       continue;
     }
     if (argv[i] === "--url" && !url) {
-      const value = argv[++i];
-      check(
-        typeof value === "string" &&
-          /^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?\/?$/i.test(value),
-        "--url 仅接受 HTTP 本机回环地址与端口，不接受密码、远程主机、路径或查询参数。",
-      );
-      const u = new URL(value);
-      check(u.port !== "0", "端口不能为零。");
-      if (u.hostname === "localhost") u.hostname = "127.0.0.1";
-      url = u.origin;
+      url = loopbackEndpoint(argv[++i]);
       continue;
     }
     throw Error(usage);
@@ -246,6 +238,7 @@ async function run(o) {
           "。请先启动 ComfyUI Desktop，核对它显示的本地 API 端口，并确认 WebSocket 可用。",
       );
     }
+    check(cnn?.connected === true && (!o.url || cnn.url === o.url), "未确认选中指定的本机 ComfyUI 设备。");
     const sysInfo = await use("system_info");
     let liveTransport = cnn.ws?.connected || sysInfo.ws?.connected;
     // HTTP readiness and the WS upgrade are separate. A route fallback can

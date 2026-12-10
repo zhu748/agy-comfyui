@@ -75,6 +75,33 @@ try {
     '4':{class_type:'SaveAudioAdvanced',inputs:{audio:['3',0],filename_prefix:'selected/audio',format:'flac'}},
     '5':{class_type:'SaveImage',inputs:{images:['1',0],filename_prefix:'excluded/image'}},
   };
+  // Ask the public tools what this official device actually declares. The two
+  // branches have the same leaf name, but deliberately different quality lists.
+  const type='SaveAudioAdvanced', def=(await (await read('/api/object_info/'+type)).json())[type];
+  const quality=branch=>def.input.required.format[1].options.find(o=>o.key===branch).inputs.required.quality;
+  const declared=branch=>{
+    const entry=quality(branch);
+    return Array.isArray(entry[0]) ? entry[0] : entry[1].options;
+  };
+  const pathFor=branch=>['format',branch,'quality'];
+  const choices=(branch,opts={})=>call('list_nodes',{nodeType:type,choicePage:{path:pathFor(branch),...opts}});
+  const {choicePage:first}=await choices('mp3',{limit:1});
+  assert.deepEqual(first.items,declared('mp3').slice(0,1));
+  assert.match(first.revision,/^[0-9a-f]{64}$/);
+  const {choicePage:rest}=await choices('mp3',{offset:first.nextOffset,expectedRevision:first.revision});
+  assert.deepEqual([...first.items,...rest.items],declared('mp3'));
+  const crossed=await client.callTool({name:'comfyui_list_nodes',arguments:{nodeType:type,
+    choicePage:{path:pathFor('opus'),expectedRevision:first.revision}}});
+  assert.equal(crossed.isError,true); assert.equal((crossed.structuredContent??JSON.parse(crossed.content[0].text)).code,'NODE_CHOICES_CHANGED');
+  assert.notDeepEqual(declared('mp3'),declared('opus'));
+  const alt=structuredClone(graph);
+  Object.assign(alt['4'].inputs,{format:'opus','format.quality':'128k'});
+  const alternate=(await call('import_workflow',{name:'Read-only Opus quality discovery',workflowJson:alt})).workflow;
+  const {parameterPage}=await call('get_workflow',{workflowId:alternate.id,parameterView:{search:'format.quality',includeChoices:true,choiceLimit:8}});
+  const row=parameterPage.items.find(p=>p.nodeId==='4' && p.inputName==='format.quality');
+  assert.equal(row?.choiceSource,'live'); assert.deepEqual(row.choicePage.items,declared('opus'));
+  assert.deepEqual(await (await read('/history')).json(),{});
+  console.log('PASS real SaveAudioAdvanced /object_info: pinned MP3 continuation, crossed Opus pin refused, saved Opus parameter choices match the device; zero jobs.');
   const {workflow}=await call('import_workflow',{name:'Test selected outputs',workflowJson:graph});
   const args={workflowId:workflow.id,outputNodes:['2','4'],params:{'1.width':96}};
   const plan=(await call('validate_workflow',{...args,includePlan:true})).executionPlan;

@@ -1,5 +1,6 @@
 import type { ParamKind, WorkflowParamSpec } from "../shared/types.js";
 import { seedInteger } from "./seed.js";
+import { parameterInputLookup, type resolveWorkflowInputSpec } from "./input-schema.js";
 
 export const WORKFLOW_PARAMETER_PAGE_LIMITS = Object.freeze({
   searchLength: 160,
@@ -113,26 +114,13 @@ function ownValue(object: unknown, key: string): unknown {
     ? (object as Record<string, unknown>)[key] : undefined;
 }
 
-function parameterInputSpec(param: WorkflowParamSpec | undefined, catalog?: Record<string, unknown>) {
-  if (catalog && typeof param?.nodeType === "string" && typeof param.inputName === "string") {
-    const input = ownValue(ownValue(catalog, param.nodeType), "input");
-    for (const section of ["required", "optional"]) {
-      const fields = ownValue(input, section);
-      if (fields !== null && typeof fields === "object" && Object.hasOwn(fields, param.inputName))
-        return { spec: ownValue(fields, param.inputName) };
-    }
-  }
-  return undefined;
-}
-
-function parameterChoices(param: WorkflowParamSpec | undefined, catalog?: Record<string, unknown>): {
+function parameterChoices(param: WorkflowParamSpec, input: ReturnType<typeof resolveWorkflowInputSpec>, catalog?: Record<string, unknown>): {
   source?: WorkflowParameterPageItem["choiceSource"];
   values?: readonly unknown[];
   dynamicKeys?: boolean;
 } {
-  const input = parameterInputSpec(param, catalog);
-  if (input) {
-    const { spec } = input;
+  const { spec, dynamicPath } = input;
+  if (spec !== undefined) {
     if (!Array.isArray(spec)) return { source: "live" };
     const [type, metadata] = spec;
     if (Array.isArray(type)) return { source: "live", values: type };
@@ -141,6 +129,7 @@ function parameterChoices(param: WorkflowParamSpec | undefined, catalog?: Record
       ? { source: "live", values: options, dynamicKeys: type === "COMFY_DYNAMICCOMBO_V3" }
       : { source: "live" };
   }
+  if (dynamicPath) return { source: "unavailable" };
   return Array.isArray(param?.choices)
     ? { source: "saved", values: param.choices }
     : { source: catalog ? "unavailable" : undefined };
@@ -155,17 +144,18 @@ export function workflowParameterPage(
   params: readonly WorkflowParamSpec[],
   options: WorkflowParameterPageOptions = {},
   catalog?: Record<string, unknown>,
+  apiPrompt?: Record<string, unknown>,
 ): WorkflowParameterPage {
-  return projectParameterPage(params, options, catalog, WORKFLOW_PARAMETER_PAGE_LIMITS.limit, (param, row) => {
+  return projectParameterPage(params, options, catalog, apiPrompt, WORKFLOW_PARAMETER_PAGE_LIMITS.limit, (param, row, input) => {
     const enriched: WorkflowParameterPageItem = { ...row };
     if (boundedLiteral(param.loadAreaSlot, WORKFLOW_PARAMETER_PAGE_LIMITS.identifierBytes)) {
       enriched.loadAreaSlot = param.loadAreaSlot;
     }
-    const spec = parameterInputSpec(param, catalog)?.spec;
+    const { spec, dynamicPath } = input;
     const metadata: unknown = Array.isArray(spec) ? spec[1] : undefined;
     for (const bound of ["min", "max", "step"] as const) {
       const live = ownValue(metadata, bound);
-      const n = live === undefined ? param[bound] : live;
+      const n = live === undefined && !dynamicPath ? param[bound] : live;
       if (typeof n === "number" && Number.isFinite(n) && (!(param.kind === "seed" || Number.isInteger(n)) || Number.isSafeInteger(n))) {
         enriched[bound] = n;
       }
@@ -178,8 +168,9 @@ function projectParameterPage<T>(
   params: readonly WorkflowParamSpec[],
   options: WorkflowEditorPageOptions,
   catalog: Record<string, unknown> | undefined,
+  apiPrompt: Record<string, unknown> | undefined,
   maxRows: number,
-  decorate: (param: WorkflowParamSpec, row: WorkflowParameterPageItem) => T,
+  decorate: (param: WorkflowParamSpec, row: WorkflowParameterPageItem, input: ReturnType<typeof resolveWorkflowInputSpec>) => T,
 ): Omit<WorkflowParameterPage, "items"> & { items: T[] } {
   const { identifierBytes, choiceBytes, searchLength } = WORKFLOW_PARAMETER_PAGE_LIMITS;
   if (options.search !== undefined && (typeof options.search !== "string" || options.search.length > searchLength))
@@ -193,6 +184,7 @@ function projectParameterPage<T>(
     throw new RangeError("Too many exact workflow parameter keys.");
   const exactKeys = options.exactKeys ? new Set(options.exactKeys) : undefined;
   const items: T[] = [];
+  const findInput = parameterInputLookup(params, catalog, apiPrompt);
   let total = 0;
 
   for (const param of params) {
@@ -213,7 +205,8 @@ function projectParameterPage<T>(
       if (boundedLiteral(literal, identifierBytes)) row[field] = literal;
       else (row.omittedIdentifiers ??= []).push(field);
     }
-    const choices = parameterChoices(param, catalog);
+    const input = findInput(param);
+    const choices = parameterChoices(param, input, catalog);
     if (choices.source) row.choiceSource = choices.source;
     if (choices.values) {
       row.choiceCount = choices.values.length;
@@ -233,7 +226,7 @@ function projectParameterPage<T>(
         };
       }
     }
-    items.push(decorate(param, row));
+    items.push(decorate(param, row, input));
   }
 
   const end = offset + items.length;
@@ -295,19 +288,19 @@ export function workflowEditorParameterPage(
   params: readonly WorkflowParamSpec[], options: WorkflowEditorPageOptions = {},
   catalog?: Record<string, unknown>, apiPrompt?: Record<string, unknown>,
 ): Omit<WorkflowParameterPage, "items"> & { items: WorkflowEditorPageItem[] } {
-  return projectParameterPage(params, { ...options, includeChoices: false }, catalog, WORKFLOW_EDITOR_LIMITS.rows, (param, row) => {
+  return projectParameterPage(params, { ...options, includeChoices: false }, catalog, apiPrompt, WORKFLOW_EDITOR_LIMITS.rows, (param, row, input) => {
     const { semanticLabel, semanticLabelZh, choicePage: _choices, choiceValuesOmitted: _prompt, ...visible } = row;
     const active = activeEditorInput(param, apiPrompt);
-    const editable = editableEditorInput(param, active);
+    const editable = editableEditorInput(param, active) && (!input.dynamicPath || input.spec !== undefined);
     const result: WorkflowEditorPageItem = { ...visible, editable, label: semanticLabel, labelZh: semanticLabelZh };
     if (!editable) return result;
     Object.assign(result, editorValues(param, active.current, WORKFLOW_EDITOR_LIMITS.pageValueBytes));
     if (boundedLiteral(param.loadAreaSlot, WORKFLOW_PARAMETER_PAGE_LIMITS.identifierBytes)) result.loadAreaSlot = param.loadAreaSlot;
-    const spec = parameterInputSpec(param, catalog)?.spec;
+    const { spec, dynamicPath } = input;
     const metadata: unknown = Array.isArray(spec) ? spec[1] : undefined;
     for (const bound of ["min", "max", "step"] as const) {
       const live = ownValue(metadata, bound);
-      const n = live === undefined ? param[bound] : live;
+      const n = live === undefined && !dynamicPath ? param[bound] : live;
       if (typeof n === "number" && Number.isFinite(n) && (!(param.kind === "seed" || Number.isInteger(n)) || Number.isSafeInteger(n)))
         result[bound] = n;
     }
@@ -335,7 +328,8 @@ export function workflowEditorChoices(
 ) {
   const param = findEditorParam(params, key);
   if (!param || !editableEditorInput(param, activeEditorInput(param, apiPrompt))) return undefined;
-  const choices = parameterChoices(param, catalog);
+  const input = parameterInputLookup(params, catalog, apiPrompt)(param);
+  const choices = parameterChoices(param, input, catalog);
   const total = choices.values?.length ?? 0;
   const offset = pageInteger(options.offset, 0, 0);
   const limit = pageInteger(options.limit, 16, 1, WORKFLOW_EDITOR_LIMITS.choiceLimit);

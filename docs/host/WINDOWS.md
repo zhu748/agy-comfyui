@@ -95,4 +95,10 @@ node scripts/windows/smoke.mjs --url http://127.0.0.1:8188 --generate
 
 脚本只接受本机回环，端口以 Desktop 实际地址为准。使用发行包的统一 stdio 和一次性测试数据目录，验证最小色卡图，不等于验证真实 GPU 扩散/模型。在宿主内另行验证唯一 Studio 与内联任务卡、预览、视频/音频、启用的 Agent 通知和宿主 UI 续接。如被企业执行策略阻止，使用企业允许的签名或受信流程；也可在已审核的完整包直接调用 `node scripts/windows/manage.mjs validate|install|inspect|uninstall`（只选其中一个命令）。不应全局绕开脚本策略。并发管理安全锁残留时先确认进程全部关闭，核对报错中的临时锁目录后再手工移走**该空目录**，不要删除插件或用户数据。
 
+**如何核对真实 AGY 会话，而不只是 stdio 冒烟。** 在已登录 Antigravity 且已安装插件的同一台机器上，从本次安装包运行：
+```powershell
+node scripts/windows/host-proof.mjs prepare http://127.0.0.1:8188
+```
+这一步只打印一次性测试请求。愿意生成一张小色卡时，把请求贴到真实 AGY 对话，保留该轮连接、校验、运行、等待及取回媒体的插件工具记录。不要用终端代为发送生成。拿原对话返回的 JOB_ID、PROMPT_ID 代入输出末尾的 `check` 命令。它只读这一个任务，核对标记、图、PNG 像素和散列。**同一宿主回合和设备两边证据都对上**才算通过；安装成功、stdio 单独出图或脚本校验成功本身都不等于已通过。无需分享账号、令牌或其他任务历史。
+
 官方依据：[插件构建](https://antigravity.google/docs/build-plugins/) · [Hook 协议](https://antigravity.google/docs/hooks/) · [Sidecar 启用与项目](https://antigravity.google/docs/sidecars/)。

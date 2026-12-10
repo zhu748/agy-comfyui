@@ -16,7 +16,7 @@ import type {
 } from "../shared/types.js";
 import { formatBytesGb, formatDuration, t } from "./i18n.js";
 import { callServerJson, connectStudioApp, createStudioApp, revealViewCode, resumeViewCode, ServerToolError } from "./rpc.js";
-import { classifySubmission, jobSubmissionState, workflowIntentIdentity, type SubmissionLookup } from "./submission-recovery.js";
+import { classifySubmission, jobSubmissionState, legacyBatchStop, workflowIntentIdentity, type LegacyBatchStop, type SubmissionLookup } from "./submission-recovery.js";
 import { batchReadback, type BatchView } from "./batch-readback.js";
 import { BatchPreview, draftReadback, type DraftReadback, type ValidationReply } from "./workflow-readback.js";
 import { controlReadback, controlReceipt, type OperatorAction } from "./operator-readback.js";
@@ -287,7 +287,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [uploadBlocks,setUploadBlocks]=useState<Record<string,string>>({});
   const uploading=useRef(new Map<string,symbol>());
   type WorkflowIntent = { key: string; identity: string; workflowRevision?: string };
-  type WorkflowAttempt = WorkflowIntent & { stage: "sending" | "unknown" | "checking" | "unrecorded" };
+  type WorkflowAttempt = WorkflowIntent & { legacyBatchCount?:number; stoppedBatch?: LegacyBatchStop; stage: "sending" | "unknown" | "checking" | "unrecorded" };
   const uploadEpoch=useRef(0), editEpoch=useRef(0);
   const attempt=useRef(new Map<string,WorkflowAttempt>());
   const [, invalidateAttempts] = useState(0);
@@ -346,26 +346,39 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [settingsDraft, setSettingsDraft] = useState<Partial<PluginSettings>>({});
 
   // Main-branch update check & apply
-  const [updateCheck, setUpdateCheck] = useState<UpdateCheckView | null>(null);
+  const [updateReceipt, setUpdateCheck] = useState<UpdateCheckView | null>(null);
   const [updateChecking, setUpdateChecking] = useState(false);
   const [updateApplying, setUpdateApplying] = useState(false);
-  const [updateConfirm, setUpdateConfirm] = useState(false);
+  const [updateApproval, setUpdateConfirm] = useState<UpdateCheckView | null>(null);
+  const updateLock = useRef(false);
   const [updateApplied, setUpdateApplied] = useState<UpdateApplyView | null>(null);
   const [updateBranch,setUpdateBranch] = useState<string>();
   const selectedUpdateBranch = updateBranch ?? state?.pluginInfo?.channel ?? "main";
+  const currentUpdateBranch = useRef(selectedUpdateBranch.trim());
+  currentUpdateBranch.current = selectedUpdateBranch.trim();
+  const updateCheck = updateReceipt?.branch === currentUpdateBranch.current ? updateReceipt : null;
+  const updateConfirm = !!updateCheck && updateApproval === updateCheck;
   const buildLabel = (kind?: "official" | "experimental" | "unknown") =>
     t(lang,kind === "official" ? "officialBuild" : kind === "experimental" ? "experimentalBuild" : "unknownBuild");
 
   const handleCheckUpdate = async () => {
     const app = appRef.current;
-    if (!app || updateChecking || updateApplying || !selectedUpdateBranch.trim()) return;
+    const branch = currentUpdateBranch.current;
+    if (!app || updateLock.current || !branch) return;
+    updateLock.current = true;
     setUpdateChecking(true);
-    setUpdateConfirm(false);
+    // A newer attempt supersedes the old quote even when the new read fails.
+    setUpdateCheck(null);
+    setUpdateConfirm(null);
     try {
       const res = await callServerJson<UpdateCheckView>(app, "comfyui_ui_settings_action", {
         action: "check_update",
-        branch: selectedUpdateBranch.trim(),
+        branch,
       });
+      if (appRef.current !== app || currentUpdateBranch.current !== branch) return;
+      if (res.branch !== branch) throw Error(lang === "en"
+        ? "The update check returned a different branch. No update is available to confirm."
+        : "更新检测返回了不同的分支，未提供可确认的更新。");
       setUpdateCheck(res);
       setUpdateApplied(null);
       if (res.updateAvailable) {
@@ -382,15 +395,18 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     } catch (e) {
       setStatusBanner(e instanceof Error ? e.message : String(e));
     } finally {
+      updateLock.current = false;
       setUpdateChecking(false);
     }
   };
 
   const handleApplyUpdate = async () => {
     const app = appRef.current;
-    if (!app || updateApplying || updateChecking || !updateCheck?.remoteCommitSha) return;
+    if (!app || updateLock.current || !updateConfirm || !updateCheck?.updateAvailable ||
+      updateCheck.branch !== currentUpdateBranch.current || !updateCheck.remoteCommitSha) return;
+    updateLock.current = true;
     setUpdateApplying(true);
-    setUpdateConfirm(false);
+    setUpdateConfirm(null);
     try {
       const res = await callServerJson<UpdateApplyView>(app, "comfyui_ui_settings_action", {
         action: "apply_update",
@@ -405,6 +421,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     } catch (e) {
       setStatusBanner(e instanceof Error ? e.message : String(e));
     } finally {
+      updateLock.current = false;
       setUpdateApplying(false);
     }
   };
@@ -1261,7 +1278,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         throw Error('验证期间输入已修改；未提交，请确认当前参数和设备。');
       }
       retryIntent.current.delete(w.id);
-      inFlight={key,identity,workflowRevision:workflowRevision(w.updatedAt),stage:"sending"};
+      inFlight={key,identity,workflowRevision:workflowRevision(w.updatedAt),stage:"sending",
+        ...(w.guarded && intent.count>1 ? {legacyBatchCount:intent.count} : {})};
       updateAttempt(w.id,inFlight);
       const r=await callServerJson<SubmissionLookup>(app,'comfyui_ui_workflow_action',runArgs);
       if(attempt.current.get(w.id)!==inFlight)return;
@@ -1276,6 +1294,16 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       }
       await loadSnapshot();
     }catch(e){
+      if(inFlight?.legacyBatchCount && attempt.current.get(w.id)===inFlight && e instanceof ServerToolError){
+        const stoppedBatch=legacyBatchStop(e.data,inFlight.key,inFlight.legacyBatchCount);
+        if(stoppedBatch){
+          updateAttempt(w.id,{...inFlight,stage:"unknown",stoppedBatch});
+          if(showWorkflowFeedback(w.id))setStatusBanner(lang==="en"
+            ? "The restored batch stopped. Check the original entry before starting another run."
+            : "恢复的旧版批次已停止。请先核对原条目，不要重跑整个批次。");
+          return;
+        }
+      }
       if(e instanceof ServerToolError && e.data && typeof e.data === "object" &&
         "code" in e.data && e.data.code === "COMFY_ENDPOINT_MISMATCH" &&
         "submitted" in e.data && e.data.submitted === false) {
@@ -1302,7 +1330,10 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       }
       if(inFlight && attempt.current.get(w.id)===inFlight) {
         updateAttempt(w.id,{...inFlight,stage:"unknown"});
-        if (showWorkflowFeedback(w.id)) setStatusBanner('提交结果待确认，请按原提交键找回，不要重复生成。');
+        if (showWorkflowFeedback(w.id)) setStatusBanner(inFlight.legacyBatchCount
+          ? (lang==="en" ? "The restored batch has no confirmed stop point. Check the original device; do not rerun the batch."
+            : "未确认旧版批次的停止位置。请核对原设备，不要重跑整个批次。")
+          : '提交结果待确认，请按原提交键找回，不要重复生成。');
       } else if (!inFlight && scope===scopeEpoch.current && showWorkflowFeedback(w.id)) {
         setStatusBanner(e instanceof Error?e.message:String(e));
       }
@@ -1310,20 +1341,33 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   };
   const recoverWorkflowSubmission = async (id: string) => {
     const app=appRef.current, old=attempt.current.get(id);
-    if (!app || !old || old.stage==="checking" || old.stage==="sending") return;
+    if (!app || !old || old.stage==="checking" || old.stage==="sending" || (old.legacyBatchCount && !old.stoppedBatch)) return;
     const checking: WorkflowAttempt = {...old,stage:"checking"};
     updateAttempt(id,checking);
     try {
-      const r=await callServerJson<SubmissionLookup>(app,"comfyui_find_submission",{idempotencyKey:checking.key});
+      const stopped=checking.stoppedBatch;
+      const r=await callServerJson<SubmissionLookup>(app,"comfyui_find_submission",{idempotencyKey:stopped?.stoppedKey ?? checking.key});
       if (attempt.current.get(id)!==checking) return;
       const result=classifySubmission(r);
+      if (stopped && (result.state!=="recorded" || !("jobId" in result) ||
+          (stopped.stoppedJobId!==undefined && result.jobId!==stopped.stoppedJobId) ||
+          jobSubmissionState(r)==="unconfirmed")) {
+        updateAttempt(id,{...checking,stage:"unknown"});
+        if(showWorkflowFeedback(id))setStatusBanner(lang==="en"
+          ? "The stopped batch entry is still unverified. Check the original device; no jobs were resubmitted."
+          : "仍未核实停止的批次条目。请检查原设备；未重新提交任何任务。");
+        return;
+      }
       if (result.state==="recorded") {
         updateAttempt(id);
         if (showWorkflowFeedback(id)) {
           if ("jobId" in result) setDetailJob(result.jobId);
           setTab("queue");
           const outcome = jobSubmissionState(r);
-          setStatusBanner(outcome === "rejected" ? "已找回原记录；ComfyUI 拒绝提交："+(r.job?.error?.message||r.job?.id)
+          setStatusBanner(stopped
+            ? (lang==="en" ? "Recovered the stopped entry’s local job record. No new jobs were submitted; no other entries were checked."
+              : "已找回停止条目的本地任务记录；未重新提交，也未核对其他条目。")
+            : outcome === "rejected" ? "已找回原记录；ComfyUI 拒绝提交："+(r.job?.error?.message||r.job?.id)
             : outcome === "unconfirmed" ? "已找回原记录；提交仍待确认，按原 ID 核对。"
             : "已找回原提交记录；没有重新生成。");
         }
@@ -2990,17 +3034,30 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
 
                     {uncertain && (
                       <div class="panel-section" role="status">
+                        {unresolved?.legacyBatchCount && !unresolved.stoppedBatch && (
+                          <p class="muted">{lang==="en"
+                            ? "No stop point was returned. The first submission key describes only entry 1, not the whole batch. Check the original queue and history."
+                            : "未返回批次停止位置。此提交键只对应首项，不代表整个批次。请核对原设备队列和历史。"}</p>
+                        )}
+                        {unresolved?.stoppedBatch && (
+                          <p class="muted">
+                            {lang==="en"
+                              ? `Stopped at entry ${unresolved.stoppedBatch.stoppedIndex+1}. Later entries not attempted in this call: ${unresolved.stoppedBatch.notAttempted}. Do not rerun the whole batch.`
+                              : `批次在第 ${unresolved.stoppedBatch.stoppedIndex+1} 项停止。本次未尝试后续 ${unresolved.stoppedBatch.notAttempted} 项；不要重跑整个批次。`}
+                            {unresolved.stoppedBatch.jobIds.length>0 && <> {lang==="en"?"Recorded job IDs: ":"已登记任务 ID："}<code>{unresolved.stoppedBatch.jobIds.join(", ")}</code></>}
+                          </p>
+                        )}
                         <div class="row">
                           <span class="mono" style={{ fontSize: "11.5px" }}>
-                            提交键：<code>{uncertain}</code>
+                            提交键：<code>{unresolved?.stoppedBatch?.stoppedKey ?? uncertain}</code>
                           </span>
                           <div class="toolbar-group">
                             <button
                               class="btn sm"
-                              disabled={unresolved?.stage === "checking"}
+                              disabled={unresolved?.stage === "checking" || !!(unresolved?.legacyBatchCount && !unresolved.stoppedBatch)}
                               onClick={() => void recoverWorkflowSubmission(selectedWf.id)}
                             >
-                              按原提交键找回
+                              {unresolved?.stoppedBatch ? (lang==="en" ? "Check stopped entry" : "核对停止的条目") : "按原提交键找回"}
                             </button>
                             {unresolved?.stage === "unrecorded" && (
                               <button
@@ -3394,7 +3451,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                     {t(lang,"updateBranch")}
                     <input type="text" value={selectedUpdateBranch} placeholder="main" maxLength={120}
                       disabled={updateChecking || updateApplying}
-                      onInput={e=>{setUpdateBranch(e.currentTarget.value);setUpdateCheck(null);setUpdateConfirm(false);}} />
+                      onInput={e=>{currentUpdateBranch.current=e.currentTarget.value.trim();setUpdateBranch(e.currentTarget.value);setUpdateCheck(null);setUpdateConfirm(null);}} />
                   </label>
                   <button
                     class="btn sm"
@@ -3407,7 +3464,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                   {updateCheck?.updateAvailable && updateCheck.remoteCommitSha &&
                     (updateConfirm ? (
                       <span style={{ display: "inline-flex", gap: "6px", alignItems: "center" }}>
-                        <button class="btn sm" onClick={() => setUpdateConfirm(false)}>
+                        <button class="btn sm" onClick={() => setUpdateConfirm(null)}>
                           {t(lang, "goBack")}
                         </button>
                         <button
@@ -3423,7 +3480,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                       <button
                         class="btn primary sm"
                         disabled={updateApplying}
-                        onClick={() => setUpdateConfirm(true)}
+                        onClick={() => setUpdateConfirm(updateCheck)}
                       >
                         <IconDownload size={12} />
                         {t(lang, updateCheck.remoteBuildKind === "experimental" ? "experimentalUpdate" : "applyUpdate")}
