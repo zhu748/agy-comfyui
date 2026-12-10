@@ -10,7 +10,7 @@ import { homedir, tmpdir } from "node:os";
 import { join, dirname, resolve, relative, isAbsolute, delimiter } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
-import { comfyHookBindingErrors, verifyRuntime } from "./verify-runtime.mjs";
+import { comfyHookBindingErrors, comfySidecarBindingErrors, comfySidecarManifest, comfySidecarRuntime, verifyRuntime } from "./verify-runtime.mjs";
 import { parseReleaseChecksums, releasePathRegistry } from "./release-paths.mjs";
 
 const id = "agy-comfyui";
@@ -66,19 +66,22 @@ const required = [
   "dist/hook.mjs",
   "dist/scoped/configure.mjs",
   "dist/scoped/hook.mjs",
-  "dist/sidecar.mjs",
-  "sidecars/comfyui-watcher/sidecar.json",
+  comfySidecarRuntime,
+  comfySidecarManifest,
   "skills",
   "Install.ps1",
   "Uninstall.ps1",
 ];
-const sidecarPath = "sidecars/comfyui-watcher/sidecar.json";
+const sidecarPath = comfySidecarManifest;
 const sha = (b) => createHash("sha256").update(b).digest("hex");
 const listsOnly = (value, expected) =>
   Array.isArray(value) && value.length === 1 && value[0] === expected;
 const fail = (s) => {
   throw Error(s);
 };
+const diagnostic = (s, limit) => s
+  .replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, " ")
+  .trim().slice(0, limit);
 const canon = (p) => (process.platform === "win32" ? resolve(p).toLowerCase() : resolve(p));
 let cli;
 // Require the native executable on PATH (not a shell/batch shim); do not search the working directory.
@@ -119,7 +122,19 @@ async function agy(args) {
     maxBuffer: 8 * 1024 * 1024,
   });
   if (r.error || r.status !== 0) {
-    if (r.stderr) console.error(r.stderr.slice(0, 1200).trim());
+    if (r.stderr) console.error(diagnostic(r.stderr, 1200));
+    // agy --strict --json writes the actionable findings to stdout even
+    // though its exit code is nonzero (stderr can be just "1 warning").
+    if (args[0] === "plugin" && args[1] === "validate") {
+      try {
+        const findings = JSON.parse(r.stdout)?.findings;
+        if (Array.isArray(findings)) for (const row of findings.slice(0, 5)) {
+          if (typeof row?.message !== "string") continue;
+          const file = typeof row.file === "string" ? diagnostic(row.file, 120) + ": " : "";
+          console.error(file + diagnostic(row.message, 320));
+        }
+      } catch { /* preserve the process failure when no structured report exists */ }
+    }
     fail(
       "agy " +
         args.slice(0, 2).join(" ") +
@@ -180,6 +195,13 @@ async function hookBindingErrors(dir) {
     return comfyHookBindingErrors(JSON.parse(await readFile(join(dir, "hooks.json"), "utf8")));
   } catch {
     return ["Cannot read valid hooks.json."];
+  }
+}
+async function sidecarBindingErrors(dir) {
+  try {
+    return comfySidecarBindingErrors(JSON.parse(await readFile(join(dir, sidecarPath), "utf8")));
+  } catch {
+    return ["Cannot read valid " + sidecarPath + "."];
   }
 }
 async function manifest(dir) {
@@ -261,7 +283,8 @@ async function readInstalled() {
     listsOnly(registration.rules, "AGENTS.md") &&
     listsOnly(registration.skills, "comfyui-studio") &&
     !(await missingGuidance(target, got)) &&
-    !(await hookBindingErrors(target)).length;
+    !(await hookBindingErrors(target)).length &&
+    (saved.marker !== marker || !sidecarDefinition || !(await sidecarBindingErrors(target)).length);
   return {
     version: installed.version,
     sidecarDefinition,
@@ -393,6 +416,10 @@ async function install({ sidecar, checkOnly, validateOnly }) {
       fail("Missing or empty ComfyUI guidance file " + missing + ". Nothing installed.");
     const hookErrors = await hookBindingErrors(stage);
     if (hookErrors.length) fail(hookErrors.join(" ") + " Nothing installed.");
+    if (sidecar) {
+      const sidecarErrors = await sidecarBindingErrors(stage);
+      if (sidecarErrors.length) fail(sidecarErrors.join(" ") + " Nothing installed.");
+    }
     const report = JSON.parse(await agy(["plugin", "validate", stage, "--strict", "--json"]));
     if (
       report?.name !== id ||

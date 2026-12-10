@@ -7133,23 +7133,24 @@ var ComfyClient = class {
       return this.baseUrl + (cleanRoute.startsWith("/api/") ? cleanRoute.slice(4) : cleanRoute);
     return `${this.baseUrl}${cleanRoute.startsWith("/api/") ? "" : this.apiPrefix}${cleanRoute}`;
   }
-  async requestRaw(route, init = {}, timeoutMs = 15e3, allowApiPrefixFallback = true, onDispatch) {
+  async requestRaw(route, init = {}, timeoutMs = 15e3, allowApiPrefixFallback = true, onDispatch, beforeDispatchSignal) {
     const timeout = AbortSignal.timeout(timeoutMs);
     const endpointSignal = this.getEndpointSignal();
     const signal = AbortSignal.any(init.signal ? [endpointSignal, timeout, init.signal] : [endpointSignal, timeout]);
+    const preflight = beforeDispatchSignal ? AbortSignal.any([signal, beforeDispatchSignal]) : signal;
     const selectedBase = this.baseUrl;
     const selectedRevision = this.endpointRevision;
     const isRead = ["GET", "HEAD"].includes(
       (init.method || "GET").toUpperCase()
     );
-    signal.throwIfAborted();
+    preflight.throwIfAborted();
     if (!isRead && !this.routeKnown) {
       try {
-        await this.getSystemStats(signal);
+        await this.getSystemStats(preflight);
       } catch (error) {
-        signal.throwIfAborted();
+        preflight.throwIfAborted();
         try {
-          await this.readQueue(signal, true);
+          await this.readQueue(preflight, true);
         } catch {
           throw error;
         }
@@ -7161,7 +7162,7 @@ var ComfyClient = class {
     }
     {
       const url = this.buildUrl(route);
-      signal.throwIfAborted();
+      preflight.throwIfAborted();
       onDispatch?.();
       const res = await fetch(url, {
         ...init,
@@ -7319,8 +7320,16 @@ var ComfyClient = class {
     );
     if (!history || typeof history !== "object" || Array.isArray(history))
       throw new ComfyClientError("Endpoint did not return a valid ComfyUI history.");
-    if (promptId && !Object.hasOwn(history, promptId) && Object.keys(history).length)
-      throw new ComfyClientError("ComfyUI returned unrelated history; this prompt's absence is not verified.");
+    if (promptId) {
+      if (!Object.hasOwn(history, promptId)) {
+        if (Object.keys(history).length)
+          throw new ComfyClientError("ComfyUI returned unrelated history; this prompt's absence is not verified.");
+      } else {
+        const entry = history[promptId];
+        if (!entry || typeof entry !== "object" || Array.isArray(entry))
+          throw new ComfyClientError("ComfyUI returned an invalid history record for this prompt.");
+      }
+    }
     return history;
   }
   async getJobs(limit = 50) {
@@ -7404,10 +7413,10 @@ var ComfyClient = class {
   async cancelRunningPrompt(promptId, beforeDispatch) {
     return this.queueMutation("/api/jobs/" + encodeURIComponent(promptId) + "/cancel", {}, true, beforeDispatch);
   }
-  async clearPendingQueue(beforeDispatch) {
-    await this.queueMutation("/queue", { clear: true }, false, beforeDispatch);
+  async clearPendingQueue(beforeDispatch, signal) {
+    await this.queueMutation("/queue", { clear: true }, false, beforeDispatch, signal);
   }
-  async queueMutation(route, body, targeted = false, beforeDispatch) {
+  async queueMutation(route, body, targeted = false, beforeDispatch, beforeDispatchSignal) {
     let dispatched = false;
     const noGlobal = targeted ? "\uFF1B\u672A\u8C03\u7528\u5168\u5C40\u4E2D\u65AD\u3002" : "";
     try {
@@ -7418,7 +7427,7 @@ var ComfyClient = class {
       }, targeted ? 1e4 : 15e3, !targeted, () => {
         beforeDispatch?.();
         dispatched = true;
-      });
+      }, beforeDispatchSignal);
       const status = response.status;
       if (!response.ok) {
         let original;
@@ -7456,8 +7465,8 @@ var ComfyClient = class {
       throw new ComfyQueueMutationError(state, message + noGlobal, void 0, cause);
     }
   }
-  async interruptActive(promptId, beforeDispatch) {
-    await this.queueMutation("/interrupt", promptId ? { prompt_id: promptId } : {}, false, beforeDispatch);
+  async interruptActive(promptId, beforeDispatch, signal) {
+    await this.queueMutation("/interrupt", promptId ? { prompt_id: promptId } : {}, false, beforeDispatch, signal);
   }
   async freeMemory(unloadModels = true, freeMemory = true) {
     await this.requestJson("/free", {
@@ -7756,12 +7765,23 @@ var ComfyClient = class {
   async listUserDataWorkflows(requestSignal) {
     const selection = this.getEndpointSignal();
     const signal = requestSignal ? AbortSignal.any([requestSignal, selection]) : selection;
-    const readListing = async (route, allowLegacyFallback = false) => {
+    const readListing = async (route, version) => {
+      const allowLegacyFallback = version === "v2";
       const res = await this.requestRaw(route, { signal }, 8e3, false);
       if (!res.ok) {
-        await res.body?.cancel().catch(() => {
-        });
-        if ([400, 404, 405, 501].includes(res.status)) return void 0;
+        if (res.status === 404) {
+          const miss = await readBounded(res, 128).catch((error) => {
+            signal.throwIfAborted();
+            if (!(error instanceof ComfyResponseTooLargeError)) throw error;
+            return void 0;
+          });
+          signal.throwIfAborted();
+          if (miss?.toString("utf8").trim() === (version === "v2" ? "Requested path not found" : "Directory not found")) return [];
+        } else {
+          await res.body?.cancel().catch(() => {
+          });
+        }
+        if (allowLegacyFallback && [400, 404, 405, 501].includes(res.status)) return void 0;
         throw new ComfyClientError(`ComfyUI workflow listing failed (HTTP ${res.status}).`, res.status);
       }
       const body = await readBounded(res, MAX_USERDATA_LIST_BYTES);
@@ -7793,11 +7813,12 @@ var ComfyClient = class {
       }
       return [...collected];
     };
-    const v2 = await readListing("/api/v2/userdata?path=workflows", true);
+    const v2 = await readListing("/api/v2/userdata?path=workflows", "v2");
     if (v2) return files(v2);
     signal.throwIfAborted();
-    const v1 = await readListing("/api/userdata?dir=workflows&recurse=true");
-    return v1 ? files(v1) : [];
+    const v1 = await readListing("/api/userdata?dir=workflows&recurse=true", "v1");
+    if (!v1) throw new ComfyClientError("ComfyUI workflow listing is unavailable.");
+    return files(v1);
   }
   async getUserDataFile(relPath, requestSignal) {
     if (!relPath.startsWith("workflows/") || !/\.json$/i.test(relPath) || !safeSub(relPath))
@@ -7994,6 +8015,49 @@ function identifyWorkflowSource(raw) {
 function isApiLink(value) {
   return Array.isArray(value) && value.length === 2 && typeof value[0] === "string" && value[0].length > 0 && Number.isSafeInteger(value[1]) && value[1] >= 0;
 }
+function findApiWorkflowCycle(graph) {
+  const done2 = /* @__PURE__ */ new Set(), active2 = /* @__PURE__ */ new Set();
+  const frames = [];
+  const visit = (id) => {
+    active2.add(id);
+    frames.push({ id, inputs: Object.entries(graph[id].inputs).values() });
+  };
+  for (const root of Object.keys(graph)) {
+    if (done2.has(root)) continue;
+    visit(root);
+    while (frames.length) {
+      const { id, inputs } = frames.at(-1);
+      const next = inputs.next();
+      if (next.done) {
+        done2.add(id);
+        active2.delete(id);
+        frames.pop();
+        continue;
+      }
+      const [inputName, value] = next.value;
+      if (!isApiLink(value) || !Object.hasOwn(graph, value[0])) continue;
+      if (active2.has(value[0])) return { nodeId: id, inputName };
+      if (!done2.has(value[0])) visit(value[0]);
+    }
+  }
+}
+
+// src/workflows/outputs.ts
+var coreMediaOutputs = /* @__PURE__ */ new Set([
+  "SaveImage",
+  "PreviewImage",
+  "SaveAnimatedWEBP",
+  "SaveAnimatedPNG",
+  "SaveVideo",
+  "SaveWEBM",
+  "SaveAudio",
+  "SaveAudioMP3",
+  "SaveAudioOpus",
+  "SaveAudioAdvanced",
+  "PreviewAudio"
+]);
+var isKnownCoreMediaOutput = (classType) => coreMediaOutputs.has(classType);
+var isKnownCoreOutput = (classType) => classType === "SaveLatent" || isKnownCoreMediaOutput(classType);
 
 // src/workflows/conditioning.ts
 var ZERO_CONDITIONING = "ConditioningZeroOut";
@@ -8043,20 +8107,6 @@ function conditioningTextFields(classType) {
   if (classType === "CLIPTextEncodeSDXL") return ["text_g", "text_l"];
   return ["text"];
 }
-var coreOutputRoots = /* @__PURE__ */ new Set([
-  "SaveImage",
-  "PreviewImage",
-  "SaveAnimatedWEBP",
-  "SaveAnimatedPNG",
-  "SaveVideo",
-  "SaveWEBM",
-  "SaveAudio",
-  "SaveAudioMP3",
-  "SaveAudioOpus",
-  "SaveAudioAdvanced",
-  "PreviewAudio",
-  "SaveLatent"
-]);
 var coreNonOutput = /* @__PURE__ */ new Set([
   ...textNodes,
   ...primitiveTextNodes,
@@ -8079,7 +8129,7 @@ function outputAncestors(g, info) {
     if (!cls) continue;
     const def = info && Object.hasOwn(info, cls) ? info[cls] : void 0;
     const output = def && typeof def === "object" && Object.hasOwn(def, "output_node") ? def.output_node : void 0;
-    if (output === true || output !== false && coreOutputRoots.has(cls)) pending.push(id);
+    if (output === true || output !== false && isKnownCoreOutput(cls)) pending.push(id);
     else if (output !== false && !coreNonOutput.has(cls)) unknown.push(id);
   }
   if (!pending.length) return void 0;
@@ -8605,7 +8655,6 @@ function validateWorkflow(raw, info, options = {}) {
   if (!liveValidated)
     warnings.push("\u672A\u6838\u5BF9\u8FD0\u884C\u4E2D ComfyUI \u7684 /object_info\uFF1B\u6B64\u7ED3\u679C\u4EC5\u4E3A\u9759\u6001\u68C0\u67E5\u3002");
   const extra = new Set(options.trustedClasses ?? []);
-  const hasEdges = /* @__PURE__ */ new Map();
   let outputSeen = false, outputMeta = false;
   for (const [id, n] of Object.entries(g)) {
     const cls = n.class_type, prefix = "#" + id + " (" + cls + ")";
@@ -8635,8 +8684,6 @@ function validateWorkflow(raw, info, options = {}) {
     for (const k of required)
       if (!own2(n.inputs, k))
         add(prefix + " \u7F3A\u5C11\u5FC5\u586B " + k + "\u3002");
-    const edges = [];
-    hasEdges.set(id, edges);
     for (const [k, v] of Object.entries(n.inputs)) {
       const loc = prefix + "." + k;
       const { type, options: choice, meta } = getSpec(fields2[k]);
@@ -8662,7 +8709,6 @@ function validateWorkflow(raw, info, options = {}) {
           add(loc + "\uFF1A\u8FDE\u7EBF\u7684\u6E90\u8282\u70B9\u6216\u69FD\u4F4D\u683C\u5F0F\u65E0\u6548\u3002");
           continue;
         }
-        edges.push(v[0]);
         const parent = g[v[0]], outputs2 = nodeSchema(info, parent.class_type)?.output;
         if (Array.isArray(outputs2)) {
           if (v[1] >= outputs2.length)
@@ -8715,25 +8761,8 @@ function validateWorkflow(raw, info, options = {}) {
     if (err)
       add(p.key + "\uFF1A" + err);
   }
-  const visited = /* @__PURE__ */ new Set(), active2 = /* @__PURE__ */ new Set();
-  function dfs(id) {
-    if (active2.has(id))
-      return false;
-    if (visited.has(id))
-      return true;
-    active2.add(id);
-    for (const src of hasEdges.get(id) ?? [])
-      if (!dfs(src))
-        return false;
-    active2.delete(id);
-    visited.add(id);
-    return true;
-  }
-  for (const id of Object.keys(g))
-    if (!dfs(id)) {
-      add("\u5DE5\u4F5C\u6D41\u542B\u5FAA\u73AF\u5F15\u7528\u3002");
-      break;
-    }
+  if (findApiWorkflowCycle(g))
+    add("\u5DE5\u4F5C\u6D41\u542B\u5FAA\u73AF\u5F15\u7528\u3002");
   return { valid: errors.length === 0, errors, warnings, liveValidated };
 }
 
@@ -9567,21 +9596,25 @@ var JobManager = class _JobManager extends EventEmitter2 {
     if (result.error && result.receipt.requestStatus !== "acknowledged") throw result.error;
     return { clearedQueuedJobs: result.clearedQueuedJobs };
   }
-  async clearPendingQueueWithReceipt() {
-    const { clearedQueuedJobs, receipt } = await this.clearPendingQueueResult();
+  async clearPendingQueueWithReceipt(signal) {
+    const { clearedQueuedJobs, receipt } = await this.clearPendingQueueResult(signal);
     return { clearedQueuedJobs, receipt };
   }
-  async clearPendingQueueResult() {
+  async clearPendingQueueResult(signal) {
     const endpoint = this.client.getBaseUrl();
     const target = { endpoint };
     const connection = this.client.getEndpointSignal?.();
     const epoch = this.identityEpoch;
     const sameTarget = () => !connection?.aborted && endpoint === this.client.getBaseUrl() && epoch === this.identityEpoch;
-    const endpointChanged = () => Error("ComfyUI endpoint changed before queue clear; no clear request was sent.");
+    const assertBeforeDispatch = () => {
+      if (!sameTarget()) throw Error("ComfyUI endpoint changed before queue clear; no clear request was sent.");
+      signal?.throwIfAborted();
+    };
     const pending = /* @__PURE__ */ new Map();
     try {
-      const queue = await this.client.getQueue();
-      if (!sameTarget()) throw endpointChanged();
+      assertBeforeDispatch();
+      const queue = await this.client.getQueue(signal);
+      assertBeforeDispatch();
       for (const row of queue.queue_pending) pending.set(row[1], pending.has(row[1]) ? null : row);
       for (const row of queue.queue_running) if (pending.has(row[1])) pending.set(row[1], null);
     } catch (error) {
@@ -9592,7 +9625,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
           ...target,
           requestStatus: "not_sent",
           verificationStatus: "not_checked",
-          reason: sameTarget() ? "preflight_failed" : "endpoint_changed",
+          reason: !sameTarget() ? "endpoint_changed" : signal?.aborted ? "request_aborted" : "preflight_failed",
           diagnostic: mutationDiagnostic("preflight", error)
         }
       };
@@ -9602,12 +9635,11 @@ var JobManager = class _JobManager extends EventEmitter2 {
       receipt: { ...target, requestStatus: "not_needed", verificationStatus: "confirmed", reason: "queue_already_empty" }
     };
     try {
-      await this.client.clearPendingQueue(() => {
-        if (!sameTarget()) throw endpointChanged();
-      });
+      await this.client.clearPendingQueue(assertBeforeDispatch, signal);
     } catch (error) {
       const receipt = mutationWriteFailure(target, error);
       if (receipt.requestStatus === "not_sent" && !sameTarget()) receipt.reason = "endpoint_changed";
+      else if (receipt.requestStatus === "not_sent" && signal?.aborted) receipt.reason = "request_aborted";
       return { clearedQueuedJobs: 0, error, receipt };
     }
     let clearedQueuedJobs = 0;
@@ -9669,22 +9701,24 @@ var JobManager = class _JobManager extends EventEmitter2 {
     if (error) throw error;
     return result;
   }
-  async interruptActiveWithReceipt() {
-    const { error: _error, ...result } = await this.interruptActiveResult();
+  async interruptActiveWithReceipt(signal) {
+    const { error: _error, ...result } = await this.interruptActiveResult(signal);
     return result;
   }
-  async interruptActiveResult() {
+  async interruptActiveResult(signal) {
     const endpoint = this.client.getBaseUrl();
     const connection = this.client.getEndpointSignal?.();
     const epoch = this.identityEpoch;
     const sameTarget = () => !connection?.aborted && endpoint === this.client.getBaseUrl() && epoch === this.identityEpoch;
     const assertBeforeDispatch = () => {
       if (!sameTarget()) throw Error("ComfyUI endpoint changed before interrupt; no interrupt request was sent.");
+      signal?.throwIfAborted();
     };
     let promptId;
     let job;
     try {
-      const queue = await this.client.getQueue();
+      assertBeforeDispatch();
+      const queue = await this.client.getQueue(signal);
       assertBeforeDispatch();
       const row = queue.queue_running[0];
       if (queue.queue_running.length > 1 || row && queue.queue_pending.some((candidate) => candidate[1] === row[1]))
@@ -9701,17 +9735,18 @@ var JobManager = class _JobManager extends EventEmitter2 {
         endpoint,
         requestStatus: "not_sent",
         verificationStatus: "not_checked",
-        reason: !sameTarget() ? "endpoint_changed" : error instanceof ComfyQueueIdentityError ? "target_identity_conflict" : "preflight_failed",
+        reason: !sameTarget() ? "endpoint_changed" : signal?.aborted ? "request_aborted" : error instanceof ComfyQueueIdentityError ? "target_identity_conflict" : "preflight_failed",
         diagnostic: mutationDiagnostic("preflight", error)
       } };
     }
     if (!promptId) return { receipt: { endpoint, requestStatus: "not_needed", verificationStatus: "confirmed", reason: "no_running_target" } };
     const target = { endpoint, promptId };
     try {
-      await this.client.interruptActive(promptId, assertBeforeDispatch);
+      await this.client.interruptActive(promptId, assertBeforeDispatch, signal);
     } catch (error) {
       const receipt = mutationWriteFailure(target, error);
       if (receipt.requestStatus === "not_sent" && !sameTarget()) receipt.reason = "endpoint_changed";
+      else if (receipt.requestStatus === "not_sent" && signal?.aborted) receipt.reason = "request_aborted";
       return { error, receipt };
     }
     try {
@@ -10351,7 +10386,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
     const history = response && Object.hasOwn(response, promptId) ? response[promptId] : void 0;
     if (!running && rank < 0 && !history) throw Error("\u5728\u5F53\u524D\u8BBE\u5907\u961F\u5217\u548C\u5386\u53F2\u4E2D\u627E\u4E0D\u5230\u6B64 prompt_id\u3002");
     const row = running || pending.rows[rank] || history?.prompt;
-    if (Array.isArray(row) && row[1] !== promptId) throw Error("\u8BBE\u5907\u672A\u80FD\u8BC1\u5B9E\u8BE5 prompt_id\u3002");
+    if (history && Object.hasOwn(history, "prompt") && !Array.isArray(row) || Array.isArray(row) && row[1] !== promptId) throw Error("\u8BBE\u5907\u672A\u80FD\u8BC1\u5B9E\u8BE5 prompt_id\u3002");
     const meta = row?.[3];
     const clientId = typeof meta?.client_id === "string" ? meta.client_id : "";
     const status = running ? "running" : rank >= 0 ? "queued" : "unresolved";
@@ -11602,6 +11637,7 @@ import { isDeepStrictEqual } from "node:util";
 // src/scoped/engine/index.ts
 import { EventEmitter as EventEmitter3 } from "node:events";
 import { createHash as createHash7, randomUUID as randomUUID4 } from "node:crypto";
+import { setTimeout as pause } from "node:timers/promises";
 
 // node_modules/ws/wrapper.mjs
 var import_stream = __toESM(require_stream(), 1);
@@ -12891,26 +12927,29 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
   }
   checkTerminal(s, hint) {
     if (done(s.job.status) || this.closed) return;
+    const selection = this.recoveryAbort.signal;
+    const current = () => !selection.aborted && !this.closed && s.server === this.base && !done(s.job.status);
     const prior = this.terminalChecks.get(s.job.id);
-    if (prior) {
+    if (prior?.selection === selection) {
       if (hint) prior.hint = true;
       return;
     }
-    const rec = { hint, promise: Promise.resolve() };
+    const rec = { hint, selection, promise: Promise.resolve() };
     this.terminalChecks.set(s.job.id, rec);
     rec.promise = (async () => {
       const deadline = Date.now() + 1500;
       for (const ms of [0, 70, 180, 420, 650]) {
-        if (ms) await delay2(Math.min(ms, Math.max(0, deadline - Date.now())));
-        if (this.closed || done(s.job.status)) return;
+        if (ms) await pause(Math.min(ms, Math.max(0, deadline - Date.now())), void 0, { signal: selection }).catch(() => {
+        });
+        if (!current()) return;
         const remain = deadline - Date.now();
         if (remain <= 0) break;
         try {
-          if (await this.history(s, false, Math.max(1, Math.min(this.httpMs, 550, remain))) === "terminal") return;
+          if (await this.history(s, false, Math.max(1, Math.min(this.httpMs, 550, remain)), selection) === "terminal") return;
         } catch {
         }
       }
-      if (this.closed || done(s.job.status)) return;
+      if (!current()) return;
       if (rec.hint)
         this.setTerminal(
           s,
@@ -12922,7 +12961,9 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
         s.job.error = "Execution ended without confirmed outcome. Reconnect to verify history.";
         this.changed(s, true);
       }
-    })().finally(() => this.terminalChecks.delete(s.job.id));
+    })().finally(() => {
+      if (this.terminalChecks.get(s.job.id) === rec) this.terminalChecks.delete(s.job.id);
+    });
   }
   drainRecoveryHistory() {
     while (this.historyRunning < RECOVERY_HISTORY_LIMIT) {
@@ -12958,7 +12999,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     if (!group.length || options.offline && group.every((s) => s.job.status === "unknown")) return;
     const current = () => !this.closed && this.base === base && !signal.aborted;
     const observed = new Map(group.map((s) => [s, this.revisions.get(s) ?? 0]));
-    const unchanged = (s) => current() && active(s) && !this.pendingHttp.has(s.job.id) && observed.get(s) === (this.revisions.get(s) ?? 0) && !this.terminalChecks.has(s.job.id);
+    const unchanged = (s) => current() && active(s) && !this.pendingHttp.has(s.job.id) && observed.get(s) === (this.revisions.get(s) ?? 0) && this.terminalChecks.get(s.job.id)?.selection !== this.recoveryAbort.signal;
     const promise = (async () => {
       let queue;
       try {
@@ -13090,14 +13131,18 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
   async refreshOutputs(scope, id) {
     const s = this.owned(scope, id);
     if (!this.closed && (s.job.status === "succeeded" || s.pendingTerminalOutputs === true) && !s.historyComplete && s.server === this.base) {
+      const selection = this.recoveryAbort.signal;
       let pending = this.outputRefreshes.get(s);
-      if (!pending) {
-        pending = this.history(s, true, this.httpMs, this.recoveryAbort.signal).then(() => {
+      if (pending?.selection !== selection) {
+        const promise = this.history(s, true, this.httpMs, selection).then(() => {
         }, () => {
-        }).finally(() => this.outputRefreshes.delete(s));
+        }).finally(() => {
+          if (this.outputRefreshes.get(s)?.promise === promise) this.outputRefreshes.delete(s);
+        });
+        pending = { selection, promise };
         this.outputRefreshes.set(s, pending);
       }
-      await pending;
+      await pending.promise;
     }
     return clone(s.job);
   }
@@ -13161,17 +13206,25 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     if (!s.job.promptId || s.server !== this.base || this.pendingHttp.has(id))
       throw Error("Cannot cancel a job with unconfirmed server or identity.");
     const pid = s.job.promptId;
+    const selection = this.recoveryAbort.signal;
+    const current = () => !selection.aborted && !this.closed && s.server === this.base && s.job.promptId === pid;
+    const preflight = signal ? AbortSignal.any([signal, selection]) : selection;
     const checkPreDispatch = () => {
+      if (!current()) throw Error("Job identity changed before cancellation.");
       signal?.throwIfAborted();
-      if (this.closed || s.server !== this.base || s.job.promptId !== pid)
-        throw Error("Job identity changed before cancellation.");
+    };
+    const checkReadback = () => {
+      if (!current()) throw Error("Device selection changed after the cancellation was sent. Check the original job before trying again.");
     };
     let queuedOnly = false;
     const mentions = (x) => Array.isArray(x) && x[1] === pid;
     const mine = (x) => mentions(x) && this.matchingMeta(s, x[3]) && (x[3]?.client_id === this.store.clientId || x[3]?.agy_comfyui_job_id === s.job.id);
     const liveState = async () => {
       checkPreDispatch();
-      const queue = await json(s.server, "/queue", { signal }, this.httpMs, 24 * 1024 * 1024);
+      const queue = await json(s.server, "/queue", { signal: preflight }, this.httpMs, 24 * 1024 * 1024).catch((error) => {
+        checkPreDispatch();
+        throw error;
+      });
       if (done(s.job.status)) return "terminal";
       checkPreDispatch();
       if (!validQueueRows(queue?.queue_running) || !validQueueRows(queue?.queue_pending))
@@ -13179,7 +13232,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
       const running = queue.queue_running.filter(mentions), pending = queue.queue_pending.filter(mentions);
       const live = [...running, ...pending];
       if (!live.length) {
-        if (await this.history(s, false, this.httpMs, signal) === "terminal") return "terminal";
+        if (await this.history(s, false, this.httpMs, preflight) === "terminal") return "terminal";
         checkPreDispatch();
         throw Error("No live queue entry confirms this job identity. No cancellation was sent.");
       }
@@ -13191,7 +13244,9 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     if (before === "terminal" || done(s.job.status)) return clone(s.job);
     checkPreDispatch();
     const unconfirmed = async () => {
+      checkReadback();
       await this.recover({ target: s });
+      checkReadback();
       if (done(s.job.status)) return clone(s.job);
       throw Error("ComfyUI did not confirm cancellation. Check the job status; no cancellation was retried.");
     };
@@ -13204,6 +13259,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
         postJson({}),
         this.httpMs
       );
+      checkReadback();
       if (!isObj(res) || typeof res.cancelled !== "boolean")
         throw Error("ComfyUI did not confirm targeted cancellation.");
       declined = res.cancelled === false;
@@ -13221,6 +13277,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
       if (fallback === "queued") {
         try {
           await json(s.server, "/queue", postJson({ delete: [pid] }), this.httpMs);
+          checkReadback();
         } catch (e2) {
           if (possiblyDispatched(e2)) return unconfirmed();
           throw e2;
@@ -13237,7 +13294,9 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
         );
       }
     }
+    checkReadback();
     await this.recover({ target: s });
+    checkReadback();
     if (declined && !done(s.job.status))
       throw Error("ComfyUI did not confirm cancellation. Check the job status before trying again.");
     if (queuedOnly && s.job.status === "running") {

@@ -165,9 +165,9 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     if(explicit && (!has(k)||k==='read_completion'))throw Error('该操作不接受旧工作区密钥。');
     if(k==='get_workflow'&&raw.includeGraph!==undefined&&raw.includePromptGraph!==undefined&&raw.includeGraph!==raw.includePromptGraph)
       return text({code:'WORKFLOW_OPTION_CONFLICT',error:'includeGraph 与 includePromptGraph 不一致；请仅指定一个开关。'},true);
-    function unsupportedLegacyRead(){return raw.expectedWorkflowUpdatedAt !== undefined || raw.expectedComfyUrl !== undefined || raw.parameterView !== undefined || raw.connectionView !== undefined || raw.editorView !== undefined || raw.includeNodeCandidates!==undefined || (k==='ui_workflow_action' && raw.action==='read_editor');}
+    function unsupportedLegacyRead(){return raw.expectedWorkflowUpdatedAt !== undefined || raw.expectedComfyUrl !== undefined || raw.parameterView !== undefined || raw.connectionView !== undefined || raw.editorView !== undefined || raw.includeNodeCandidates!==undefined || raw.comfyUserDataExpectedRevision!==undefined || (k==='ui_workflow_action' && raw.action==='read_editor');}
     const legacyReadError = () => text({ code:'WORKFLOW_OPTION_UNSUPPORTED', submitted:false,
-      error:'旧工作室不支持此原生模板选项（设备或版本约束、参数分页、连线视图或本机节点线索）；未执行。请导入原生工作流库后再使用。' },true);
+      error:'旧工作室不支持此原生选项（设备或版本约束、参数或设备文件分页、连线视图或本机节点线索）；未执行。请改用原生工作流库。' },true);
     function unsupportedLegacyEvidence(){
       if(k==='get_job' && raw.reconcile===true)
         return text({code:'JOB_RECONCILE_UNSUPPORTED',reconciled:false,
@@ -601,7 +601,8 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     const isJobs=k==='list_jobs',isFlows=k==='list_workflows',isOutputs=k==='get_outputs';
     const nativeArgs=app?keep({jobLimit:1,assetLimit:1,includePreviews:false}):
       isFlows?keep({category:a.category,search:a.search??a.query,tag:a.tag,includeComfyUserData:a.includeComfyUserData,
-        comfyUserDataOffset:a.comfyUserDataOffset,comfyUserDataLimit:a.comfyUserDataLimit,expectedComfyUrl:a.expectedComfyUrl,offset:a.offset,limit:a.limit}):
+        comfyUserDataOffset:a.comfyUserDataOffset,comfyUserDataLimit:a.comfyUserDataLimit,comfyUserDataExpectedRevision:a.comfyUserDataExpectedRevision,
+        expectedComfyUrl:a.expectedComfyUrl,offset:a.offset,limit:a.limit}):
       isJobs?keep({status:a.status,currentConversationOnly:a.currentConversationOnly,limit:a.limit}):isOutputs?keep({jobId:a.jobId,kind:a.kind,search:a.search,limit:a.limit,includeImageBlocks:a.includeImage??a.includeImageBlocks}):rest;
     const guardSnapshot=()=>key?broker.call('snapshot',{sessionKey:key,internalRevisionOnly:true},e.signal):Promise.resolve(undefined);
     const batchesDir=path.join(ctx.store.paths.dataDir,'managed-batches');
@@ -665,7 +666,14 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
           row.preview={dataUrl:p.dataUrl,mimeType:p.mimeType,updatedAt:p.updatedAt,nodeId:p.nodeId,promptId:p.promptId};budget-=p.dataUrl.length;
         }
       }
-      if(isJobs){s.total=page.total;s.offset=offset;if(page.rows.length&&offset+page.rows.length<page.total)s.nextOffset=offset+page.rows.length;}
+      if(isJobs){
+        s.total=page.total;s.offset=offset;
+        if(a.currentConversationOnly) {
+          s.conversationScopeAvailable=allowed;
+          if(!allowed)s.message='宿主未提供可信的当前会话 ID；没有查询其他会话。';
+        }
+        if(page.rows.length&&offset+page.rows.length<page.total)s.nextOffset=offset+page.rows.length;
+      }
     }
     if(isFlows){
       const offset=s.offset??0, limit=a.limit??50, nativeTotal=s.total??0;

@@ -43856,23 +43856,24 @@ var ComfyClient = class {
       return this.baseUrl + (cleanRoute.startsWith("/api/") ? cleanRoute.slice(4) : cleanRoute);
     return `${this.baseUrl}${cleanRoute.startsWith("/api/") ? "" : this.apiPrefix}${cleanRoute}`;
   }
-  async requestRaw(route, init = {}, timeoutMs = 15e3, allowApiPrefixFallback = true, onDispatch) {
+  async requestRaw(route, init = {}, timeoutMs = 15e3, allowApiPrefixFallback = true, onDispatch, beforeDispatchSignal) {
     const timeout = AbortSignal.timeout(timeoutMs);
     const endpointSignal = this.getEndpointSignal();
     const signal = AbortSignal.any(init.signal ? [endpointSignal, timeout, init.signal] : [endpointSignal, timeout]);
+    const preflight = beforeDispatchSignal ? AbortSignal.any([signal, beforeDispatchSignal]) : signal;
     const selectedBase = this.baseUrl;
     const selectedRevision = this.endpointRevision;
     const isRead = ["GET", "HEAD"].includes(
       (init.method || "GET").toUpperCase()
     );
-    signal.throwIfAborted();
+    preflight.throwIfAborted();
     if (!isRead && !this.routeKnown) {
       try {
-        await this.getSystemStats(signal);
+        await this.getSystemStats(preflight);
       } catch (error62) {
-        signal.throwIfAborted();
+        preflight.throwIfAborted();
         try {
-          await this.readQueue(signal, true);
+          await this.readQueue(preflight, true);
         } catch {
           throw error62;
         }
@@ -43884,7 +43885,7 @@ var ComfyClient = class {
     }
     {
       const url2 = this.buildUrl(route);
-      signal.throwIfAborted();
+      preflight.throwIfAborted();
       onDispatch?.();
       const res = await fetch(url2, {
         ...init,
@@ -44042,8 +44043,16 @@ var ComfyClient = class {
     );
     if (!history || typeof history !== "object" || Array.isArray(history))
       throw new ComfyClientError("Endpoint did not return a valid ComfyUI history.");
-    if (promptId && !Object.hasOwn(history, promptId) && Object.keys(history).length)
-      throw new ComfyClientError("ComfyUI returned unrelated history; this prompt's absence is not verified.");
+    if (promptId) {
+      if (!Object.hasOwn(history, promptId)) {
+        if (Object.keys(history).length)
+          throw new ComfyClientError("ComfyUI returned unrelated history; this prompt's absence is not verified.");
+      } else {
+        const entry = history[promptId];
+        if (!entry || typeof entry !== "object" || Array.isArray(entry))
+          throw new ComfyClientError("ComfyUI returned an invalid history record for this prompt.");
+      }
+    }
     return history;
   }
   async getJobs(limit = 50) {
@@ -44127,10 +44136,10 @@ var ComfyClient = class {
   async cancelRunningPrompt(promptId, beforeDispatch) {
     return this.queueMutation("/api/jobs/" + encodeURIComponent(promptId) + "/cancel", {}, true, beforeDispatch);
   }
-  async clearPendingQueue(beforeDispatch) {
-    await this.queueMutation("/queue", { clear: true }, false, beforeDispatch);
+  async clearPendingQueue(beforeDispatch, signal) {
+    await this.queueMutation("/queue", { clear: true }, false, beforeDispatch, signal);
   }
-  async queueMutation(route, body, targeted = false, beforeDispatch) {
+  async queueMutation(route, body, targeted = false, beforeDispatch, beforeDispatchSignal) {
     let dispatched = false;
     const noGlobal = targeted ? "\uFF1B\u672A\u8C03\u7528\u5168\u5C40\u4E2D\u65AD\u3002" : "";
     try {
@@ -44141,7 +44150,7 @@ var ComfyClient = class {
       }, targeted ? 1e4 : 15e3, !targeted, () => {
         beforeDispatch?.();
         dispatched = true;
-      });
+      }, beforeDispatchSignal);
       const status2 = response.status;
       if (!response.ok) {
         let original;
@@ -44179,8 +44188,8 @@ var ComfyClient = class {
       throw new ComfyQueueMutationError(state, message + noGlobal, void 0, cause);
     }
   }
-  async interruptActive(promptId, beforeDispatch) {
-    await this.queueMutation("/interrupt", promptId ? { prompt_id: promptId } : {}, false, beforeDispatch);
+  async interruptActive(promptId, beforeDispatch, signal) {
+    await this.queueMutation("/interrupt", promptId ? { prompt_id: promptId } : {}, false, beforeDispatch, signal);
   }
   async freeMemory(unloadModels = true, freeMemory = true) {
     await this.requestJson("/free", {
@@ -44479,12 +44488,23 @@ var ComfyClient = class {
   async listUserDataWorkflows(requestSignal) {
     const selection = this.getEndpointSignal();
     const signal = requestSignal ? AbortSignal.any([requestSignal, selection]) : selection;
-    const readListing = async (route, allowLegacyFallback = false) => {
+    const readListing = async (route, version2) => {
+      const allowLegacyFallback = version2 === "v2";
       const res = await this.requestRaw(route, { signal }, 8e3, false);
       if (!res.ok) {
-        await res.body?.cancel().catch(() => {
-        });
-        if ([400, 404, 405, 501].includes(res.status)) return void 0;
+        if (res.status === 404) {
+          const miss = await readBounded(res, 128).catch((error62) => {
+            signal.throwIfAborted();
+            if (!(error62 instanceof ComfyResponseTooLargeError)) throw error62;
+            return void 0;
+          });
+          signal.throwIfAborted();
+          if (miss?.toString("utf8").trim() === (version2 === "v2" ? "Requested path not found" : "Directory not found")) return [];
+        } else {
+          await res.body?.cancel().catch(() => {
+          });
+        }
+        if (allowLegacyFallback && [400, 404, 405, 501].includes(res.status)) return void 0;
         throw new ComfyClientError(`ComfyUI workflow listing failed (HTTP ${res.status}).`, res.status);
       }
       const body = await readBounded(res, MAX_USERDATA_LIST_BYTES);
@@ -44516,11 +44536,12 @@ var ComfyClient = class {
       }
       return [...collected];
     };
-    const v2 = await readListing("/api/v2/userdata?path=workflows", true);
+    const v2 = await readListing("/api/v2/userdata?path=workflows", "v2");
     if (v2) return files(v2);
     signal.throwIfAborted();
-    const v1 = await readListing("/api/userdata?dir=workflows&recurse=true");
-    return v1 ? files(v1) : [];
+    const v1 = await readListing("/api/userdata?dir=workflows&recurse=true", "v1");
+    if (!v1) throw new ComfyClientError("ComfyUI workflow listing is unavailable.");
+    return files(v1);
   }
   async getUserDataFile(relPath, requestSignal) {
     if (!relPath.startsWith("workflows/") || !/\.json$/i.test(relPath) || !safeSub(relPath))
@@ -45643,6 +45664,32 @@ function isNonExecutableUiNodeType(nodeType) {
 function isApiLink(value) {
   return Array.isArray(value) && value.length === 2 && typeof value[0] === "string" && value[0].length > 0 && Number.isSafeInteger(value[1]) && value[1] >= 0;
 }
+function findApiWorkflowCycle(graph2) {
+  const done2 = /* @__PURE__ */ new Set(), active2 = /* @__PURE__ */ new Set();
+  const frames = [];
+  const visit2 = (id2) => {
+    active2.add(id2);
+    frames.push({ id: id2, inputs: Object.entries(graph2[id2].inputs).values() });
+  };
+  for (const root of Object.keys(graph2)) {
+    if (done2.has(root)) continue;
+    visit2(root);
+    while (frames.length) {
+      const { id: id2, inputs } = frames.at(-1);
+      const next = inputs.next();
+      if (next.done) {
+        done2.add(id2);
+        active2.delete(id2);
+        frames.pop();
+        continue;
+      }
+      const [inputName, value] = next.value;
+      if (!isApiLink(value) || !Object.hasOwn(graph2, value[0])) continue;
+      if (active2.has(value[0])) return { nodeId: id2, inputName };
+      if (!done2.has(value[0])) visit2(value[0]);
+    }
+  }
+}
 function findApiConnectedComponents(apiPrompt) {
   const nodeIds = Object.keys(apiPrompt);
   const adj = /* @__PURE__ */ new Map();
@@ -45681,6 +45728,48 @@ function findApiConnectedComponents(apiPrompt) {
     components.push(comp);
   }
   return components;
+}
+
+// src/workflows/outputs.ts
+var coreMediaOutputs = /* @__PURE__ */ new Set([
+  "SaveImage",
+  "PreviewImage",
+  "SaveAnimatedWEBP",
+  "SaveAnimatedPNG",
+  "SaveVideo",
+  "SaveWEBM",
+  "SaveAudio",
+  "SaveAudioMP3",
+  "SaveAudioOpus",
+  "SaveAudioAdvanced",
+  "PreviewAudio"
+]);
+var isKnownCoreMediaOutput = (classType) => coreMediaOutputs.has(classType);
+var isKnownCoreOutput = (classType) => classType === "SaveLatent" || isKnownCoreMediaOutput(classType);
+function listOutputNodes(prompt, catalog) {
+  return Object.entries(prompt).flatMap(([id2, node2]) => {
+    const def = Object.hasOwn(catalog, node2.class_type) ? catalog[node2.class_type] : void 0;
+    return def?.output_node === true ? [{ id: id2, title: node2._meta?.title || node2.class_type }] : [];
+  });
+}
+function selectOutputGraph(prompt, catalog, targets) {
+  if (!targets?.length) return prompt;
+  const outputs2 = new Set(listOutputNodes(prompt, catalog).map((n) => n.id));
+  if (targets.some((id2) => !outputs2.has(id2))) throw Error("\u6240\u9009\u8282\u70B9\u5FC5\u987B\u662F\u5F53\u524D\u8BBE\u5907\u58F0\u660E\u7684\u5DE5\u4F5C\u6D41\u8F93\u51FA\u8282\u70B9\u3002");
+  const selected2 = new Set(targets);
+  const retained = /* @__PURE__ */ new Set();
+  const stack = [...targets];
+  while (stack.length) {
+    const id2 = stack.pop();
+    if (retained.has(id2)) continue;
+    if (!Object.hasOwn(prompt, id2)) throw Error("\u8F93\u51FA\u5206\u652F\u542B\u627E\u4E0D\u5230\u7684\u4F9D\u8D56\u8282\u70B9\uFF1A" + id2);
+    if (outputs2.has(id2) && !selected2.has(id2)) throw Error("\u8BF7\u4E00\u5E76\u9009\u62E9\u6B64\u5206\u652F\u4F9D\u8D56\u7684\u8F93\u51FA\u8282\u70B9\uFF1A" + id2);
+    retained.add(id2);
+    for (const input2 of Object.values(prompt[id2].inputs)) {
+      if (isApiLink(input2)) stack.push(input2[0]);
+    }
+  }
+  return Object.fromEntries(Object.entries(prompt).filter(([id2]) => retained.has(id2)));
 }
 
 // src/workflows/conditioning.ts
@@ -45731,20 +45820,6 @@ function conditioningTextFields(classType) {
   if (classType === "CLIPTextEncodeSDXL") return ["text_g", "text_l"];
   return ["text"];
 }
-var coreOutputRoots = /* @__PURE__ */ new Set([
-  "SaveImage",
-  "PreviewImage",
-  "SaveAnimatedWEBP",
-  "SaveAnimatedPNG",
-  "SaveVideo",
-  "SaveWEBM",
-  "SaveAudio",
-  "SaveAudioMP3",
-  "SaveAudioOpus",
-  "SaveAudioAdvanced",
-  "PreviewAudio",
-  "SaveLatent"
-]);
 var coreNonOutput = /* @__PURE__ */ new Set([
   ...textNodes,
   ...primitiveTextNodes,
@@ -45767,7 +45842,7 @@ function outputAncestors(g, info) {
     if (!cls) continue;
     const def = info && Object.hasOwn(info, cls) ? info[cls] : void 0;
     const output2 = def && typeof def === "object" && Object.hasOwn(def, "output_node") ? def.output_node : void 0;
-    if (output2 === true || output2 !== false && coreOutputRoots.has(cls)) pending.push(id2);
+    if (output2 === true || output2 !== false && isKnownCoreOutput(cls)) pending.push(id2);
     else if (output2 !== false && !coreNonOutput.has(cls)) unknown2.push(id2);
   }
   if (!pending.length) return void 0;
@@ -46293,7 +46368,6 @@ function validateWorkflow(raw, info, options2 = {}) {
   if (!liveValidated)
     warnings.push("\u672A\u6838\u5BF9\u8FD0\u884C\u4E2D ComfyUI \u7684 /object_info\uFF1B\u6B64\u7ED3\u679C\u4EC5\u4E3A\u9759\u6001\u68C0\u67E5\u3002");
   const extra = new Set(options2.trustedClasses ?? []);
-  const hasEdges = /* @__PURE__ */ new Map();
   let outputSeen = false, outputMeta = false;
   for (const [id2, n] of Object.entries(g)) {
     const cls = n.class_type, prefix = "#" + id2 + " (" + cls + ")";
@@ -46323,8 +46397,6 @@ function validateWorkflow(raw, info, options2 = {}) {
     for (const k of required2)
       if (!own3(n.inputs, k))
         add(prefix + " \u7F3A\u5C11\u5FC5\u586B " + k + "\u3002");
-    const edges = [];
-    hasEdges.set(id2, edges);
     for (const [k, v] of Object.entries(n.inputs)) {
       const loc = prefix + "." + k;
       const { type, options: choice, meta: meta3 } = getSpec(fields2[k]);
@@ -46350,7 +46422,6 @@ function validateWorkflow(raw, info, options2 = {}) {
           add(loc + "\uFF1A\u8FDE\u7EBF\u7684\u6E90\u8282\u70B9\u6216\u69FD\u4F4D\u683C\u5F0F\u65E0\u6548\u3002");
           continue;
         }
-        edges.push(v[0]);
         const parent = g[v[0]], outputs2 = nodeSchema(info, parent.class_type)?.output;
         if (Array.isArray(outputs2)) {
           if (v[1] >= outputs2.length)
@@ -46403,25 +46474,8 @@ function validateWorkflow(raw, info, options2 = {}) {
     if (err2)
       add(p.key + "\uFF1A" + err2);
   }
-  const visited = /* @__PURE__ */ new Set(), active2 = /* @__PURE__ */ new Set();
-  function dfs(id2) {
-    if (active2.has(id2))
-      return false;
-    if (visited.has(id2))
-      return true;
-    active2.add(id2);
-    for (const src of hasEdges.get(id2) ?? [])
-      if (!dfs(src))
-        return false;
-    active2.delete(id2);
-    visited.add(id2);
-    return true;
-  }
-  for (const id2 of Object.keys(g))
-    if (!dfs(id2)) {
-      add("\u5DE5\u4F5C\u6D41\u542B\u5FAA\u73AF\u5F15\u7528\u3002");
-      break;
-    }
+  if (findApiWorkflowCycle(g))
+    add("\u5DE5\u4F5C\u6D41\u542B\u5FAA\u73AF\u5F15\u7528\u3002");
   return { valid: errors.length === 0, errors, warnings, liveValidated };
 }
 
@@ -47215,21 +47269,25 @@ var JobManager = class _JobManager extends EventEmitter3 {
     if (result3.error && result3.receipt.requestStatus !== "acknowledged") throw result3.error;
     return { clearedQueuedJobs: result3.clearedQueuedJobs };
   }
-  async clearPendingQueueWithReceipt() {
-    const { clearedQueuedJobs, receipt } = await this.clearPendingQueueResult();
+  async clearPendingQueueWithReceipt(signal) {
+    const { clearedQueuedJobs, receipt } = await this.clearPendingQueueResult(signal);
     return { clearedQueuedJobs, receipt };
   }
-  async clearPendingQueueResult() {
+  async clearPendingQueueResult(signal) {
     const endpoint = this.client.getBaseUrl();
     const target = { endpoint };
     const connection = this.client.getEndpointSignal?.();
     const epoch = this.identityEpoch;
     const sameTarget = () => !connection?.aborted && endpoint === this.client.getBaseUrl() && epoch === this.identityEpoch;
-    const endpointChanged = () => Error("ComfyUI endpoint changed before queue clear; no clear request was sent.");
+    const assertBeforeDispatch = () => {
+      if (!sameTarget()) throw Error("ComfyUI endpoint changed before queue clear; no clear request was sent.");
+      signal?.throwIfAborted();
+    };
     const pending = /* @__PURE__ */ new Map();
     try {
-      const queue = await this.client.getQueue();
-      if (!sameTarget()) throw endpointChanged();
+      assertBeforeDispatch();
+      const queue = await this.client.getQueue(signal);
+      assertBeforeDispatch();
       for (const row of queue.queue_pending) pending.set(row[1], pending.has(row[1]) ? null : row);
       for (const row of queue.queue_running) if (pending.has(row[1])) pending.set(row[1], null);
     } catch (error62) {
@@ -47240,7 +47298,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
           ...target,
           requestStatus: "not_sent",
           verificationStatus: "not_checked",
-          reason: sameTarget() ? "preflight_failed" : "endpoint_changed",
+          reason: !sameTarget() ? "endpoint_changed" : signal?.aborted ? "request_aborted" : "preflight_failed",
           diagnostic: mutationDiagnostic("preflight", error62)
         }
       };
@@ -47250,12 +47308,11 @@ var JobManager = class _JobManager extends EventEmitter3 {
       receipt: { ...target, requestStatus: "not_needed", verificationStatus: "confirmed", reason: "queue_already_empty" }
     };
     try {
-      await this.client.clearPendingQueue(() => {
-        if (!sameTarget()) throw endpointChanged();
-      });
+      await this.client.clearPendingQueue(assertBeforeDispatch, signal);
     } catch (error62) {
       const receipt = mutationWriteFailure(target, error62);
       if (receipt.requestStatus === "not_sent" && !sameTarget()) receipt.reason = "endpoint_changed";
+      else if (receipt.requestStatus === "not_sent" && signal?.aborted) receipt.reason = "request_aborted";
       return { clearedQueuedJobs: 0, error: error62, receipt };
     }
     let clearedQueuedJobs = 0;
@@ -47317,22 +47374,24 @@ var JobManager = class _JobManager extends EventEmitter3 {
     if (error62) throw error62;
     return result3;
   }
-  async interruptActiveWithReceipt() {
-    const { error: _error, ...result3 } = await this.interruptActiveResult();
+  async interruptActiveWithReceipt(signal) {
+    const { error: _error, ...result3 } = await this.interruptActiveResult(signal);
     return result3;
   }
-  async interruptActiveResult() {
+  async interruptActiveResult(signal) {
     const endpoint = this.client.getBaseUrl();
     const connection = this.client.getEndpointSignal?.();
     const epoch = this.identityEpoch;
     const sameTarget = () => !connection?.aborted && endpoint === this.client.getBaseUrl() && epoch === this.identityEpoch;
     const assertBeforeDispatch = () => {
       if (!sameTarget()) throw Error("ComfyUI endpoint changed before interrupt; no interrupt request was sent.");
+      signal?.throwIfAborted();
     };
     let promptId;
     let job2;
     try {
-      const queue = await this.client.getQueue();
+      assertBeforeDispatch();
+      const queue = await this.client.getQueue(signal);
       assertBeforeDispatch();
       const row = queue.queue_running[0];
       if (queue.queue_running.length > 1 || row && queue.queue_pending.some((candidate) => candidate[1] === row[1]))
@@ -47349,17 +47408,18 @@ var JobManager = class _JobManager extends EventEmitter3 {
         endpoint,
         requestStatus: "not_sent",
         verificationStatus: "not_checked",
-        reason: !sameTarget() ? "endpoint_changed" : error62 instanceof ComfyQueueIdentityError ? "target_identity_conflict" : "preflight_failed",
+        reason: !sameTarget() ? "endpoint_changed" : signal?.aborted ? "request_aborted" : error62 instanceof ComfyQueueIdentityError ? "target_identity_conflict" : "preflight_failed",
         diagnostic: mutationDiagnostic("preflight", error62)
       } };
     }
     if (!promptId) return { receipt: { endpoint, requestStatus: "not_needed", verificationStatus: "confirmed", reason: "no_running_target" } };
     const target = { endpoint, promptId };
     try {
-      await this.client.interruptActive(promptId, assertBeforeDispatch);
+      await this.client.interruptActive(promptId, assertBeforeDispatch, signal);
     } catch (error62) {
       const receipt = mutationWriteFailure(target, error62);
       if (receipt.requestStatus === "not_sent" && !sameTarget()) receipt.reason = "endpoint_changed";
+      else if (receipt.requestStatus === "not_sent" && signal?.aborted) receipt.reason = "request_aborted";
       return { error: error62, receipt };
     }
     try {
@@ -47999,7 +48059,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
     const history = response && Object.hasOwn(response, promptId) ? response[promptId] : void 0;
     if (!running && rank < 0 && !history) throw Error("\u5728\u5F53\u524D\u8BBE\u5907\u961F\u5217\u548C\u5386\u53F2\u4E2D\u627E\u4E0D\u5230\u6B64 prompt_id\u3002");
     const row = running || pending.rows[rank] || history?.prompt;
-    if (Array.isArray(row) && row[1] !== promptId) throw Error("\u8BBE\u5907\u672A\u80FD\u8BC1\u5B9E\u8BE5 prompt_id\u3002");
+    if (history && Object.hasOwn(history, "prompt") && !Array.isArray(row) || Array.isArray(row) && row[1] !== promptId) throw Error("\u8BBE\u5907\u672A\u80FD\u8BC1\u5B9E\u8BE5 prompt_id\u3002");
     const meta3 = row?.[3];
     const clientId = typeof meta3?.client_id === "string" ? meta3.client_id : "";
     const status2 = running ? "running" : rank >= 0 ? "queued" : "unresolved";
@@ -50090,6 +50150,7 @@ import { isDeepStrictEqual } from "node:util";
 // src/scoped/engine/index.ts
 import { EventEmitter as EventEmitter4 } from "node:events";
 import { createHash as createHash6, randomUUID as randomUUID6 } from "node:crypto";
+import { setTimeout as pause } from "node:timers/promises";
 
 // src/scoped/engine/store.ts
 import { mkdir, readFile, readdir, rename, open as open2, unlink, lstat } from "node:fs/promises";
@@ -51368,26 +51429,29 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
   }
   checkTerminal(s, hint) {
     if (done(s.job.status) || this.closed) return;
+    const selection = this.recoveryAbort.signal;
+    const current = () => !selection.aborted && !this.closed && s.server === this.base && !done(s.job.status);
     const prior = this.terminalChecks.get(s.job.id);
-    if (prior) {
+    if (prior?.selection === selection) {
       if (hint) prior.hint = true;
       return;
     }
-    const rec = { hint, promise: Promise.resolve() };
+    const rec = { hint, selection, promise: Promise.resolve() };
     this.terminalChecks.set(s.job.id, rec);
     rec.promise = (async () => {
       const deadline = Date.now() + 1500;
       for (const ms of [0, 70, 180, 420, 650]) {
-        if (ms) await delay2(Math.min(ms, Math.max(0, deadline - Date.now())));
-        if (this.closed || done(s.job.status)) return;
+        if (ms) await pause(Math.min(ms, Math.max(0, deadline - Date.now())), void 0, { signal: selection }).catch(() => {
+        });
+        if (!current()) return;
         const remain = deadline - Date.now();
         if (remain <= 0) break;
         try {
-          if (await this.history(s, false, Math.max(1, Math.min(this.httpMs, 550, remain))) === "terminal") return;
+          if (await this.history(s, false, Math.max(1, Math.min(this.httpMs, 550, remain)), selection) === "terminal") return;
         } catch {
         }
       }
-      if (this.closed || done(s.job.status)) return;
+      if (!current()) return;
       if (rec.hint)
         this.setTerminal(
           s,
@@ -51399,7 +51463,9 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
         s.job.error = "Execution ended without confirmed outcome. Reconnect to verify history.";
         this.changed(s, true);
       }
-    })().finally(() => this.terminalChecks.delete(s.job.id));
+    })().finally(() => {
+      if (this.terminalChecks.get(s.job.id) === rec) this.terminalChecks.delete(s.job.id);
+    });
   }
   drainRecoveryHistory() {
     while (this.historyRunning < RECOVERY_HISTORY_LIMIT) {
@@ -51435,7 +51501,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
     if (!group.length || options2.offline && group.every((s) => s.job.status === "unknown")) return;
     const current = () => !this.closed && this.base === base && !signal.aborted;
     const observed = new Map(group.map((s) => [s, this.revisions.get(s) ?? 0]));
-    const unchanged = (s) => current() && active(s) && !this.pendingHttp.has(s.job.id) && observed.get(s) === (this.revisions.get(s) ?? 0) && !this.terminalChecks.has(s.job.id);
+    const unchanged = (s) => current() && active(s) && !this.pendingHttp.has(s.job.id) && observed.get(s) === (this.revisions.get(s) ?? 0) && this.terminalChecks.get(s.job.id)?.selection !== this.recoveryAbort.signal;
     const promise2 = (async () => {
       let queue;
       try {
@@ -51567,14 +51633,18 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
   async refreshOutputs(scope, id2) {
     const s = this.owned(scope, id2);
     if (!this.closed && (s.job.status === "succeeded" || s.pendingTerminalOutputs === true) && !s.historyComplete && s.server === this.base) {
+      const selection = this.recoveryAbort.signal;
       let pending = this.outputRefreshes.get(s);
-      if (!pending) {
-        pending = this.history(s, true, this.httpMs, this.recoveryAbort.signal).then(() => {
+      if (pending?.selection !== selection) {
+        const promise2 = this.history(s, true, this.httpMs, selection).then(() => {
         }, () => {
-        }).finally(() => this.outputRefreshes.delete(s));
+        }).finally(() => {
+          if (this.outputRefreshes.get(s)?.promise === promise2) this.outputRefreshes.delete(s);
+        });
+        pending = { selection, promise: promise2 };
         this.outputRefreshes.set(s, pending);
       }
-      await pending;
+      await pending.promise;
     }
     return clone2(s.job);
   }
@@ -51638,17 +51708,25 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
     if (!s.job.promptId || s.server !== this.base || this.pendingHttp.has(id2))
       throw Error("Cannot cancel a job with unconfirmed server or identity.");
     const pid = s.job.promptId;
+    const selection = this.recoveryAbort.signal;
+    const current = () => !selection.aborted && !this.closed && s.server === this.base && s.job.promptId === pid;
+    const preflight = signal ? AbortSignal.any([signal, selection]) : selection;
     const checkPreDispatch = () => {
+      if (!current()) throw Error("Job identity changed before cancellation.");
       signal?.throwIfAborted();
-      if (this.closed || s.server !== this.base || s.job.promptId !== pid)
-        throw Error("Job identity changed before cancellation.");
+    };
+    const checkReadback = () => {
+      if (!current()) throw Error("Device selection changed after the cancellation was sent. Check the original job before trying again.");
     };
     let queuedOnly = false;
     const mentions = (x) => Array.isArray(x) && x[1] === pid;
     const mine = (x) => mentions(x) && this.matchingMeta(s, x[3]) && (x[3]?.client_id === this.store.clientId || x[3]?.agy_comfyui_job_id === s.job.id);
     const liveState = async () => {
       checkPreDispatch();
-      const queue = await json(s.server, "/queue", { signal }, this.httpMs, 24 * 1024 * 1024);
+      const queue = await json(s.server, "/queue", { signal: preflight }, this.httpMs, 24 * 1024 * 1024).catch((error62) => {
+        checkPreDispatch();
+        throw error62;
+      });
       if (done(s.job.status)) return "terminal";
       checkPreDispatch();
       if (!validQueueRows(queue?.queue_running) || !validQueueRows(queue?.queue_pending))
@@ -51656,7 +51734,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
       const running = queue.queue_running.filter(mentions), pending = queue.queue_pending.filter(mentions);
       const live = [...running, ...pending];
       if (!live.length) {
-        if (await this.history(s, false, this.httpMs, signal) === "terminal") return "terminal";
+        if (await this.history(s, false, this.httpMs, preflight) === "terminal") return "terminal";
         checkPreDispatch();
         throw Error("No live queue entry confirms this job identity. No cancellation was sent.");
       }
@@ -51668,7 +51746,9 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
     if (before === "terminal" || done(s.job.status)) return clone2(s.job);
     checkPreDispatch();
     const unconfirmed = async () => {
+      checkReadback();
       await this.recover({ target: s });
+      checkReadback();
       if (done(s.job.status)) return clone2(s.job);
       throw Error("ComfyUI did not confirm cancellation. Check the job status; no cancellation was retried.");
     };
@@ -51681,6 +51761,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
         postJson({}),
         this.httpMs
       );
+      checkReadback();
       if (!isObj(res) || typeof res.cancelled !== "boolean")
         throw Error("ComfyUI did not confirm targeted cancellation.");
       declined = res.cancelled === false;
@@ -51698,6 +51779,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
       if (fallback === "queued") {
         try {
           await json(s.server, "/queue", postJson({ delete: [pid] }), this.httpMs);
+          checkReadback();
         } catch (e2) {
           if (possiblyDispatched(e2)) return unconfirmed();
           throw e2;
@@ -51714,7 +51796,9 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
         );
       }
     }
+    checkReadback();
     await this.recover({ target: s });
+    checkReadback();
     if (declined && !done(s.job.status))
       throw Error("ComfyUI did not confirm cancellation. Check the job status before trying again.");
     if (queuedOnly && s.job.status === "running") {
@@ -54066,6 +54150,7 @@ function studioTextPreview(entries) {
 }
 
 // src/mcp/workflow-catalog.ts
+import { createHmac as createHmac3 } from "node:crypto";
 var byteSize = (value) => Buffer.byteLength(JSON.stringify(value), "utf8");
 var fitName = (key2) => typeof key2 === "string" && byteSize(key2) <= 1024;
 var date6 = (t) => typeof t === "number" && Number.isFinite(t) && Math.abs(t) <= 864e13 ? new Date(t).toISOString() : void 0;
@@ -54099,8 +54184,16 @@ function boundWorkflowPage(rows) {
   }
   return rows.slice(0, end);
 }
-function userDataWorkflowPage(filenames, offset, limit) {
+var userDataCatalogChanged = () => ({
+  code: "USERDATA_CATALOG_CHANGED",
+  error: "The Desktop workflow filename listing or device selection changed. Drop the previous page and restart at comfyUserDataOffset:0."
+});
+function userDataWorkflowPage(filenames, offset, limit, scope, maxObserved, expectedRevision) {
   const ordered = [...filenames].sort();
+  const digest2 = createHmac3("sha256", scope.key).update(JSON.stringify(["userdata-workflow-filenames/v1", scope.endpoint, scope.epoch]));
+  for (const filename of ordered) digest2.update("\n").update(JSON.stringify(filename));
+  const comfyUserDataRevision = digest2.digest("hex");
+  if (expectedRevision !== void 0 && expectedRevision !== comfyUserDataRevision) return userDataCatalogChanged();
   let i = offset, bytes = 0, omitted = 0;
   const rows = [];
   for (; i < ordered.length && i < offset + limit; i++) {
@@ -54117,6 +54210,8 @@ function userDataWorkflowPage(filenames, offset, limit) {
     comfyUserDataWorkflows: rows,
     comfyUserDataOffset: offset,
     comfyUserDataListedCount: ordered.length,
+    comfyUserDataRevision,
+    ...ordered.length >= maxObserved ? { comfyUserDataMayBeTruncated: true } : {},
     ...i < ordered.length ? { comfyUserDataNextOffset: i } : {},
     ...omitted ? { comfyUserDataOmittedCount: omitted } : {}
   };
@@ -55945,34 +56040,7 @@ async function readNativeCompletion(store, receipt, includeImage = false) {
 }
 
 // src/mcp/tools.ts
-import { createHmac as createHmac9, randomBytes as randomBytes10, randomUUID as randomUUID12 } from "node:crypto";
-
-// src/workflows/outputs.ts
-function listOutputNodes(prompt, catalog) {
-  return Object.entries(prompt).flatMap(([id2, node2]) => {
-    const def = Object.hasOwn(catalog, node2.class_type) ? catalog[node2.class_type] : void 0;
-    return def?.output_node === true ? [{ id: id2, title: node2._meta?.title || node2.class_type }] : [];
-  });
-}
-function selectOutputGraph(prompt, catalog, targets) {
-  if (!targets?.length) return prompt;
-  const outputs2 = new Set(listOutputNodes(prompt, catalog).map((n) => n.id));
-  if (targets.some((id2) => !outputs2.has(id2))) throw Error("\u6240\u9009\u8282\u70B9\u5FC5\u987B\u662F\u5F53\u524D\u8BBE\u5907\u58F0\u660E\u7684\u5DE5\u4F5C\u6D41\u8F93\u51FA\u8282\u70B9\u3002");
-  const selected2 = new Set(targets);
-  const retained = /* @__PURE__ */ new Set();
-  const stack = [...targets];
-  while (stack.length) {
-    const id2 = stack.pop();
-    if (retained.has(id2)) continue;
-    if (!Object.hasOwn(prompt, id2)) throw Error("\u8F93\u51FA\u5206\u652F\u542B\u627E\u4E0D\u5230\u7684\u4F9D\u8D56\u8282\u70B9\uFF1A" + id2);
-    if (outputs2.has(id2) && !selected2.has(id2)) throw Error("\u8BF7\u4E00\u5E76\u9009\u62E9\u6B64\u5206\u652F\u4F9D\u8D56\u7684\u8F93\u51FA\u8282\u70B9\uFF1A" + id2);
-    retained.add(id2);
-    for (const input2 of Object.values(prompt[id2].inputs)) {
-      if (isApiLink(input2)) stack.push(input2[0]);
-    }
-  }
-  return Object.fromEntries(Object.entries(prompt).filter(([id2]) => retained.has(id2)));
-}
+import { createHmac as createHmac10, randomBytes as randomBytes10, randomUUID as randomUUID12 } from "node:crypto";
 
 // node_modules/@modelcontextprotocol/ext-apps/dist/src/server/index.js
 var D = "ui/resourceUri";
@@ -56033,9 +56101,9 @@ function studioWorkflowRow(summary, listFiles) {
 }
 
 // src/mcp/workflow-parameter-revision.ts
-import { createHmac as createHmac3 } from "node:crypto";
+import { createHmac as createHmac4 } from "node:crypto";
 function workflowParameterRevision(key2, workflow2, query, device, catalog) {
-  const digest2 = createHmac3("sha256", key2).update(JSON.stringify([
+  const digest2 = createHmac4("sha256", key2).update(JSON.stringify([
     "workflow-parameter-page/v1",
     workflow2.id,
     workflow2.updatedAt,
@@ -56060,7 +56128,7 @@ function workflowParameterRevision(key2, workflow2, query, device, catalog) {
 }
 
 // src/mcp/queue-attach-receipt.ts
-import { createHmac as createHmac4, randomBytes as randomBytes8, timingSafeEqual as timingSafeEqual3 } from "node:crypto";
+import { createHmac as createHmac5, randomBytes as randomBytes8, timingSafeEqual as timingSafeEqual3 } from "node:crypto";
 var queueAttachPromptId = /^[A-Za-z0-9_-]{8,128}$/;
 var pattern = /^qar1\.([0-9a-f]{64})$/;
 function queueAttachReceipts() {
@@ -56072,7 +56140,7 @@ function queueAttachReceipts() {
       lifetime = randomBytes8(16).toString("hex");
       lifetimes.set(target.connection, lifetime);
     }
-    return createHmac4("sha256", secret).update(JSON.stringify([
+    return createHmac5("sha256", secret).update(JSON.stringify([
       "agy-queue-attach-v1",
       lifetime,
       target.endpoint,
@@ -56093,7 +56161,7 @@ function queueAttachReceipts() {
 }
 
 // src/mcp/edge-save-proof.ts
-import { createHmac as createHmac5, randomBytes as randomBytes9, timingSafeEqual as timingSafeEqual4 } from "node:crypto";
+import { createHmac as createHmac6, randomBytes as randomBytes9, timingSafeEqual as timingSafeEqual4 } from "node:crypto";
 var ttlMs = 5 * 6e4;
 var proofPattern = /^(\d{13})\.([a-f0-9]{64})\.([a-f0-9]{64})$/;
 var isEdgeSaveProof = (value) => typeof value === "string" && value.length === 143 && proofPattern.test(value);
@@ -56109,7 +56177,7 @@ function edgeSaveProofs() {
     }
     return secret;
   }
-  const signature = (intent, expires, evidence2) => createHmac5("sha256", selectionKey(intent.lifetime)).update(JSON.stringify([
+  const signature = (intent, expires, evidence2) => createHmac6("sha256", selectionKey(intent.lifetime)).update(JSON.stringify([
     "reviewed-edge-save/v2",
     intent.contextId,
     intent.endpoint,
@@ -56125,7 +56193,7 @@ function edgeSaveProofs() {
     evidence2
   ])).digest("hex");
   function evidence(graph2, catalog, assessment) {
-    const h2 = createHmac5("sha256", key2).update("reviewed-edge-evidence/v1\0").update(JSON.stringify([graph2, assessment]));
+    const h2 = createHmac6("sha256", key2).update("reviewed-edge-evidence/v1\0").update(JSON.stringify([graph2, assessment]));
     const classes = [...new Set(Object.values(graph2).flatMap((n) => typeof n.class_type === "string" ? [n.class_type] : []))].sort();
     for (const cls of classes) h2.update("\0").update(JSON.stringify([cls, Object.hasOwn(catalog, cls) ? catalog[cls] : null]));
     return h2.digest("hex");
@@ -56313,7 +56381,7 @@ async function readLocalNodeCandidates(endpoint, missing, signal) {
 }
 
 // src/mcp/live-node-catalog.ts
-import { createHmac as createHmac6 } from "node:crypto";
+import { createHmac as createHmac7 } from "node:crypto";
 var maxClassUnits = 256;
 var pageBudget = 60 * 1024;
 var maxRowBytes = 2048;
@@ -56327,7 +56395,7 @@ function liveNodeCatalog(catalog, query, scope) {
   const { offset, limit, expectedRevision } = query;
   const search = query.search?.toLowerCase() ?? "";
   const category = query.category?.toLowerCase() ?? "";
-  const fingerprint2 = createHmac6("sha256", scope.key).update(JSON.stringify([
+  const fingerprint2 = createHmac7("sha256", scope.key).update(JSON.stringify([
     "agy-node-catalog-v1",
     scope.endpoint,
     scope.epoch,
@@ -56378,7 +56446,7 @@ function liveNodeCatalog(catalog, query, scope) {
 }
 
 // src/mcp/model-catalog-page.ts
-import { createHmac as createHmac7 } from "node:crypto";
+import { createHmac as createHmac8 } from "node:crypto";
 var modelCatalogRevision = /^[a-f0-9]{64}$/;
 var nameBudget = 4096;
 var pageBudget2 = 60 * 1024;
@@ -56390,7 +56458,7 @@ function modelCatalogPage(list, query, scope) {
   const { type, offset, limit, expectedRevision } = query;
   const search = query.search?.toLowerCase() ?? "";
   const hits = list.filter((name) => !search || name.toLowerCase().includes(search)).sort();
-  const fingerprint2 = createHmac7("sha256", scope.key).update(JSON.stringify([
+  const fingerprint2 = createHmac8("sha256", scope.key).update(JSON.stringify([
     "agy-model-catalog-v1",
     scope.endpoint,
     scope.epoch,
@@ -56425,7 +56493,7 @@ function modelCatalogPage(list, query, scope) {
 }
 
 // src/mcp/node-choice-page.ts
-import { createHmac as createHmac8 } from "node:crypto";
+import { createHmac as createHmac9 } from "node:crypto";
 var dict = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 var own4 = (v, k) => dict(v) && Object.hasOwn(v, k) ? v[k] : void 0;
 function options(spec) {
@@ -56460,7 +56528,7 @@ function nodeChoicePage(def, query, scope) {
   const all = isDynamic ? dynamicComboChoiceSlots(spec) : options(spec);
   if (!all) return query.expectedRevision ? stale() : { code: "CHOICE_LIST_UNAVAILABLE", error: "No usable declared choice list at that exact path on this device." };
   const search = query.search?.toLowerCase();
-  const fingerprint2 = scope && createHmac8("sha256", scope.key).update(JSON.stringify([
+  const fingerprint2 = scope && createHmac9("sha256", scope.key).update(JSON.stringify([
     "node-choice-page/v1",
     scope.endpoint,
     scope.epoch,
@@ -58205,8 +58273,8 @@ function validateWorkflow2(rawWorkflow, ctx = {}) {
       continue;
     }
     const def = ctx.objectInfo && Object.hasOwn(ctx.objectInfo, classType) ? ctx.objectInfo[classType] : void 0;
-    const mediaOutput = def?.output_node !== false && OUTPUT_NODE_PATTERNS.test(classType);
-    knownOutput ||= mediaOutput || def?.output_node === true;
+    const mediaOutput = def?.output_node !== false && (isKnownCoreMediaOutput(classType) || OUTPUT_NODE_PATTERNS.test(classType));
+    knownOutput ||= mediaOutput || def?.output_node === true || def?.output_node !== false && isKnownCoreOutput(classType);
     if (mediaOutput) detectedMediaOutputs.push(`${classType}#${nodeId}`);
     if (hasCatalog && !def) {
       missingNodesSet.add(classType);
@@ -58283,6 +58351,15 @@ function validateWorkflow2(rawWorkflow, ctx = {}) {
         }
       }
     }
+  }
+  const cycle = findApiWorkflowCycle(apiPrompt);
+  if (cycle) {
+    issues.push({
+      severity: "error",
+      code: "GRAPH_CYCLE",
+      ...cycle,
+      message: `Node ${cycle.nodeId}.${cycle.inputName} closes a workflow cycle. Fix the connection in ComfyUI and export the corrected graph.`
+    });
   }
   if (!knownOutput && nodeEntries.length > 0) {
     issues.push({
@@ -60589,11 +60666,12 @@ var workflowConnectionSchema = external_exports.strictObject({
   }).optional().describe("Preview replacing or adding exactly this edge. Requires inputName, live candidate revision and expectedWorkflowUpdatedAt; no paging, save, or execution."),
   live: external_exports.boolean().optional().describe("Use the current device's node catalogue for type evidence (default true). False never queries the device.")
 });
-var edgeAnalysisCodes = /* @__PURE__ */ new Set(["EMPTY_WORKFLOW", "MISSING_CLASS_TYPE", "MISSING_NODE_TYPE", "BROKEN_LINK", "MISSING_MODEL", "NO_OUTPUT_NODE"]);
+var edgeAnalysisCodes = /* @__PURE__ */ new Set(["EMPTY_WORKFLOW", "MISSING_CLASS_TYPE", "MISSING_NODE_TYPE", "BROKEN_LINK", "MISSING_MODEL", "NO_OUTPUT_NODE", "GRAPH_CYCLE"]);
 function summarizeEdgeAnalysis(graph2, catalog, knownCycle = false) {
   const checked = validateWorkflow2(graph2, { objectInfo: catalog });
-  const issueCounts = knownCycle ? { GRAPH_CYCLE: 1 } : {};
-  let errors = knownCycle ? 1 : 0, warnings = 0;
+  const fallbackCycle = knownCycle && !checked.issues.some((issue2) => issue2.code === "GRAPH_CYCLE");
+  const issueCounts = fallbackCycle ? { GRAPH_CYCLE: 1 } : {};
+  let errors = fallbackCycle ? 1 : 0, warnings = 0;
   for (const { code, severity } of checked.issues) {
     const key2 = edgeAnalysisCodes.has(code) ? code : "OTHER";
     issueCounts[key2] = (issueCounts[key2] ?? 0) + 1;
@@ -60918,20 +60996,13 @@ function parseWorkflowInput(input2) {
 }
 function inspectWorkflowStructure(prompt) {
   const graph2 = normalizeWorkflow(prompt);
-  const active2 = /* @__PURE__ */ new Set(), done2 = /* @__PURE__ */ new Set();
-  function visit2(id2) {
-    if (active2.has(id2)) throw Error("\u5DE5\u4F5C\u6D41\u542B\u5FAA\u73AF\u5F15\u7528\u3002");
-    if (done2.has(id2)) return;
-    active2.add(id2);
-    for (const [key2, value] of Object.entries(graph2[id2].inputs)) if (Array.isArray(value)) {
+  for (const [id2, node2] of Object.entries(graph2)) {
+    for (const [key2, value] of Object.entries(node2.inputs)) if (Array.isArray(value)) {
       if (value.length !== 2 || typeof value[0] !== "string" || !Object.hasOwn(graph2, value[0]) || typeof value[1] !== "number" || !Number.isSafeInteger(value[1]) || value[1] < 0)
         throw Error(`\u8282\u70B9 ${id2}.${key2} \u7684\u8FDE\u7EBF\u5F15\u7528\u6216\u69FD\u4F4D\u65E0\u6548\u3002`);
-      visit2(value[0]);
     }
-    active2.delete(id2);
-    done2.add(id2);
   }
-  for (const id2 of Object.keys(graph2)) visit2(id2);
+  return findApiWorkflowCycle(graph2);
 }
 var PLAN_ID_LIMIT = 24;
 var safePlanNodeId = /^[a-zA-Z0-9_:-]{1,96}$/;
@@ -60991,7 +61062,8 @@ function effectiveVariant(row, catalog, outputNodes) {
     }
   }
   try {
-    inspectWorkflowStructure(effective);
+    const cycle = inspectWorkflowStructure(effective);
+    if (cycle) return { ...row, issue: { ...variantIssue("GRAPH_CYCLE", "\u5DE5\u4F5C\u6D41\u542B\u5FAA\u73AF\u5F15\u7528\uFF1B\u8BF7\u66F4\u6B63\u6807\u8BC6\u7684\u8FDE\u7EBF\u540E\u91CD\u65B0\u9A8C\u8BC1\u3002"), ...cycle } };
   } catch (error62) {
     return { ...row, issue: variantIssue("INVALID_STRUCTURE", error62) };
   }
@@ -61256,6 +61328,12 @@ function registerComfyTools(server, ctx) {
       }, [], true)
     };
   }
+  function requestWebSocketReconnect(target, signal) {
+    signal.throwIfAborted();
+    if (target.changed()) return target.staleReply();
+    ctx.ws.reconnectNow();
+    return jsonTextResult({ ok: true, action: "reconnect_ws", reconnectRequested: true, comfyUrl: target.endpoint, ws: ctx.ws.getStatus() });
+  }
   const pinUploadDevice = (expected) => {
     const endpoint = ctx.client.getBaseUrl(), selection = ctx.client.getEndpointSignal(), serial = epoch.value;
     const mismatch = endpointMismatch(expected, endpoint);
@@ -61403,7 +61481,7 @@ function registerComfyTools(server, ctx) {
       signal.throwIfAborted();
       const wf = pinnedWorkflow(ctx.store, expected, workflowId, false, false);
       const identity2 = { ok: true, id: wf.id, updatedAt: wf.updatedAt };
-      const catalogueToken = (key2, scope, evidence) => createHmac9("sha256", key2).update(JSON.stringify([wf.id, wf.updatedAt, scope, evidence])).digest("hex");
+      const catalogueToken = (key2, scope, evidence) => createHmac10("sha256", key2).update(JSON.stringify([wf.id, wf.updatedAt, scope, evidence])).digest("hex");
       if (view.kind === "parameters") {
         const parameterPage = workflowEditorParameterPage(wf.params, { ...view, kind: view.parameterKind }, void 0, wf.apiPrompt);
         const loadArea = wf.loadArea.slice(0, 32).flatMap(({ slotId, mediaType, label, nodeId, nodeType, inputName }) => [slotId, nodeId, nodeType, inputName].every((s) => typeof s === "string" && s.length <= 160 && s.length > 0) ? [{ slotId, mediaType, label: String(label ?? "").slice(0, 100), nodeId, nodeType, inputName }] : []);
@@ -61477,7 +61555,7 @@ function registerComfyTools(server, ctx) {
       issues: [...inspected.issues.map((i) => i.code === "MISSING_MODEL" ? { ...i, severity: "error" } : i), ...policy.errors.map((message) => ({ severity: "error", code: "LOCAL_POLICY", message })), ...policy.warnings.map((message) => ({ severity: "warning", code: "LOCAL_POLICY", message }))]
     };
   };
-  const revisionScopeForConnections = (id2, updatedAt, target, wantCatalog) => createHmac9("sha256", wantCatalog ? catalogueKey(target.selection) : editorRevisionKey).update(JSON.stringify(["workflow-connections", id2, updatedAt, target.serial, target.endpoint, wantCatalog])).digest("hex");
+  const revisionScopeForConnections = (id2, updatedAt, target, wantCatalog) => createHmac10("sha256", wantCatalog ? catalogueKey(target.selection) : editorRevisionKey).update(JSON.stringify(["workflow-connections", id2, updatedAt, target.serial, target.endpoint, wantCatalog])).digest("hex");
   async function durableEdgeDraft(proposedGraph, catalog, endpoint, id2, name) {
     let draft;
     try {
@@ -62216,7 +62294,7 @@ function registerComfyTools(server, ctx) {
     "comfyui_list_workflows",
     {
       title: "List Saved Workflows",
-      description: "Page through compact registered workflow records (nextOffset when more remain). Get exact parameter definitions and values from comfyui_get_workflow. When includeComfyUserData is true, the selected device's separate filename listing uses comfyUserDataOffset and comfyUserDataNextOffset; pin expectedComfyUrl when continuing it.",
+      description: "Page through compact registered workflow records (nextOffset when more remain). Get exact parameter definitions and values from comfyui_get_workflow. When includeComfyUserData is true, the selected device's separate filename listing uses comfyUserDataOffset and comfyUserDataNextOffset. Send comfyUserDataExpectedRevision from the previous page's comfyUserDataRevision and pin expectedComfyUrl to avoid mixing pages across devices or listing changes. comfyUserDataMayBeTruncated means more files may exist past the scan window. The revision does not validate any file contents.",
       annotations: { readOnlyHint: true, openWorldHint: false },
       inputSchema: external_exports.strictObject({
         category: external_exports.string().optional(),
@@ -62227,11 +62305,12 @@ function registerComfyTools(server, ctx) {
         includeComfyUserData: external_exports.boolean().optional().default(false),
         comfyUserDataOffset: external_exports.number().int().min(0).max(1e6).optional(),
         comfyUserDataLimit: external_exports.number().int().min(1).max(250).optional(),
+        comfyUserDataExpectedRevision: editorCursorSchema.describe("Optional filename-list revision from the previous Desktop userdata page. Only with includeComfyUserData:true."),
         expectedComfyUrl: expectedComfyUrlSchema
       })
     },
-    async ({ category, search, tag, includeComfyUserData, offset, limit, comfyUserDataOffset, comfyUserDataLimit, expectedComfyUrl }, extra) => {
-      if (!includeComfyUserData && (comfyUserDataOffset !== void 0 || comfyUserDataLimit !== void 0 || expectedComfyUrl !== void 0))
+    async ({ category, search, tag, includeComfyUserData, offset, limit, comfyUserDataOffset, comfyUserDataLimit, comfyUserDataExpectedRevision, expectedComfyUrl }, extra) => {
+      if (!includeComfyUserData && (comfyUserDataOffset !== void 0 || comfyUserDataLimit !== void 0 || comfyUserDataExpectedRevision !== void 0 || expectedComfyUrl !== void 0))
         return jsonTextResult({ code: "USERDATA_LIST_OPTION_CONFLICT", error: "Device and userdata paging options require includeComfyUserData:true." }, [], true);
       ctx.store.syncIfModifiedExternally();
       let workflows = ctx.store.listWorkflows();
@@ -62250,17 +62329,28 @@ function registerComfyTools(server, ctx) {
       let comfyUserData;
       if (includeComfyUserData) {
         const target = readbackSelection();
-        const mismatch = endpointMismatch(expectedComfyUrl, target.endpoint);
+        const { endpoint, selection, serial } = target;
+        const mismatch = endpointMismatch(expectedComfyUrl, endpoint);
         if (mismatch) return jsonTextResult(mismatch, [], true);
+        let files;
         try {
-          const files = await ctx.client.listUserDataWorkflows(target.signal(extra.signal));
-          comfyUserData = userDataWorkflowPage(files, comfyUserDataOffset ?? 0, comfyUserDataLimit ?? 100);
+          files = await ctx.client.listUserDataWorkflows(target.signal(extra.signal));
         } catch {
-          comfyUserData = { comfyUserDataWorkflows: [], comfyUserDataUnavailable: true };
         }
         extra.signal.throwIfAborted();
         if (target.changed()) return target.staleReply();
-        comfyUserData = { ...comfyUserData, comfyUserDataUrl: target.endpoint };
+        if (files === void 0 && comfyUserDataExpectedRevision !== void 0)
+          return jsonTextResult({ code: "USERDATA_CATALOG_UNAVAILABLE", error: "Cannot verify this Desktop filename continuation. Keep earlier pages separate and retry the read." }, [], true);
+        const page2 = files === void 0 ? { comfyUserDataWorkflows: [], comfyUserDataUnavailable: true } : userDataWorkflowPage(
+          files,
+          comfyUserDataOffset ?? 0,
+          comfyUserDataLimit ?? 100,
+          { key: catalogueKey(selection), endpoint, epoch: serial },
+          MAX_USERDATA_WORKFLOWS,
+          comfyUserDataExpectedRevision
+        );
+        if ("code" in page2) return jsonTextResult(page2, [], true);
+        comfyUserData = { ...page2, comfyUserDataUrl: endpoint };
       }
       return jsonTextResult({
         total: workflows.length,
@@ -62856,19 +62946,16 @@ function registerComfyTools(server, ctx) {
         return jsonTextResult({ ok: true, action, message: "Requested ComfyUI to unload cached models." });
       }
       if (action === "clear_pending_queue") {
-        const { receipt, ...res } = await ctx.jobManager.clearPendingQueueWithReceipt();
+        const { receipt, ...res } = await ctx.jobManager.clearPendingQueueWithReceipt(extra.signal);
         return queueControlResult({ action, ...res }, receipt);
       }
       if (action === "clear_history") return clearDeviceHistory(target, promptId, extra.signal);
       if (action === "interrupt_current") {
-        const { receipt, ...res } = await ctx.jobManager.interruptActiveWithReceipt();
+        const { receipt, ...res } = await ctx.jobManager.interruptActiveWithReceipt(extra.signal);
         return queueControlResult({ action, ...res }, receipt);
       }
       if (action === "reconnect_ws") {
-        ctx.ws.reconnectNow();
-        await ctx.jobManager.reconcileActiveJobs().catch(() => {
-        });
-        return jsonTextResult({ ok: true, action, ws: ctx.ws.getStatus() });
+        return requestWebSocketReconnect(target, extra.signal);
       }
       if (action === "save_userdata_workflow") {
         if (confirm !== true) throw Error("\u4FDD\u5B58\u5DE5\u4F5C\u6D41\u5230 ComfyUI Desktop \u9700\u8981\u660E\u786E\u786E\u8BA4 (confirm:true)\u3002");
@@ -63985,12 +64072,12 @@ function registerComfyTools(server, ctx) {
         return jsonTextResult({ ok: true, job: summarizeJobForModel(job2) });
       }
       if (action === "clear_pending_queue") {
-        const { receipt, ...res } = await ctx.jobManager.clearPendingQueueWithReceipt();
+        const { receipt, ...res } = await ctx.jobManager.clearPendingQueueWithReceipt(extra.signal);
         return queueControlResult(res, receipt);
       }
       if (action === "clear_history") return clearDeviceHistory(target, void 0, extra.signal);
       if (action === "interrupt_current") {
-        const { receipt, ...res } = await ctx.jobManager.interruptActiveWithReceipt();
+        const { receipt, ...res } = await ctx.jobManager.interruptActiveWithReceipt(extra.signal);
         return queueControlResult(res, receipt);
       }
       if (action === "delete_asset" && assetId) {
@@ -64322,7 +64409,7 @@ function registerComfyTools(server, ctx) {
         }
       }
     },
-    async ({ action, confirm, settings: rawPatch, branch, expectedCommitSha }) => {
+    async ({ action, confirm, settings: rawPatch, branch, expectedCommitSha }, extra) => {
       if (action === "check_update") {
         const res = await checkPluginUpdate({ dataDir: ctx.store.paths.dataDir, branch });
         return jsonTextResult(res);
@@ -64368,10 +64455,7 @@ function registerComfyTools(server, ctx) {
         return jsonTextResult({ ok: true, ...res, ws: ctx.ws.getStatus() });
       }
       if (action === "reconnect_ws") {
-        ctx.ws.reconnectNow();
-        await ctx.jobManager.reconcileActiveJobs().catch(() => {
-        });
-        return jsonTextResult({ ok: true, ws: ctx.ws.getStatus() });
+        return requestWebSocketReconnect(readbackSelection(), extra.signal);
       }
       return jsonTextResult({ error: "Unsupported settings action" }, [], true);
     }
@@ -64595,12 +64679,12 @@ function combinedRegistry(server, broker, ctx) {
     if (k === "get_workflow" && raw.includeGraph !== void 0 && raw.includePromptGraph !== void 0 && raw.includeGraph !== raw.includePromptGraph)
       return text2({ code: "WORKFLOW_OPTION_CONFLICT", error: "includeGraph \u4E0E includePromptGraph \u4E0D\u4E00\u81F4\uFF1B\u8BF7\u4EC5\u6307\u5B9A\u4E00\u4E2A\u5F00\u5173\u3002" }, true);
     function unsupportedLegacyRead() {
-      return raw.expectedWorkflowUpdatedAt !== void 0 || raw.expectedComfyUrl !== void 0 || raw.parameterView !== void 0 || raw.connectionView !== void 0 || raw.editorView !== void 0 || raw.includeNodeCandidates !== void 0 || k === "ui_workflow_action" && raw.action === "read_editor";
+      return raw.expectedWorkflowUpdatedAt !== void 0 || raw.expectedComfyUrl !== void 0 || raw.parameterView !== void 0 || raw.connectionView !== void 0 || raw.editorView !== void 0 || raw.includeNodeCandidates !== void 0 || raw.comfyUserDataExpectedRevision !== void 0 || k === "ui_workflow_action" && raw.action === "read_editor";
     }
     const legacyReadError = () => text2({
       code: "WORKFLOW_OPTION_UNSUPPORTED",
       submitted: false,
-      error: "\u65E7\u5DE5\u4F5C\u5BA4\u4E0D\u652F\u6301\u6B64\u539F\u751F\u6A21\u677F\u9009\u9879\uFF08\u8BBE\u5907\u6216\u7248\u672C\u7EA6\u675F\u3001\u53C2\u6570\u5206\u9875\u3001\u8FDE\u7EBF\u89C6\u56FE\u6216\u672C\u673A\u8282\u70B9\u7EBF\u7D22\uFF09\uFF1B\u672A\u6267\u884C\u3002\u8BF7\u5BFC\u5165\u539F\u751F\u5DE5\u4F5C\u6D41\u5E93\u540E\u518D\u4F7F\u7528\u3002"
+      error: "\u65E7\u5DE5\u4F5C\u5BA4\u4E0D\u652F\u6301\u6B64\u539F\u751F\u9009\u9879\uFF08\u8BBE\u5907\u6216\u7248\u672C\u7EA6\u675F\u3001\u53C2\u6570\u6216\u8BBE\u5907\u6587\u4EF6\u5206\u9875\u3001\u8FDE\u7EBF\u89C6\u56FE\u6216\u672C\u673A\u8282\u70B9\u7EBF\u7D22\uFF09\uFF1B\u672A\u6267\u884C\u3002\u8BF7\u6539\u7528\u539F\u751F\u5DE5\u4F5C\u6D41\u5E93\u3002"
     }, true);
     function unsupportedLegacyEvidence() {
       if (k === "get_job" && raw.reconcile === true)
@@ -65125,6 +65209,7 @@ function combinedRegistry(server, broker, ctx) {
       includeComfyUserData: a.includeComfyUserData,
       comfyUserDataOffset: a.comfyUserDataOffset,
       comfyUserDataLimit: a.comfyUserDataLimit,
+      comfyUserDataExpectedRevision: a.comfyUserDataExpectedRevision,
       expectedComfyUrl: a.expectedComfyUrl,
       offset: a.offset,
       limit: a.limit
@@ -65220,6 +65305,10 @@ function combinedRegistry(server, broker, ctx) {
       if (isJobs) {
         s.total = page2.total;
         s.offset = offset;
+        if (a.currentConversationOnly) {
+          s.conversationScopeAvailable = allowed;
+          if (!allowed) s.message = "\u5BBF\u4E3B\u672A\u63D0\u4F9B\u53EF\u4FE1\u7684\u5F53\u524D\u4F1A\u8BDD ID\uFF1B\u6CA1\u6709\u67E5\u8BE2\u5176\u4ED6\u4F1A\u8BDD\u3002";
+        }
         if (page2.rows.length && offset + page2.rows.length < page2.total) s.nextOffset = offset + page2.rows.length;
       }
     }

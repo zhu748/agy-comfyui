@@ -2,6 +2,7 @@ import { wirePromptSeeds } from "../../workflows/seed.js";
 import { terminalEvidence } from '../../shared/terminal-evidence.js';
 import { EventEmitter } from 'node:events';
 import { createHash, randomUUID } from 'node:crypto';
+import { setTimeout as pause } from 'node:timers/promises';
 import WebSocket, { type RawData } from 'ws';
 import { Store, type IndexedStoredJob } from './store.js';
 import { addScopedTextOutput, completeScopedTextOutputs, type ScopedTextArchive } from './text-output.js';
@@ -163,8 +164,8 @@ export class JobEngine extends EventEmitter {
   private previewWriters = new Map<string, Promise<void>>();
   private dirty = new Map<string, NodeJS.Timeout>();
   private saves = new Map<string, Promise<void>>();
-  private terminalChecks = new Map<string, { hint: boolean; promise: Promise<void> }>();
-  private outputRefreshes = new WeakMap<IndexedStoredJob, Promise<void>>();
+  private terminalChecks = new Map<string, { hint: boolean; selection: AbortSignal; promise: Promise<void> }>();
+  private outputRefreshes = new WeakMap<IndexedStoredJob, { selection: AbortSignal; promise: Promise<void> }>();
   private checks = new Map<string, { promise: Promise<void>; signal: AbortSignal }>();
   private recoveryAbort = new AbortController();
   private reconnectRecoveryAbort = new AbortController();
@@ -1272,28 +1273,30 @@ export class JobEngine extends EventEmitter {
   }
   private checkTerminal(s: IndexedStoredJob, hint: boolean) {
     if (done(s.job.status) || this.closed) return;
+    const selection = this.recoveryAbort.signal;
+    const current = () => !selection.aborted && !this.closed && s.server === this.base && !done(s.job.status);
     const prior = this.terminalChecks.get(s.job.id);
-    if (prior) {
+    if (prior?.selection === selection) {
       if (hint) prior.hint = true;
       return;
     }
-    const rec = { hint, promise: Promise.resolve() };
+    const rec = { hint, selection, promise: Promise.resolve() };
     this.terminalChecks.set(s.job.id, rec);
     rec.promise = (async () => {
       // execution_success is often sent just BEFORE /history is committed.
       const deadline = Date.now() + 1500;
       for (const ms of [0, 70, 180, 420, 650]) {
-        if (ms) await delay(Math.min(ms, Math.max(0, deadline - Date.now())));
-        if (this.closed || done(s.job.status)) return;
+        if (ms) await pause(Math.min(ms, Math.max(0, deadline - Date.now())), undefined, { signal: selection }).catch(() => {});
+        if (!current()) return;
         const remain = deadline - Date.now();
         if (remain <= 0) break;
         try {
-          if (await this.history(s, false, Math.max(1, Math.min(this.httpMs, 550, remain))) === 'terminal') return;
+          if (await this.history(s, false, Math.max(1, Math.min(this.httpMs, 550, remain)), selection) === 'terminal') return;
         } catch {
           /* one bounded window, even if HTTP itself stalls */
         }
       }
-      if (this.closed || done(s.job.status)) return;
+      if (!current()) return;
       if (rec.hint)
         this.setTerminal(
           s,
@@ -1307,7 +1310,9 @@ export class JobEngine extends EventEmitter {
         s.job.error = 'Execution ended without confirmed outcome. Reconnect to verify history.';
         this.changed(s, true);
       }
-    })().finally(() => this.terminalChecks.delete(s.job.id));
+    })().finally(() => {
+      if (this.terminalChecks.get(s.job.id) === rec) this.terminalChecks.delete(s.job.id);
+    });
   }
   private drainRecoveryHistory() {
     while (this.historyRunning < RECOVERY_HISTORY_LIMIT) {
@@ -1346,7 +1351,7 @@ export class JobEngine extends EventEmitter {
     const current = () => !this.closed && this.base === base && !signal.aborted;
     const observed = new Map(group.map((s) => [s, this.revisions.get(s) ?? 0]));
     const unchanged = (s: IndexedStoredJob) => current() && active(s) && !this.pendingHttp.has(s.job.id) &&
-      observed.get(s) === (this.revisions.get(s) ?? 0) && !this.terminalChecks.has(s.job.id);
+      observed.get(s) === (this.revisions.get(s) ?? 0) && this.terminalChecks.get(s.job.id)?.selection !== this.recoveryAbort.signal;
     const promise = (async () => {
       let queue: any;
       try {
@@ -1526,14 +1531,18 @@ export class JobEngine extends EventEmitter {
         !s.historyComplete && s.server === this.base) {
       // History enrichment is opportunistic. Previously recorded outputs
       // remain readable metadata even when the source server is now offline.
+      const selection = this.recoveryAbort.signal;
       let pending = this.outputRefreshes.get(s);
-      if (!pending) {
-        pending = this.history(s, true, this.httpMs, this.recoveryAbort.signal)
+      if (pending?.selection !== selection) {
+        const promise = this.history(s, true, this.httpMs, selection)
           .then(() => {}, () => {})
-          .finally(() => this.outputRefreshes.delete(s));
+          .finally(() => {
+            if (this.outputRefreshes.get(s)?.promise === promise) this.outputRefreshes.delete(s);
+          });
+        pending = { selection, promise };
         this.outputRefreshes.set(s, pending);
       }
-      await pending;
+      await pending.promise;
     }
     return clone(s.job);
   }
@@ -1599,10 +1608,15 @@ export class JobEngine extends EventEmitter {
     if (!s.job.promptId || s.server !== this.base || this.pendingHttp.has(id))
       throw Error('Cannot cancel a job with unconfirmed server or identity.');
     const pid = s.job.promptId;
+    const selection = this.recoveryAbort.signal;
+    const current = () => !selection.aborted && !this.closed && s.server === this.base && s.job.promptId === pid;
+    const preflight = signal ? AbortSignal.any([signal, selection]) : selection;
     const checkPreDispatch = () => {
+      if (!current()) throw Error('Job identity changed before cancellation.');
       signal?.throwIfAborted();
-      if (this.closed || s.server !== this.base || s.job.promptId !== pid)
-        throw Error('Job identity changed before cancellation.');
+    };
+    const checkReadback = () => {
+      if (!current()) throw Error('Device selection changed after the cancellation was sent. Check the original job before trying again.');
     };
     let queuedOnly = false;
     const mentions = (x: any) => Array.isArray(x) && x[1] === pid;
@@ -1614,7 +1628,8 @@ export class JobEngine extends EventEmitter {
       // A durable local record is not enough to authorize a current ComfyUI
       // queue mutation. Recheck ownership on both the initial and fallback path.
       checkPreDispatch();
-      const queue = await json(s.server, '/queue', { signal }, this.httpMs, 24 * 1024 * 1024);
+      const queue = await json(s.server, '/queue', { signal: preflight }, this.httpMs, 24 * 1024 * 1024)
+        .catch(error => { checkPreDispatch(); throw error; });
       if (done(s.job.status)) return 'terminal';
       checkPreDispatch();
       if (!validQueueRows(queue?.queue_running) || !validQueueRows(queue?.queue_pending))
@@ -1622,7 +1637,7 @@ export class JobEngine extends EventEmitter {
       const running = queue.queue_running.filter(mentions), pending = queue.queue_pending.filter(mentions);
       const live = [...running, ...pending];
       if (!live.length) {
-        if (await this.history(s, false, this.httpMs, signal) === 'terminal') return 'terminal';
+        if (await this.history(s, false, this.httpMs, preflight) === 'terminal') return 'terminal';
         checkPreDispatch();
         throw Error('No live queue entry confirms this job identity. No cancellation was sent.');
       }
@@ -1636,7 +1651,9 @@ export class JobEngine extends EventEmitter {
     const unconfirmed = async () => {
       // A timeout, broken reply, or server-side failure is not evidence that
       // the mutation did not reach ComfyUI. Read back once, never repeat it.
+      checkReadback();
       await this.recover({ target: s });
+      checkReadback();
       if (done(s.job.status)) return clone(s.job);
       throw Error('ComfyUI did not confirm cancellation. Check the job status; no cancellation was retried.');
     };
@@ -1651,6 +1668,7 @@ export class JobEngine extends EventEmitter {
         postJson({}),
         this.httpMs,
       );
+      checkReadback();
       if (!isObj(res) || typeof res.cancelled !== 'boolean')
         throw Error('ComfyUI did not confirm targeted cancellation.');
       declined = res.cancelled === false;
@@ -1668,6 +1686,7 @@ export class JobEngine extends EventEmitter {
       if (fallback === 'queued') {
         try {
           await json(s.server, '/queue', postJson({ delete: [pid] }), this.httpMs);
+          checkReadback();
         } catch (e) {
           if (possiblyDispatched(e)) return unconfirmed();
           throw e;
@@ -1684,7 +1703,9 @@ export class JobEngine extends EventEmitter {
         );
       }
     }
+    checkReadback();
     await this.recover({ target: s });
+    checkReadback();
     if (declined && !done(s.job.status))
       throw Error('ComfyUI did not confirm cancellation. Check the job status before trying again.');
     if (queuedOnly && s.job.status === 'running') {

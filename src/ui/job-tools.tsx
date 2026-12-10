@@ -1,6 +1,6 @@
 // The original Studio and inline card share the same rerun/recovery control.
 // A transport error is not evidence that a GPU submission failed.
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { ComfyJob, AssetRecord, UiLanguage } from "../shared/types.js";
 import { callServerJson, ServerToolError, type createStudioApp } from "./rpc.js";
 import { classifySubmission, jobSubmissionState, recordedRejection, type SubmissionLookup } from "./submission-recovery.js";
@@ -18,19 +18,21 @@ export function RetryJob({
   lang = "zh-CN",
   onRecorded,
   ledger,
+  currentTarget,
 }: {
   app: App | null;
   id: string;
   ledger: RetryLedger;
   lang?: UiLanguage;
   onRecorded: (job: { id: string; outcome: ReturnType<typeof jobSubmissionState>; error?: string }) => void;
+  currentTarget: () => boolean;
 }) {
   const [stage, setStage] = useState<RetryStage>(() => (ledger.has(id) ? "unknown" : "ready"));
   const [error, setError] = useState("");
   const intent = useRef(ledger.get(id)?.key || "");
   const busy = useRef(false);
   const alive = useRef(true);
-  useEffect(() => {
+  useLayoutEffect(() => {
     alive.current = true;
     return () => {
       alive.current = false;
@@ -38,9 +40,9 @@ export function RetryJob({
   }, []);
   const en = lang === "en";
   const request = async (lookup = false) => {
-    if (!app || busy.current || !intent.current) return;
+    if (!app || busy.current || !intent.current || !currentTarget()) return;
     const key = intent.current;
-    ledger.set(id, { key });
+    const existing = ledger.get(id);
     busy.current = true;
     setStage("pending");
     setError("");
@@ -51,6 +53,15 @@ export function RetryJob({
         lookup
           ? { idempotencyKey: key }
           : { action: "retry", jobId: id, idempotencyKey: key },
+        undefined,
+        () => {
+          if (!alive.current || !currentTarget() || ledger.get(id) !== existing) {
+            throw Error(en ? "The original job view changed; nothing was sent." : "原任务视图已切换；未发送请求。");
+          }
+          // Record only dispatched keys. Losing the view while waiting for a
+          // slot must not create a misleading "possibly submitted" attempt.
+          if (!lookup && !existing) ledger.set(id, {key});
+        },
       ).catch((error: unknown) => {
         // The MCP retry tool can report a proven ComfyUI rejection as a tool
         // error. Recover the actual newly recorded job, not a second submission.
@@ -61,14 +72,14 @@ export function RetryJob({
       const result = classifySubmission(r);
       if (result.state === "recorded" && "jobId" in result) {
         if (ledger.get(id)?.key === key) ledger.delete(id);
-        if (alive.current) {
+        if (alive.current && currentTarget()) {
           intent.current = "";
           setStage("ready");
           onRecorded({ id: result.jobId, outcome: jobSubmissionState(r), error: r.job?.error?.message });
         }
         return;
       }
-      if (!alive.current) return;
+      if (!alive.current || !currentTarget()) return;
       if (lookup && result.state === "unrecorded") {
         setStage("unrecorded");
         return;
@@ -79,7 +90,7 @@ export function RetryJob({
     } catch (e) {
       if (alive.current) {
         setError(e instanceof Error ? e.message : String(e));
-        setStage("unknown");
+        setStage(ledger.get(id)?.key === key ? "unknown" : "ready");
       }
     } finally {
       busy.current = false;
@@ -162,7 +173,7 @@ export function JobDetails({ app, id, summary, lang, onClose, onAsset }: DetailP
   const [reply, setReply] = useState<JobResponse | null>(null);
   const [assets, setAssets] = useState<AssetRecord[]>([]);
   const [error, setError] = useState("");
-  const [deviceRead, setDeviceRead] = useState<"busy" | "pending" | "checked">();
+  const [deviceRead, setDeviceRead] = useState<"busy" | "pending" | "checked" | "still-unresolved" | "reconciled">();
   const [revision, setRevision] = useState(0);
   const [n, setN] = useState(30);
   const close = useRef<HTMLButtonElement>(null);
@@ -170,10 +181,10 @@ export function JobDetails({ app, id, summary, lang, onClose, onAsset }: DetailP
   useEffect(() => {
     close.current?.focus();
   }, []);
-  const read = async (expectedTerminal?: ComfyJob["status"]) => {
+  const read = async (observedStatus?: ComfyJob["status"]) => {
     if (request.current?.reconcile) return;
     request.current?.controller.abort();
-    const current = {controller: new AbortController(), reconcile: expectedTerminal !== undefined};
+    const current = {controller: new AbortController(), reconcile: observedStatus !== undefined};
     request.current = current;
     const {signal} = current.controller;
     setError("");
@@ -182,7 +193,8 @@ export function JobDetails({ app, id, summary, lang, onClose, onAsset }: DetailP
     try {
       const r = await callServerJson<JobResponse>(app, "comfyui_get_job",
         { jobId: id, ...(current.reconcile ? {reconcile: true} : {}) }, signal);
-      if (current.reconcile && (r.job?.id !== id || r.job.status !== expectedTerminal))
+      if (current.reconcile && (r.job?.id !== id ||
+        observedStatus !== "unresolved" && r.job.status !== observedStatus))
         throw Error(t(lang, "terminalOutputMismatch"));
       if (r.job?.id !== id) throw Error("返回任务与所选任务不符。");
       if (signal.aborted) return;
@@ -200,7 +212,9 @@ export function JobDetails({ app, id, summary, lang, onClose, onAsset }: DetailP
         }
       }
       if (!signal.aborted && current.reconcile)
-        setDeviceRead(r.job.pendingTerminalOutputs ? "pending" : "checked");
+        setDeviceRead(observedStatus === "unresolved"
+          ? (r.job.status === "unresolved" ? "still-unresolved" : "reconciled")
+          : (r.job.pendingTerminalOutputs ? "pending" : "checked"));
     } catch (e) {
       if (!signal.aborted) {
         setDeviceRead(undefined);
@@ -216,7 +230,7 @@ export function JobDetails({ app, id, summary, lang, onClose, onAsset }: DetailP
   }, [app, id]);
   useEffect(() => {void read();}, [
     app, id, revision,
-    summary?.status === "completed", summary?.status === "failed", summary?.status === "canceled",
+    summary?.status === "completed", summary?.status === "failed", summary?.status === "canceled", summary?.status === "unresolved",
   ]);
   const job = displayedJob(summary?.id===id ? summary : undefined, reply?.job);
   // Only an exact local job read may advertise this operation; it is never
@@ -419,9 +433,17 @@ export function JobDetails({ app, id, summary, lang, onClose, onAsset }: DetailP
                   {t(lang, deviceRead === "busy" ? "checkingPartialOutputs" : "checkPartialOutputs")}
                 </button>
               )}
+              {reply?.job?.id === id && reply.job.status === "unresolved" && job.status === "unresolved" && (
+                <button class="btn sm" disabled={deviceRead === "busy"} onClick={() => void read("unresolved")}>
+                  {t(lang, "recheckResult")}
+                </button>
+              )}
             </div>
             {(deviceRead === "pending" || deviceRead === "checked") && (
               <p role="status">{t(lang, deviceRead === "pending" ? "partialOutputsPending" : "partialOutputsChecked")}</p>
+            )}
+            {(deviceRead === "still-unresolved" || deviceRead === "reconciled") && (
+              <p role="status">{t(lang, deviceRead === "still-unresolved" ? "stillUnresolved" : "reconciled")}</p>
             )}
           </>
         )}

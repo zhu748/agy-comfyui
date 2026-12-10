@@ -316,12 +316,42 @@ try {
     name:'Pinned Desktop round trip',autoValidate:true});
   assert.equal(imported.imported,true); assert.equal(imported.comfyUrl,endpoint);
   assert.equal(imported.validation.valid,true);
+  const listDesktop = {includeComfyUserData:true,comfyUserDataLimit:1,expectedComfyUrl:endpoint};
+  const firstListing=await call('list_workflows',listDesktop);
+  assert.deepEqual(firstListing.comfyUserDataWorkflows,[desktopFile]);
+  assert.match(firstListing.comfyUserDataRevision,/^[a-f0-9]{64}$/);
   const desktopCopy=await call('ui_workflow_action',{action:'save_comfy_userdata',workflowId:imported.workflow.id,
     expectedComfyUrl:endpoint,expectedWorkflowUpdatedAt:imported.workflow.updatedAt,format:'original',confirm:true});
   assert.notEqual(desktopCopy.savedPath,desktopPath);
   assert.deepEqual(await (await read('/api/userdata/'+encodeURIComponent(desktopCopy.savedPath))).json(),graph);
   assert.deepEqual(await (await read('/api/history')).json(),{});
   console.log('PASS real Desktop list → endpoint-pinned import → separate userdata file: original graph content preserved and no device job.');
+  // Official userdata has now acquired a second name. No inference about edits
+  // to an existing file is possible from a filename-only listing revision.
+  const staleListing=await client.callTool({name:'comfyui_list_workflows',arguments:{
+    ...listDesktop,comfyUserDataOffset:1,comfyUserDataExpectedRevision:firstListing.comfyUserDataRevision,
+  }});
+  assert.equal(staleListing.isError,true);
+  assert.equal((staleListing.structuredContent??JSON.parse(staleListing.content[0].text)).code,'USERDATA_CATALOG_CHANGED');
+  const newListing=await call('list_workflows',listDesktop);
+  assert.notEqual(newListing.comfyUserDataRevision,firstListing.comfyUserDataRevision);
+  assert.equal(newListing.comfyUserDataNextOffset,1);
+  const nextListing=await call('list_workflows',{...listDesktop,comfyUserDataOffset:newListing.comfyUserDataNextOffset,
+    comfyUserDataExpectedRevision:newListing.comfyUserDataRevision});
+  assert.equal(nextListing.comfyUserDataRevision,newListing.comfyUserDataRevision);
+  assert.deepEqual([...newListing.comfyUserDataWorkflows,...nextListing.comfyUserDataWorkflows],
+    [desktopFile,desktopCopy.savedPath.slice('workflows/'.length)].sort());
+  console.log('PASS real Desktop filename continuation: second save invalidated old revision; two fresh one-name pages reconstruct exact device list.');
+  const cyclic = {'1':{class_type:'ImageInvert',inputs:{image:['2',0]}},
+    '2':{class_type:'ImageInvert',inputs:{image:['1',0]}},
+    '3':{class_type:'SaveImage',inputs:{images:['2',0],filename_prefix:'unused-cycle'}}};
+  const cyclePlan = await call('validate_workflow',{workflowJson:cyclic,expectedComfyUrl:endpoint,includePlan:true});
+  assert.equal(cyclePlan.valid,false);
+  const cycleIssues=cyclePlan.issues.filter(i=>i.code==='GRAPH_CYCLE');
+  assert.equal(cycleIssues.length,1);
+  assert.ok(['1','2'].includes(cycleIssues[0].nodeId)); assert.equal(cycleIssues[0].inputName,'image');
+  assert.deepEqual(await (await read('/api/history')).json(),{});
+  console.log('PASS exact cyclic ImageInvert input identified with stock CPU node declarations; device history still empty.');
   // R23: one scalar cannot mean two different widths in a single override map.
   // On this real (initially empty) server check that both validation and dispatch
   // refuse the request without creating a prompt, including a queued prompt.

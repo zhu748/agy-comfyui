@@ -29,6 +29,25 @@ const matchesTool = (matcher, tool) => {
   try { return new RegExp(matcher).test(tool); } catch { return false; }
 };
 
+export const comfySidecarManifest = "sidecars/comfyui-watcher/sidecar.json";
+export const comfySidecarRuntime = "dist/sidecar.mjs";
+
+export function comfySidecarBindingErrors(definition) {
+  const label = comfySidecarManifest;
+  if (!isObject(definition)) return [label + " must contain a JSON object."];
+  const errors = [];
+  for (const key of ["display_name", "description"]) {
+    if (typeof definition[key] !== "string" || !definition[key].trim())
+      errors.push(label + " must define a non-empty " + key + ".");
+  }
+  if (definition.command !== "node" || !Array.isArray(definition.args) ||
+      definition.args.length !== 1 || definition.args[0] !== "../../" + comfySidecarRuntime)
+    errors.push(label + " must launch node ../../" + comfySidecarRuntime + " with no extra arguments.");
+  if (definition.restart_policy !== "on-failure")
+    errors.push(label + " must use the on-failure restart policy.");
+  return errors;
+}
+
 export function comfyHookBindingErrors(hooks) {
   const errors = [];
   // This is a release invariant, not a substitute for agy plugin validate's

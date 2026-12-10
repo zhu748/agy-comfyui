@@ -2,6 +2,15 @@ import { isApiLink } from "./graph.js";
 
 type Graph = Record<string, { class_type: string; inputs: Record<string, unknown>; _meta?: { title?: string } }>;
 
+// Offline hints for known core exporters only. This is never proof for
+// explicit output selection, which still requires the device's live flag.
+const coreMediaOutputs = new Set([
+  "SaveImage", "PreviewImage", "SaveAnimatedWEBP", "SaveAnimatedPNG", "SaveVideo",
+  "SaveWEBM", "SaveAudio", "SaveAudioMP3", "SaveAudioOpus", "SaveAudioAdvanced", "PreviewAudio",
+]);
+export const isKnownCoreMediaOutput = (classType: string) => coreMediaOutputs.has(classType);
+export const isKnownCoreOutput = (classType: string) => classType === "SaveLatent" || isKnownCoreMediaOutput(classType);
+
 export function listOutputNodes(prompt: Graph, catalog: Record<string, unknown>) {
   return Object.entries(prompt).flatMap(([id, node]) => {
     const def = Object.hasOwn(catalog, node.class_type) ? catalog[node.class_type] as { output_node?: boolean } : undefined;

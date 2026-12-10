@@ -1,4 +1,5 @@
 import { isApiLink } from "./graph.js";
+import { isKnownCoreOutput } from "./outputs.js";
 
 type WorkflowInputs = Record<string, { class_type: string; inputs: Record<string, unknown> }>;
 type PromptRole = "positive" | "negative";
@@ -37,11 +38,6 @@ export function conditioningTextFields(classType: string): readonly string[] {
 }
 // ComfyUI executes from output nodes, not every sampler included in an export.
 // Known core inputs suffice for offline imports; an explicit live flag wins.
-const coreOutputRoots = new Set([
-    'SaveImage', 'PreviewImage', 'SaveAnimatedWEBP', 'SaveAnimatedPNG', 'SaveVideo',
-    'SaveWEBM', 'SaveAudio', 'SaveAudioMP3', 'SaveAudioOpus', 'SaveAudioAdvanced',
-    'PreviewAudio', 'SaveLatent',
-]);
 const coreNonOutput = new Set([...textNodes, ...primitiveTextNodes, ...conditioningRoutes.keys(),
     'KSampler', 'KSamplerAdvanced', 'SamplerCustom', 'SamplerCustomAdvanced',
     'BasicGuider', 'CFGGuider', 'DualCFGGuider', 'PerpNegGuider', 'VAEDecode', 'VAEDecodeTiled']);
@@ -53,7 +49,7 @@ function outputAncestors(g: WorkflowInputs, info?: Record<string, unknown>): Set
         const def = info && Object.hasOwn(info, cls) ? info[cls] : undefined;
         const output = def && typeof def === 'object' && Object.hasOwn(def, 'output_node')
             ? (def as {output_node?: unknown}).output_node : undefined;
-        if (output === true || (output !== false && coreOutputRoots.has(cls))) pending.push(id);
+        if (output === true || (output !== false && isKnownCoreOutput(cls))) pending.push(id);
         else if (output !== false && !coreNonOutput.has(cls)) unknown.push(id);
     }
     // With no known output preserve snippet behavior. A partial catalog cannot

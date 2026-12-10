@@ -394,6 +394,36 @@ export function isApiLink(value: unknown): value is [sourceNodeId: string, sourc
     Number.isSafeInteger(value[1]) && value[1] >= 0;
 }
 
+/** Return one actual back edge, not a downstream node blocked by a cycle.
+ * Separate link syntax/scope checks report dangling inputs. Use an explicit
+ * stack so valid long dependency chains do not use the JS recursion limit. */
+export function findApiWorkflowCycle(graph: Record<string, { inputs: Record<string, unknown> }>) {
+  const done = new Set<string>(), active = new Set<string>();
+  const frames: Array<{ id: string; inputs: Iterator<[string, unknown]> }> = [];
+  const visit = (id: string) => {
+    active.add(id);
+    frames.push({ id, inputs: Object.entries(graph[id].inputs).values() });
+  };
+  for (const root of Object.keys(graph)) {
+    if (done.has(root)) continue;
+    visit(root);
+    while (frames.length) {
+      const { id, inputs } = frames.at(-1)!;
+      const next = inputs.next();
+      if (next.done) {
+        done.add(id);
+        active.delete(id);
+        frames.pop();
+        continue;
+      }
+      const [inputName, value] = next.value;
+      if (!isApiLink(value) || !Object.hasOwn(graph, value[0])) continue;
+      if (active.has(value[0])) return { nodeId: id, inputName };
+      if (!done.has(value[0])) visit(value[0]);
+    }
+  }
+}
+
 /**
  * Finds connected subgraph components in an API prompt graph (useful for splitting or inspecting multi-branch canvases).
  */

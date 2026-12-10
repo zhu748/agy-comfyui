@@ -1,5 +1,5 @@
 import { primitiveTextNodes, promptRoles, textNodes } from "../../workflows/conditioning.js";
-import { identifyWorkflowSource, isApiLink } from "../../workflows/graph.js";
+import { findApiWorkflowCycle, identifyWorkflowSource, isApiLink } from "../../workflows/graph.js";
 import { DYNAMIC_COMBO_V3, dynamicComboChoiceSlots, dynamicComboOptions, selectedDynamicComboInputs } from "../../workflows/input-schema.js";
 import { isSeedInput, isTextSamplingSeed, parseWorkflowJson, seedInteger, validateSeedForInputSpec } from "../../workflows/seed.js";
 /** Plain JSON API prompts, never executable files or Comfy frontend widget guesses. */
@@ -466,7 +466,6 @@ export function validateWorkflow(raw: unknown, info?: ObjectInfo, options: Valid
     if (!liveValidated)
         warnings.push('未核对运行中 ComfyUI 的 /object_info；此结果仅为静态检查。');
     const extra = new Set(options.trustedClasses ?? []);
-    const hasEdges = new Map<string, string[]>();
     let outputSeen = false, outputMeta = false;
     for (const [id, n] of Object.entries(g)) {
         const cls = n.class_type, prefix = '#' + id + ' (' + cls + ')';
@@ -496,8 +495,6 @@ export function validateWorkflow(raw: unknown, info?: ObjectInfo, options: Valid
         for (const k of required)
             if (!own(n.inputs, k))
                 add(prefix + ' 缺少必填 ' + k + '。');
-        const edges: string[] = [];
-        hasEdges.set(id, edges);
         for (const [k, v] of Object.entries(n.inputs)) {
             const loc = prefix + '.' + k;
             const { type, options: choice, meta } = getSpec(fields[k]);
@@ -523,7 +520,6 @@ export function validateWorkflow(raw: unknown, info?: ObjectInfo, options: Valid
                     add(loc + '：连线的源节点或槽位格式无效。');
                     continue;
                 }
-                edges.push(v[0]);
                 const parent = g[v[0]]!, outputs = nodeSchema(info, parent.class_type)?.output;
                 if (Array.isArray(outputs)) {
                     if (v[1] >= outputs.length)
@@ -578,16 +574,7 @@ export function validateWorkflow(raw: unknown, info?: ObjectInfo, options: Valid
         if (err)
             add(p.key + '：' + err);
     }
-    const visited = new Set<string>(), active = new Set<string>();
-    function dfs(id: string): boolean { if (active.has(id))
-        return false; if (visited.has(id))
-        return true; active.add(id); for (const src of hasEdges.get(id) ?? [])
-        if (!dfs(src))
-            return false; active.delete(id); visited.add(id); return true; }
-    for (const id of Object.keys(g))
-        if (!dfs(id)) {
-            add('工作流含循环引用。');
-            break;
-        }
+    if (findApiWorkflowCycle(g))
+        add('工作流含循环引用。');
     return { valid: errors.length === 0, errors, warnings, liveValidated };
 }

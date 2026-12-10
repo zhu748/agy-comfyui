@@ -1,3 +1,5 @@
+import { createHmac } from 'node:crypto';
+
 // Saved-workflow listings are inventories, not copies of saved parameters.
 // Keep exact actionable identifiers; never replace an oversized key with an
 // invented prefix a later get_workflow or execution request cannot use.
@@ -34,10 +36,18 @@ export function boundWorkflowPage(rows:Row[]) {
   return rows.slice(0,end);
 }
 
-export function userDataWorkflowPage(filenames:string[], offset:number, limit:number) {
-  // Names are relative and exact. Sort independently of filesystem listing
-  // order, but do not claim this mutable remote directory is a snapshot.
+export const userDataCatalogChanged = () => ({code:'USERDATA_CATALOG_CHANGED',
+  error:'The Desktop workflow filename listing or device selection changed. Drop the previous page and restart at comfyUserDataOffset:0.'});
+
+export function userDataWorkflowPage(filenames:string[], offset:number, limit:number,
+  scope:{key:Buffer;endpoint:string;epoch:number}, maxObserved:number, expectedRevision?:string) {
+  // Names are relative and exact. The revision describes only the observed
+  // filename listing; it never proves that the contents of a file are unchanged.
   const ordered=[...filenames].sort();
+  const digest=createHmac('sha256',scope.key).update(JSON.stringify(['userdata-workflow-filenames/v1',scope.endpoint,scope.epoch]));
+  for(const filename of ordered)digest.update('\n').update(JSON.stringify(filename));
+  const comfyUserDataRevision=digest.digest('hex');
+  if(expectedRevision!==undefined&&expectedRevision!==comfyUserDataRevision)return userDataCatalogChanged();
   let i=offset,bytes=0,omitted=0;
   const rows:string[]=[];
   for(;i<ordered.length&&i<offset+limit;i++){
@@ -46,6 +56,7 @@ export function userDataWorkflowPage(filenames:string[], offset:number, limit:nu
     if(bytes+cost>32*1024)break;
     bytes+=cost;rows.push(ordered[i]);
   }
-  return {comfyUserDataWorkflows:rows,comfyUserDataOffset:offset,comfyUserDataListedCount:ordered.length,
+  return {comfyUserDataWorkflows:rows,comfyUserDataOffset:offset,comfyUserDataListedCount:ordered.length,comfyUserDataRevision,
+    ...(ordered.length>=maxObserved?{comfyUserDataMayBeTruncated:true}:{}),
     ...(i<ordered.length?{comfyUserDataNextOffset:i}:{}),...(omitted?{comfyUserDataOmittedCount:omitted}:{})};
 }

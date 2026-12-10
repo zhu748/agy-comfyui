@@ -193,7 +193,7 @@ export class ExternalAttachSelectionError extends Error {
 export interface QueueMutationReceipt {
   requestStatus: "not_sent" | "unconfirmed" | "acknowledged" | "rejected" | "not_needed";
   verificationStatus: "not_checked" | "confirmed" | "still_active" | "inconclusive" | "failed";
-  reason: "preflight_failed" | "endpoint_changed" | "submission_unresolved" | "queue_already_empty" |
+  reason: "preflight_failed" | "endpoint_changed" | "request_aborted" | "submission_unresolved" | "queue_already_empty" |
     "write_unconfirmed" | "write_rejected" | "verification_failed" | "original_prompts_still_present" |
     "queue_readback_confirmed" | "target_already_terminal" | "target_not_in_queue" | "target_declined" |
     "target_terminal" | "target_still_active" | "target_not_verified" | "target_identity_conflict" | "pending_removal_observed" | "no_running_target";
@@ -692,36 +692,42 @@ export class JobManager extends EventEmitter {
     return { clearedQueuedJobs: result.clearedQueuedJobs };
   }
 
-  async clearPendingQueueWithReceipt(): Promise<{ clearedQueuedJobs: number; receipt: QueueMutationReceipt }> {
-    const { clearedQueuedJobs, receipt } = await this.clearPendingQueueResult();
+  async clearPendingQueueWithReceipt(signal?: AbortSignal): Promise<{ clearedQueuedJobs: number; receipt: QueueMutationReceipt }> {
+    const { clearedQueuedJobs, receipt } = await this.clearPendingQueueResult(signal);
     return { clearedQueuedJobs, receipt };
   }
 
-  private async clearPendingQueueResult(): Promise<{ clearedQueuedJobs: number; receipt: QueueMutationReceipt; error?: unknown }> {
+  private async clearPendingQueueResult(signal?: AbortSignal): Promise<{ clearedQueuedJobs: number; receipt: QueueMutationReceipt; error?: unknown }> {
     const endpoint = this.client.getBaseUrl();
     const target = { endpoint };
     const connection = this.client.getEndpointSignal?.();
     const epoch = this.identityEpoch;
     const sameTarget = () => !connection?.aborted && endpoint === this.client.getBaseUrl() && epoch === this.identityEpoch;
-    const endpointChanged = () => Error("ComfyUI endpoint changed before queue clear; no clear request was sent.");
+    const assertBeforeDispatch = () => {
+      if (!sameTarget()) throw Error("ComfyUI endpoint changed before queue clear; no clear request was sent.");
+      signal?.throwIfAborted();
+    };
     const pending = new Map<string, ComfyQueueResponse["queue_pending"][number] | null>();
     try {
-      const queue = await this.client.getQueue();
-      if (!sameTarget()) throw endpointChanged();
+      assertBeforeDispatch();
+      const queue = await this.client.getQueue(signal);
+      assertBeforeDispatch();
       for (const row of queue.queue_pending) pending.set(row[1], pending.has(row[1]) ? null : row);
       for (const row of queue.queue_running) if (pending.has(row[1])) pending.set(row[1], null);
     } catch (error) {
       return { clearedQueuedJobs: 0, error,
         receipt: { ...target, requestStatus: "not_sent", verificationStatus: "not_checked",
-          reason: sameTarget() ? "preflight_failed" : "endpoint_changed", diagnostic: mutationDiagnostic("preflight", error) } };
+          reason: !sameTarget() ? "endpoint_changed" : signal?.aborted ? "request_aborted" : "preflight_failed",
+          diagnostic: mutationDiagnostic("preflight", error) } };
     }
     if (!pending.size) return { clearedQueuedJobs: 0,
       receipt: { ...target, requestStatus: "not_needed", verificationStatus: "confirmed", reason: "queue_already_empty" } };
     try {
-      await this.client.clearPendingQueue(() => { if (!sameTarget()) throw endpointChanged(); });
+      await this.client.clearPendingQueue(assertBeforeDispatch, signal);
     } catch (error) {
       const receipt = mutationWriteFailure(target, error);
       if (receipt.requestStatus === "not_sent" && !sameTarget()) receipt.reason = "endpoint_changed";
+      else if (receipt.requestStatus === "not_sent" && signal?.aborted) receipt.reason = "request_aborted";
       return { clearedQueuedJobs: 0, error, receipt };
     }
     let clearedQueuedJobs = 0;
@@ -779,23 +785,25 @@ export class JobManager extends EventEmitter {
     return result;
   }
 
-  async interruptActiveWithReceipt(): Promise<Omit<InterruptResult, "error">> {
-    const {error: _error, ...result} = await this.interruptActiveResult();
+  async interruptActiveWithReceipt(signal?: AbortSignal): Promise<Omit<InterruptResult, "error">> {
+    const {error: _error, ...result} = await this.interruptActiveResult(signal);
     return result;
   }
 
-  private async interruptActiveResult(): Promise<InterruptResult> {
+  private async interruptActiveResult(signal?: AbortSignal): Promise<InterruptResult> {
     const endpoint = this.client.getBaseUrl();
     const connection = this.client.getEndpointSignal?.();
     const epoch = this.identityEpoch;
     const sameTarget = () => !connection?.aborted && endpoint === this.client.getBaseUrl() && epoch === this.identityEpoch;
     const assertBeforeDispatch = () => {
       if (!sameTarget()) throw Error("ComfyUI endpoint changed before interrupt; no interrupt request was sent.");
+      signal?.throwIfAborted();
     };
     let promptId: string | undefined;
     let job: ComfyJob | undefined;
     try {
-      const queue = await this.client.getQueue();
+      assertBeforeDispatch();
+      const queue = await this.client.getQueue(signal);
       assertBeforeDispatch();
       const row = queue.queue_running[0];
       if (queue.queue_running.length > 1 || (row && queue.queue_pending.some(candidate => candidate[1] === row[1])))
@@ -811,16 +819,18 @@ export class JobManager extends EventEmitter {
       }
     } catch (error) {
       return {error, receipt:{endpoint,requestStatus:"not_sent",verificationStatus:"not_checked",
-        reason:!sameTarget()?"endpoint_changed":error instanceof ComfyQueueIdentityError?"target_identity_conflict":"preflight_failed",
+        reason:!sameTarget()?"endpoint_changed":signal?.aborted?"request_aborted":
+          error instanceof ComfyQueueIdentityError?"target_identity_conflict":"preflight_failed",
         diagnostic:mutationDiagnostic("preflight",error)}};
     }
     if (!promptId) return {receipt:{endpoint,requestStatus:"not_needed",verificationStatus:"confirmed",reason:"no_running_target"}};
     const target = {endpoint,promptId};
     try {
-      await this.client.interruptActive(promptId, assertBeforeDispatch);
+      await this.client.interruptActive(promptId, assertBeforeDispatch, signal);
     } catch (error) {
       const receipt = mutationWriteFailure(target,error);
       if (receipt.requestStatus === "not_sent" && !sameTarget()) receipt.reason = "endpoint_changed";
+      else if (receipt.requestStatus === "not_sent" && signal?.aborted) receipt.reason = "request_aborted";
       return {error,receipt};
     }
     try {
@@ -1569,7 +1579,8 @@ export class JobManager extends EventEmitter {
     const history = response && Object.hasOwn(response, promptId) ? response[promptId] : undefined;
     if (!running && rank < 0 && !history) throw Error("在当前设备队列和历史中找不到此 prompt_id。");
     const row = running || pending.rows[rank] || history?.prompt;
-    if (Array.isArray(row) && row[1] !== promptId) throw Error("设备未能证实该 prompt_id。");
+    if ((history && Object.hasOwn(history, "prompt") && !Array.isArray(row)) ||
+        (Array.isArray(row) && row[1] !== promptId)) throw Error("设备未能证实该 prompt_id。");
     const meta = row?.[3] as { client_id?: unknown } | undefined;
     const clientId = typeof meta?.client_id === "string" ? meta.client_id : "";
     const status = running ? "running" : rank >= 0 ? "queued" : "unresolved";

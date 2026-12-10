@@ -111,7 +111,7 @@ const MAX_UPLOAD_RECEIPT_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_MEDIA_BYTES = 256 * 1024 * 1024;
 const MAX_USERDATA_LIST_BYTES = 8 * 1024 * 1024;
 const MAX_USERDATA_WORKFLOW_BYTES = 32 * 1024 * 1024;
-const MAX_USERDATA_WORKFLOWS = 200;
+export const MAX_USERDATA_WORKFLOWS = 200;
 const contentMime = (res: Response) => res.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
 const isHtml = (mime?: string) => mime === "text/html" || mime === "application/xhtml+xml";
 const isJson = (mime?: string) => mime === "application/json" || !!mime?.endsWith("+json");
@@ -256,25 +256,29 @@ export class ComfyClient {
     timeoutMs = 15000,
     allowApiPrefixFallback = true,
     onDispatch?: () => void,
+    beforeDispatchSignal?: AbortSignal,
   ): Promise<Response> {
     const timeout = AbortSignal.timeout(timeoutMs);
     const endpointSignal = this.getEndpointSignal();
     const signal = AbortSignal.any(init.signal ? [endpointSignal, timeout, init.signal] : [endpointSignal, timeout]);
+    // Route negotiation is cancellable without detaching from an already
+    // dispatched mutation and losing its acknowledgement.
+    const preflight = beforeDispatchSignal ? AbortSignal.any([signal, beforeDispatchSignal]) : signal;
     const selectedBase = this.baseUrl;
     const selectedRevision = this.endpointRevision;
     const isRead = ["GET", "HEAD"].includes(
       (init.method || "GET").toUpperCase(),
     );
-    signal.throwIfAborted();
+    preflight.throwIfAborted();
     if (!isRead && !this.routeKnown) {
       // Prefix negotiation is read-only: never re-POST a generation or an upload on 404.
       try {
-        await this.getSystemStats(signal);
+        await this.getSystemStats(preflight);
       } catch (error) {
-        signal.throwIfAborted();
+        preflight.throwIfAborted();
         // Older proxies may only expose /queue. Verify its schema before any write.
         try {
-          await this.readQueue(signal, true);
+          await this.readQueue(preflight, true);
         } catch {
           throw error;
         }
@@ -286,7 +290,7 @@ export class ComfyClient {
     }
     {
       const url = this.buildUrl(route);
-      signal.throwIfAborted();
+      preflight.throwIfAborted();
       onDispatch?.();
       const res = await fetch(url, {
         ...init,
@@ -481,8 +485,16 @@ export class ComfyClient {
     );
     if (!history || typeof history !== "object" || Array.isArray(history))
       throw new ComfyClientError("Endpoint did not return a valid ComfyUI history.");
-    if (promptId && !Object.hasOwn(history, promptId) && Object.keys(history).length)
-      throw new ComfyClientError("ComfyUI returned unrelated history; this prompt's absence is not verified.");
+    if (promptId) {
+      if (!Object.hasOwn(history, promptId)) {
+        if (Object.keys(history).length)
+          throw new ComfyClientError("ComfyUI returned unrelated history; this prompt's absence is not verified.");
+      } else {
+        const entry = history[promptId];
+        if (!entry || typeof entry !== "object" || Array.isArray(entry))
+          throw new ComfyClientError("ComfyUI returned an invalid history record for this prompt.");
+      }
+    }
     return history;
   }
 
@@ -591,11 +603,11 @@ export class ComfyClient {
     return this.queueMutation("/api/jobs/" + encodeURIComponent(promptId) + "/cancel", {}, true, beforeDispatch);
   }
 
-  async clearPendingQueue(beforeDispatch?: () => void): Promise<void> {
-    await this.queueMutation("/queue", { clear: true }, false, beforeDispatch);
+  async clearPendingQueue(beforeDispatch?: () => void, signal?: AbortSignal): Promise<void> {
+    await this.queueMutation("/queue", { clear: true }, false, beforeDispatch, signal);
   }
 
-  private async queueMutation(route: string, body: Record<string, unknown>, targeted = false, beforeDispatch?: () => void): Promise<boolean> {
+  private async queueMutation(route: string, body: Record<string, unknown>, targeted = false, beforeDispatch?: () => void, beforeDispatchSignal?: AbortSignal): Promise<boolean> {
     let dispatched = false;
     const noGlobal = targeted ? "；未调用全局中断。" : "";
     try {
@@ -606,7 +618,7 @@ export class ComfyClient {
       }, targeted ? 10000 : 15000, !targeted, () => {
         beforeDispatch?.();
         dispatched = true;
-      });
+      }, beforeDispatchSignal);
       const status = response.status;
       if (!response.ok) {
         // Keep the original HTTP status and a bounded body for internal callers,
@@ -645,8 +657,8 @@ export class ComfyClient {
     }
   }
 
-  async interruptActive(promptId?: string, beforeDispatch?: () => void): Promise<void> {
-    await this.queueMutation("/interrupt", promptId ? { prompt_id: promptId } : {}, false, beforeDispatch);
+  async interruptActive(promptId?: string, beforeDispatch?: () => void, signal?: AbortSignal): Promise<void> {
+    await this.queueMutation("/interrupt", promptId ? { prompt_id: promptId } : {}, false, beforeDispatch, signal);
   }
 
   async freeMemory(unloadModels = true, freeMemory = true): Promise<void> {
@@ -1025,11 +1037,24 @@ export class ComfyClient {
   async listUserDataWorkflows(requestSignal?: AbortSignal): Promise<string[]> {
     const selection = this.getEndpointSignal();
     const signal = requestSignal ? AbortSignal.any([requestSignal, selection]) : selection;
-    const readListing = async (route: string, allowLegacyFallback = false) => {
+    const readListing = async (route: string, version: "v2" | "v1") => {
+      const allowLegacyFallback = version === "v2";
       const res = await this.requestRaw(route, { signal }, 8000, false);
       if (!res.ok) {
-        await res.body?.cancel().catch(() => {});
-        if ([400, 404, 405, 501].includes(res.status)) return undefined;
+        if (res.status === 404) {
+          // Official UserManager distinguishes a missing directory from a
+          // generic route/proxy 404. Do not invent an empty listing for the latter.
+          const miss = await readBounded(res, 128).catch(error => {
+            signal.throwIfAborted();
+            if (!(error instanceof ComfyResponseTooLargeError)) throw error;
+            return undefined;
+          });
+          signal.throwIfAborted();
+          if (miss?.toString("utf8").trim() === (version === "v2" ? "Requested path not found" : "Directory not found")) return [];
+        } else {
+          await res.body?.cancel().catch(() => {});
+        }
+        if (allowLegacyFallback && [400, 404, 405, 501].includes(res.status)) return undefined;
         throw new ComfyClientError(`ComfyUI workflow listing failed (HTTP ${res.status}).`, res.status);
       }
       const body = await readBounded(res, MAX_USERDATA_LIST_BYTES);
@@ -1064,11 +1089,12 @@ export class ComfyClient {
 
     // Upstream v2 already walks the full directory tree. Older installs need
     // the explicit recurse flag on v1; do not re-query each listed directory.
-    const v2 = await readListing("/api/v2/userdata?path=workflows", true);
+    const v2 = await readListing("/api/v2/userdata?path=workflows", "v2");
     if (v2) return files(v2);
     signal.throwIfAborted();
-    const v1 = await readListing("/api/userdata?dir=workflows&recurse=true");
-    return v1 ? files(v1) : [];
+    const v1 = await readListing("/api/userdata?dir=workflows&recurse=true", "v1");
+    if (!v1) throw new ComfyClientError("ComfyUI workflow listing is unavailable.");
+    return files(v1);
   }
 
   async getUserDataFile(relPath: string, requestSignal?: AbortSignal): Promise<string> {

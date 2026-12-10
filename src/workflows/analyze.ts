@@ -8,12 +8,13 @@ import type {
 } from "../shared/types.js";
 import { sanitizeSlug } from "../config/paths.js";
 import { convertWorkflowToApi } from "./convert.js";
-import { detectWorkflowFormat, isApiLink } from "./graph.js";
+import { detectWorkflowFormat, findApiWorkflowCycle, isApiLink } from "./graph.js";
 import { alignInstalledModelOptions, resolveInstalledModelName, safeComfyName } from "../scoped/library/graph.js";
 import { resolveWorkflowInputSpec } from "./input-schema.js";
 export { alignInstalledModelOptions };
 import { isWindowsDeviceName } from "./reference-name.js";
 import { enrichWorkflowParamsLive, extractWorkflowParams } from "./params.js";
+import { isKnownCoreMediaOutput, isKnownCoreOutput } from "./outputs.js";
 
 const OUTPUT_NODE_PATTERNS = /SaveImage|PreviewImage|SaveAnimated|SaveVideo|SaveAudio|PreviewAudio|VHS_VideoCombine/i;
 
@@ -243,8 +244,8 @@ export function validateWorkflow(
     }
 
     const def = ctx.objectInfo && Object.hasOwn(ctx.objectInfo, classType) ? ctx.objectInfo[classType] : undefined;
-    const mediaOutput = def?.output_node !== false && OUTPUT_NODE_PATTERNS.test(classType);
-    knownOutput ||= mediaOutput || def?.output_node === true;
+    const mediaOutput = def?.output_node !== false && (isKnownCoreMediaOutput(classType) || OUTPUT_NODE_PATTERNS.test(classType));
+    knownOutput ||= mediaOutput || def?.output_node === true || (def?.output_node !== false && isKnownCoreOutput(classType));
     if (mediaOutput) detectedMediaOutputs.push(`${classType}#${nodeId}`);
 
     if (hasCatalog && !def) {
@@ -334,6 +335,16 @@ export function validateWorkflow(
         }
       }
     }
+  }
+
+  const cycle = findApiWorkflowCycle(apiPrompt);
+  if (cycle) {
+    issues.push({
+      severity: "error",
+      code: "GRAPH_CYCLE",
+      ...cycle,
+      message: `Node ${cycle.nodeId}.${cycle.inputName} closes a workflow cycle. Fix the connection in ComfyUI and export the corrected graph.`,
+    });
   }
 
   if (!knownOutput && nodeEntries.length > 0) {

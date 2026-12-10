@@ -1,3 +1,24 @@
+# 第三十轮：从设备目录到公开校验与安装收据
+
+本次连续审查第 16 轮；接续项目历史编号 29，不覆盖较早的第 16 轮。基线 `8030784feacca1b654a5eede5adff9f65828a878`。从 Git 索引盘点 **377 项**：100 个 `src/`、20 个 `scripts/`、199 个 `tests/`、7 个已构建文件、19 个 `docs/`，其余 32 项包括四种宿主配置、规则/技能、样例、PS 入口和 CI。按入口分为五条独立代码与测试分区，再在同一提交候选上串行验收。列为“审阅”不是声称每条分支都用真机执行过。
+
+| 范围和文件 | 审阅/执行的场景；没有覆盖什么 |
+| --- | --- |
+| `src/mcp/` 18 项（server、tools、scoped 注册/分发、call-scope、ui-bridge、目录/模型/节点/参数/回执/媒体文字与 UI 摘要），`src/merged/` 10 项（context、projection、workflow-identity、submissions、receipts、guarded-ui、ui-events、目录/节点授权和旧媒体） | 检查 stdio 注册、显式旧工作室和原生参数转换、前台撤回、目录/节点版本、作业归属和已关联媒体边界。新 SDK 用例涵盖双入口撤回、目录 v2→v1、HTTP 不可证实、保持同名数的目录改动、A→B→A、中止续页、缺少可信当前会话 ID、选定独立输出。兼容媒体的旧分片仍不是文件内容版本证明。 |
+| `src/workflows/` 15 项（graph、convert、conditioning、analyze、outputs、params、input-schema、parameter-page、seed、connection-view、edge-draft、node-dependencies、reference-name、transfer、skillpack）及 `src/scoped/library/{graph,index}`、`src/comfyui/discovery`、5 张示例图 | 审阅 UI/API/子图转换和裁剪、输出/提示词来源、动态选项、模型/精确 Seed、媒体引用、编辑/依赖和发现。基线本地校验对两个互引 ImageInvert 节点报 valid:true 和空问题表，SaveWEBM/SaveLatent 报没有输出。修后明确报真实回边，长 12,000 节点纯结构检查不爆栈；孤立的环不污染已证明的独立执行分支。显式选输出仍依赖实时声明，不把自定义节点当成已测试。 |
+| `src/comfyui/{client,queue-readback,ws-monitor,system-stats}`、`src/jobs/{job-manager,managed-batches,batch-terminal,text-retention}`、`src/store/store`、`src/shared/` | 审阅 HTTP 挂载探测/写前检查、队列排名、WS 归属、幂等和状态修复、媒体/文字留存、锁与通知领取。真实回环 HTTP 夹具阻塞首次队列读及后续挂载发现：撤回后没有清队列/中断 POST。历史不是对象或所给元组不符时不预留编号，正常记录可关联。已派发的网络操作不冒充可撤销事务；未测试多机共享文件系统。 |
+| `src/scoped/{contracts,configure,engine/*,service/*,hook}`，`src/sidecar/main` 和可选定义 | 审阅旧服务权限与关闭顺序、订阅、队列/历史重连、持久化、会话绑定和通知领取。公开引擎的 HTTP/WS 夹具证明离开原设备后不会凭旧 WS 成功提示完成任务，重选原地址也不会续用旧的取消前置检查；新操作可在原设备正常核对。旧工作室服务本已有“有作业后不改绑定”的额外约束；不把引擎反例夸成该服务的公开切机能力。未发起真实 Sidecar 投递。 |
+| 全部 17 个 `src/ui/`（studio、inline-card、job-tools、rpc、device-queue、工作流编辑/回读、批次、媒体、提交恢复、文字/候选、翻译/图标/样式），`src/hooks/main`、`hooks.json`、`rules/` 和技能 | Chromium 用真实构建的 HTML 与受控 MCP Apps 父页，核对调用槽满后离开队列、外部作业换提示或换设备、对“结果未明”的单项主动回读、通知草稿/分页变化、同 ID 归档换文件。5 项专测均以是否真的派发及其确切参数作证。Hook 的 stdio 界限、bind_chat 和受限卡另有回归；不把测试父页当已登录 AGY。 |
+| `src/config/{paths,updater,bundle-checksums,bundle-update,managed-backup}`；根 PS、所有 `scripts/`（Build/Test/包快照/校验/Windows 管理、恢复、探测、验收脚本），`.github/workflows/ci.yml`、package/lock、manifest/示例/文档/许可证、发行 dist | 核对更新分支/提交与恢复、Git/源码包成员、SHA 清单、真实启动入口、注册收据及默认/可选 Sidecar。旧基线的三个失败场景（损坏清单本地诊断、错误 Sidecar 接线、官方失败原因丢失）已分别证明；Node 24/22 的平台定向各 21/21。Windows CI 增加相关便携测试。本轮未在 Windows/PowerShell、实际 AGY 图形界面或 GPU 上运行。 |
+
+**独立设备证据。** 固定[官方 ComfyUI 0.48.0](https://github.com/Comfy-Org/ComfyUI/tree/96489a738aa2b10cf8505d63348543d5d9e0595a)，临时 HOME，隔离回环 CPU，不装模型，禁用第三方节点。从 SDK 启动 stdio，在 [Desktop 用户目录接口](https://github.com/Comfy-Org/ComfyUI/blob/96489a738aa2b10cf8505d63348543d5d9e0595a/app/user_manager.py)实际保存第二个名字，旧文件名版本即失效；重读两个单项分页与设备文件名一致。真实节点声明下，两个互引 ImageInvert 的预检返回恰好一个 `GRAPH_CYCLE` 及其 `image` 输入；设备历史仍为空。首轮预验发现公开入口虽拒绝该图却丢失具体原因，修复了这条路径才通过。独立执行还核对嵌套反相图 4,096 个白像素、4,929 个虚拟节点折叠、两个同名上传、部分失败前的产物、离线 PNG/FLAC 及按版本五段还原 2,123 B 的三帧 H.264。入口：`node tests/real/selected-outputs.mjs COMFY_DIR PYTHON`；通过 `AGY_BUNDLE_DIR` 可指定要验证的实际安装目录。
+
+**宿主与包。** 正式 Linux AGY CLI 1.5.28 在新临时 profile 从解开的安装 ZIP 安装、列举、核验并卸载：一个启用的插件、唯一 MCP `comfyui`、`comfyui-events`、规则 `AGENTS.md` 与技能 `comfyui-studio`，安装收据验证通过。默认不带可选 Sidecar；另一次主动包含定义的安装/识别/卸载也通过，未启用或调用 Sidecar。没有登录、开展 AGY 模型回合或通过 AGY 调用插件。上述 GPU 无关的 ComfyUI 试验从已安装的那份 bundle 独立启动 SDK；这不能证明已登录的 Windows AGY 与 ComfyUI 联合运行，也不证明真实会话收到通知。
+
+**两条发行回归。** Linux 上使用最低支持的 Node 22.15.0 和 Node 24.22.3、Chromium 158.0.8127.0 分别运行 `npm run verify`。两条均为 **857 项：849 通过、0 失败、8 条件跳过**，含类型检查、构建、官方严格校验、两包文件 SHA、共用条目一致和各自独立解压的 MCP 启动/握手。8 项依赖本机欠缺的原版历史 ZIP，没有用重建包代替。首次 Node 24 在既有“输入已修改”测试失败：新提示语改写了用户可见的原提示。保留旧提示并说明设备变化后，原测试与新增浏览器专项均通过；两条完整终验使用同一份修复后源码。没有加超时、禁用浏览器或改掉旧测试。
+
+本轮追加源码包专项，从新解出的源码 ZIP 外接锁定依赖，**27/27、0 跳过**；解出的安装 ZIP 经上述正式 AGY 安装与真实 CPU 检验。公开目录为 45 项工具、2 项 UI 资源；本轮未发布新版本或开设额外 MCP 服务。
+
 # 第二十九轮：从设备选择到实际输出
 
 基线 `3299bf9726c410dcceae31d3a1fb691053f913c6`。重新盘点 Git 中 372 项：100 个 `src/`、20 个 `scripts/`、194 个 `tests/`、7 个已构建文件、19 个 `docs/` 和 32 项其余材料。独立分工修改，各自以旧版反例检查；整合侧验证共同的发布入口。矩阵区分代码审阅、本机协议夹具、Linux 正式 CLI、真实后端，以及并未测试的平台。

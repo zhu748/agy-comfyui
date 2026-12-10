@@ -174,6 +174,17 @@ function queueImageTarget(output: ComfyJob["outputs"][number] | undefined) {
   return {outputId, displayId: output.id, filename: output.filename};
 }
 
+function queueJobIdentity(job: ComfyJob) {
+  return JSON.stringify([job.id, job.origin, job.promptId, job.comfyUrl, job.createdAt, job.workflowId,
+    ["queued","running"].includes(job.status) ? "active" : job.status]);
+}
+type QueueJobTarget = { id: string; identity: string; page: number; scope: number; device: number };
+function archiveIdentity(asset: AssetRecord) {
+  return JSON.stringify([asset.id, asset.jobId, (asset as AssetRecord & {outputId?:string}).outputId,
+    asset.filename, asset.type, asset.subfolder, asset.localPath, asset.createdAt]);
+}
+type ArchiveTarget = { id: string; identity: string; visit: number; scope: number };
+
 type PageTrail = { offset: number; previous: number[] };
 const firstPage: PageTrail = { offset: 0, previous: [] };
 function previousPage(page: PageTrail, limit: number): PageTrail {
@@ -292,7 +303,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   } | null>(null);
   const [externalId,setExternalId] = useState("");
   const [attachBusy,setAttachBusy]=useState(false),attachLock=useRef(false);
-  const [externalCancel,setExternalCancel] = useState("");
+  const [externalCancel,setExternalCancel] = useState<QueueJobTarget|null>(null);
+  const cancelingJobs = useRef(new Set<string>());
   const [batchConfirm,setBatchConfirm] = useState<{
     id:string; action:BatchConfirmationAction; target:string; navigation:number; device:number; scope:number; linked:boolean;
   } | null>(null);
@@ -377,14 +389,21 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     else if (!deviceAction && dialog.open) dialog.close();
   }, [deviceRequest, state]);
   const [forgetId,setForgetId]=useState('');
-  const [confirmDelete, setConfirmDelete] = useState<{id:string;visit:number}|null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<ArchiveTarget|null>(null);
 
   // Settings draft
   const legacyKey = useRef<HTMLInputElement>(null);
   const [migrationBusy, setMigrationBusy] = useState(false);
-  const [notifyApproval,setNotifyApproval]=useState<PluginSettings["notifyMode"]>();
+  type SettingsApproval = {draft: Partial<PluginSettings>; navigation: number; scope: number};
+  const [notifyApproval,setNotifyApproval]=useState<SettingsApproval>();
   const [savingSettings,setSavingSettings]=useState(false), settingsSaveLock=useRef(false);
   const [settingsDraft, setSettingsDraft] = useState<Partial<PluginSettings>>({});
+  const settingsDraftRef = useRef(settingsDraft);
+  settingsDraftRef.current = settingsDraft;
+  const currentSettingsApproval = (approval: SettingsApproval) =>
+    approval.draft === settingsDraftRef.current && approval.navigation === visibleTab.current.revision &&
+    approval.scope === scopeEpoch.current && visibleTab.current.tab === "settings";
+  const visibleNotifyApproval = notifyApproval && currentSettingsApproval(notifyApproval) ? notifyApproval : undefined;
 
   // Main-branch update check & apply
   const [updateReceipt, setUpdateCheck] = useState<UpdateCheckView | null>(null);
@@ -851,14 +870,20 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       | "free_memory_only"
       | "clear_logs",
     extraArgs: Record<string, unknown> = {},
+    isCurrent: () => boolean = () => true,
   ) => {
     const app=appRef.current, scope=scopeEpoch.current;
     if (!app) return;
     const isOperator = (candidate: typeof action): candidate is OperatorAction =>
       candidate==="cancel" || candidate==="clear_pending_queue" || candidate==="interrupt_current" || candidate==="clear_history";
     const fresh=()=>appRef.current===app && scope===scopeEpoch.current;
+    const beforeDispatch=()=>{
+      if (!fresh() || !isCurrent()) throw Error(lang==="en"
+        ? "The original target is no longer displayed. No request was sent."
+        : "原目标已不在当前视图；未发送控制请求。");
+    };
     try {
-      const result=await callServerJson<unknown>(app, "comfyui_ui_job_action", { action, ...extraArgs }).catch((error:unknown)=>{
+      const result=await callServerJson<unknown>(app, "comfyui_ui_job_action", { action, ...extraArgs }, undefined, beforeDispatch).catch((error:unknown)=>{
         if(isOperator(action) && error instanceof ServerToolError && controlReceipt(error.data))return error.data;
         throw error;
       });
@@ -872,6 +897,42 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       if(fresh())setStatusBanner(err?.message || String(err));
     }
   };
+
+  const queueJobCurrent = (target: QueueJobTarget) => {
+    if (visibleTab.current.tab !== "queue" || target.page !== pageVisit.current.stamp ||
+      target.scope !== scopeEpoch.current || target.device !== deviceVisit.current ||
+      acceptedQuery.current !== wantedQuery.current) return false;
+    const matches = telemetry.current?.jobs.filter(job => job.id === target.id);
+    return matches?.length === 1 && queueJobIdentity(matches[0]) === target.identity;
+  };
+  useLayoutEffect(() => {
+    if (externalCancel && !queueJobCurrent(externalCancel)) setExternalCancel(null);
+    if (notifyApproval && !currentSettingsApproval(notifyApproval)) setNotifyApproval(undefined);
+  });
+  const cancelQueueJob = async (target: QueueJobTarget, external: boolean) => {
+    if (!queueJobCurrent(target) || cancelingJobs.current.has(target.id)) return;
+    if (external && (!externalCancel || externalCancel.id !== target.id || !queueJobCurrent(externalCancel))) {
+      setExternalCancel(target);
+      return;
+    }
+    setExternalCancel(null);
+    cancelingJobs.current.add(target.id);
+    try {
+      await runJobAction("cancel", {jobId:target.id, ...(external ? {confirm:true} : {})},
+        () => queueJobCurrent(target));
+    } finally {
+      cancelingJobs.current.delete(target.id);
+    }
+  };
+  const archiveTargetCurrent = (target: ArchiveTarget) => {
+    if (visibleTab.current.tab !== "assets" || target.visit !== pageVisit.current.stamp ||
+      target.scope !== scopeEpoch.current || acceptedQuery.current !== wantedQuery.current) return false;
+    const matches = telemetry.current?.assets.filter(asset => asset.id === target.id);
+    return matches?.length === 1 && archiveIdentity(matches[0]) === target.identity;
+  };
+  useLayoutEffect(() => {
+    if (confirmDelete && !archiveTargetCurrent(confirmDelete)) setConfirmDelete(null);
+  });
 
   const runSettingsAction = async (action: "auto_detect" | "reconnect_ws") => {
     const app = appRef.current;
@@ -1341,6 +1402,9 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     try {
       const r=await callServerJson<{ok?:boolean;workflowId?:string;deletedWorkflowUpdatedAt?:string}>(
         app,"comfyui_ui_workflow_action",{action:"delete",workflowId:target.id,confirm:true,expectedWorkflowUpdatedAt:target.revision},
+        undefined,()=>{
+          if(!sameView() || !currentDelete(target))throw Error(revisionNotConfirmed);
+        },
       );
       const handle=decodeWorkflowHandle(target.id);
       const projectedId=handle?.origin==="native" ? handle.id : undefined;
@@ -1385,6 +1449,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       const r=await callServerJson<{ok?:boolean;savedPath?:string;comfyUrl?:string;workflowUpdatedAt?:string}>(app,"comfyui_ui_workflow_action",{
         action:"save_comfy_userdata",workflowId:target.id,confirm:true,
         expectedWorkflowUpdatedAt:target.revision,expectedComfyUrl:target.endpoint,
+      },undefined,()=>{
+        if(appRef.current!==app || !currentPush(target))throw Error(revisionNotConfirmed);
       });
       if(!currentPush(target))return;
       if(r.ok!==true || r.comfyUrl!==target.endpoint || r.workflowUpdatedAt!==target.revision ||
@@ -1405,7 +1471,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         :"未取得当前模板版本，未保存参数。请重新读取模板或更新 MCP 服务。");
       return;
     }
-    const scope=scopeEpoch.current;
+    const scope=scopeEpoch.current, visit=workflowVisit.current, editing=editEpoch.current;
     const current=()=>appRef.current===app && scope===scopeEpoch.current && showWorkflowFeedback(w.id);
     try{
       saveDefaultsLock.current=true;setSavingDefaults(true);
@@ -1415,6 +1481,10 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       }
       const res=await callServerJson<{ok?:boolean;workflow?:{id?:string;updatedAt?:string}}>(app,"comfyui_ui_workflow_action",{
         action:"update_params",workflowId:w.id,params,expectedWorkflowUpdatedAt:expected,
+      },undefined,()=>{
+        if(!current() || visit!==workflowVisit.current || editing!==editEpoch.current ||
+          telemetry.current?.workflows.find(item=>item.id===w.id)?.updatedAt!==w.updatedAt)
+          throw Error(revisionNotConfirmed);
       });
       if(!current())return;
       const confirmed=workflowRevision(res.workflow?.updatedAt);
@@ -1527,6 +1597,12 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     const sameScope = () => appRef.current===app && scope===scopeEpoch.current;
     const sameView = () => sameScope() &&
       navigation===visibleTab.current.revision && visit===deviceVisit.current && workflowVisit.current===editorVisit;
+    const sameForm = () => sameView() && before===editEpoch.current && endpoint===studioEndpoint(telemetry.current) &&
+      w.updatedAt===telemetry.current?.workflows.find(item=>item.id===w.id)?.updatedAt;
+    const requireForm = () => {
+      if(!sameForm())throw Error(lang==="en" ? "The workflow, settings or device changed. Nothing was submitted."
+        : "验证期间输入已修改或设备已切换；未提交，请确认当前参数和设备。");
+    };
     let inFlight: WorkflowAttempt | undefined;
     let expected: string | undefined;
     try {
@@ -1539,7 +1615,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       if (retry && retry.identity !== identity) {
         throw Error('原提交的参数、工作流版本或设备已更改；未提交。请恢复原设置再使用原键重试。');
       }
-      const checked=await callServerJson<ValidationReply>(app,'comfyui_ui_workflow_action',intent.validate);
+      const checked=await callServerJson<ValidationReply>(app,'comfyui_ui_workflow_action',intent.validate,undefined,requireForm);
       const observed=workflowRevision(checked.validation?.executionPlan?.workflowUpdatedAt);
       const checkedEndpoint = checked.validation?.executionPlan?.comfyUrl;
       if (!w.guarded && endpoint && checkedEndpoint && checkedEndpoint !== endpoint)
@@ -1557,15 +1633,14 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       if(expected && !observed)throw Error(revisionNotConfirmed+" "+(lang==="en"
         ? "Nothing was submitted. Verify the server and template, then try again."
         : "未提交。请核实服务与模板后再试。"));
-      if(!sameView() || before!==editEpoch.current || endpoint!==studioEndpoint(telemetry.current) ||
-        w.updatedAt!==telemetry.current?.workflows.find(item=>item.id===w.id)?.updatedAt) {
-        throw Error('验证期间输入已修改；未提交，请确认当前参数和设备。');
-      }
-      retryIntent.current.delete(w.id);
-      inFlight={key,identity,workflowRevision:workflowRevision(w.updatedAt),stage:"sending",
-        ...(w.guarded && intent.count>1 ? {legacyBatchCount:intent.count} : {})};
-      updateAttempt(w.id,inFlight);
-      const r=await callServerJson<SubmissionLookup>(app,'comfyui_ui_workflow_action',runArgs);
+      requireForm();
+      const r=await callServerJson<SubmissionLookup>(app,'comfyui_ui_workflow_action',runArgs,undefined,()=>{
+        requireForm();
+        retryIntent.current.delete(w.id);
+        inFlight={key,identity,workflowRevision:workflowRevision(w.updatedAt),stage:"sending",
+          ...(w.guarded && intent.count>1 ? {legacyBatchCount:intent.count} : {})};
+        updateAttempt(w.id,inFlight);
+      });
       if(attempt.current.get(w.id)!==inFlight)return;
       if(classifySubmission(r).state!=="recorded")throw Error('没有收到可确认的任务或批次 ID');
       updateAttempt(w.id);
@@ -1848,17 +1923,22 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     if (!promptId) return;
     await attachPromptId({mode:"manual",promptId});
   };
-  const saveSettings=async(approvedMode?:PluginSettings["notifyMode"])=>{
+  const saveSettings=async(approved?:SettingsApproval)=>{
     const app=appRef.current;if(!app || settingsSaveLock.current)return;
     const mode=settingsDraft.notifyMode;
     const wait=settingsDraft.defaultTimeoutSec;
     if(wait!==undefined && (!Number.isSafeInteger(wait)||wait<1||wait>86400)){setStatusBanner('等待超时须为 1–86400 的整数秒。');return;}
+    const intent: SettingsApproval = {draft:settingsDraft,navigation:visibleTab.current.revision,scope:scopeEpoch.current};
+    if(!currentSettingsApproval(intent))return;
     if(mode && mode!=='none' && mode!==telemetry.current?.settings.notifyMode &&
-      (approvedMode!==mode || notifyApproval!==mode)){setNotifyApproval(mode);return;}
-    const submitted=settingsDraft;
+      (!approved || approved!==notifyApproval || !currentSettingsApproval(approved))){setNotifyApproval(intent);return;}
+    const submitted=intent.draft;
     settingsSaveLock.current=true;setSavingSettings(true);
     try{
-      await callServerJson(app,'comfyui_ui_settings_action',{action:'save',settings:submitted});
+      await callServerJson(app,'comfyui_ui_settings_action',{action:'save',settings:submitted},undefined,()=>{
+        if(appRef.current!==app || !currentSettingsApproval(intent))throw Error(lang==="en"
+          ? "The settings view or draft changed. No settings were saved." : "设置页面或草稿已切换；未保存设置。");
+      });
       await loadSnapshot();
       if(appRef.current!==app)return;
       setSettingsDraft(current=>current===submitted?{}:current);setStatusBanner('设置已保存。');
@@ -1967,7 +2047,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                   setDeviceRequest(null);
                   try {
                     queuePeek.invalidate();
-                    await runJobAction(action, { confirm: true, expectedComfyUrl: url });
+                    await runJobAction(action, { confirm: true, expectedComfyUrl: url },
+                      () => currentDeviceRequest(deviceRequest));
                   } finally {
                     deviceBusy.current = false;
                   }
@@ -2460,6 +2541,9 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
             ) : (
               <div class="jobs-grid">
                 {filteredJobs.map((job) => {
+                  const jobTarget: QueueJobTarget = {id:job.id, identity:queueJobIdentity(job), page:pageVisit.current.stamp,
+                    scope:scopeEpoch.current, device:deviceVisit.current};
+                  const confirmCancel = job.origin === "external" && externalCancel?.id === job.id && queueJobCurrent(externalCancel);
                   const imageTarget = job.status === "completed" && Array.isArray(job.outputs)
                     ? queueImageTarget(job.outputs.find(output=>!!queueImageTarget(output))) : undefined;
                   const imageApproval = attachJob?.jobId === job.id && queueImageCurrent(attachJob) ? attachJob : null;
@@ -2556,19 +2640,9 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                       {(job.status === "running" || job.status === "queued") && (
                         <button
                           class="btn danger sm"
-                          onClick={() => {
-                            if (job.origin === "external" && externalCancel !== job.id) {
-                              setExternalCancel(job.id);
-                              return;
-                            }
-                            setExternalCancel("");
-                            void runJobAction("cancel", {
-                              jobId: job.id,
-                              ...(job.origin === "external" ? { confirm: true } : {}),
-                            });
-                          }}
+                          onClick={() => void cancelQueueJob(jobTarget, job.origin === "external")}
                         >
-                          {job.origin === "external" && externalCancel === job.id
+                          {confirmCancel
                             ? "确认取消外部任务"
                             : t(lang, "cancel")}
                         </button>
@@ -2578,10 +2652,11 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                           job.status === "canceled" ||
                           job.status === "completed") && (
                           <RetryJob
-                            key={job.id}
+                            key={JSON.stringify(jobTarget)}
                             id={job.id}
                             ledger={rerunLedger.current}
                             app={appRef.current}
+                            currentTarget={() => queueJobCurrent(jobTarget)}
                             lang={lang}
                             onRecorded={(result) => {
                               if (result.outcome==="rejected") {
@@ -3699,18 +3774,21 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                             : lang==="en"?"Open workflow":"打开关联工作流"}
                         </button>
                       )}
-                      {confirmDelete?.id===a.id && confirmDelete.visit===pageVisit.current.stamp ? (
+                      {confirmDelete?.id===a.id && archiveTargetCurrent(confirmDelete) ? (
                         <button
                           class="btn danger sm"
                           onClick={() => {
                             setConfirmDelete(null);
-                            void runJobAction("delete_asset", { assetId: a.id, confirm: true });
+                            void runJobAction("delete_asset", { assetId: a.id, confirm: true },
+                              () => archiveTargetCurrent(confirmDelete));
                           }}
                         >
                           {t(lang, "confirmDelete")}
                         </button>
                       ) : (
-                        <button class="btn ghost danger-hover sm" onClick={() => setConfirmDelete({id:a.id,visit:pageVisit.current.stamp})}>
+                        <button class="btn ghost danger-hover sm" onClick={() => setConfirmDelete({
+                          id:a.id, identity:archiveIdentity(a), visit:pageVisit.current.stamp, scope:scopeEpoch.current,
+                        })}>
                           {t(lang, "delete")}
                         </button>
                       )}
@@ -4125,10 +4203,10 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                   <span>{t(lang, "settingsDebug")}</span>
                 </label>
 
-                {notifyApproval && (
+                {visibleNotifyApproval && (
                   <div class="panel-section" role="group" aria-label="开启 Agent 完成通知" style={{ marginTop: 0 }}>
                     <p style={{ margin: "0 0 8px", fontSize: "12px" }}>
-                      {notifyApproval === "sidecar_new_conversation"
+                      {visibleNotifyApproval.draft.notifyMode === "sidecar_new_conversation"
                         ? "完成后 Sidecar 可能启动新对话并唤起模型。"
                         : "完成后 Sidecar 可能续接原对话并唤起模型。"}
                       仍需本机操作人授权和有效绑定，已保存不等于已投递。
@@ -4137,7 +4215,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                       <button class="btn sm" disabled={savingSettings} onClick={() => setNotifyApproval(undefined)}>
                         暂不开启
                       </button>
-                      <button class="btn primary sm" disabled={savingSettings} onClick={() => void saveSettings(notifyApproval)}>
+                      <button class="btn primary sm" disabled={savingSettings} onClick={() => void saveSettings(visibleNotifyApproval)}>
                         确认保存完成通知策略
                       </button>
                     </div>
@@ -4147,7 +4225,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                 <div class="toolbar-group" style={{ marginTop: "2px", gap: "8px" }}>
                   <button
                     class="btn primary sm"
-                    disabled={!!notifyApproval || savingSettings}
+                    disabled={!!visibleNotifyApproval || savingSettings}
                     onClick={() => void saveSettings()}
                   >
                     {t(lang, "settingsSave")}

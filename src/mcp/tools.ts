@@ -18,7 +18,7 @@ import { nativeOutputPath, readNativeArchiveInlineMedia, readNativeCatalogImage,
 import { waitForStudioChange } from '../merged/ui-events.js';
 import { studioWorkflowRow } from "./studio-workflow-summary.js";
 import { studioTextPreview } from "./job-text-preview.js";
-import { userDataWorkflowPage, workflowCatalogRow } from "./workflow-catalog.js";
+import { userDataCatalogChanged, userDataWorkflowPage, workflowCatalogRow } from "./workflow-catalog.js";
 import { workflowParameterRevision } from "./workflow-parameter-revision.js";
 import { queueAttachPromptId, queueAttachReceipts } from "./queue-attach-receipt.js";
 import { edgeSaveProofs, isEdgeSaveProof } from "./edge-save-proof.js";
@@ -29,7 +29,7 @@ import { modelCatalogChanged, modelCatalogPage, modelCatalogRevision } from "./m
 import { callScope,visibleAsset,visibleJob } from "./call-scope.js";
 import { checkNativeNodePolicy } from "../merged/node-policy.js";
 import { findSubmission, replaySubmission, reserveSubmission } from "../merged/submissions.js";
-import { ComfyClient, ComfyClientError, ComfyResponseTooLargeError, UserDataSaveUnconfirmedError } from "../comfyui/client.js";
+import { ComfyClient, ComfyClientError, ComfyResponseTooLargeError, MAX_USERDATA_WORKFLOWS, UserDataSaveUnconfirmedError } from "../comfyui/client.js";
 import { assertAllowedComfyUrl, selectBestComfyEndpoint } from "../comfyui/discovery.js";
 import type { ComfyWsMonitor } from "../comfyui/ws-monitor.js";
 import { assertPathAuthorized, guessMimeType } from "../config/paths.js";
@@ -42,7 +42,7 @@ import { jobTextViewSchema } from "./job-text-schema.js";
 import type { ComfyJob, PluginSettings, WorkflowRecord } from "../shared/types.js";
 import { WorkflowRevisionConflictError, WorkflowVariantStoreError, type PluginStore } from "../store/store.js";
 import { alignInstalledModelOptions, gatherAnalyzeContext, gatherAnalyzeContextForWorkflow, validateWorkflow, type AnalyzeContext } from "../workflows/analyze.js";
-import { findApiConnectedComponents } from "../workflows/graph.js";
+import { findApiConnectedComponents, findApiWorkflowCycle } from "../workflows/graph.js";
 import { buildWorkflowEdgeDraft, isWorkflowEdgeDraftId, isWorkflowEdgeDraftName } from "../workflows/edge-draft.js";
 import { isConnectionInputName, isConnectionNodeId, prepareWorkflowEdgeVariant, workflowConnectionView, WORKFLOW_CONNECTION_LIMITS } from "../workflows/connection-view.js";
 import { workflowParameterPage, workflowEditorParameterPage, workflowEditorValue, workflowEditorChoices, WORKFLOW_PARAMETER_PAGE_LIMITS as pageLimits } from "../workflows/parameter-page.js";
@@ -146,11 +146,12 @@ const workflowConnectionSchema=z.strictObject({
 // Public preview reports fixed analysis categories only. Native validation
 // messages can include arbitrary saved values (prompt text, model filenames,
 // and input paths); none are returned by the read-only connection proposal.
-const edgeAnalysisCodes = new Set(["EMPTY_WORKFLOW","MISSING_CLASS_TYPE","MISSING_NODE_TYPE","BROKEN_LINK","MISSING_MODEL","NO_OUTPUT_NODE"]);
+const edgeAnalysisCodes = new Set(["EMPTY_WORKFLOW","MISSING_CLASS_TYPE","MISSING_NODE_TYPE","BROKEN_LINK","MISSING_MODEL","NO_OUTPUT_NODE","GRAPH_CYCLE"]);
 function summarizeEdgeAnalysis(graph:Record<string,any>, catalog:Record<string,any>, knownCycle=false) {
   const checked=validateWorkflow(graph,{objectInfo:catalog});
-  const issueCounts:Record<string,number>=knownCycle?{GRAPH_CYCLE:1}:{};
-  let errors=knownCycle?1:0, warnings=0;
+  const fallbackCycle=knownCycle&&!checked.issues.some(issue=>issue.code==='GRAPH_CYCLE');
+  const issueCounts:Record<string,number>=fallbackCycle?{GRAPH_CYCLE:1}:{};
+  let errors=fallbackCycle?1:0, warnings=0;
   for(const {code,severity} of checked.issues){
     const key=edgeAnalysisCodes.has(code)?code:"OTHER";
     issueCounts[key]=(issueCounts[key]??0)+1;
@@ -259,7 +260,7 @@ type VariantInput = {
   seedStrategy?: 'fixed'|'increment'|'random';
   seedKey?: string;
 };
-type VariantIssue = { severity: 'error'; code: string; message: string };
+type VariantIssue = { severity: 'error'; code: string; message: string; nodeId?:string; inputName?:string };
 type PreparedVariant = {
   index: number;
   configured?: ReturnType<typeof configuredPrompt>;
@@ -527,20 +528,14 @@ function parseWorkflowInput(input: string | Record<string, unknown>): Record<str
 // In particular passing this is NOT authorization to run.
 function inspectWorkflowStructure(prompt:unknown) {
   const graph=normalizeWorkflow(prompt);
-  const active=new Set<string>(),done=new Set<string>();
-  function visit(id:string) {
-    if(active.has(id))throw Error("工作流含循环引用。");
-    if(done.has(id))return;
-    active.add(id);
-    for(const [key,value] of Object.entries(graph[id].inputs))if(Array.isArray(value)){
+  for(const [id,node] of Object.entries(graph)) {
+    for(const [key,value] of Object.entries(node.inputs))if(Array.isArray(value)){
       if(value.length!==2||typeof value[0]!=="string"||!Object.hasOwn(graph,value[0])||
         typeof value[1]!=="number"||!Number.isSafeInteger(value[1])||value[1]<0)
         throw Error(`节点 ${id}.${key} 的连线引用或槽位无效。`);
-      visit(value[0]);
     }
-    active.delete(id);done.add(id);
   }
-  for(const id of Object.keys(graph))visit(id);
+  return findApiWorkflowCycle(graph);
 }
 
 const PLAN_ID_LIMIT = 24;
@@ -600,7 +595,10 @@ function effectiveVariant(row: PreparedVariant, catalog: Record<string, any> | u
     try { effective = selectOutputGraph(effective,catalog,outputNodes); }
     catch(error) { return {...row, issue:variantIssue('INVALID_OUTPUT',error)}; }
   }
-  try { inspectWorkflowStructure(effective); }
+  try {
+    const cycle=inspectWorkflowStructure(effective);
+    if(cycle)return {...row,issue:{...variantIssue('GRAPH_CYCLE','工作流含循环引用；请更正标识的连线后重新验证。'),...cycle}};
+  }
   catch(error) { return {...row, issue:variantIssue('INVALID_STRUCTURE',error)}; }
   return {...row,effective};
 }
@@ -844,6 +842,16 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       staleReply:()=>jsonTextResult({code:"COMFY_READBACK_CHANGED",expectedComfyUrl:endpoint,currentComfyUrl:ctx.client.getBaseUrl(),
         error:"读取期间设备选择已变化；请核对设备后重新读取。"},[],true),
     };
+  }
+
+  function requestWebSocketReconnect(target: ReturnType<typeof readbackSelection>, signal: AbortSignal) {
+    signal.throwIfAborted();
+    if(target.changed())return target.staleReply();
+    // The socket restart is synchronous. JobManager's socket-open listeners
+    // handle readback independently, so a canceled caller does not keep a
+    // foreground HTTP sweep alive or turn reconnect intent into an online claim.
+    ctx.ws.reconnectNow();
+    return jsonTextResult({ok:true,action:'reconnect_ws',reconnectRequested:true,comfyUrl:target.endpoint,ws:ctx.ws.getStatus()});
   }
 
   const pinUploadDevice = (expected?: string) => {
@@ -1780,7 +1788,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "List Saved Workflows",
       description:
-        "Page through compact registered workflow records (nextOffset when more remain). Get exact parameter definitions and values from comfyui_get_workflow. When includeComfyUserData is true, the selected device's separate filename listing uses comfyUserDataOffset and comfyUserDataNextOffset; pin expectedComfyUrl when continuing it.",
+        "Page through compact registered workflow records (nextOffset when more remain). Get exact parameter definitions and values from comfyui_get_workflow. When includeComfyUserData is true, the selected device's separate filename listing uses comfyUserDataOffset and comfyUserDataNextOffset. Send comfyUserDataExpectedRevision from the previous page's comfyUserDataRevision and pin expectedComfyUrl to avoid mixing pages across devices or listing changes. comfyUserDataMayBeTruncated means more files may exist past the scan window. The revision does not validate any file contents.",
       annotations: { readOnlyHint: true, openWorldHint: false },
       inputSchema: z.strictObject({
         category: z.string().optional(),
@@ -1791,11 +1799,12 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         includeComfyUserData: z.boolean().optional().default(false),
         comfyUserDataOffset: z.number().int().min(0).max(1000000).optional(),
         comfyUserDataLimit: z.number().int().min(1).max(250).optional(),
+        comfyUserDataExpectedRevision: editorCursorSchema.describe("Optional filename-list revision from the previous Desktop userdata page. Only with includeComfyUserData:true."),
         expectedComfyUrl: expectedComfyUrlSchema,
       }),
     },
-    async ({ category, search, tag, includeComfyUserData,offset,limit,comfyUserDataOffset,comfyUserDataLimit,expectedComfyUrl },extra) => {
-      if(!includeComfyUserData&&(comfyUserDataOffset!==undefined||comfyUserDataLimit!==undefined||expectedComfyUrl!==undefined))
+    async ({ category, search, tag, includeComfyUserData,offset,limit,comfyUserDataOffset,comfyUserDataLimit,comfyUserDataExpectedRevision,expectedComfyUrl },extra) => {
+      if(!includeComfyUserData&&(comfyUserDataOffset!==undefined||comfyUserDataLimit!==undefined||comfyUserDataExpectedRevision!==undefined||expectedComfyUrl!==undefined))
         return jsonTextResult({code:"USERDATA_LIST_OPTION_CONFLICT",error:"Device and userdata paging options require includeComfyUserData:true."},[],true);
       ctx.store.syncIfModifiedExternally();
       let workflows = ctx.store.listWorkflows();
@@ -1818,17 +1827,22 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       let comfyUserData;
       if (includeComfyUserData) {
         const target=readbackSelection();
-        const mismatch=endpointMismatch(expectedComfyUrl,target.endpoint);
+        const {endpoint,selection,serial}=target;
+        const mismatch=endpointMismatch(expectedComfyUrl,endpoint);
         if(mismatch)return jsonTextResult(mismatch,[],true);
+        let files: string[] | undefined;
         try {
-          const files=await ctx.client.listUserDataWorkflows(target.signal(extra.signal));
-          comfyUserData=userDataWorkflowPage(files,comfyUserDataOffset??0,comfyUserDataLimit??100);
-        } catch {
-          comfyUserData={comfyUserDataWorkflows:[],comfyUserDataUnavailable:true};
-        }
+          files=await ctx.client.listUserDataWorkflows(target.signal(extra.signal));
+        } catch {/* Preserve unpinned, best-effort independent native listings. */}
         extra.signal.throwIfAborted();
         if(target.changed())return target.staleReply();
-        comfyUserData={...comfyUserData,comfyUserDataUrl:target.endpoint};
+        if(files===undefined&&comfyUserDataExpectedRevision!==undefined)
+          return jsonTextResult({code:'USERDATA_CATALOG_UNAVAILABLE',error:'Cannot verify this Desktop filename continuation. Keep earlier pages separate and retry the read.'},[],true);
+        const page=files===undefined?{comfyUserDataWorkflows:[],comfyUserDataUnavailable:true}:
+          userDataWorkflowPage(files,comfyUserDataOffset??0,comfyUserDataLimit??100,
+            {key:catalogueKey(selection),endpoint,epoch:serial},MAX_USERDATA_WORKFLOWS,comfyUserDataExpectedRevision);
+        if('code' in page)return jsonTextResult(page,[],true);
+        comfyUserData={...page,comfyUserDataUrl:endpoint};
       }
 
       return jsonTextResult({
@@ -2427,18 +2441,16 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         return jsonTextResult({ ok: true, action, message: "Requested ComfyUI to unload cached models." });
       }
       if (action === "clear_pending_queue") {
-        const { receipt, ...res } = await ctx.jobManager.clearPendingQueueWithReceipt();
+        const { receipt, ...res } = await ctx.jobManager.clearPendingQueueWithReceipt(extra.signal);
         return queueControlResult({ action, ...res }, receipt);
       }
       if (action === "clear_history") return clearDeviceHistory(target,promptId,extra.signal);
       if (action === "interrupt_current") {
-        const {receipt,...res} = await ctx.jobManager.interruptActiveWithReceipt();
+        const {receipt,...res} = await ctx.jobManager.interruptActiveWithReceipt(extra.signal);
         return queueControlResult({action,...res},receipt);
       }
       if (action === "reconnect_ws") {
-        ctx.ws.reconnectNow();
-        await ctx.jobManager.reconcileActiveJobs().catch(() => {});
-        return jsonTextResult({ ok: true, action, ws: ctx.ws.getStatus() });
+        return requestWebSocketReconnect(target,extra.signal);
       }
       if (action === "save_userdata_workflow") {
         if (confirm !== true) throw Error("保存工作流到 ComfyUI Desktop 需要明确确认 (confirm:true)。");
@@ -3528,12 +3540,12 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         return jsonTextResult({ ok: true, job: summarizeJobForModel(job) });
       }
       if (action === "clear_pending_queue") {
-        const { receipt, ...res } = await ctx.jobManager.clearPendingQueueWithReceipt();
+        const { receipt, ...res } = await ctx.jobManager.clearPendingQueueWithReceipt(extra.signal);
         return queueControlResult(res, receipt);
       }
       if (action === "clear_history") return clearDeviceHistory(target,undefined,extra.signal);
       if (action === "interrupt_current") {
-        const {receipt,...res} = await ctx.jobManager.interruptActiveWithReceipt();
+        const {receipt,...res} = await ctx.jobManager.interruptActiveWithReceipt(extra.signal);
         return queueControlResult(res,receipt);
       }
       if (action === "delete_asset" && assetId) {
@@ -3872,7 +3884,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         },
       },
     },
-    async ({ action, confirm, settings: rawPatch, branch, expectedCommitSha }) => {
+    async ({ action, confirm, settings: rawPatch, branch, expectedCommitSha },extra) => {
       if (action === "check_update") {
         const res = await checkPluginUpdate({ dataDir: ctx.store.paths.dataDir,branch });
         return jsonTextResult(res);
@@ -3928,9 +3940,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       }
 
       if (action === "reconnect_ws") {
-        ctx.ws.reconnectNow();
-        await ctx.jobManager.reconcileActiveJobs().catch(() => {});
-        return jsonTextResult({ ok: true, ws: ctx.ws.getStatus() });
+        return requestWebSocketReconnect(readbackSelection(),extra.signal);
       }
 
       return jsonTextResult({ error: "Unsupported settings action" }, [], true);

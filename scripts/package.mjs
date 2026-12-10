@@ -1,11 +1,11 @@
 // Reproducible, portable classic ZIP. No external ZIP program, network or Python needed.
-import { readFile, writeFile, mkdir } from 'node:fs/promises';
+import { lstat, readFile, writeFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gatherPackageEntries, preparePackageEntry, gitPackagePaths } from './package-snapshot.mjs';
 import { createHash } from 'node:crypto';
 import { releasePathRegistry } from './windows/release-paths.mjs';
-import { comfyHookBindingErrors, verifyRuntime } from './windows/verify-runtime.mjs';
+import { comfyHookBindingErrors, comfySidecarBindingErrors, comfySidecarManifest, comfySidecarRuntime, verifyRuntime } from './windows/verify-runtime.mjs';
 import { execFileSync } from 'node:child_process';
 const root = fileURLToPath(new URL('..', import.meta.url)),
   args = process.argv.slice(2);
@@ -17,6 +17,10 @@ const dest = path.resolve(args[1] || path.join(root, 'release')),
 // Fail before creating ZIPs even when package is run without the verify task.
 const hookErrors = comfyHookBindingErrors(JSON.parse(await readFile(path.join(root, "hooks.json"), "utf8")));
 if (hookErrors.length) throw Error(hookErrors.join(" "));
+const sidecarErrors = comfySidecarBindingErrors(JSON.parse(await readFile(path.join(root, comfySidecarManifest), "utf8")));
+if (sidecarErrors.length) throw Error(sidecarErrors.join(" "));
+if (!(await lstat(path.join(root, comfySidecarRuntime), { throwIfNoEntry: false }))?.isFile())
+  throw Error("Missing ordinary Sidecar runtime file: " + comfySidecarRuntime);
 await verifyRuntime(root, ver);
 await mkdir(dest, { recursive: true });
 // Generate the inventory from the exact binaries about to be shipped, not a hand-written capability list.

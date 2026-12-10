@@ -277,24 +277,29 @@ function InlineJobCard() {
 
   const handleAction = async (action: "cancel" | "recheck") => {
     if (!appRef.current || !job || targetRef.current !== job.id || access.current.progressOnly || actionLock.current) return;
+    const app = appRef.current;
     actionLock.current = true;
     setBusy(true);
     const target = job.id;
     const terminalStatus = action === "recheck" && partialTerminal(job) ? job.status : undefined;
     const visit = targetVisit.current, epoch = access.current.epoch;
-    const isCurrent = () => targetRef.current === target && targetVisit.current === visit && access.current.epoch === epoch;
+    const isCurrent = () => appRef.current === app && targetRef.current === target &&
+      targetVisit.current === visit && access.current.epoch === epoch && !access.current.progressOnly;
+    const beforeDispatch = () => {
+      if (!isCurrent()) throw Error("原任务或访问范围已切换；未发送请求。");
+    };
     setActionMessage(null);
     try {
       const res =
         action === "recheck"
-          ? await callServerJson<{ job: ComfyJob }>(appRef.current, "comfyui_get_job", {
+          ? await callServerJson<{ job: ComfyJob }>(app, "comfyui_get_job", {
               jobId: target,
               reconcile: true,
-            })
-          : await callServerJson<{ job?: ComfyJob }>(appRef.current, "comfyui_ui_job_action", {
+            }, undefined, beforeDispatch)
+          : await callServerJson<{ job?: ComfyJob }>(app, "comfyui_ui_job_action", {
               action,
               jobId: target,
-            }).catch((error:unknown)=>{
+            }, undefined, beforeDispatch).catch((error:unknown)=>{
               if(error instanceof ServerToolError && controlReceipt(error.data))return error.data as {job?:ComfyJob};
               throw error;
             });
@@ -329,6 +334,7 @@ function InlineJobCard() {
 
   const pct = job?.status === "unresolved" ? null : job?.progress.percent;
   const expectedOutput = displayableOutput(job);
+  const actionVisit = targetVisit.current, actionEpoch = access.current.epoch, actionApp = appRef.current;
   const visibleMedia = !progressOnly && expectedOutput && outputMedia?.outputId === expectedOutput.id &&
     outputMedia.kind === expectedOutput.kind ? outputMedia : null;
   const imgSrc = progressOnly ? null : (visibleMedia?.kind === "image" ? visibleMedia.dataUrl : null) || inlineMediaDataUrl(job?.preview?.dataUrl,"image");
@@ -449,7 +455,9 @@ function InlineJobCard() {
                 key={job.id}
                 id={job.id}
                 ledger={rerunLedger.current}
-                app={appRef.current}
+                app={actionApp}
+                currentTarget={() => appRef.current === actionApp && targetRef.current === job.id &&
+                  targetVisit.current === actionVisit && access.current.epoch === actionEpoch && !access.current.progressOnly}
                 onRecorded={(next) => {
                   if (targetRef.current === job.id) selectRef.current(next.id);
                 }}

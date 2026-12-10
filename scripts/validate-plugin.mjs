@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { comfyHookBindingErrors } from "./windows/verify-runtime.mjs";
+import { comfyHookBindingErrors, comfySidecarBindingErrors, comfySidecarManifest, comfySidecarRuntime } from "./windows/verify-runtime.mjs";
 import { isMainModule } from "./windows/entrypoint.mjs";
 
 const ALLOWED_PLUGIN_KEYS = new Set([
@@ -22,10 +22,21 @@ const ALLOWED_PLUGIN_KEYS = new Set([
   "keywords",
   "extensions",
 ]);
+const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
+
 export function validatePluginDirectory(targetDir) {
   const errors = [];
   const warnings = [];
   const absDir = path.resolve(targetDir);
+  const readObject = rel => {
+    try {
+      const value = JSON.parse(fs.readFileSync(path.join(absDir, rel), "utf8"));
+      if (!isObject(value)) throw Error("expected a JSON object");
+      return value;
+    } catch (error) {
+      errors.push(`Invalid ${rel}: ${error.code === "ENOENT" ? "file not found" : error.message}`);
+    }
+  };
 
   // 1. plugin.json validation
   const pluginJsonPath = path.join(absDir, "plugin.json");
@@ -34,13 +45,8 @@ export function validatePluginDirectory(targetDir) {
     return { valid: false, errors, warnings };
   }
 
-  let manifest;
-  try {
-    manifest = JSON.parse(fs.readFileSync(pluginJsonPath, "utf8"));
-  } catch (err) {
-    errors.push(`Invalid JSON in plugin.json: ${err.message}`);
-    return { valid: false, errors, warnings };
-  }
+  const manifest = readObject("plugin.json");
+  if (!manifest) return { valid: false, errors, warnings };
 
   for (const key of Object.keys(manifest)) {
     if (!ALLOWED_PLUGIN_KEYS.has(key)) {
@@ -69,7 +75,9 @@ export function validatePluginDirectory(targetDir) {
   if (!manifest.version || typeof manifest.version !== "string") {
     errors.push("Missing plugin.json version.");
   }
-  if (manifest.logo) {
+  if (manifest.logo !== undefined && typeof manifest.logo !== "string") {
+    errors.push("plugin.json logo must be a string.");
+  } else if (manifest.logo) {
     const logoFile = path.resolve(absDir, manifest.logo);
     if (!fs.existsSync(logoFile)) {
       errors.push(`Missing logo file referenced by plugin.json: ${manifest.logo}`);
@@ -84,14 +92,24 @@ export function validatePluginDirectory(targetDir) {
   if (!fs.existsSync(mcpPath)) {
     errors.push("Missing mcp_config.json.");
   } else {
-    const mcp = JSON.parse(fs.readFileSync(mcpPath, "utf8"));
-    const servers = mcp.mcpServers || {};
-    if (Object.keys(servers).length === 0) {
+    const mcp = readObject("mcp_config.json");
+    const servers = mcp?.mcpServers;
+    if (mcp && (!isObject(servers) || !Object.keys(servers).length)) {
       errors.push("mcp_config.json has no entries under mcpServers.");
     }
-    for (const [srvName, srv] of Object.entries(servers)) {
-      if (srv.env && ("PLUGIN_ROOT" in srv.env || "PLUGIN_DATA" in srv.env)) {
+    for (const [srvName, srv] of Object.entries(isObject(servers) ? servers : {})) {
+      if (!isObject(srv)) {
+        errors.push(`mcpServers.${srvName} must be an object.`);
+        continue;
+      }
+      if (srv.env !== undefined && !isObject(srv.env)) {
+        errors.push(`mcpServers.${srvName}.env must be an object.`);
+      } else if (srv.env && ("PLUGIN_ROOT" in srv.env || "PLUGIN_DATA" in srv.env)) {
         errors.push(`mcpServers.${srvName}.env must not contain reserved keys PLUGIN_ROOT or PLUGIN_DATA.`);
+      }
+      if (srv.args !== undefined && (!Array.isArray(srv.args) || srv.args.some(arg => typeof arg !== "string"))) {
+        errors.push(`mcpServers.${srvName}.args must be an array of strings.`);
+        continue;
       }
       for (const arg of srv.args || []) {
         if (typeof arg === "string" && arg.includes("${PLUGIN_ROOT}/")) {
@@ -112,11 +130,8 @@ export function validatePluginDirectory(targetDir) {
   if (!fs.existsSync(hooksPath)) {
     errors.push("Missing hooks.json.");
   } else {
-    try {
-      errors.push(...comfyHookBindingErrors(JSON.parse(fs.readFileSync(hooksPath, "utf8"))));
-    } catch (err) {
-      errors.push(`Invalid hooks.json: ${err.message}`);
-    }
+    const hooks = readObject("hooks.json");
+    if (hooks) errors.push(...comfyHookBindingErrors(hooks));
   }
   for (const rel of ["dist/hook.mjs", "dist/scoped/hook.mjs"]) {
     if (!fs.statSync(path.join(absDir, rel), { throwIfNoEntry: false })?.isFile())
@@ -128,26 +143,13 @@ export function validatePluginDirectory(targetDir) {
   if (fs.existsSync(sidecarsDir)) {
     for (const entry of fs.readdirSync(sidecarsDir, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
-      const scDir = path.join(sidecarsDir, entry.name);
-      const scPath = path.join(scDir, "sidecar.json");
-      if (!fs.existsSync(scPath)) {
-        errors.push(`Sidecar folder sidecars/${entry.name} is missing sidecar.json.`);
-        continue;
-      }
-      const sc = JSON.parse(fs.readFileSync(scPath, "utf8"));
-      for (const reqField of ["display_name", "description", "command", "args", "restart_policy"]) {
-        if (!sc[reqField]) {
-          errors.push(`sidecars/${entry.name}/sidecar.json missing "${reqField}".`);
-        }
-      }
-      const firstArg = sc.args?.[0];
-      if (typeof firstArg === "string" && firstArg.endsWith(".mjs")) {
-        const target = path.resolve(scDir, firstArg);
-        if (!fs.existsSync(target)) {
-          errors.push(`Sidecar target does not exist: ${firstArg} (resolved ${target})`);
-        }
-      }
+      const rel = `sidecars/${entry.name}/sidecar.json`;
+      if (rel !== comfySidecarManifest) errors.push("Unexpected Sidecar folder: sidecars/" + entry.name);
     }
+    const definition = readObject(comfySidecarManifest);
+    if (definition) errors.push(...comfySidecarBindingErrors(definition));
+    if (!fs.lstatSync(path.join(absDir, comfySidecarRuntime), { throwIfNoEntry: false })?.isFile())
+      errors.push("Missing ordinary Sidecar runtime file: " + comfySidecarRuntime);
   }
 
   // 5. Skills validation
@@ -230,6 +232,7 @@ if (isMainModule(import.meta)) {
   for (const e of result.errors) {
     console.error(`ERROR: ${e}`);
   }
+  if (!result.valid) process.exit(1);
 
   // Never report a strict-validator rejection as "CLI missing".
   const agy = process.env.AGY_CLI || "agy";
@@ -238,9 +241,6 @@ if (isMainModule(import.meta)) {
     console.warn("Official agy not found; only local structural checks were run. Set AGY_REQUIRE_CLI=1 in release CI.");
   } else if(cli.error || cli.status !== 0) {
     console.error("Official agy strict validation failed", cli.error?.message||cli.status);process.exit(1);
-  }
-  if (!result.valid) {
-    process.exit(1);
   }
   console.log(`Validation passed cleanly for ${target}`);
 }
