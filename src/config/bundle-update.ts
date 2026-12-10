@@ -17,25 +17,37 @@ const stat = (file:string) => fs.lstatSync(file,{throwIfNoEntry:false});
 export function recoverBundleSwap(root:string, allowed:ReadonlySet<string>) {
   const dir=path.join(root,TXN), ds=stat(dir);
   if (!ds) return;
+  if (!ds.isDirectory()) throw Error('发现无法识别的更新恢复目录，未改动：'+dir);
   const file=path.join(dir,'journal.json'), js=stat(file);
-  if (!ds.isDirectory() || !js?.isFile() || js.size>65536) throw Error('发现无法识别的更新恢复目录，未改动：'+dir);
+  if (!js?.isFile() || js.size>65536) throw Error('发现无法识别的更新恢复目录，未改动：'+dir);
   const j=JSON.parse(fs.readFileSync(file,'utf8')) as Journal;
-  if (j.marker!==marker || typeof j.committed!=='boolean' || !Array.isArray(j.rows) ||
+  if (!j || j.marker!==marker || typeof j.committed!=='boolean' || !Array.isArray(j.rows) ||
       j.rows.length>allowed.size || new Set(j.rows.map(r=>r?.name)).size!==j.rows.length ||
       j.rows.some(r=>!r || !allowed.has(r.name) || path.basename(r.name)!==r.name || typeof r.existed!=='boolean'))
     throw Error('无法确认本次更新记录，未改动：'+dir);
   for (const n of ['old','new']) if (!stat(path.join(dir,n))?.isDirectory()) throw Error('更新恢复目录异常：'+dir);
-  if (!j.committed) for (const row of [...j.rows].reverse()) {
-    const to=path.join(root,row.name), old=path.join(dir,'old',row.name), next=path.join(dir,'new',row.name);
-    if (stat(old)) {
-      // Move the replacement aside, rather than deleting the only copy first.
-      if (stat(to)) {
-        if (stat(next)) throw Error('恢复时检测到并发修改，请手动核对：'+dir);
+  if (!j.committed) {
+    // Validate every row before any rollback rename. Each reachable checkpoint
+    // has exactly one staged/installed replacement and, when applicable, one
+    // original. Missing/duplicate files cannot be safely treated as progress.
+    const plan=[...j.rows].reverse().map(row=>{
+      const to=path.join(root,row.name), old=path.join(dir,'old',row.name), next=path.join(dir,'new',row.name);
+      const [present,original,staged]=[to,old,next].map(stat);
+      const regular = [present,original,staged].every(s=>!s || s.isFile() || s.isDirectory());
+      const valid = row.existed
+        ? (original ? Boolean(present)!==Boolean(staged) : Boolean(present && staged))
+        : (!original && Boolean(present)!==Boolean(staged));
+      if (!regular || !valid) throw Error('更新恢复内容缺失或有并发修改，已保留备份与记录，请手动核对：'+row.name+' · '+dir);
+      return {to,old,next,present,original,existed:row.existed};
+    });
+    for (const {to,old,next,present,original,existed} of plan) {
+      if (original) {
+        // Move the replacement aside rather than deleting the only copy.
+        if (present) fs.renameSync(to,next);
+        fs.renameSync(old,to);
+      } else if (!existed && present) {
         fs.renameSync(to,next);
       }
-      fs.renameSync(old,to);
-    } else if (!row.existed && !stat(next) && stat(to)) {
-      fs.renameSync(to,next);
     }
   }
   // Detach the logical transaction atomically before recursive cleanup. A

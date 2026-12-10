@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import { createHash, randomUUID } from 'node:crypto';
 import WebSocket, { type RawData } from 'ws';
 import { Store, type IndexedStoredJob } from './store.js';
-import { addScopedTextOutput, completeScopedTextOutputs } from './text-output.js';
+import { addScopedTextOutput, completeScopedTextOutputs, type ScopedTextArchive } from './text-output.js';
 import { readPortLocks } from '../../comfyui/discovery.js';
 import { projectComfySystemStats } from '../../comfyui/system-stats.js';
 import {
@@ -986,14 +986,30 @@ export class JobEngine extends EventEmitter {
       12 * 1024 * 1024,
     );
     if (signal?.aborted) return done(s.job.status);
+    const entry = isObj(result) && Object.hasOwn(result, pid) ? result[pid] : null;
+    // An explicit output refresh can run after a terminal save or restart,
+    // when partial WS text is no longer in memory. Preserve those earlier
+    // observations if the newly materialized history omits a text node.
+    const previousText = enrich && s.textCaptureVersion === 1 &&
+      isObj(entry?.outputs) && this.ownsTextHistory(s, pid, entry)
+      ? s.localText ?? await this.store.readText(s.job.id) : undefined;
+    if (signal?.aborted) return done(s.job.status);
     return this.applyHistory(
       s,
       pid,
-      isObj(result) && Object.hasOwn(result, pid) ? result[pid] : null,
+      entry,
       enrich,
+      previousText,
     );
   }
-  private applyHistory(s: IndexedStoredJob, pid: string, h: unknown, enrich = false): boolean {
+  private ownsTextHistory(s: IndexedStoredJob, pid: string, h: unknown): boolean {
+    if (!isObj(h) || !Array.isArray(h.prompt)) return false;
+    return h.prompt[1] === pid &&
+      h.prompt[3]?.client_id === this.store.clientId && h.prompt[3]?.agy_comfyui_job_id === s.job.id;
+  }
+  private applyHistory(
+    s: IndexedStoredJob, pid: string, h: unknown, enrich = false, previousText?: ScopedTextArchive,
+  ): boolean {
     if (
       this.closed ||
       this.base !== s.server ||
@@ -1034,13 +1050,22 @@ export class JobEngine extends EventEmitter {
     if (done(s.job.status)) {
       if (enrich) {
         const changed = s.job.outputs.length > count;
-        if (succeededHistory && verifiedOutputMap && !s.historyComplete) {
+        const verified = succeededHistory && verifiedOutputMap && !s.historyComplete;
+        if (verified) {
           s.historyComplete = true;
-          if (!changed) void this.save(s).catch(() => {});
+          const priorText = s.localText ?? previousText;
+          if (s.textCaptureVersion === 1 &&
+              priorText?.evidence !== 'authoritative_terminal_history' && this.ownsTextHistory(s, pid, h)) {
+            s.localText = completeScopedTextOutputs(priorText, h.outputs);
+          }
         }
         if (changed) {
           if (s.job.outputs.length) delete s.job.error;
           this.changed(s, true);
+        } else if (verified) {
+          // Captured text has its own revision and is intentionally not
+          // broadcast on job/notice events.
+          void this.save(s).catch(() => {});
         }
       }
       return true;
@@ -1048,8 +1073,7 @@ export class JobEngine extends EventEmitter {
     // An ordinary status/history match allows older metadata/media, but
     // text capture requires *both* original markers and an exact prompt ID.
     if (s.textCaptureVersion === 1 && (interrupt || st?.status_str === 'error' || issue || success) &&
-      observedOutputs && Array.isArray(h.prompt) && h.prompt[1] === pid &&
-      h.prompt[3]?.client_id === this.store.clientId && h.prompt[3]?.agy_comfyui_job_id === s.job.id) {
+      observedOutputs && this.ownsTextHistory(s, pid, h)) {
       if (verifiedOutputMap) s.localText = completeScopedTextOutputs(s.localText, h.outputs);
       else for (const [n, v] of observedOutputs) s.localText = addScopedTextOutput(s.localText, n, v);
     }

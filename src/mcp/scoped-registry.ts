@@ -25,6 +25,7 @@ import * as native from '../merged/receipts.js';
 import { summarizeJobForModel,compactDetailParams,submissionState,openLocalFolder, type ToolRuntimeContext } from './tools.js';
 import { isTerminal } from '../jobs/job-manager.js';
 import type { ComfyJob } from '../shared/types.js';
+import { extractWorkflowTopology } from '../workflows/params.js';
 
 type Shape=z.ZodObject;
 type Extra = ScopedCallContext;
@@ -154,9 +155,21 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     }
     if(k==='open_session')return callScoped(broker,'open_session',raw,e);
     if(explicit && (!has(k)||k==='read_completion'))throw Error('该操作不接受旧工作区密钥。');
+    if(k==='get_workflow'&&raw.includeGraph!==undefined&&raw.includePromptGraph!==undefined&&raw.includeGraph!==raw.includePromptGraph)
+      return text({code:'WORKFLOW_OPTION_CONFLICT',error:'includeGraph 与 includePromptGraph 不一致；请仅指定一个开关。'},true);
     function unsupportedLegacyRead(){return raw.expectedWorkflowUpdatedAt !== undefined || raw.expectedComfyUrl !== undefined || raw.parameterView !== undefined || raw.connectionView !== undefined || raw.editorView !== undefined || raw.includeNodeCandidates!==undefined || (k==='ui_workflow_action' && raw.action==='read_editor');}
     const legacyReadError = () => text({ code:'WORKFLOW_OPTION_UNSUPPORTED', submitted:false,
       error:'旧工作室不支持此原生模板选项（设备或版本约束、参数分页、连线视图或本机节点线索）；未执行。请导入原生工作流库后再使用。' },true);
+    function unsupportedLegacyEvidence(){
+      if(k==='get_job' && raw.reconcile===true)
+        return text({code:'JOB_RECONCILE_UNSUPPORTED',reconciled:false,
+          error:'旧工作区不支持按任务主动核对设备历史。请重新读取已存状态或等待原任务；不要重新提交。'},true);
+      if(k==='get_workflow' && (raw.includeOutputNodes===true || raw.liveChoices===true ||
+        (explicit && (raw.includeTopology===true || raw.topologyOffset!==undefined || raw.topologyLimit!==undefined || raw.topologyClassFilter!==undefined))))
+        return text({code:'WORKFLOW_OPTION_UNSUPPORTED',submitted:false,
+          error:explicit?'旧工作区的直接接口请用 includeGraph:true 读取已存 API 图。':
+            '输出节点清单和实时选项仅支持原生工作流。可用 includePromptGraph:true 读取原 API 图，或用 includeTopology:true 查看静态拓扑。'},true);
+    }
     if(k==='ui_workflow_action'&&raw.includeNodeCandidates!==undefined&&raw.action!=='validate')
       return text({code:'WORKFLOW_OPTION_UNSUPPORTED',submitted:false,error:'本机节点线索只可和 validate 一起读取；未执行。'},true);
     if(k==='get_job' && raw.textView!==undefined && raw.reconcile===true)
@@ -167,9 +180,21 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       // Previous programmatic clients retain exact input/output semantics.
       if(!KEY.test(raw.sessionKey||''))throw Error('旧工作区密钥无效。');
       if(unsupportedLegacyRead())return legacyReadError();
-      if(k==='get_job' && raw.textView!==undefined){
+      const unsupported=unsupportedLegacyEvidence();
+      if(unsupported)return unsupported;
+      if(k==='get_job'){
         const {reconcile:_readOnly,...args}=raw;
         return callScoped(broker,k,args,e);
+      }
+      if(k==='watch_job'){
+        const {includePreview:_includePreview,...args}=raw;
+        const result=await callScoped(broker,k,args,e);
+        if(result.isError||raw.includePreview!==true)return result;
+        return text({...unpack(result),previewUnavailable:true,previewTool:'comfyui_get_preview'});
+      }
+      if(k==='get_workflow'){
+        const {includeTopology:_topology,includeOutputNodes:_outputNodes,liveChoices:_liveChoices,includePromptGraph,...args}=raw;
+        return callScoped(broker,k,keep({...args,includeGraph:args.includeGraph??includePromptGraph}),e);
       }
       if(k==='validate_workflow' && raw.includePlan!==undefined){
         if(raw.includePlan)throw unsupportedLegacyPlan();
@@ -282,6 +307,10 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       const targetPrivate=isPrivateFlow||legacyJob(raw.jobId)||!!parseAsset(raw.assetId);
       const dispatch=async():Promise<CallToolResult>=>{
       if(targetPrivate && unsupportedLegacyRead())return legacyReadError();
+      if(targetPrivate){
+        const unsupported=unsupportedLegacyEvidence();
+        if(unsupported)return unsupported;
+      }
       const submissionOp=k==='run_workflow'||k==='retry_job'||k==='ui_workflow_action'&&raw.action==='run'||k==='ui_job_action'&&raw.action==='retry'||k==='batch_control'&&raw.action==='retry_failed';
       if(submissionOp&&key&&raw.idempotencyKey){
         // Older engines used independent per-workspace key namespaces. Once a studio
@@ -394,7 +423,10 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       // Ready-only projections of old records keep their original ID and trust policy.
       if(targetPrivate && has(k)){
         let args:Obj={...raw};
-        if(k==='get_workflow')args={id:raw.id??raw.workflowId,includeGraph:raw.includeGraph??raw.includePromptGraph};
+        const wantLegacyTopology=k==='get_workflow'&&(raw.includeTopology===true || raw.topologyOffset!==undefined ||
+          raw.topologyLimit!==undefined || raw.topologyClassFilter!==undefined);
+        const wantLegacyGraph=k==='get_workflow'&&(raw.includeGraph??raw.includePromptGraph??false);
+        if(k==='get_workflow')args={id:raw.id??raw.workflowId,includeGraph:wantLegacyGraph||wantLegacyTopology};
         if(k==='run_workflow'){
           if((raw.batchCount??1)!==1||raw.loadArea||raw.workflowJson)throw Error('旧工作流不接受批量/原始图/共享上传路径；未提交。');
           args={workflowId:raw.workflowId,mode:raw.mode,overrides:raw.params??raw.overrides,idempotencyKey:raw.idempotencyKey,label:raw.workflowName??raw.label,timeoutMs:raw.timeoutMs??(raw.waitTimeoutSec?Math.min(raw.waitTimeoutSec*1000,110000):undefined)};
@@ -433,7 +465,25 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
               reason:d.notificationReason??d.notificationDelivery,at:d.notificationClaimedAt?new Date(d.notificationClaimedAt).toISOString():undefined};
           }
         }
-        if(k==='get_workflow')return text(projectFlow(d.workflow));
+        if(k==='get_workflow'){
+          const workflow=projectFlow(d.workflow);
+          if(wantLegacyTopology){
+            const graph=d.workflow.graph;
+            if(!graph||typeof graph!=='object'||Array.isArray(graph))
+              return text({code:'WORKFLOW_TOPOLOGY_UNAVAILABLE',error:'旧工作区没有可读取的已存 API 图。'},true);
+            const offset=raw.topologyOffset??0,limit=raw.topologyLimit,classFilter=raw.topologyClassFilter;
+            const q=classFilter?.trim().toLowerCase();
+            const topologyTotal=Object.values(graph).filter((n:unknown)=>n&&typeof n==='object'&&
+              (!q||String((n as Obj).class_type??'').toLowerCase().includes(q))).length;
+            const topology=extractWorkflowTopology(graph,{offset,limit,classFilter});
+            Object.assign(workflow,{topology,topologyTotal,topologyOffset:offset,topologySource:'saved_api_graph',
+              topologyTruncated:offset+topology.length<topologyTotal,
+              ...(offset+topology.length<topologyTotal?{topologyNextOffset:offset+topology.length}:{})});
+            if(!wantLegacyGraph)delete workflow.apiPrompt;
+          }
+          return text(workflow);
+        }
+        if(k==='watch_job'&&raw.includePreview===true)Object.assign(d,{previewUnavailable:true,previewTool:'comfyui_get_preview'});
         if(k==='get_outputs'){const j=(await broker.call('get_job',{sessionKey:key,jobId:raw.jobId},e.signal)).job;d.assets=projectAssets(j);}
         const reply=text(d);reply.content.push(...r.content.filter(x=>x.type!=='text'));return reply;
       }
@@ -461,7 +511,6 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       if(k==='import_workflow'&&raw.graph){const{graph,...rest}=raw;return callback(k,{...rest,workflowJson:graph},e);}
       if(k==='get_workflow'&&raw.id){
         const {id,includeGraph,...nativeArgs}=raw;
-        if(includeGraph!==undefined && raw.includePromptGraph!==undefined && includeGraph!==raw.includePromptGraph)throw Error('工作流图读取选项不一致。');
         return callback(k,keep({...nativeArgs,workflowId:id,includePromptGraph:includeGraph??raw.includePromptGraph}),e);
       }
       if(handlers.has(k))return callback(k,raw,e);
@@ -601,7 +650,10 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
           light.push(slim);metadataBytes+=size;
         }
         s.assets=light;s.returned=light.length;s.nextOffset=offset+light.length<p.total?offset+light.length:undefined;
-        s.outputs=light.map(o=>({id:o.outputId??o.id,kind:o.kind,filename:o.filename,mime:o.mimeType,sizeBytes:o.sizeBytes}));
+        s.outputs=light.map(o=>({
+          id:o.outputId??o.id,jobId:o.jobId,outputId:o.outputId??o.id,
+          kind:o.kind,filename:o.filename,mime:o.mimeType,sizeBytes:o.sizeBytes,
+        }));
         const result=text(s);
         let remaining=525*1024;
         if(a.includeImage??a.includeImageBlocks??true)for(const o of light){

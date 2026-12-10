@@ -46,6 +46,7 @@ const BUILTIN_WIDGET_FALLBACKS: Record<string, string[]> = {
   ModelSamplingSD3: ["shift"],
   ModelSamplingAuraFlow: ["shift"],
   ModelSamplingDiscrete: ["sampling", "zsnr"],
+  SamplerCustom: ["add_noise", "noise_seed", "noise_seed:ctrl", "cfg"],
   SamplerCustomAdvanced: [],
   CLIPTextEncode: ["text"],
   CLIPTextEncodeSDXL: ["width", "height", "crop_w", "crop_h", "target_width", "target_height", "text_g", "text_l"],
@@ -300,8 +301,22 @@ function flattenUiSubgraphs(
       canvasLinkForInput(node, slot, scopedLinks);
     }
   }
+  const subgraphOutputSlots = new Set<number>();
   for (const link of scopedLinks.values()) {
+    // The only non-node endpoints allowed inside a definition are the
+    // frontend's subgraph input and output boundary sentinels. Without
+    // this check the rewiring loop discards a dangling origin and clears a
+    // real inner socket, silently changing the converted execution graph.
+    if (!scopedNodes.has(link.originNodeId) && !(ancestry.size && link.originNodeId === "-10"))
+      throw Error(`Canvas link ${link.id} refers to missing node ${link.originNodeId}. Correct the connections in ComfyUI or export Workflow (API).`);
     const target = scopedNodes.get(link.targetNodeId);
+    if (!target && !(ancestry.size && link.targetNodeId === "-20"))
+      throw Error(`Canvas link ${link.id} refers to missing target node ${link.targetNodeId}. Correct the connections in ComfyUI or export Workflow (API).`);
+    if (!target) {
+      if (subgraphOutputSlots.has(link.targetSlot))
+        throw Error(`Subgraph output slot ${link.targetSlot} has multiple source links. Correct the connections in ComfyUI or export Workflow (API).`);
+      subgraphOutputSlots.add(link.targetSlot);
+    }
     if (target && canvasLinkForInput(target, link.targetSlot, scopedLinks)?.id !== link.id)
       throw Error(`Canvas link ${link.id} has no matching socket at node ${target.id} input slot ${link.targetSlot}. Correct the connections in ComfyUI or export Workflow (API).`);
   }

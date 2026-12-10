@@ -1,3 +1,5 @@
+import { isApiLink } from "./graph.js";
+
 type Graph = Record<string, { class_type: string; inputs: Record<string, unknown>; _meta?: { title?: string } }>;
 
 export function listOutputNodes(prompt: Graph, catalog: Record<string, unknown>) {
@@ -21,7 +23,7 @@ export function selectOutputGraph(prompt: Graph, catalog: Record<string, unknown
     if (outputs.has(id) && !selected.has(id)) throw Error("请一并选择此分支依赖的输出节点：" + id);
     retained.add(id);
     for (const input of Object.values(prompt[id].inputs)) {
-      if (Array.isArray(input) && input.length === 2 && typeof input[0] === "string" && Number.isInteger(input[1])) stack.push(input[0]);
+      if (isApiLink(input)) stack.push(input[0]);
     }
   }
   return Object.fromEntries(Object.entries(prompt).filter(([id]) => retained.has(id)));

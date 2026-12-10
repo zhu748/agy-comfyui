@@ -77,10 +77,16 @@ export function getPortLockDirs(): string[] {
         "port-locks",
       ),
     );
-  } else {
+  } else if (process.platform === "linux") {
+    // Current Comfy Desktop stores port locks in its XDG state directory.
+    const state = process.env.XDG_STATE_HOME || path.join(os.homedir(), ".local", "state");
+    const current = path.join(state, "comfyui-desktop-2", "port-locks");
     const xdg =
       process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
-    dirs.push(path.join(xdg, "Comfy Desktop", "port-locks"));
+    dirs.push(current);
+    // Keep compatibility with pre-migration Desktop builds. Once the modern
+    // directory exists, an abandoned legacy lock should not outrank current state.
+    if (!fs.existsSync(current)) dirs.push(path.join(xdg, "Comfy Desktop", "port-locks"));
   }
   return Array.from(new Set(dirs));
 }
@@ -103,14 +109,16 @@ export function readPortLocks(lockDirs = getPortLockDirs()): PortLockInfo[] {
 
   for (const dir of lockDirs) {
     if (!fs.existsSync(dir)) continue;
-    let entries: string[] = [];
+    let entries: fs.Dirent[] = [];
     try {
-      entries = fs.readdirSync(dir);
+      entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch {
       continue;
     }
 
-    for (const file of entries) {
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      const file = entry.name;
       const match = /^port-(\d+)\.json$/i.exec(file);
       if (!match) continue;
       const port = Number(match[1]);
@@ -123,11 +131,9 @@ export function readPortLocks(lockDirs = getPortLockDirs()): PortLockInfo[] {
           installationName?: unknown;
           timestamp?: unknown;
         };
-        const pid = typeof raw.pid === "number" ? raw.pid : undefined;
-        // Skip clearly stale locks if PID is present and dead
-        if (pid !== undefined && !isPidAlive(pid)) {
-          continue;
-        }
+        const pid = typeof raw?.pid === "number" ? raw.pid : undefined;
+        // A Desktop lock identifies a live process, not just a port with a filename.
+        if (!isPidAlive(pid)) continue;
         results.push({
           port,
           pid,
@@ -136,7 +142,7 @@ export function readPortLocks(lockDirs = getPortLockDirs()): PortLockInfo[] {
               ? raw.installationName
               : undefined,
           timestamp:
-            typeof raw.timestamp === "number" ? raw.timestamp : undefined,
+            typeof raw.timestamp === "number" && Number.isFinite(raw.timestamp) ? raw.timestamp : undefined,
           filePath,
         });
       } catch {
@@ -161,12 +167,9 @@ export async function probeComfyEndpoint(
     const cleanUrl = normalizeBaseUrl(url);
     // A random HTTP 200 (including a desktop login page) is not a Comfy endpoint.
     // GET probes are bounded; never follow a loopback redirect to another service.
-    for (const route of [
-      "/system_stats",
-      "/queue",
-      "/api/system_stats",
-      "/api/queue",
-    ]) {
+    const routes = ["/system_stats", "/queue"];
+    if (!new URL(cleanUrl).pathname.endsWith("/api")) routes.push("/api/system_stats", "/api/queue");
+    for (const route of routes) {
       const res = await fetch(cleanUrl + route, {
         signal: controller.signal,
         redirect: "manual",

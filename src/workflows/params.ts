@@ -1,4 +1,5 @@
 import { promptRoles, textNodes } from "./conditioning.js";
+import { isApiLink } from "./graph.js";
 import { isSeedInput, seedInteger, seedValue, type SeedTarget } from "./seed.js";
 import { randomInt } from "node:crypto";
 import type { ParamKind, WorkflowLoadAreaSlot, WorkflowParamSpec } from "../shared/types.js";
@@ -219,12 +220,16 @@ export function extractWorkflowParams(apiPrompt: Record<string, any>): {
       for (const spec of specEntries) {
         const val = inputs[spec.inputName];
         if (val === undefined || Array.isArray(val)) continue;
+        // SamplerCustom exposes a BOOLEAN; KSamplerAdvanced still exposes
+        // the similarly named legacy string combo. Preserve the actual type.
+        const valueType = spec.inputName === "add_noise" && typeof val === "boolean"
+          ? "boolean" : spec.valueType;
         params.push({
           key: claimKey(spec.preferred, nodeId, spec.inputName),
           label: spec.label,
           labelZh: spec.labelZh,
           kind: spec.kind,
-          valueType: spec.valueType,
+          valueType,
           nodeId,
           nodeType: classType,
           nodeTitle: title,
@@ -842,8 +847,10 @@ export function extractWorkflowTopology(
     .map(([id, node]) => {
       const inputs: Record<string, unknown> = {};
       for (const [k, v] of Object.entries((node as any).inputs || {})) {
-        if (Array.isArray(v) && v.length >= 2) {
-          inputs[k] = { type: "link", fromNodeId: String(v[0]), fromSlot: Number(v[1] ?? 0) };
+        if (isApiLink(v)) {
+          inputs[k] = { type: "link", fromNodeId: v[0], fromSlot: v[1] };
+        } else if (Array.isArray(v)) {
+          inputs[k] = { type: "invalid_link" };
         } else if (typeof v === "string") {
           inputs[k] = { type: "value", value: v.length > 200 ? `${v.slice(0, 200)}…` : v };
         } else if (typeof v === "number" || typeof v === "boolean") {

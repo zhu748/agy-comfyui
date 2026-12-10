@@ -311,12 +311,20 @@ test('a failed post-action snapshot restarts the queue watch; wire contents stay
 
 test('settings, preset save and unsupported downloads all fail visibly without uncaught rejections', browserOptions, async t => {
   const operations = [];
+  const savedRevision = '2026-06-01T00:00:00.000Z';
+  const preset = {...workflow('A'), updatedAt:savedRevision, params:[
+    {key:'steps', label:'Steps', labelZh:'采样步数', kind:'steps', valueType:'integer', currentValue:10},
+  ]};
+  let attemptedSave;
   const { f, errors } = await fixture(t, 'studio.html', async (name, args) => {
-    if (name === 'comfyui_ui_state') return { ws: { connected: true }, settings: { language: 'zh-CN' }, jobs: [], assets: [], logs: [], workflows: [workflow('A')] };
+    if (name === 'comfyui_ui_state') return { ws: { connected: true }, settings: { language: 'zh-CN' }, jobs: [], assets: [], logs: [], workflows: [preset] };
     operations.push(args.action);
     if (args.action === 'auto_detect') return { ok: true, candidates: [] };
     if (args.action === 'reconnect_ws') throw Error('Reconnect was rejected');
-    if (args.action === 'update_params') throw Error('Default save was rejected');
+    if (args.action === 'update_params') {
+      attemptedSave = args;
+      throw Error('Default save was rejected');
+    }
     throw Error('Unexpected operation ' + name);
   });
   await f.getByRole('button', { name: '自动检测连接', exact: true }).click();
@@ -325,11 +333,13 @@ test('settings, preset save and unsupported downloads all fail visibly without u
   await f.getByRole('button', { name: '重连 WS', exact: true }).click();
   await f.getByText(/Reconnect was rejected/).waitFor();
   await f.getByRole('button', { name: /工作流管理/ }).click();
+  await f.getByLabel('采样步数', { exact: true }).fill('12');
   await f.getByRole('button', { name: '保存参数', exact: true }).click();
   await f.getByText(/Default save was rejected/).waitFor();
   await f.getByRole('button', { name: '导出 .zip', exact: true }).click();
   await f.getByText(/当前宿主不支持下载预设/).waitFor();
   assert.deepEqual(operations, ['auto_detect', 'reconnect_ws', 'update_params'], 'unsupported downloads do not fetch the entire preset');
+  assert.deepEqual(attemptedSave, {action:'update_params', workflowId:'A', params:{steps:12}, expectedWorkflowUpdatedAt:savedRevision});
   assert.deepEqual(errors, []);
 });
 

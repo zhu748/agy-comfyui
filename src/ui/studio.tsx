@@ -638,7 +638,9 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     }
     const restore=applyAssetParams.current;
     if(!pagedWorkflow && restore?.id===selectedWf.id){
-      for(const p of selectedWf.params)if(Object.hasOwn(restore.values,p.key))draft[p.key]=restore.values[p.key];
+      for(const p of selectedWf.params)if(Object.hasOwn(restore.values,p.key)){
+        draft[p.key]=restore.values[p.key];editedSpecs.current.set(p.key,p);
+      }
       if(!(selectedWf.guarded||selectedWf.lazyDetails)||flowDetail?.id===selectedWf.id)applyAssetParams.current=null;
     }
     setParamDraft(draft);setDraftIdentity(formIdentity);
@@ -927,14 +929,14 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   };
 
   const setFieldValue = (p:WorkflowParamSpec,value:unknown) => {
-    if(pagedWorkflow)editedSpecs.current.set(p.key,p);
+    editedSpecs.current.set(p.key,p);
     setParamDraft(d=>({...d,[p.key]:value}));
   };
   const fieldValue = (p:WorkflowParamSpec) => Object.hasOwn(paramDraft,p.key)
     ? paramDraft[p.key] : p.currentValue ?? p.defaultValue ?? "";
   const resetFieldValue = (p:WorkflowParamSpec) => {
-    if(!pagedWorkflow){setFieldValue(p,p.currentValue??p.defaultValue);return;}
     editedSpecs.current.delete(p.key);
+    if(!pagedWorkflow){setParamDraft(d=>({...d,[p.key]:p.currentValue??p.defaultValue}));return;}
     setParamDraft(d=>Object.fromEntries(Object.entries(d).filter(([key])=>key!==p.key)));
   };
   const readExactFieldValue = async (p:EditorParameter) => {
@@ -1065,12 +1067,14 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     }
   };
 
-  const readWorkflowDraft = (w: UiWorkflowSummary) => {
+  const readWorkflowDraft = (w: UiWorkflowSummary, onlyChanges = false) => {
     const params: Record<string, unknown> = Object.create(null);
-    const source = pagedWorkflow ? editedSpecs.current.values() : w.params;
+    const source = pagedWorkflow || onlyChanges ? editedSpecs.current.values() : w.params;
     for (const p of source) {
-      if(pagedWorkflow && !Object.hasOwn(paramDraft,p.key))continue;
-      let val = paramDraft[p.key] ?? p.currentValue ?? p.defaultValue;
+      if((pagedWorkflow || onlyChanges) && !Object.hasOwn(paramDraft,p.key))continue;
+      const baseline = p.currentValue ?? p.defaultValue;
+      let val = paramDraft[p.key] ?? baseline;
+      if(onlyChanges && Object.is(val,baseline))continue;
       if (p.kind==='seed' && !w.guarded) {
         if (typeof val==='string' && !/^(?:[0-9]{1,20}|-1|random)$/.test(val)) throw Error(p.labelZh+' 需要精确的十进制种子');
       } else if (p.valueType==='number'||p.valueType==='integer') {
@@ -1080,48 +1084,52 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         if (!Number.isFinite(n)||p.valueType==='integer'&&!Number.isSafeInteger(n)||p.min!==undefined&&n<p.min||p.max!==undefined&&n>p.max)
           throw Error(p.labelZh+' 数值无效');
       }
-      if (!Object.is(val,p.currentValue??p.defaultValue)) params[p.key]=val;
+      if (!Object.is(val,baseline)) params[p.key]=val;
     }
     if (!w.guarded) Object.assign(params,advOverrides);
     const targets = !w.guarded && outputNodes.length ? {outputNodes} : {};
     return {params,...targets};
   };
 
+  // All native writes should prove that the form shown to the user is the
+  // same revision checked under the server's persistence lock.
+  const displayedWorkflowRevision = (w: UiWorkflowSummary) => w.guarded ? undefined :
+    pagedWorkflow ? pagedRevision : workflowRevision(legacyLarge ? w.detailUpdatedAt : w.updatedAt);
+
   const saveWorkflowDefaults = async () => {
     const app=appRef.current,w=selectedWf;
     if(!app || !w || w.guarded || !formReady || editingBlocked || staleTemplate || runLock.current ||
       saveDefaultsLock.current || Object.keys(uploadBlocks).length)return;
-    const expected=pagedWorkflow?pagedRevision:undefined;
+    const expected=displayedWorkflowRevision(w);
+    if(!expected){
+      setStatusBanner(lang==="en"
+        ?"No saved workflow revision was available. No defaults were written. Reload the template or update the MCP server."
+        :"未取得当前模板版本，未保存参数。请重新读取模板或更新 MCP 服务。");
+      return;
+    }
     const scope=scopeEpoch.current;
     const current=()=>appRef.current===app && scope===scopeEpoch.current && showWorkflowFeedback(w.id);
     try{
       saveDefaultsLock.current=true;setSavingDefaults(true);
-      const params=pagedWorkflow ? readWorkflowDraft(w).params : {...paramDraft,...advOverrides};
-      if(pagedWorkflow && !Object.keys(params).length){
+      const {params}=readWorkflowDraft(w,true);
+      if(!Object.keys(params).length){
         setStatusBanner(lang==="en"?"No changed parameters to save.":"没有修改的参数可保存。");return;
       }
       const res=await callServerJson<{ok?:boolean;workflow?:{id?:string;updatedAt?:string}}>(app,"comfyui_ui_workflow_action",{
-        action:"update_params",workflowId:w.id,params,...(expected?{expectedWorkflowUpdatedAt:expected}:{}),
+        action:"update_params",workflowId:w.id,params,expectedWorkflowUpdatedAt:expected,
       });
       if(!current())return;
-      if(expected){
-        const confirmed=workflowRevision(res.workflow?.updatedAt);
-        if(res.ok!==true || res.workflow?.id!==w.id || !confirmed || confirmed===expected){
-          setStatusBanner(lang==="en"
-            ?"The saved revision could not be confirmed. Reload the template before making further edits."
-            :"未确认保存后的模板版本。请重新读取模板再继续编辑。");
-          noteTemplateReview(w.id,expected);
-          await loadSnapshot();
-          return;
-        }
-        // Refresh the catalog and bounded first page; saving never starts a run.
-        noteTemplateReview(w.id,expected);
-        await loadSnapshot();
-      }
-      if(current())setStatusBanner(t(lang,"parametersSaved"));
+      const confirmed=workflowRevision(res.workflow?.updatedAt);
+      const verified=res.ok===true && res.workflow?.id===w.id && !!confirmed && confirmed!==expected;
+      // Refresh the catalog and bounded first page; saving never starts a run.
+      noteTemplateReview(w.id,expected);
+      await loadSnapshot();
+      if(current())setStatusBanner(verified ? t(lang,"parametersSaved") : lang==="en"
+        ?"The saved revision could not be confirmed. Reload the template before making further edits."
+        :"未确认保存后的模板版本。请重新读取模板再继续编辑。");
     }catch(error){
       if(!current())return;
-      if(expected && error instanceof ServerToolError && workflowRevisionRefusal(error.data,w.id,expected)){
+      if(error instanceof ServerToolError && workflowRevisionRefusal(error.data,w.id,expected)){
         noteTemplateReview(w.id,expected);
         setStatusBanner(lang==="en"?"The old template revision was not saved. Review the current template."
           :"未保存旧版本的修改。请复核当前模板。");
@@ -1133,10 +1141,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const workflowActions = (w: UiWorkflowSummary) => {
     const draft = readWorkflowDraft(w);
     const managed = !w.guarded && batchCount>1;
-    // A native eager row carries its own parameters, but a lazy row's display
-    // must be tied to the revision returned with the hydrated parameters.
-    const expectedRevision = w.guarded ? undefined : pagedWorkflow ? pagedRevision :
-      workflowRevision(legacyLarge ? w.detailUpdatedAt : w.updatedAt);
+    const expectedRevision = displayedWorkflowRevision(w);
     const endpoint = w.guarded ? undefined : studioEndpoint(telemetry.current);
     const device = endpoint ? { expectedComfyUrl: endpoint } : {};
     const customSeeds = managed && !!seedStrategy;

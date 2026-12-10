@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { LOCAL_NODE_CLASSES, nodeTrustMetadata, normalizeWorkflow } from "../scoped/library/graph.js";
+import { isApiLink } from "./graph.js";
 
 export const WORKFLOW_CONNECTION_LIMITS = Object.freeze({
   nodes: 1024, inputs: 50_000, portsPerNode: 256, outputSlots: 128, candidates: 4096, page: 24, identifierBytes: 160,
@@ -66,7 +67,7 @@ export const isConnectionNodeId = (x: unknown): x is string => typeof x === "str
 export const isConnectionInputName = (x: unknown): x is string => typeof x === "string" && x.length <= WORKFLOW_CONNECTION_LIMITS.identifierBytes &&
   !reserved.has(x) && /^[\p{L}\p{N}_][\p{L}\p{N}_ .:-]*$/u.test(x) && Buffer.byteLength(x) <= WORKFLOW_CONNECTION_LIMITS.identifierBytes;
 const edge = (x: unknown): x is [string, number] =>
-  Array.isArray(x) && x.length === 2 && isConnectionNodeId(x[0]) && Number.isSafeInteger(x[1]) && x[1] >= 0;
+  isApiLink(x) && isConnectionNodeId(x[0]);
 
 function readNode(id: string, value: unknown): GraphNode | undefined {
   const classType = own(value, "class_type"), inputs = own(value, "inputs");

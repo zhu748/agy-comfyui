@@ -232,6 +232,11 @@ export class ComfyClient {
 
   private buildUrl(route: string): string {
     const cleanRoute = route.startsWith("/") ? route : `/${route}`;
+    // A user may supply the API mount itself (http://host/prefix/api).
+    // Keep that base when calling legacy routes, but do not append /api
+    // a second time for explicitly namespaced routes such as /api/jobs.
+    if (this.baseUrl.endsWith("/api"))
+      return this.baseUrl + (cleanRoute.startsWith("/api/") ? cleanRoute.slice(4) : cleanRoute);
     return `${this.baseUrl}${cleanRoute.startsWith("/api/") ? "" : this.apiPrefix}${cleanRoute}`;
   }
 
@@ -259,11 +264,10 @@ export class ComfyClient {
         signal.throwIfAborted();
         // Older proxies may only expose /queue. Verify its schema before any write.
         try {
-          await this.getQueue(signal);
+          await this.readQueue(signal, true);
         } catch {
           throw error;
         }
-        if (this.endpointRevision === selectedRevision) this.routeKnown = true;
       }
       if (this.endpointRevision !== selectedRevision)
         throw Error(
@@ -285,6 +289,7 @@ export class ComfyClient {
         res.status === 404 &&
         allowApiPrefixFallback &&
         !this.apiPrefix &&
+        !selectedBase.endsWith("/api") &&
         !route.startsWith("/api/")
       ) {
         const altUrl = `${selectedBase}/api${route.startsWith("/") ? route : `/${route}`}`;
@@ -299,7 +304,6 @@ export class ComfyClient {
         });
         if (altRes.ok) {
           await res.body?.cancel().catch(() => {});
-          if (this.endpointRevision === selectedRevision) this.apiPrefix = "/api";
           return altRes;
         } else {
           // Preserve the original HTTP status and diagnostic body on failure.
@@ -318,6 +322,14 @@ export class ComfyClient {
     onDispatch?: () => void,
   ): Promise<T> {
     const res = await this.requestRaw(route, init, timeoutMs, true, onDispatch);
+    return this.readJsonResponse<T>(res, route, parse);
+  }
+
+  private async readJsonResponse<T>(
+    res: Response,
+    route: string,
+    parse: (text: string) => unknown = JSON.parse,
+  ): Promise<T> {
     const text = (
       await readBounded(res, res.ok ? 32 * 1024 * 1024 : 128 * 1024)
     ).toString("utf8");
@@ -338,9 +350,19 @@ export class ComfyClient {
     return parsed as T;
   }
 
+  private rememberApiMount(route: "/system_stats" | "/queue", response: Response, revision: number): void {
+    if (this.endpointRevision !== revision || this.routeKnown) return;
+    // Per-route fallback can succeed for optional proxy aliases, or even
+    // for a generic HTML landing page. Only a validated core response is
+    // evidence to pick the namespace used for future writes.
+    this.apiPrefix = response.url === this.baseUrl + "/api" + route ? "/api" : "";
+    this.routeKnown = true;
+  }
+
   async getSystemStats(signal?: AbortSignal): Promise<ComfySystemStats> {
     const revision = this.endpointRevision;
-    const stats = await this.requestJson<ComfySystemStats>("/system_stats", { signal });
+    const response = await this.requestRaw("/system_stats", { signal });
+    const stats = await this.readJsonResponse<ComfySystemStats>(response, "/system_stats");
     if (
       !stats?.system ||
       typeof stats.system !== "object" ||
@@ -348,7 +370,7 @@ export class ComfyClient {
     )
       throw new Error("Endpoint did not return ComfyUI system_stats");
     const projected = projectComfySystemStats(stats);
-    if (this.endpointRevision === revision) this.routeKnown = true;
+    this.rememberApiMount("/system_stats", response, revision);
     return projected;
   }
 
@@ -402,11 +424,18 @@ export class ComfyClient {
   }
 
   async getQueue(signal?: AbortSignal): Promise<ComfyQueueResponse> {
-    const queue = await this.requestJson<ComfyQueueResponse>("/queue", { signal });
+    return this.readQueue(signal, false);
+  }
+
+  private async readQueue(signal: AbortSignal | undefined, prepareWrite: boolean): Promise<ComfyQueueResponse> {
+    const revision = this.endpointRevision;
+    const response = await this.requestRaw("/queue", { signal });
+    const queue = await this.readJsonResponse<ComfyQueueResponse>(response, "/queue");
     const usable = (rows: unknown) => Array.isArray(rows) &&
       rows.every(row => Array.isArray(row) && typeof row[1] === "string" && !!row[1]);
     if (!usable(queue?.queue_running) || !usable(queue?.queue_pending))
       throw new ComfyClientError("Endpoint did not return a valid ComfyUI queue.");
+    if (prepareWrite) this.rememberApiMount("/queue", response, revision);
     return queue;
   }
 

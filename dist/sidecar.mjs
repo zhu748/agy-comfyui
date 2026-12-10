@@ -6512,9 +6512,12 @@ function getPortLockDirs() {
         "port-locks"
       )
     );
-  } else {
+  } else if (process.platform === "linux") {
+    const state = process.env.XDG_STATE_HOME || path5.join(os2.homedir(), ".local", "state");
+    const current = path5.join(state, "comfyui-desktop-2", "port-locks");
     const xdg = process.env.XDG_CONFIG_HOME || path5.join(os2.homedir(), ".config");
-    dirs.push(path5.join(xdg, "Comfy Desktop", "port-locks"));
+    dirs.push(current);
+    if (!fs5.existsSync(current)) dirs.push(path5.join(xdg, "Comfy Desktop", "port-locks"));
   }
   return Array.from(new Set(dirs));
 }
@@ -6535,11 +6538,13 @@ function readPortLocks(lockDirs = getPortLockDirs()) {
     if (!fs5.existsSync(dir)) continue;
     let entries = [];
     try {
-      entries = fs5.readdirSync(dir);
+      entries = fs5.readdirSync(dir, { withFileTypes: true });
     } catch {
       continue;
     }
-    for (const file2 of entries) {
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      const file2 = entry.name;
       const match = /^port-(\d+)\.json$/i.exec(file2);
       if (!match) continue;
       const port = Number(match[1]);
@@ -6547,15 +6552,13 @@ function readPortLocks(lockDirs = getPortLockDirs()) {
       const filePath = path5.join(dir, file2);
       try {
         const raw = JSON.parse(fs5.readFileSync(filePath, "utf8"));
-        const pid = typeof raw.pid === "number" ? raw.pid : void 0;
-        if (pid !== void 0 && !isPidAlive(pid)) {
-          continue;
-        }
+        const pid = typeof raw?.pid === "number" ? raw.pid : void 0;
+        if (!isPidAlive(pid)) continue;
         results.push({
           port,
           pid,
           installationName: typeof raw.installationName === "string" ? raw.installationName : void 0,
-          timestamp: typeof raw.timestamp === "number" ? raw.timestamp : void 0,
+          timestamp: typeof raw.timestamp === "number" && Number.isFinite(raw.timestamp) ? raw.timestamp : void 0,
           filePath
         });
       } catch {
@@ -6571,12 +6574,9 @@ async function probeComfyEndpoint(url, timeoutMs = 1500) {
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const cleanUrl = normalizeBaseUrl(url);
-    for (const route of [
-      "/system_stats",
-      "/queue",
-      "/api/system_stats",
-      "/api/queue"
-    ]) {
+    const routes = ["/system_stats", "/queue"];
+    if (!new URL(cleanUrl).pathname.endsWith("/api")) routes.push("/api/system_stats", "/api/queue");
+    for (const route of routes) {
       const res = await fetch(cleanUrl + route, {
         signal: controller.signal,
         redirect: "manual",
@@ -6926,6 +6926,8 @@ var ComfyClient = class {
   }
   buildUrl(route) {
     const cleanRoute = route.startsWith("/") ? route : `/${route}`;
+    if (this.baseUrl.endsWith("/api"))
+      return this.baseUrl + (cleanRoute.startsWith("/api/") ? cleanRoute.slice(4) : cleanRoute);
     return `${this.baseUrl}${cleanRoute.startsWith("/api/") ? "" : this.apiPrefix}${cleanRoute}`;
   }
   async requestRaw(route, init = {}, timeoutMs = 15e3, allowApiPrefixFallback = true, onDispatch) {
@@ -6944,11 +6946,10 @@ var ComfyClient = class {
       } catch (error) {
         signal.throwIfAborted();
         try {
-          await this.getQueue(signal);
+          await this.readQueue(signal, true);
         } catch {
           throw error;
         }
-        if (this.endpointRevision === selectedRevision) this.routeKnown = true;
       }
       if (this.endpointRevision !== selectedRevision)
         throw Error(
@@ -6965,7 +6966,7 @@ var ComfyClient = class {
         redirect: "error",
         credentials: "omit"
       });
-      if (isRead && res.status === 404 && allowApiPrefixFallback && !this.apiPrefix && !route.startsWith("/api/")) {
+      if (isRead && res.status === 404 && allowApiPrefixFallback && !this.apiPrefix && !selectedBase.endsWith("/api") && !route.startsWith("/api/")) {
         const altUrl = `${selectedBase}/api${route.startsWith("/") ? route : `/${route}`}`;
         const altRes = await fetch(altUrl, {
           ...init,
@@ -6980,7 +6981,6 @@ var ComfyClient = class {
         if (altRes.ok) {
           await res.body?.cancel().catch(() => {
           });
-          if (this.endpointRevision === selectedRevision) this.apiPrefix = "/api";
           return altRes;
         } else {
           await altRes.body?.cancel().catch(() => {
@@ -6992,6 +6992,9 @@ var ComfyClient = class {
   }
   async requestJson(route, init = {}, timeoutMs = 15e3, parse = JSON.parse, onDispatch) {
     const res = await this.requestRaw(route, init, timeoutMs, true, onDispatch);
+    return this.readJsonResponse(res, route, parse);
+  }
+  async readJsonResponse(res, route, parse = JSON.parse) {
     const text = (await readBounded(res, res.ok ? 32 * 1024 * 1024 : 128 * 1024)).toString("utf8");
     let parsed = text;
     try {
@@ -7007,13 +7010,19 @@ var ComfyClient = class {
     }
     return parsed;
   }
+  rememberApiMount(route, response, revision) {
+    if (this.endpointRevision !== revision || this.routeKnown) return;
+    this.apiPrefix = response.url === this.baseUrl + "/api" + route ? "/api" : "";
+    this.routeKnown = true;
+  }
   async getSystemStats(signal) {
     const revision = this.endpointRevision;
-    const stats = await this.requestJson("/system_stats", { signal });
+    const response = await this.requestRaw("/system_stats", { signal });
+    const stats = await this.readJsonResponse(response, "/system_stats");
     if (!stats?.system || typeof stats.system !== "object" || !Array.isArray(stats.devices))
       throw new Error("Endpoint did not return ComfyUI system_stats");
     const projected = projectComfySystemStats(stats);
-    if (this.endpointRevision === revision) this.routeKnown = true;
+    this.rememberApiMount("/system_stats", response, revision);
     return projected;
   }
   async getFeatures(signal) {
@@ -7059,10 +7068,16 @@ var ComfyClient = class {
     return models;
   }
   async getQueue(signal) {
-    const queue = await this.requestJson("/queue", { signal });
+    return this.readQueue(signal, false);
+  }
+  async readQueue(signal, prepareWrite) {
+    const revision = this.endpointRevision;
+    const response = await this.requestRaw("/queue", { signal });
+    const queue = await this.readJsonResponse(response, "/queue");
     const usable = (rows) => Array.isArray(rows) && rows.every((row) => Array.isArray(row) && typeof row[1] === "string" && !!row[1]);
     if (!usable(queue?.queue_running) || !usable(queue?.queue_pending))
       throw new ComfyClientError("Endpoint did not return a valid ComfyUI queue.");
+    if (prepareWrite) this.rememberApiMount("/queue", response, revision);
     return queue;
   }
   async getHistory(promptId, maxItems, signal) {
@@ -7686,60 +7701,6 @@ var import_proper_lockfile5 = __toESM(require_proper_lockfile(), 1);
 import { promises as fs9 } from "node:fs";
 import path9 from "node:path";
 
-// src/workflows/conditioning.ts
-function edge(v) {
-  return Array.isArray(v) && v.length === 2 && typeof v[0] === "string" && Number.isSafeInteger(v[1]) && v[1] >= 0;
-}
-var conditioningPass = /* @__PURE__ */ new Set(["ConditioningCombine", "ConditioningConcat", "ConditioningAverage", "ConditioningSetArea", "ConditioningSetAreaPercentage", "ConditioningSetMask", "ConditioningSetTimestepRange", "FluxGuidance"]);
-var conditioningSinglePass = /* @__PURE__ */ new Set(["ControlNetApply", "StyleModelApply", "ReferenceLatent"]);
-var textNodes = /* @__PURE__ */ new Set(["CLIPTextEncode", "CLIPTextEncodeSDXL", "CLIPTextEncodeSDXLRefiner", "CLIPTextEncodeFlux"]);
-function promptRoles(g) {
-  const found = /* @__PURE__ */ new Map(), used = /* @__PURE__ */ new Set();
-  const stack = [];
-  for (const n of Object.values(g))
-    for (const k of ["positive", "negative"]) {
-      const v = n?.inputs?.[k];
-      if (edge(v) && !["ControlNetApplyAdvanced", "InpaintModelConditioning"].includes(n.class_type))
-        stack.push([v[0], v[1], k]);
-    }
-  for (const n of Object.values(g)) {
-    const positives = n?.class_type === "BasicGuider" ? ["conditioning"] : n?.class_type === "DualCFGGuider" ? ["cond1", "cond2"] : [];
-    for (const key of positives) {
-      const v = n.inputs?.[key];
-      if (edge(v)) stack.push([v[0], v[1], "positive"]);
-    }
-  }
-  while (stack.length) {
-    const [id, slot, role] = stack.pop();
-    const key = id + "/" + slot + "/" + role;
-    if (used.has(key))
-      continue;
-    used.add(key);
-    const n = Object.hasOwn(g, id) ? g[id] : void 0;
-    if (!n?.inputs)
-      continue;
-    if (textNodes.has(n.class_type)) {
-      const s = found.get(id) ?? /* @__PURE__ */ new Set();
-      s.add(role);
-      found.set(id, s);
-      continue;
-    }
-    if (conditioningPass.has(n.class_type)) {
-      for (const [k, v] of Object.entries(n.inputs))
-        if (k.startsWith("conditioning") && edge(v))
-          stack.push([v[0], v[1], role]);
-    } else if (conditioningSinglePass.has(n.class_type) && slot === 0) {
-      const v = n.inputs.conditioning;
-      if (edge(v)) stack.push([v[0], v[1], role]);
-    } else if (["ControlNetApplyAdvanced", "InpaintModelConditioning"].includes(n.class_type) && slot < 2) {
-      const v = n.inputs[slot === 0 ? "positive" : "negative"];
-      if (edge(v))
-        stack.push([v[0], v[1], role]);
-    }
-  }
-  return found;
-}
-
 // src/workflows/graph.ts
 function workflowObject(v) {
   return v !== null && typeof v === "object" && !Array.isArray(v);
@@ -7768,6 +7729,60 @@ function identifyWorkflowSource(raw) {
   const result = recognize(raw, 0);
   if (result) return result;
   throw new Error("Unrecognized ComfyUI workflow JSON format (neither API prompt nor UI graph).");
+}
+function isApiLink(value) {
+  return Array.isArray(value) && value.length === 2 && typeof value[0] === "string" && value[0].length > 0 && Number.isSafeInteger(value[1]) && value[1] >= 0;
+}
+
+// src/workflows/conditioning.ts
+var conditioningPass = /* @__PURE__ */ new Set(["ConditioningCombine", "ConditioningConcat", "ConditioningAverage", "ConditioningSetArea", "ConditioningSetAreaPercentage", "ConditioningSetMask", "ConditioningSetTimestepRange", "FluxGuidance"]);
+var conditioningSinglePass = /* @__PURE__ */ new Set(["ControlNetApply", "StyleModelApply", "ReferenceLatent"]);
+var textNodes = /* @__PURE__ */ new Set(["CLIPTextEncode", "CLIPTextEncodeSDXL", "CLIPTextEncodeSDXLRefiner", "CLIPTextEncodeFlux"]);
+function promptRoles(g) {
+  const found = /* @__PURE__ */ new Map(), used = /* @__PURE__ */ new Set();
+  const stack = [];
+  for (const n of Object.values(g))
+    for (const k of ["positive", "negative"]) {
+      const v = n?.inputs?.[k];
+      if (isApiLink(v) && !["ControlNetApplyAdvanced", "InpaintModelConditioning"].includes(n.class_type))
+        stack.push([v[0], v[1], k]);
+    }
+  for (const n of Object.values(g)) {
+    const positives = n?.class_type === "BasicGuider" ? ["conditioning"] : n?.class_type === "DualCFGGuider" ? ["cond1", "cond2"] : [];
+    for (const key of positives) {
+      const v = n.inputs?.[key];
+      if (isApiLink(v)) stack.push([v[0], v[1], "positive"]);
+    }
+  }
+  while (stack.length) {
+    const [id, slot, role] = stack.pop();
+    const key = id + "/" + slot + "/" + role;
+    if (used.has(key))
+      continue;
+    used.add(key);
+    const n = Object.hasOwn(g, id) ? g[id] : void 0;
+    if (!n?.inputs)
+      continue;
+    if (textNodes.has(n.class_type)) {
+      const s = found.get(id) ?? /* @__PURE__ */ new Set();
+      s.add(role);
+      found.set(id, s);
+      continue;
+    }
+    if (conditioningPass.has(n.class_type)) {
+      for (const [k, v] of Object.entries(n.inputs))
+        if (k.startsWith("conditioning") && isApiLink(v))
+          stack.push([v[0], v[1], role]);
+    } else if (conditioningSinglePass.has(n.class_type) && slot === 0) {
+      const v = n.inputs.conditioning;
+      if (isApiLink(v)) stack.push([v[0], v[1], role]);
+    } else if (["ControlNetApplyAdvanced", "InpaintModelConditioning"].includes(n.class_type) && slot < 2) {
+      const v = n.inputs[slot === 0 ? "positive" : "negative"];
+      if (isApiLink(v))
+        stack.push([v[0], v[1], role]);
+    }
+  }
+  return found;
 }
 
 // src/scoped/library/graph.ts
@@ -7936,9 +7951,6 @@ function safeComfyName(x) {
     return false;
   return x.split(/[\\/]/).every((part) => !!part && part !== "." && part !== ".." && !/[. ]$/.test(part) && !/^\s/.test(part) && !/^(con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part));
 }
-function edge2(v) {
-  return Array.isArray(v) && v.length === 2 && typeof v[0] === "string" && Number.isSafeInteger(v[1]) && v[1] >= 0;
-}
 function nodeTrustMetadata(def) {
   const enabled = (value) => value === true || value === 1 || typeof value === "string" && ["true", "1"].includes(value.trim().toLowerCase());
   const pythonModule = typeof def.python_module === "string" ? def.python_module : void 0;
@@ -8054,6 +8066,8 @@ function classify(cls, k, val, role) {
     return "number";
   }
   if (typeof val === "string" && LOCAL_NODE_CLASSES.has(cls) && ["sampler_name", "scheduler", "weight_dtype", "type", "device", "upscale_method", "crop", "format", "codec", "add_noise", "return_with_leftover_noise", "sampling", "strength_type"].includes(k))
+    return "option";
+  if (cls === "SamplerCustom" && k === "add_noise" && typeof val === "boolean")
     return "option";
   if ((cls === "SaveVideo" || cls === "SaveAudioAdvanced") && typeof val === "string" && /^(?:format\.)?(?:codec(?:\.encoding)?|quality)$/.test(k))
     return "option";
@@ -8271,7 +8285,7 @@ function validateWorkflow(raw, info, options = {}) {
           add(loc + "\uFF1A\u6A21\u578B\u3001\u5A92\u4F53\u548C\u8F93\u51FA\u524D\u7F00\u53EA\u63A5\u53D7\u5DF2\u9A8C\u8BC1\u7684\u9759\u6001\u76F8\u5BF9\u540D\u79F0\uFF0C\u4E0D\u63A5\u53D7\u52A8\u6001\u8DEF\u5F84\u8FDE\u7EBF\u3002");
           continue;
         }
-        if (!edge2(v) || !own(g, v[0])) {
+        if (!isApiLink(v) || !own(g, v[0])) {
           add(loc + "\uFF1A\u8FDE\u7EBF\u7684\u6E90\u8282\u70B9\u6216\u69FD\u4F4D\u683C\u5F0F\u65E0\u6548\u3002");
           continue;
         }
@@ -11993,14 +12007,22 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
       12 * 1024 * 1024
     );
     if (signal?.aborted) return done(s.job.status);
+    const entry = isObj(result) && Object.hasOwn(result, pid) ? result[pid] : null;
+    const previousText = enrich && s.textCaptureVersion === 1 && isObj(entry?.outputs) && this.ownsTextHistory(s, pid, entry) ? s.localText ?? await this.store.readText(s.job.id) : void 0;
+    if (signal?.aborted) return done(s.job.status);
     return this.applyHistory(
       s,
       pid,
-      isObj(result) && Object.hasOwn(result, pid) ? result[pid] : null,
-      enrich
+      entry,
+      enrich,
+      previousText
     );
   }
-  applyHistory(s, pid, h2, enrich = false) {
+  ownsTextHistory(s, pid, h2) {
+    if (!isObj(h2) || !Array.isArray(h2.prompt)) return false;
+    return h2.prompt[1] === pid && h2.prompt[3]?.client_id === this.store.clientId && h2.prompt[3]?.agy_comfyui_job_id === s.job.id;
+  }
+  applyHistory(s, pid, h2, enrich = false, previousText) {
     if (this.closed || this.base !== s.server || s.job.promptId !== pid || !isObj(h2) || done(s.job.status) && !enrich)
       return done(s.job.status);
     if (Array.isArray(h2.prompt) && (h2.prompt[1] && h2.prompt[1] !== pid || !this.matchingMeta(s, h2.prompt[3])))
@@ -12025,19 +12047,25 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     if (done(s.job.status)) {
       if (enrich) {
         const changed = s.job.outputs.length > count;
-        if (succeededHistory && verifiedOutputMap && !s.historyComplete) {
+        const verified = succeededHistory && verifiedOutputMap && !s.historyComplete;
+        if (verified) {
           s.historyComplete = true;
-          if (!changed) void this.save(s).catch(() => {
-          });
+          const priorText = s.localText ?? previousText;
+          if (s.textCaptureVersion === 1 && priorText?.evidence !== "authoritative_terminal_history" && this.ownsTextHistory(s, pid, h2)) {
+            s.localText = completeScopedTextOutputs(priorText, h2.outputs);
+          }
         }
         if (changed) {
           if (s.job.outputs.length) delete s.job.error;
           this.changed(s, true);
+        } else if (verified) {
+          void this.save(s).catch(() => {
+          });
         }
       }
       return true;
     }
-    if (s.textCaptureVersion === 1 && (interrupt || st?.status_str === "error" || issue || success) && observedOutputs && Array.isArray(h2.prompt) && h2.prompt[1] === pid && h2.prompt[3]?.client_id === this.store.clientId && h2.prompt[3]?.agy_comfyui_job_id === s.job.id) {
+    if (s.textCaptureVersion === 1 && (interrupt || st?.status_str === "error" || issue || success) && observedOutputs && this.ownsTextHistory(s, pid, h2)) {
       if (verifiedOutputMap) s.localText = completeScopedTextOutputs(s.localText, h2.outputs);
       else for (const [n, v] of observedOutputs) s.localText = addScopedTextOutput(s.localText, n, v);
     }
@@ -14815,6 +14843,7 @@ var PluginStore = class {
   state;
   stamp = "";
   locked = false;
+  initialized = false;
   // store.json stays a v1 document. A short exclusive lock around reload/mutate/rename
   // keeps MCP, hooks and sidecar from replacing each other's snapshots.
   change(fn) {
@@ -14836,7 +14865,7 @@ var PluginStore = class {
     }
     this.locked = true;
     try {
-      this.reload();
+      this.reload(this.initialized);
       return fn();
     } finally {
       this.locked = false;
@@ -14862,13 +14891,14 @@ var PluginStore = class {
     this.change(() => {
       if (!fs14.existsSync(this.paths.storeFile)) this.save();
     });
+    this.initialized = true;
   }
   load() {
     this.reload();
   }
   reload(required = false) {
     if (!fs14.existsSync(this.paths.storeFile)) {
-      if (required) throw Error("Shared store is unavailable; the current workflow version cannot be verified.");
+      if (required) throw Error("Shared store is unavailable; restore the index before changing saved data.");
       return;
     }
     try {
@@ -15003,15 +15033,22 @@ var PluginStore = class {
     if (typeof floor === "number" && Number.isSafeInteger(floor) && floor >= 0 && floor <= MAX_WORKFLOW_TIME) return floor;
     return Object.values(this.state.workflows).reduce((newest, row) => Math.max(newest, workflowTime(row.updatedAt)), 0);
   }
-  resolveUniqueWorkflowId(desiredName) {
+  /** An orphan raw graph or former skill pack is still user data. In
+   * particular, deletion intentionally retains authored references on disk.
+   * Never assign those references to a new import with the same display name. */
+  occupiedWorkflowIds() {
+    const occupied = new Set(Object.keys(this.state.workflows).map(variantIdKey));
+    for (const file2 of fs14.readdirSync(this.paths.workflowsDir)) {
+      if (/\.json$/i.test(file2)) occupied.add(variantIdKey(file2.slice(0, -5)));
+    }
+    for (const name of fs14.readdirSync(this.paths.skillsDir)) occupied.add(variantIdKey(name));
+    return occupied;
+  }
+  resolveUniqueWorkflowId(desiredName, occupied = this.occupiedWorkflowIds()) {
     const base = sanitizeSlug(desiredName, "workflow");
-    if (!this.state.workflows[base] && !fs14.existsSync(path14.join(this.paths.workflowsDir, `${base}.json`))) {
-      return base;
-    }
+    if (!occupied.has(variantIdKey(base))) return base;
     let idx = 2;
-    while (this.state.workflows[`${base}-${idx}`] || fs14.existsSync(path14.join(this.paths.workflowsDir, `${base}-${idx}.json`))) {
-      idx += 1;
-    }
+    while (occupied.has(variantIdKey(`${base}-${idx}`))) idx++;
     return `${base}-${idx}`;
   }
   upsertWorkflow(record2, options = {}) {
@@ -15021,7 +15058,15 @@ var PluginStore = class {
       const existing = Object.hasOwn(this.state.workflows, record2.id);
       if (options.expectedUpdatedAt !== void 0 && (!existing || this.state.workflows[record2.id].updatedAt !== options.expectedUpdatedAt))
         throw new WorkflowRevisionConflictError(this.state.workflows[record2.id]?.updatedAt);
-      const id = existing && !options.overwrite ? this.resolveUniqueWorkflowId(record2.id) : record2.id;
+      let id = record2.id;
+      if (!existing || !options.overwrite) {
+        const occupied = this.occupiedWorkflowIds();
+        if (occupied.has(variantIdKey(id))) {
+          if (options.overwrite && !existing)
+            throw Error("\u8BE5 ID \u5BF9\u5E94\u672A\u767B\u8BB0\u7684\u5DE5\u4F5C\u6D41\u6587\u4EF6\u3001\u6280\u80FD\u5305\u6216\u540C\u540D\u522B\u540D\uFF1B\u672A\u8986\u76D6\u3002\u8BF7\u5148\u6838\u5BF9\u6587\u4EF6\u6216\u4F7F\u7528\u65B0\u540D\u79F0\u3002");
+          id = this.resolveUniqueWorkflowId(id, occupied);
+        }
+      }
       const prior = this.state.workflows[id];
       const last = Math.max(this.workflowUpdatedAtFloor(), workflowTime(prior?.updatedAt));
       const writeTime = Math.max(Date.now(), workflowTime(record2.updatedAt), last + 1);

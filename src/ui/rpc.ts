@@ -114,16 +114,15 @@ function updateSurfaceAttribute(ctx?: McpUiHostContext, opts?: StudioAppOptions)
 
 function startBoundedSizeObserver(app: App, opts: StudioAppOptions): () => void {
   const maxW = opts.maxWidth ?? (opts.surface === "inline" ? 460 : 620);
-  const maxH = opts.maxHeight ?? (opts.surface === "inline" ? 680 : 680);
-  let scheduled = false;
+  const maxH = opts.maxHeight ?? 680;
+  let frame: number | undefined;
   let lastW = 0;
   let lastH = 0;
 
   const measureAndNotify = () => {
-    if (scheduled) return;
-    scheduled = true;
-    requestAnimationFrame(() => {
-      scheduled = false;
+    if (frame !== undefined) return;
+    frame = requestAnimationFrame(() => {
+      frame = undefined;
       const ctx = app.getHostContext() as McpUiHostContext | undefined;
       updateSurfaceAttribute(ctx, opts);
       // Panels in aux_pane / fullscreen are sized by the host splitter; avoid requesting
@@ -147,13 +146,13 @@ function startBoundedSizeObserver(app: App, opts: StudioAppOptions): () => void 
   };
 
   measureAndNotify();
-  if (typeof ResizeObserver === "undefined") return () => {};
-  const ro = new ResizeObserver(measureAndNotify);
-  ro.observe(document.documentElement);
-  ro.observe(document.body);
+  const ro = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(measureAndNotify);
+  ro?.observe(document.documentElement);
+  ro?.observe(document.body);
   window.addEventListener("resize", measureAndNotify);
   return () => {
-    ro.disconnect();
+    if(frame!==undefined)cancelAnimationFrame(frame);
+    ro?.disconnect();
     window.removeEventListener("resize", measureAndNotify);
   };
 }
@@ -182,8 +181,12 @@ export function createStudioApp(
     if (ctx.styles?.css?.fonts) {
       applyHostFonts(ctx.styles.css.fonts);
     }
-    updateSurfaceAttribute(ctx, options);
-    onHostContext?.(ctx);
+    // Notifications are partial; ext-apps merges them into the host context
+    // before invoking this callback. A theme-only update must keep the
+    // previous fullscreen mode/container dimensions.
+    const context=app.getHostContext() ?? ctx;
+    updateSurfaceAttribute(context, options);
+    onHostContext?.(context);
   };
 
   app.onhostcontextchanged = (ctx) => {

@@ -77,6 +77,7 @@ export class PluginStore {
   private state: LocalStoreSnapshot;
   private stamp = "";
   private locked = false;
+  private initialized = false;
   // store.json stays a v1 document. A short exclusive lock around reload/mutate/rename
   // keeps MCP, hooks and sidecar from replacing each other's snapshots.
   private change<T>(fn: () => T): T {
@@ -101,7 +102,9 @@ export class PluginStore {
     }
     this.locked = true;
     try {
-      this.reload();
+      // Only initial creation may start without an index. A live writer must
+      // not republish its cached jobs, settings or workflows after index loss.
+      this.reload(this.initialized);
       return fn();
     } finally {
       this.locked = false;
@@ -129,6 +132,7 @@ export class PluginStore {
     this.change(() => {
       if (!fs.existsSync(this.paths.storeFile)) this.save();
     });
+    this.initialized = true;
   }
 
   load(): void {
@@ -136,7 +140,7 @@ export class PluginStore {
   }
   private reload(required = false): void {
     if (!fs.existsSync(this.paths.storeFile)) {
-      if (required) throw Error("Shared store is unavailable; the current workflow version cannot be verified.");
+      if (required) throw Error("Shared store is unavailable; restore the index before changing saved data.");
       return;
     }
     try {
@@ -311,21 +315,23 @@ export class PluginStore {
     return Object.values(this.state.workflows).reduce((newest, row) => Math.max(newest, workflowTime(row.updatedAt)), 0);
   }
 
-  resolveUniqueWorkflowId(desiredName: string): string {
+  /** An orphan raw graph or former skill pack is still user data. In
+   * particular, deletion intentionally retains authored references on disk.
+   * Never assign those references to a new import with the same display name. */
+  private occupiedWorkflowIds(): Set<string> {
+    const occupied = new Set(Object.keys(this.state.workflows).map(variantIdKey));
+    for (const file of fs.readdirSync(this.paths.workflowsDir)) {
+      if (/\.json$/i.test(file)) occupied.add(variantIdKey(file.slice(0, -5)));
+    }
+    for (const name of fs.readdirSync(this.paths.skillsDir)) occupied.add(variantIdKey(name));
+    return occupied;
+  }
+
+  resolveUniqueWorkflowId(desiredName: string, occupied = this.occupiedWorkflowIds()): string {
     const base = sanitizeSlug(desiredName, "workflow");
-    if (
-      !this.state.workflows[base] &&
-      !fs.existsSync(path.join(this.paths.workflowsDir, `${base}.json`))
-    ) {
-      return base;
-    }
+    if (!occupied.has(variantIdKey(base))) return base;
     let idx = 2;
-    while (
-      this.state.workflows[`${base}-${idx}`] ||
-      fs.existsSync(path.join(this.paths.workflowsDir, `${base}-${idx}.json`))
-    ) {
-      idx += 1;
-    }
+    while (occupied.has(variantIdKey(`${base}-${idx}`))) idx++;
     return `${base}-${idx}`;
   }
 
@@ -343,10 +349,16 @@ export class PluginStore {
       if (options.expectedUpdatedAt !== undefined &&
           (!existing || this.state.workflows[record.id].updatedAt !== options.expectedUpdatedAt))
         throw new WorkflowRevisionConflictError(this.state.workflows[record.id]?.updatedAt);
-      const id =
-        existing && !options.overwrite
-          ? this.resolveUniqueWorkflowId(record.id)
-          : record.id;
+      let id = record.id;
+      if (!existing || !options.overwrite) {
+        const occupied = this.occupiedWorkflowIds();
+        if (occupied.has(variantIdKey(id))) {
+          // An exact indexed workflow is the only object overwrite authorizes.
+          if (options.overwrite && !existing)
+            throw Error("该 ID 对应未登记的工作流文件、技能包或同名别名；未覆盖。请先核对文件或使用新名称。");
+          id = this.resolveUniqueWorkflowId(id, occupied);
+        }
+      }
       const prior = this.state.workflows[id];
       const last = Math.max(this.workflowUpdatedAtFloor(), workflowTime(prior?.updatedAt));
       const writeTime = Math.max(Date.now(), workflowTime(record.updatedAt), last + 1);

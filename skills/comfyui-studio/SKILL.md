@@ -25,7 +25,8 @@ description: 使用 agy-comfyui 插件操作本地 Windows ComfyUI Desktop 生�
 
 2. **选择、导入、修改与验证工作流**
    - 先调用 `comfyui_list_workflows` 查找已注册工作流（含同步自 ComfyUI `userdata` 子目录的图）；支持 `comfyui_import_workflow`（含 `definitions.subgraphs` 展开）、`comfyui_update_workflow`、`comfyui_delete_workflow({ workflowId, confirm: true })` 与 `save_userdata_workflow` 推回 ComfyUI。
-   - 选定工作流后，调用 `comfyui_get_workflow({ workflowId, liveChoices: true, includeTopology: true })` 查看基础参数、`nodeId.inputName` 节点直覆路径与拓扑。原生工作流的 `liveCatalogAvailable: false` 表示只拿到已保存的参数，不能据此断言模型已安装；先恢复 HTTP 连接，再做实时校验。节点搜索返回 `nextOffset` 时，把它作为下一次 `comfyui_list_nodes` 的 `offset`，无需读取整个节点目录。
+   - 选定原生工作流后，调用 `comfyui_get_workflow({ workflowId, liveChoices: true, includeTopology: true })` 查看基础参数、`nodeId.inputName` 节点直覆路径与拓扑。原生工作流的 `liveCatalogAvailable: false` 表示只拿到已保存的参数，不能据此断言模型已安装；先恢复 HTTP 连接，再做实时校验。节点搜索返回 `nextOffset` 时，把它作为下一次 `comfyui_list_nodes` 的 `offset`，无需读取整个节点目录。
+   - 关联的旧工作流可用 `{workflowId, includeTopology:true}` 读已存拓扑；不要为旧档要求实时选项或输出节点清单。普通导入以返回的 ID 为准：若原名已占用，含以前留下的原图或技能包，系统会另分配 ID，不会接管旧参考。
    - 读取专属技能经验请调用 `comfyui_workflow_skill(action="read", workflowId=...)`；验证节点、模型及 `CLIPVision` 槽位请调用 `comfyui_validate_workflow`，并传入实际运行会用到的 `loadArea`。该工具只检查授权文件及计划中的输入槽位，实际运行才上传。若返回 `untrustedNodes`，应由用户使用本机 CLI `node dist/scoped/configure.mjs --list-device-nodes` / `--trust-device-node ...` 核准。
    - 导出当前执行图及保存后的参数时，使用 `comfyui_control({action:"save_userdata_workflow", workflowId, expectedWorkflowUpdatedAt, format:"api", confirm:true})`。保留原始画布时，使用 `format:"original"`。
 
@@ -39,7 +40,7 @@ description: 使用 agy-comfyui 插件操作本地 Windows ComfyUI Desktop 生�
 
 4. **输入媒体上传与结果排查**
    - 直接在 `comfyui_run_workflow` 的 `loadArea` 传入受信任路径，或先调用 `comfyui_upload_media`（上传回执已持久化，跨重启仍可在受限模式复核）。
-   - 完成后调用 `comfyui_get_outputs({jobId})` 列出该任务的媒体；按返回的输出 ID 读取需要的文件。节点文本（若有）、耗时与执行参数看 `comfyui_get_job({jobId})` 的任务记录。
+   - 完成后调用 `comfyui_get_outputs({jobId})` 列出该任务的媒体；用返回的 `{jobId, outputId}` 调用 `comfyui_get_media`，同名文件不要混用。节点文本（若有）、耗时与执行参数看 `comfyui_get_job({jobId})` 的任务记录。
    - 遇到参数选型、缺失节点/模型、显存不足等问题，请参阅：
      - [工作流选型与参数规范](references/workflow-patterns.md)
      - [常见错误排查手册](references/error-troubleshooting.md)
@@ -48,7 +49,7 @@ description: 使用 agy-comfyui 插件操作本地 Windows ComfyUI Desktop 生�
 
 - 一次生成意图只分配一个非空 `idempotencyKey`。先记录它，再提交；请求超时、断线或用户换工作流都不要自动分配新键。没有确认创建新生成的意图，不用 `comfyui_retry_job` 补救。
 - `submitted: true` 表示至少一项被接受，不表示已出图；批量可能部分成功，检查每个任务的提交状态。`pendingConfirmation: true` 或只有预留 `jobIds` 时，按**原键、原会话**调用 `comfyui_find_submission`。看到真实任务记录再按其 ID 等待；不要把预留 ID 当作已进队列的证据。
-- 设备明确拒绝时，读取对应任务的节点和错误；修正工作流并获准新一轮生成后，才使用新键。等待超时不等于生成失败，查看 `comfyui_get_job({jobId,reconcile:true})` 核对，不要再发一遍。
+- 设备明确拒绝时，读取对应任务的节点和错误；修正工作流并获准新一轮生成后，才使用新键。等待超时不等于生成失败。原生任务用 `comfyui_get_job({jobId,reconcile:true})` 定向核对；关联的旧任务保留原 ID，用 `comfyui_wait_job` 等待或用 `comfyui_get_job({jobId})` 查本地状态。不要再发一遍。
 - 第一次连接某台 ComfyUI 时，可先导入 `examples/01-local-smoke.api.json`：它仅用 EmptyImage 和 SaveImage。通过导入、验证、提交、等待和获取 128×96 图片后，再判断具体模型或节点的问题。
 
 ## 任务控制

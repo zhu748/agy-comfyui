@@ -37,3 +37,31 @@ jobs:
       - run: npm run verify
       - name: Check committed runtime and inventory match sources
         run: git diff --exit-code -- dist docs/MCP-INVENTORY.json
+
+  windows-package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.15.0'
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run package
+      - name: Extract both ZIPs and start the bundled MCP server
+        run: node scripts/verify/packages.mjs
+      - name: Test update recovery and package invariants
+        run: node --import tsx --test tests/update-recovery.test.mjs tests/package-snapshot-r12.test.mjs tests/round16-install.test.mjs
+      - name: Check the launcher scripts with Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($script in @('Install.ps1', 'Uninstall.ps1', 'scripts/install.ps1', 'scripts/uninstall.ps1')) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script).Path, [ref]$tokens, [ref]$errors)
+            if ($errors) { throw ("${script}: " + ($errors -join '; ')) }
+          }
+          node scripts/windows/smoke.mjs --help
+          if ($LASTEXITCODE -ne 0) { throw 'Smoke script did not start.' }

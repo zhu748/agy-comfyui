@@ -771,6 +771,10 @@ export async function applyPluginUpdate(options: UpdateOptions = {}): Promise<Up
       throw error;
     root=path.resolve(target);
   }
+  // Derive the sibling lock from the installed directory itself. Otherwise
+  // two caller spellings (e.g. a Windows junction and its target) can hold two
+  // different locks while renaming files in the same installation.
+  root = fs.realpathSync(root);
   const release = await locks.lock(root, { realpath:false, stale:300000, retries:0,
     lockfilePath:root+".agy-comfyui-update.lock" });
   try {
@@ -997,7 +1001,7 @@ async function applyCheckedUpdate(options: UpdateOptions): Promise<UpdateApplyRe
         const updatesRoot = path.join(options.dataDir || path.join(os.homedir(), ".gemini", "agy-comfyui"), "updates");
         const backup = snapshotManagedInstall(info.pluginRoot, updatesRoot);
         const common = { env: extraEnv, encoding: "utf8" as const, timeout: 120000, windowsHide: true };
-        managedHandoff(backup, () => {
+        const cleanupWarning = managedHandoff(backup, () => {
           execFileSync(process.execPath, [oldManage, "uninstall"], { ...common, cwd: stageDir });
           execFileSync(process.execPath, [newManage, "install", ...sidecarFlag], { ...common, cwd: stageDir });
         }, () => {
@@ -1034,7 +1038,7 @@ async function applyCheckedUpdate(options: UpdateOptions): Promise<UpdateApplyRe
           previousSha: info.localCommitSha,
           newSha: check.remoteCommitSha,
           newBuildKind:check.remoteBuildKind,
-          message: `已通过 agy 完成${updateLabel}，${branch} · ${stagedVersion}。重载 Antigravity 后生效。`,
+          message: `已通过 agy 完成${updateLabel}，${branch} · ${stagedVersion}。重载 Antigravity 后生效。${cleanupWarning ?? ""}`,
         };
       }
 

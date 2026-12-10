@@ -5,9 +5,9 @@ import { fileURLToPath } from "node:url";
 export const STUDIO_RESOURCE_URI = "ui://agy-comfyui/studio.html";
 export const INLINE_CARD_RESOURCE_URI = "ui://agy-comfyui/inline-card.html";
 
-function resolveUiDirectory(): string {
+function resolveUiFile(filename: "studio.html" | "inline-card.html"): string {
   if (process.env.AGY_COMFYUI_UI_DIR) {
-    return path.resolve(process.env.AGY_COMFYUI_UI_DIR);
+    return path.resolve(process.env.AGY_COMFYUI_UI_DIR, filename);
   }
   const here = path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
@@ -15,16 +15,15 @@ function resolveUiDirectory(): string {
     path.join(here, "..", "ui"),
     path.join(here, "..", "..", "dist", "ui"), // dev mode via tsx/src
   ];
-  for (const dir of candidates) {
-    if (fs.existsSync(dir)) return dir;
-  }
-  return candidates[0];
+  // In source mode src/ui exists, but only contains TSX. Resolve the
+  // requested artifact rather than stopping at the first existing directory.
+  const files = candidates.map(dir => path.join(dir, filename));
+  return files.find(file => fs.statSync(file, { throwIfNoEntry: false })?.isFile()) ?? files[0];
 }
 
 export function loadUiHtml(filename: "studio.html" | "inline-card.html"): string {
-  const uiDir = resolveUiDirectory();
-  const fullPath = path.join(uiDir, filename);
-  if (fs.existsSync(fullPath)) {
+  const fullPath = resolveUiFile(filename);
+  if (fs.statSync(fullPath, { throwIfNoEntry: false })?.isFile()) {
     return fs.readFileSync(fullPath, "utf8");
   }
   return `<!doctype html>

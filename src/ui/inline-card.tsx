@@ -19,6 +19,7 @@ function InlineJobCard() {
   const appRef = useRef<ReturnType<typeof createStudioApp> | null>(null);
   const selectRef = useRef<(id: string, data?: ComfyJob, watchProof?: string, initialProgressOnly?:boolean) => void>(() => {});
   const targetRef = useRef("");
+  const targetVisit = useRef(0);
   const actionLock = useRef(false);
   const rerunLedger = useRef<RetryLedger>(new Map());
   const [busy, setBusy] = useState(false);
@@ -141,6 +142,7 @@ function InlineJobCard() {
       if (data) current = data;
       else if (targetRef.current !== id) current = undefined;
       if (targetRef.current !== id) {
+        targetVisit.current++;
         proof = undefined;
         revision = undefined;
         failures = 0;
@@ -177,6 +179,7 @@ function InlineJobCard() {
     const close = () => {
       closed = true;
       ready = false;
+      targetVisit.current++;
       stopWatch();
       document.removeEventListener("visibilitychange", start);
       window.removeEventListener("pagehide", close);
@@ -228,6 +231,8 @@ function InlineJobCard() {
     actionLock.current = true;
     setBusy(true);
     const target = job.id;
+    const visit = targetVisit.current;
+    const isCurrent = () => targetRef.current === target && targetVisit.current === visit;
     setActionMessage(null);
     try {
       const res =
@@ -243,7 +248,7 @@ function InlineJobCard() {
               if(error instanceof ServerToolError && controlReceipt(error.data))return error.data as {job?:ComfyJob};
               throw error;
             });
-      if (targetRef.current !== target) return;
+      if (!isCurrent()) return;
       if (action === "cancel") {
         const readback = controlReadback("cancel",res,"zh-CN",target);
         if(readback){
@@ -255,16 +260,16 @@ function InlineJobCard() {
       if (res.job?.id !== target) {
         throw Error("任务编号不匹配；未展示其他任务的结果。");
       }
-      if (action === "recheck" && targetRef.current === target) {
+      if (action === "recheck") {
         setErrorMsg(
           res.job.status === "unresolved"
             ? "仍未取得可核实的历史记录；未重新提交任务。"
             : null,
         );
       }
-      if (targetRef.current === target) selectRef.current(target, res.job);
+      selectRef.current(target, res.job);
     } catch (err: any) {
-      if (targetRef.current === target) setErrorMsg(err?.message || String(err));
+      if (isCurrent()) setErrorMsg(err?.message || String(err));
     } finally {
       actionLock.current = false;
       setBusy(false);
@@ -400,6 +405,7 @@ function InlineJobCard() {
                     <button
                       class="btn primary sm"
                       onClick={async () => {
+                        const visit=targetVisit.current;
                         setConfirmOpen(false);
                         try {
                           const r = await appRef.current?.sendMessage({
@@ -413,7 +419,7 @@ function InlineJobCard() {
                           });
                           if (r?.isError) throw Error("宿主拒绝请求。");
                         } catch (e) {
-                          setErrorMsg(String(e));
+                          if(targetVisit.current===visit)setErrorMsg(String(e));
                         }
                       }}
                     >

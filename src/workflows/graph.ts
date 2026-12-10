@@ -276,6 +276,13 @@ export function isNonExecutableUiNodeType(nodeType: string): boolean {
   return VIRTUAL_NON_EXEC_TYPES.has(nodeType);
 }
 
+/** An execution-graph edge, not an arbitrary array or a coercible slot. */
+export function isApiLink(value: unknown): value is [sourceNodeId: string, sourceSlot: number] {
+  return Array.isArray(value) && value.length === 2 &&
+    typeof value[0] === "string" && value[0].length > 0 &&
+    Number.isSafeInteger(value[1]) && value[1] >= 0;
+}
+
 /**
  * Finds connected subgraph components in an API prompt graph (useful for splitting or inspecting multi-branch canvases).
  */
@@ -289,8 +296,8 @@ export function findApiConnectedComponents(apiPrompt: Record<string, any>): stri
   for (const [id, node] of Object.entries(apiPrompt)) {
     const inputs = node?.inputs || {};
     for (const val of Object.values(inputs)) {
-      if (Array.isArray(val) && val.length >= 2 && (typeof val[0] === "string" || typeof val[0] === "number")) {
-        const refId = String(val[0]);
+      if (isApiLink(val)) {
+        const refId = val[0];
         if (adj.has(refId)) {
           adj.get(id)!.add(refId);
           adj.get(refId)!.add(id);

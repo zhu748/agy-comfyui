@@ -10,6 +10,8 @@
 
 **结果和诊断**：`comfyui_get_job`、`comfyui_list_jobs`、`comfyui_get_outputs`、`comfyui_get_preview`、`comfyui_get_media`、`comfyui_create_receipt` 和 `comfyui_read_completion` 对当前可访问记录提供按任务查询、有限分片和只读交接。预览的后续分片带第一片获得的 `frameId`。原生 `unresolved` 表示已见结束信号但原实例历史尚未证实终态，并不等于成功、失败或取消：保留原 ID，用 `comfyui_get_job({jobId,reconcile:true})` 定向核对；不触发完成通知，也不自动重跑。
 
+**查旧档时区分来源**：已关联的旧工作流可以用 `comfyui_get_workflow({workflowId,includeTopology:true})` 分页读已存拓扑，但不能据此证明设备当前装有这些节点。需要旧任务的帧时另用 `comfyui_get_preview`；`get_job({reconcile:true})` 是原生任务的定向设备核对，不是旧工作区的能力。已完成的旧任务显式调用 `get_outputs` 时，只有核对到同一任务的设备历史才补入文字；之后用 `get_job.textView` 从本机分片读取。媒体清单的每项可直接用其 `jobId` 和 `outputId` 读取，无需按文件名猜测。
+
 普通 MCP 客户端用 `tools/list` 读取当前工具的唯一规范；原 GitHub 工具名和必填字段保持，新增功能就地补充。兼容层只为以前直接编写的程序接受原有已授权调用，没有第二个可发现的开启工作室工具。只加载 `ui://agy-comfyui/studio.html` 和 `ui://agy-comfyui/inline-card.html` 两个资源；不支持交互组件的客户端仍可调用工具。宿主会话绑定的正式 Hook 工具名为 `mcp_agy-comfyui_comfyui_comfyui_bind_chat`。默认不启动额外 AI 对话。
 
 验证：`tests/integration-mcp-bridge.test.mjs` 通过发布配置的真实 SDK stdio 入口验证一个工具列表、两个资源、无重复 UI/名称、原始必填参数、原 ID 直接恢复、两类任务同列表、同一键不重复提交、解除关联和跨客户端不可见。服务端采用本地 HTTP + WebSocket ComfyUI Mock，不代表生产 Windows GPU 或真实宿主聊天实测。

@@ -1,3 +1,30 @@
+# 第十六轮：发行入口与覆盖矩阵
+
+**基线** `d9e6061`。依照 `git ls-files` 把本轮开始时的 92 个 `src/` 条目（含一份库说明）、14 个发行脚本、清单、CI、技能与文档映射到下面的操作面；已构建的 `dist/` 和供应商依赖不重复计作源码。5 个独立分区分别检查并修改；另做跨进程存储和发行入口集成。下表说明审查了什么、哪些行为实际跑过，而不是把全套通过数当作全覆盖。
+
+| 操作面 / 检查位置 | 实际证据、失败和并发边界 |
+| --- | --- |
+| MCP 协议、宿主入口、权限与分派：`src/mcp`、`src/merged`、`src/scoped/{contracts,configure,hook}.ts` | SDK stdio 列出 45 工具、2 个资源；编译入口与 tsx 源码入口均读取构建出的应用。实测原生/关联旧档、静态拓扑过滤续页、冲突字段、旧任务进度与不支持的实时核对、跨作用域隔离；两个来源同名图像用清单中不同的 jobId/outputId 均可读回。未承诺能获取任意第三方宿主身份。 |
+| 图、节点目录与模型：`src/workflows`、`src/scoped/library`、`src/comfyui/discovery.ts` | 检查 UI/API、子图边界、连线与节点槽位、输出裁剪、条件追踪、参数/Seed、局部节点声明、打包及参考资料。真实 stdio 并行校验好/坏图；无节点声明不编造槽位边界。用临时 XDG 状态和回环 HTTP/WS 检查 Linux 端口锁。10 份公共图样本做**离线转换**，4 份转换成功，6 份不支持的代理/提升控件明确要求导出 API 图；未运行其模型。 |
+| 连接、原生任务与托管批次：`src/comfyui/{client,ws-monitor,queue-readback,system-stats}.ts`、`src/jobs` | 检查命名空间、只读探测、POST/取消、切换设备、启动恢复、排队次序、早到/迟到事件、批次调度与结果回收。回环夹具覆盖可选别名、HTML、超时/断线、取消与完成竞态、未确认 POST 不重投。另有下述公开后端实跑。 |
+| 兼容引擎、Sidecar 与 Hook：`src/scoped/{engine,service}`、`src/sidecar/main.ts`、`src/hooks/main.ts` | 真实进程的启动/停止、读端关闭、接管、通知授权变化、持久化、迟到历史和 marker/client 身份不符；显式取输出能补回迟到文字，普通快照不夹带正文，后续分片不再读设备。测试中的 AgentAPI 是隔离接收端，不是登录会话。 |
+| 存储与共享数据：`src/store`、`src/shared` | 两个 stdio 进程同时同名导入，避开遗留裸图与技能包，两者 ID 不同、原文件逐字节保留。移走已开进程的索引后拒绝写，不生成新图；恢复同一文件后可继续。检查已有原子写失败、文字目录/分页、容量和日志测试。并非断电、网络文件系统或磁盘压力验收。 |
+| Studio 与任务卡：`src/ui` | Chromium 158 使用沙箱宿主和编译的 HTML，经 stdio/MCP 读取。覆盖陈旧/无版本默认值、只写修改字段、英文/中文反馈、任务切走又切回、部分宿主上下文更新、设备确认、批次、候选节点、分页与媒体回读；完整修订回归检查拒绝后确实显示错误。非原生 Desktop UI。 |
+| 更新、安装、打包：`src/config`、`scripts`、根 PS 包装器、清单、`.github/workflows/ci.yml` | 实际 Linux 官方 agy 1.5.28：隔离配置中验证、安装、已装 stdio/UI 探测及卸载。针对性测试含事务内某行损坏、别名并发更新锁、备份清理拒绝、无效具名 Hook；分开验证安装/源码 ZIP 的哈希、共同运行字节和解压握手。新增的 Windows CI 不等于已在 Windows 跑过。 |
+| 文档、示例与一致性：`skills/`、`rules/`、`examples/`、`docs/`、`README.md`、架构与构建元数据 | 核对发现/读取/运行/恢复示例，修正旧档核对和结果读取说明；生成实际工具/资源库存并对照宿主注册。随包示例实际运行仅限下述无模型路径；`docs/upstream/collect-licenses.mjs --check` 对照 105 个包、82 份去重声明无变化。 |
+
+**真实 ComfyUI，不是 Mock：** 在隔离目录运行官方 [ComfyUI v0.48.0](https://github.com/Comfy-Org/ComfyUI/tree/96489a738aa2b10cf8505d63348543d5d9e0595a)，Linux、Python 3.12.16、PyTorch 2.9.1+cpu、禁用自定义节点。运行 `node scripts/windows/smoke.mjs --url http://127.0.0.1:18286 --generate`，HTTP/WS 连接成功、读到 1,119 类节点，通过导入/预检/提交/等待/原键找回/重放和 128×96 PNG 核对。另用真实 SDK 直接连接同一服务的 **`/api` 挂载点**：错误槽位预检返回 `BROKEN_LINK` 且没有新增历史，随后按设备及模板版本运行有效图，使用清单给出的 `jobId,outputId` 读到 80×72 PNG；重放后服务器历史相对该次验收起点只增 1 条。没有安装模型或测试 GPU 图像质量。
+
+**本轮门禁：** Node 24.22.3，带实际 Chromium 和官方 CLI 的 `npm run verify`：548 项，539 通过、9 条件跳过、0 失败。新增 7 个定向测试文件、24 个用例。全套首跑暴露了旧 UI 错误提示夹具没有实际编辑或可核对版本；改成真实改值、核对精确写入体后重跑，而非移除断言。旧 ZIP、旧 broker 和未受管安装原件未提供，9 项未计通过。实际 Windows/PowerShell 5.1 安卸载、GPU 采样、真实登录会话的 Sidecar 通知、任意第三方节点兼容性仍需相应机器、授权或模型。下一步先在 Windows 执行 CI 和两个安装生命周期，再在用户授权的宿主跑模型工作流与通知。
+
+```bash
+npm ci
+AGY_REQUIRE_CLI=1 AGY_CLI=/path/to/agy AGY_TEST_CLI=/path/to/agy AGY_CHROMIUM=/path/to/chromium npm run verify
+node --import tsx --test tests/round16-*.test.mjs  # 先构建；浏览器项需要 AGY_CHROMIUM
+```
+
+---
+
 # 第十五轮：发行入口与只读设备回归
 
 **基线：** `525c481`。Linux，Node.js 24.22.3；真实 MCP 客户端通过 stdio 启动仓库的发行入口。Chromium 158.0.8127.0 打开构建出的 HTML，MCP Apps 宿主由测试桥模拟；ComfyUI 响应由回环 HTTP/WS 夹具提供。以下不是 Windows Desktop、GPU 或已登录 AGY 对话的结果。

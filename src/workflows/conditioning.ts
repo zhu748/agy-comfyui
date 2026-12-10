@@ -1,9 +1,7 @@
+import { isApiLink } from "./graph.js";
+
 type WorkflowInputs = Record<string, { class_type: string; inputs: Record<string, unknown> }>;
 type PromptRole = "positive" | "negative";
-
-function edge(v: unknown): v is [string, number] {
-  return Array.isArray(v) && v.length === 2 && typeof v[0] === "string" && Number.isSafeInteger(v[1]) && v[1] >= 0;
-}
 
 const conditioningPass = new Set(['ConditioningCombine', 'ConditioningConcat', 'ConditioningAverage', 'ConditioningSetArea', 'ConditioningSetAreaPercentage', 'ConditioningSetMask', 'ConditioningSetTimestepRange', 'FluxGuidance']);
 // These core transforms carry the text forward through output 0. Other inputs
@@ -22,7 +20,7 @@ export function promptRoles(g: WorkflowInputs): Map<string, Set<PromptRole>> {
     for (const n of Object.values(g))
         for (const k of ['positive', 'negative'] as const) {
             const v = n?.inputs?.[k];
-            if (edge(v) && !['ControlNetApplyAdvanced', 'InpaintModelConditioning'].includes(n.class_type))
+            if (isApiLink(v) && !['ControlNetApplyAdvanced', 'InpaintModelConditioning'].includes(n.class_type))
                 stack.push([v[0], v[1], k]);
         }
     for (const n of Object.values(g)) {
@@ -30,7 +28,7 @@ export function promptRoles(g: WorkflowInputs): Map<string, Set<PromptRole>> {
             n?.class_type === 'DualCFGGuider' ? ['cond1', 'cond2'] : [];
         for (const key of positives) {
             const v = n.inputs?.[key];
-            if (edge(v)) stack.push([v[0], v[1], 'positive']);
+            if (isApiLink(v)) stack.push([v[0], v[1], 'positive']);
         }
     }
     while (stack.length) {
@@ -50,16 +48,16 @@ export function promptRoles(g: WorkflowInputs): Map<string, Set<PromptRole>> {
         }
         if (conditioningPass.has(n.class_type)) {
             for (const [k, v] of Object.entries(n.inputs))
-                if (k.startsWith('conditioning') && edge(v))
+                if (k.startsWith('conditioning') && isApiLink(v))
                     stack.push([v[0], v[1], role]);
         }
         else if (conditioningSinglePass.has(n.class_type) && slot === 0) {
             const v = n.inputs.conditioning;
-            if (edge(v)) stack.push([v[0], v[1], role]);
+            if (isApiLink(v)) stack.push([v[0], v[1], role]);
         }
         else if (['ControlNetApplyAdvanced', 'InpaintModelConditioning'].includes(n.class_type) && slot < 2) {
             const v = n.inputs[slot === 0 ? 'positive' : 'negative'];
-            if (edge(v))
+            if (isApiLink(v))
                 stack.push([v[0], v[1], role]);
         }
     }

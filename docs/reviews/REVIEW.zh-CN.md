@@ -1,5 +1,22 @@
 # agy-comfyui：AI 操作 ComfyUI 审查与修复报告
 
+## 第十六轮：保存、核对和取回正确的工作流与结果
+
+基线 `d9e6061`。本轮分别审查工作流与发现、两套执行引擎、MCP 分派、Studio、安装与更新，另从共享存储和真实发行入口核对交界处。以下按使用者的操作列出结果；[测试记录](TEST_REPORT.md#第十六轮发行入口与覆盖矩阵)区分真实后端、模拟设备、浏览器夹具和未测环境。
+
+| 场景 | 改动与实际含义 |
+| --- | --- |
+| 导入或预检图 | 预检、拓扑、条件追踪与输出分支使用同一连线定义；来源不存在、槽位格式非法或超出已知实时输出范围时，`BROKEN_LINK` 指出目标节点和输入。离线没有节点声明时不声称知道槽位上限。子图的悬空端点或同一出口的竞争连线不再静默改图。原生和兼容图都能读写 `SamplerCustom.add_noise` 的布尔值，离线转换不再错位读取后面的种子；`KSamplerAdvanced` 仍是原有枚举。 |
+| 找设备、发送命令 | Linux Desktop 使用当前 XDG 状态目录的有效进程锁与 HTTP 探测。手工连接 `.../api` 不再访问 `/api/api/...`。可选接口的偶然成功或 HTML 回复不能改变写操作的路由；写请求不会因为这个改动而重发。 |
+| 保存并行编辑、再次导入同名图 | Studio 只保存确实编辑的字段，核对的是界面显示的版本；缺少版本时不盲写。原图删除后保留的技能包、索引失败留下的裸 JSON、仅大小写不同的名称均占用原 ID；普通导入用另一个可用 ID，显式覆盖不能接管未登记资料。已启动的进程若失去共享索引拒绝写，而非用旧缓存复活记录。 |
+| 读旧档与生成结果 | 关联旧图可按类、按页返回**已保存**拓扑，无需取设备目录。旧任务进度不能附预览时给出单独查询入口；不支持的实时查询不再伪装成成功。旧引擎在显式取输出时可从任务与客户端标记对应的成功历史补录迟到的文字，保留已有观察；文字分页本身仍只读本地。媒体简表每项给出 `jobId` 和 `outputId`，同名文件可以明确区分。 |
+| Studio 视图与宿主 | 从任务 A 切到 B 再回 A，旧操作应答不再更新新视图。宿主只发主题变化时保留原全屏模式与尺寸。源码 stdio 入口在已构建时读取实际 HTML 而不是占位页。 |
+| 更新与部署 | 同一安装目录的别名共用更新锁；所有恢复条目在第一次回滚重命名前共同检查，证据矛盾时保留备份。受管安装已完成但备份清理失败，返回清理警告而非误报安装失败。离线校验现在检查启用的具名 Hook 组和实际绑定路由；新增 Windows CI 做 ZIP 握手、恢复测试和 PowerShell 5.1 解析。 |
+
+**Agent 调用示例**：`comfyui_get_outputs({jobId,includeImageBlocks:false})` → 从 `outputs` 选一行 → `comfyui_get_media({jobId:row.jobId,outputId:row.outputId})`。读取关联旧图拓扑用 `comfyui_get_workflow({workflowId,includeTopology:true,topologyLimit:12})`，不要同时要求仅原生支持的实时选项。审查未扩大自动重投、节点安装、目录访问、通知或设备全局控制权限。
+
+核对依据：[ComfyUI 路由](https://docs.comfy.org/development/comfyui-server/comms_routes)、[上游 API 连线工具](https://github.com/Comfy-Org/ComfyUI/blob/96489a738aa2b10cf8505d63348543d5d9e0595a/comfy_execution/graph_utils.py)、[Desktop 状态目录](https://github.com/Comfy-Org/Comfy-Desktop/blob/main/src/main/lib/paths.ts)、[MCP 工具规范](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)。
+
 ## 第十五轮：核对画布连线、设备确认和节点选项
 
 基线 `525c481`。本轮沿原生 stdio → 在线节点目录 → 工作流转换/预检 → 队列核对与 Studio 控制重新审查，并交叉检查兼容引擎、Sidecar 生命周期、Windows 管理脚本、打包快照、CI 与说明。没有扩大节点、目录、网络或设备控制授权。

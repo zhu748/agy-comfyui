@@ -1369,6 +1369,7 @@ var PluginStore = class {
   state;
   stamp = "";
   locked = !1;
+  initialized = !1;
   // store.json stays a v1 document. A short exclusive lock around reload/mutate/rename
   // keeps MCP, hooks and sidecar from replacing each other's snapshots.
   change(fn) {
@@ -1388,7 +1389,7 @@ var PluginStore = class {
       }
     this.locked = !0;
     try {
-      return this.reload(), fn();
+      return this.reload(this.initialized), fn();
     } finally {
       this.locked = !1, release();
     }
@@ -1407,14 +1408,14 @@ var PluginStore = class {
       pendingWakeups: []
     }, this.change(() => {
       fs4.existsSync(this.paths.storeFile) || this.save();
-    });
+    }), this.initialized = !0;
   }
   load() {
     this.reload();
   }
   reload(required = !1) {
     if (!fs4.existsSync(this.paths.storeFile)) {
-      if (required) throw Error("Shared store is unavailable; the current workflow version cannot be verified.");
+      if (required) throw Error("Shared store is unavailable; restore the index before changing saved data.");
       return;
     }
     try {
@@ -1524,13 +1525,21 @@ var PluginStore = class {
     let floor = this.state.workflowUpdatedAtFloor;
     return typeof floor == "number" && Number.isSafeInteger(floor) && floor >= 0 && floor <= MAX_WORKFLOW_TIME ? floor : Object.values(this.state.workflows).reduce((newest, row) => Math.max(newest, workflowTime(row.updatedAt)), 0);
   }
-  resolveUniqueWorkflowId(desiredName) {
+  /** An orphan raw graph or former skill pack is still user data. In
+   * particular, deletion intentionally retains authored references on disk.
+   * Never assign those references to a new import with the same display name. */
+  occupiedWorkflowIds() {
+    let occupied = new Set(Object.keys(this.state.workflows).map(variantIdKey));
+    for (let file2 of fs4.readdirSync(this.paths.workflowsDir))
+      /\.json$/i.test(file2) && occupied.add(variantIdKey(file2.slice(0, -5)));
+    for (let name of fs4.readdirSync(this.paths.skillsDir)) occupied.add(variantIdKey(name));
+    return occupied;
+  }
+  resolveUniqueWorkflowId(desiredName, occupied = this.occupiedWorkflowIds()) {
     let base = sanitizeSlug(desiredName, "workflow");
-    if (!this.state.workflows[base] && !fs4.existsSync(path4.join(this.paths.workflowsDir, `${base}.json`)))
-      return base;
+    if (!occupied.has(variantIdKey(base))) return base;
     let idx = 2;
-    for (; this.state.workflows[`${base}-${idx}`] || fs4.existsSync(path4.join(this.paths.workflowsDir, `${base}-${idx}.json`)); )
-      idx += 1;
+    for (; occupied.has(variantIdKey(`${base}-${idx}`)); ) idx++;
     return `${base}-${idx}`;
   }
   upsertWorkflow(record2, options = {}) {
@@ -1540,7 +1549,16 @@ var PluginStore = class {
       let existing = Object.hasOwn(this.state.workflows, record2.id);
       if (options.expectedUpdatedAt !== void 0 && (!existing || this.state.workflows[record2.id].updatedAt !== options.expectedUpdatedAt))
         throw new WorkflowRevisionConflictError(this.state.workflows[record2.id]?.updatedAt);
-      let id = existing && !options.overwrite ? this.resolveUniqueWorkflowId(record2.id) : record2.id, prior = this.state.workflows[id], last = Math.max(this.workflowUpdatedAtFloor(), workflowTime(prior?.updatedAt)), writeTime = Math.max(Date.now(), workflowTime(record2.updatedAt), last + 1);
+      let id = record2.id;
+      if (!existing || !options.overwrite) {
+        let occupied = this.occupiedWorkflowIds();
+        if (occupied.has(variantIdKey(id))) {
+          if (options.overwrite && !existing)
+            throw Error("\u8BE5 ID \u5BF9\u5E94\u672A\u767B\u8BB0\u7684\u5DE5\u4F5C\u6D41\u6587\u4EF6\u3001\u6280\u80FD\u5305\u6216\u540C\u540D\u522B\u540D\uFF1B\u672A\u8986\u76D6\u3002\u8BF7\u5148\u6838\u5BF9\u6587\u4EF6\u6216\u4F7F\u7528\u65B0\u540D\u79F0\u3002");
+          id = this.resolveUniqueWorkflowId(id, occupied);
+        }
+      }
+      let prior = this.state.workflows[id], last = Math.max(this.workflowUpdatedAtFloor(), workflowTime(prior?.updatedAt)), writeTime = Math.max(Date.now(), workflowTime(record2.updatedAt), last + 1);
       if (writeTime > MAX_WORKFLOW_TIME)
         throw Error("Cannot assign a newer workflow version; check the shared store's workflow timestamps.");
       let updatedAt = new Date(writeTime).toISOString(), saved = { ...record2, id, updatedAt, skillId: `wf-${id}` };
@@ -2501,21 +2519,21 @@ var BUNDLE_TRANSACTION_DIR = ".agy-comfyui-bundle-transaction-v1", TXN = BUNDLE_
 function recoverBundleSwap(root, allowed) {
   let dir = path9.join(root, TXN), ds = stat(dir);
   if (!ds) return;
+  if (!ds.isDirectory()) throw Error("\u53D1\u73B0\u65E0\u6CD5\u8BC6\u522B\u7684\u66F4\u65B0\u6062\u590D\u76EE\u5F55\uFF0C\u672A\u6539\u52A8\uFF1A" + dir);
   let file2 = path9.join(dir, "journal.json"), js = stat(file2);
-  if (!ds.isDirectory() || !js?.isFile() || js.size > 65536) throw Error("\u53D1\u73B0\u65E0\u6CD5\u8BC6\u522B\u7684\u66F4\u65B0\u6062\u590D\u76EE\u5F55\uFF0C\u672A\u6539\u52A8\uFF1A" + dir);
+  if (!js?.isFile() || js.size > 65536) throw Error("\u53D1\u73B0\u65E0\u6CD5\u8BC6\u522B\u7684\u66F4\u65B0\u6062\u590D\u76EE\u5F55\uFF0C\u672A\u6539\u52A8\uFF1A" + dir);
   let j = JSON.parse(fs9.readFileSync(file2, "utf8"));
-  if (j.marker !== marker || typeof j.committed != "boolean" || !Array.isArray(j.rows) || j.rows.length > allowed.size || new Set(j.rows.map((r) => r?.name)).size !== j.rows.length || j.rows.some((r) => !r || !allowed.has(r.name) || path9.basename(r.name) !== r.name || typeof r.existed != "boolean"))
+  if (!j || j.marker !== marker || typeof j.committed != "boolean" || !Array.isArray(j.rows) || j.rows.length > allowed.size || new Set(j.rows.map((r) => r?.name)).size !== j.rows.length || j.rows.some((r) => !r || !allowed.has(r.name) || path9.basename(r.name) !== r.name || typeof r.existed != "boolean"))
     throw Error("\u65E0\u6CD5\u786E\u8BA4\u672C\u6B21\u66F4\u65B0\u8BB0\u5F55\uFF0C\u672A\u6539\u52A8\uFF1A" + dir);
   for (let n of ["old", "new"]) if (!stat(path9.join(dir, n))?.isDirectory()) throw Error("\u66F4\u65B0\u6062\u590D\u76EE\u5F55\u5F02\u5E38\uFF1A" + dir);
-  if (!j.committed) for (let row of [...j.rows].reverse()) {
-    let to = path9.join(root, row.name), old = path9.join(dir, "old", row.name), next = path9.join(dir, "new", row.name);
-    if (stat(old)) {
-      if (stat(to)) {
-        if (stat(next)) throw Error("\u6062\u590D\u65F6\u68C0\u6D4B\u5230\u5E76\u53D1\u4FEE\u6539\uFF0C\u8BF7\u624B\u52A8\u6838\u5BF9\uFF1A" + dir);
-        fs9.renameSync(to, next);
-      }
-      fs9.renameSync(old, to);
-    } else !row.existed && !stat(next) && stat(to) && fs9.renameSync(to, next);
+  if (!j.committed) {
+    let plan = [...j.rows].reverse().map((row) => {
+      let to = path9.join(root, row.name), old = path9.join(dir, "old", row.name), next = path9.join(dir, "new", row.name), [present, original, staged] = [to, old, next].map(stat), regular = [present, original, staged].every((s) => !s || s.isFile() || s.isDirectory()), valid = row.existed ? original ? !!present != !!staged : !!(present && staged) : !original && !!present != !!staged;
+      if (!regular || !valid) throw Error("\u66F4\u65B0\u6062\u590D\u5185\u5BB9\u7F3A\u5931\u6216\u6709\u5E76\u53D1\u4FEE\u6539\uFF0C\u5DF2\u4FDD\u7559\u5907\u4EFD\u4E0E\u8BB0\u5F55\uFF0C\u8BF7\u624B\u52A8\u6838\u5BF9\uFF1A" + row.name + " \xB7 " + dir);
+      return { to, old, next, present, original, existed: row.existed };
+    });
+    for (let { to, old, next, present, original, existed } of plan)
+      original ? (present && fs9.renameSync(to, next), fs9.renameSync(old, to)) : !existed && present && fs9.renameSync(to, next);
   }
   let detached = path9.join(root, ".agy-comfyui-finished-" + randomUUID2());
   fs9.renameSync(dir, detached);
@@ -2594,6 +2612,14 @@ function snapshotManagedInstall(root, updates) {
   }
 }
 function managedHandoff(backup, change, targetFree, restore) {
+  let cleanup = () => {
+    try {
+      fs10.rmSync(backup, { recursive: !0, force: !0, maxRetries: 3, retryDelay: 80 });
+      return;
+    } catch {
+      return "\u4E34\u65F6\u56DE\u9000\u5907\u4EFD\u672A\u80FD\u5B8C\u5168\u6E05\u7406\uFF0C\u53EF\u5728\u5173\u95ED\u76F8\u5173\u8FDB\u7A0B\u540E\u624B\u52A8\u6E05\u7406\uFF1A" + backup;
+    }
+  };
   try {
     change();
   } catch (cause) {
@@ -2606,9 +2632,10 @@ function managedHandoff(backup, change, targetFree, restore) {
         { cause: new AggregateError([cause, recovery]) }
       );
     }
-    throw fs10.rmSync(backup, { recursive: !0, force: !0 }), new Error("\u53D7\u7BA1\u66F4\u65B0\u5931\u8D25\uFF0C\u539F\u7248\u5DF2\u4ECE\u6821\u9A8C\u8FC7\u7684\u5907\u4EFD\u6062\u590D\u3002", { cause });
+    let warning = cleanup();
+    throw new Error("\u53D7\u7BA1\u66F4\u65B0\u5931\u8D25\uFF0C\u539F\u7248\u5DF2\u4ECE\u6821\u9A8C\u8FC7\u7684\u5907\u4EFD\u6062\u590D\u3002" + (warning ?? ""), { cause });
   }
-  fs10.rmSync(backup, { recursive: !0, force: !0 });
+  return cleanup();
 }
 
 // release-commits.json
@@ -3054,6 +3081,7 @@ async function applyPluginUpdate(options = {}) {
       throw error;
     root = path11.resolve(target);
   }
+  root = fs11.realpathSync(root);
   let release = await import_proper_lockfile5.default.lock(root, {
     realpath: !1,
     stale: 3e5,
@@ -3224,8 +3252,7 @@ async function applyCheckedUpdate(options) {
         }));
         if (checked.installed !== !0 || checked.version !== info.currentVersion || checked.integrity !== "verified")
           throw Error("\u65E0\u6CD5\u6838\u9A8C\u5F53\u524D\u53D7\u7BA1\u7248\u672C\uFF0C\u672A\u5378\u8F7D\u3002");
-        let updatesRoot = path11.join(options.dataDir || path11.join(os3.homedir(), ".gemini", "agy-comfyui"), "updates"), backup = snapshotManagedInstall(info.pluginRoot, updatesRoot), common = { env: extraEnv, encoding: "utf8", timeout: 12e4, windowsHide: !0 };
-        managedHandoff(backup, () => {
+        let updatesRoot = path11.join(options.dataDir || path11.join(os3.homedir(), ".gemini", "agy-comfyui"), "updates"), backup = snapshotManagedInstall(info.pluginRoot, updatesRoot), common = { env: extraEnv, encoding: "utf8", timeout: 12e4, windowsHide: !0 }, cleanupWarning = managedHandoff(backup, () => {
           execFileSync(process.execPath, [oldManage, "uninstall"], { ...common, cwd: stageDir }), execFileSync(process.execPath, [newManage, "install", ...sidecarFlag], { ...common, cwd: stageDir });
         }, () => {
           let rows = JSON.parse(execFileSync(agyCli, ["plugin", "list", "--json"], { ...common, cwd: stageDir }));
@@ -3239,8 +3266,7 @@ async function applyCheckedUpdate(options) {
           ));
           if (restored.version !== info.currentVersion || restored.installed !== !0 || restored.integrity !== "verified")
             throw Error("\u6CA1\u6709\u539F\u7248\u6062\u590D\u6210\u529F\u7684\u6536\u636E\u3002");
-        });
-        let now2 = (/* @__PURE__ */ new Date()).toISOString();
+        }), now2 = (/* @__PURE__ */ new Date()).toISOString();
         return writeUpdateState(options.dataDir, {
           pluginRoot: info.pluginRoot,
           installedVersion: stagedVersion,
@@ -3261,7 +3287,7 @@ async function applyCheckedUpdate(options) {
           previousSha: info.localCommitSha,
           newSha: check.remoteCommitSha,
           newBuildKind: check.remoteBuildKind,
-          message: `\u5DF2\u901A\u8FC7 agy \u5B8C\u6210${updateLabel}\uFF0C${branch} \xB7 ${stagedVersion}\u3002\u91CD\u8F7D Antigravity \u540E\u751F\u6548\u3002`
+          message: `\u5DF2\u901A\u8FC7 agy \u5B8C\u6210${updateLabel}\uFF0C${branch} \xB7 ${stagedVersion}\u3002\u91CD\u8F7D Antigravity \u540E\u751F\u6548\u3002${cleanupWarning ?? ""}`
         };
       }
       return stageManualResult(

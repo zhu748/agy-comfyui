@@ -20,6 +20,39 @@ const ALLOWED_PLUGIN_KEYS = new Set([
   "keywords",
   "extensions",
 ]);
+const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const hasCommand = (handlers, command) => Array.isArray(handlers) &&
+  handlers.some(h => h?.type === "command" && h.command === command && Number.isFinite(h.timeout) && h.timeout > 0);
+const matchesTool = (matcher, tool) => {
+  if (typeof matcher !== "string") return false;
+  if (matcher === "" || matcher === "*") return true;
+  try { return new RegExp(matcher).test(tool); } catch { return false; }
+};
+
+function validateComfyHookGroup(hooks, errors) {
+  // This is a release invariant, not a substitute for agy plugin validate's
+  // general host schema. A syntactically valid but missing/disabled group can
+  // render the workflow safety hook or notification binding inoperative.
+  const group = isObject(hooks) && hooks["comfyui-events"];
+  if (!isObject(group) || (group.enabled !== undefined && group.enabled !== true)) {
+    errors.push('hooks.json must define the enabled "comfyui-events" group.');
+    return;
+  }
+  const command = "node ./dist/hook.mjs";
+  for (const event of ["SessionStart", "PreInvocation"]) {
+    if (!hasCommand(group[event], command))
+      errors.push(`hooks.json.comfyui-events.${event} must directly include ${command}.`);
+  }
+  for (const [event, tool, expected] of [
+    ["PreToolUse", "run_command", command],
+    ["PostToolUse", "mcp_agy-comfyui_comfyui_comfyui_bind_chat", "node ./dist/scoped/hook.mjs"],
+  ]) {
+    if (!Array.isArray(group[event]) || !group[event].some(
+      row => matchesTool(row?.matcher, tool) && hasCommand(row?.hooks, expected),
+    ))
+      errors.push(`hooks.json.comfyui-events.${event} must match ${tool} and include ${expected}.`);
+  }
+}
 
 export function validatePluginDirectory(targetDir) {
   const errors = [];
@@ -108,21 +141,18 @@ export function validatePluginDirectory(targetDir) {
     errors.push("hooks.json must live at <plugin-root>/hooks.json, not hooks/hooks.json.");
   }
   const hooksPath = path.join(absDir, "hooks.json");
-  if (fs.existsSync(hooksPath)) {
-    const hooks = JSON.parse(fs.readFileSync(hooksPath, "utf8"));
-    for (const key of ["SessionStart", "PreInvocation"]) {
-      if (hooks[key] && !Array.isArray(hooks[key])) {
-        errors.push(`hooks.json.${key} must be an array.`);
-      }
+  if (!fs.existsSync(hooksPath)) {
+    errors.push("Missing hooks.json.");
+  } else {
+    try {
+      validateComfyHookGroup(JSON.parse(fs.readFileSync(hooksPath, "utf8")), errors);
+    } catch (err) {
+      errors.push(`Invalid hooks.json: ${err.message}`);
     }
-    if (hooks.PreToolUse) {
-      if (!Array.isArray(hooks.PreToolUse) || !hooks.PreToolUse.every((g) => Array.isArray(g.hooks))) {
-        errors.push("hooks.json.PreToolUse entries must wrap { matcher, hooks: [...] }.");
-      }
-    }
-    if (!fs.existsSync(path.join(absDir, "dist", "hook.mjs"))) {
-      errors.push("Missing dist/hook.mjs referenced by hooks.json.");
-    }
+  }
+  for (const rel of ["dist/hook.mjs", "dist/scoped/hook.mjs"]) {
+    if (!fs.statSync(path.join(absDir, rel), { throwIfNoEntry: false })?.isFile())
+      errors.push(`Missing file ${rel} referenced by hooks.json.`);
   }
 
   // 4. Sidecar validation

@@ -8,7 +8,7 @@ import type {
 } from "../shared/types.js";
 import { sanitizeSlug } from "../config/paths.js";
 import { convertWorkflowToApi } from "./convert.js";
-import { detectWorkflowFormat } from "./graph.js";
+import { detectWorkflowFormat, isApiLink } from "./graph.js";
 import { alignInstalledModelOptions } from "../scoped/library/graph.js";
 export { alignInstalledModelOptions };
 import { isWindowsDeviceName } from "./reference-name.js";
@@ -256,16 +256,27 @@ export function validateWorkflow(
     const inputs = (node?.inputs || {}) as Record<string, any>;
     for (const [inputName, value] of Object.entries(inputs)) {
       // Check graph link integrity
-      if (Array.isArray(value) && value.length >= 2) {
-        const targetId = String(value[0]);
-        if (!(targetId in apiPrompt)) {
+      if (Array.isArray(value)) {
+        let reason: string | undefined;
+        if (!isApiLink(value)) {
+          reason = "must be a [source node ID, non-negative integer output slot] pair";
+        } else if (!Object.hasOwn(apiPrompt, value[0])) {
+          reason = `references missing source node "${value[0]}"`;
+        } else {
+          const sourceType = apiPrompt[value[0]].class_type;
+          const outputs = ctx.objectInfo && Object.hasOwn(ctx.objectInfo, sourceType)
+            ? ctx.objectInfo[sourceType]?.output : undefined;
+          if (Array.isArray(outputs) && value[1] >= outputs.length)
+            reason = `references unavailable output slot ${value[1]} on source node "${value[0]}"`;
+        }
+        if (reason) {
           issues.push({
             severity: "error",
             code: "BROKEN_LINK",
             nodeId,
             nodeType: classType,
             inputName,
-            message: `Node ${nodeId}.${inputName} links to missing node "${targetId}".`,
+            message: `Node ${nodeId}.${inputName} ${reason}.`,
           });
         }
         continue;

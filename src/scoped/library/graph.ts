@@ -1,5 +1,5 @@
 import { promptRoles, textNodes } from "../../workflows/conditioning.js";
-import { identifyWorkflowSource } from "../../workflows/graph.js";
+import { identifyWorkflowSource, isApiLink } from "../../workflows/graph.js";
 import { isSeedInput, parseWorkflowJson, seedInteger, validateSeed } from "../../workflows/seed.js";
 /** Plain JSON API prompts, never executable files or Comfy frontend widget guesses. */
 export type Primitive = string | number | boolean;
@@ -172,10 +172,6 @@ export function safeComfyName(x: unknown): boolean {
         return false;
     return x.split(/[\\/]/).every(part => !!part && part !== '.' && part !== '..' && !/[. ]$/.test(part) && !/^\s/.test(part) && !(/^(con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part)));
 }
-function edge(v: unknown): v is [
-    string,
-    number
-] { return Array.isArray(v) && v.length === 2 && typeof v[0] === 'string' && Number.isSafeInteger(v[1]) && v[1] >= 0; }
 /** Classify the same /object_info implementation metadata in native and scoped routes. */
 export function nodeTrustMetadata(def: Record<string, unknown>) {
     const enabled = (value: unknown) => value === true || value === 1 ||
@@ -269,6 +265,8 @@ function classify(cls: string, k: string, val: Primitive, role: Set<string> | un
         return 'number';
     }
     if (typeof val === 'string' && LOCAL_NODE_CLASSES.has(cls) && ['sampler_name', 'scheduler', 'weight_dtype', 'type', 'device', 'upscale_method', 'crop', 'format', 'codec', 'add_noise', 'return_with_leftover_noise', 'sampling', 'strength_type'].includes(k))
+        return 'option';
+    if (cls === 'SamplerCustom' && k === 'add_noise' && typeof val === 'boolean')
         return 'option';
     if ((cls === 'SaveVideo' || cls === 'SaveAudioAdvanced') && typeof val === 'string' && /^(?:format\.)?(?:codec(?:\.encoding)?|quality)$/.test(k))
         return 'option';
@@ -508,7 +506,7 @@ export function validateWorkflow(raw: unknown, info?: ObjectInfo, options: Valid
                     add(loc + '：模型、媒体和输出前缀只接受已验证的静态相对名称，不接受动态路径连线。');
                     continue;
                 }
-                if (!edge(v) || !own(g, v[0])) {
+                if (!isApiLink(v) || !own(g, v[0])) {
                     add(loc + '：连线的源节点或槽位格式无效。');
                     continue;
                 }

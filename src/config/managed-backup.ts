@@ -47,6 +47,16 @@ export function snapshotManagedInstall(root:string,updates:string) {
 // Never delete or overwrite an ambiguous installation to force a rollback. On
 // hard termination or a conflicting host record, the verified backup persists.
 export function managedHandoff(backup:string, change:()=>void, targetFree:()=>boolean, restore:()=>void) {
+  const cleanup = () => {
+    try {
+      fs.rmSync(backup,{recursive:true,force:true,maxRetries:3,retryDelay:80});
+      return undefined;
+    } catch {
+      // A successful installation/restoration must not be reported as failed
+      // just because the OS still holds a temporary backup file open.
+      return '临时回退备份未能完全清理，可在关闭相关进程后手动清理：'+backup;
+    }
+  };
   try { change(); }
   catch(cause) {
     try {
@@ -56,8 +66,8 @@ export function managedHandoff(backup:string, change:()=>void, targetFree:()=>bo
       throw new Error('受管更新中断，未覆盖现有安装。已保留经校验的原版备份：'+backup,
         {cause:new AggregateError([cause,recovery])});
     }
-    fs.rmSync(backup,{recursive:true,force:true});
-    throw new Error('受管更新失败，原版已从校验过的备份恢复。',{cause});
+    const warning = cleanup();
+    throw new Error('受管更新失败，原版已从校验过的备份恢复。'+(warning??''),{cause});
   }
-  fs.rmSync(backup,{recursive:true,force:true});
+  return cleanup();
 }
