@@ -69,7 +69,7 @@ for(const flag of ['assume-unchanged','skip-worktree']) test('a '+flag+' index c
   assert.equal((await checkoutOrigin(root,'0.0.1')).dirty,true);
 });
 
-test('physical checkout identity survives unexpanded path aliases but not a genuinely different directory',async t=>{
+test('physical checkout identity accepts only aliases the platform can prove',async t=>{
   const {root,outer,f}=await repos(t);
   const alias=path.join(f.root,'short alias');
   await fs.symlink(root,alias,process.platform==='win32'?'junction':'dir');
@@ -78,10 +78,14 @@ test('physical checkout identity survives unexpanded path aliases but not a genu
   const mod=new URL('../scripts/git-checkout-env.mjs',import.meta.url).href;
   const script=`import fs from 'node:fs';import {syncBuiltinESMExports} from 'node:module';import assert from 'node:assert/strict';
     const [alias,root,other]=process.argv.slice(1),original=fs.realpathSync;
+    const a=fs.statSync(alias,{bigint:true}),b=fs.statSync(root,{bigint:true});
+    const samePhysicalEntry=a.dev!==0n&&a.ino!==0n&&b.dev!==0n&&b.ino!==0n&&a.dev===b.dev&&a.ino===b.ino;
     const preserve=fn=>function(p,...rest){return p===alias?alias:fn.call(fs,p,...rest)};
     fs.realpathSync=Object.assign(preserve(original),{native:preserve(original.native)});syncBuiltinESMExports();
     const {assertCheckoutRoot}=await import(${JSON.stringify(mod)});
-    assertCheckoutRoot(alias,root);assert.throws(()=>assertCheckoutRoot(alias,other),/Git checkout root/);`;
+    if(samePhysicalEntry) assertCheckoutRoot(alias,root);
+    else assert.throws(()=>assertCheckoutRoot(alias,root),/Git checkout root/);
+    assert.throws(()=>assertCheckoutRoot(alias,other),/Git checkout root/);`;
   await run(process.execPath,['--input-type=module','-e',script,alias,root,outer],f.opts);
 });
 
