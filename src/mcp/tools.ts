@@ -3037,6 +3037,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         return jsonTextResult({error:`Job "${jobId}" not found.`},[],true);
       const readback = reconcile ? await ctx.jobManager.reconcileJobReadback(jobId, extra.signal) : undefined;
       extra.signal.throwIfAborted();
+      if (reconcile) ctx.store.syncIfModifiedExternally();
       const job = ctx.store.getJob(jobId);
       if (!job || !visibleJob(job)) {
         return jsonTextResult({ error: `Job "${jobId}" not found.` }, [], true);
@@ -3054,11 +3055,12 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     "comfyui_list_jobs",
     {
       title: "List ComfyUI Jobs",
-      description: "List queued, running, completed, failed, canceled, or unresolved shared jobs. unresolved means history is not yet confirmed; do not rerun.",
+      description: "List visible queued, running, completed, failed, canceled, or unresolved jobs. When following nextOffset, reuse jobRevision as expectedJobRevision with the same filters before combining pages. This checks task membership and order, not frozen progress or outputs. unresolved means history is not yet confirmed; do not rerun.",
       inputSchema: z.strictObject({
         status: z.enum(["queued", "running", "completed", "failed", "canceled", "unresolved"]).optional(),
         offset:z.number().int().min(0).max(1000000).optional(),
         currentConversationOnly: z.boolean().optional().default(false),
+        expectedJobRevision: z.string().regex(/^[a-f0-9]{64}$/).optional().describe("Copy jobRevision from the prior page before combining pages. If the catalog changed, restart at offset 0."),
         limit: z.number().int().min(1).max(100).optional().default(20),
       }),
     },
@@ -4044,6 +4046,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         confirm:z.boolean().optional(), sessionKey:z.string().regex(/^[a-f0-9]{32}$/).optional(),
         settings: z.record(z.string(), z.unknown()).optional(),
         branch:updateBranchSchema,expectedCommitSha:expectedUpdateCommitSchema,
+        expectedComfyUrl:expectedComfyUrlSchema,
       }),
       _meta: {
         ui: {
@@ -4052,7 +4055,10 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         },
       },
     },
-    async ({ action, confirm, settings: rawPatch, branch, expectedCommitSha },extra) => {
+    async ({ action, confirm, settings: rawPatch, branch, expectedCommitSha, expectedComfyUrl },extra) => {
+      if(expectedComfyUrl!==undefined && action!=="reconnect_ws")
+        return jsonTextResult({ok:false,action,code:"SETTINGS_ACTION_OPTION_CONFLICT",
+          error:"设备端点核对参数仅适用于重连 WebSocket。未修改设置。"},[],true);
       if (action === "check_update") {
         const res = await checkPluginUpdate({ dataDir: ctx.store.paths.dataDir,branch });
         return jsonTextResult(res);
@@ -4112,7 +4118,9 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       }
 
       if (action === "reconnect_ws") {
-        return requestWebSocketReconnect(readbackSelection(),extra.signal);
+        const target=readbackSelection(), mismatch=endpointMismatch(expectedComfyUrl,target.endpoint);
+        if(mismatch)return jsonTextResult({ok:false,action,...mismatch},[],true);
+        return requestWebSocketReconnect(target,extra.signal);
       }
 
       return jsonTextResult({ error: "Unsupported settings action" }, [], true);

@@ -279,6 +279,60 @@ function apiExportRequired(node: UiNode, reason: string): Error {
   return new Error(`Workflow node ${node.id} (${node.type}): ${reason}. Export Workflow (API) in ComfyUI and import that file.`);
 }
 
+// These stock exporter layouts can be reconstructed without granting them
+// live validity. Current SaveVideo moved a legacy root codec into the format
+// branch. Only its named widget shadow distinguishes the identical-looking
+// three-position legacy layout from a modern export without a device.
+function offlineExporterWidgets(node: UiNode, values: unknown[]): Record<string, unknown> | undefined {
+  const named = node.widgets_values_named;
+  const hasNames = isRecord(named);
+  const modernVideo = node.type === "SaveVideo" && hasNames && Object.hasOwn(named, "format.codec");
+  if (node.type !== "SaveAudioAdvanced" && !modernVideo) return;
+  const fail = (): never => { throw apiExportRequired(node, "unsupported or inconsistent stock exporter widget layout"); };
+  const [prefix, format, detail] = values;
+  if (typeof prefix !== "string" || typeof format !== "string") return fail();
+  const keys = ["filename_prefix", "format"];
+  if (node.type === "SaveAudioAdvanced") {
+    const qualities = format === "mp3" ? ["V0", "128k", "320k"] :
+      format === "opus" ? ["64k", "96k", "128k", "192k", "320k"] : undefined;
+    if (qualities) {
+      if (typeof detail !== "string" || !qualities.includes(detail)) return fail();
+      keys.push("format.quality");
+    } else if (format !== "flac") return fail();
+  } else {
+    const allCodecs = ["auto", "h264", "av1", "prores"];
+    const codecs = format === "mov" ? ["prores"] :
+      format === "webm" ? ["auto", "av1"] :
+      format === "mp4" ? ["auto", "h264", "av1"] :
+      format === "auto" || format === "mkv" ? allCodecs : [];
+    const codecWidgets = (key: string, allowed: readonly string[]) => {
+      const codec = values[keys.length];
+      if (typeof codec !== "string" || !allowed.includes(codec)) return fail();
+      keys.push(key);
+      const encodingKey = key + ".encoding";
+      if (!hasNames || !Object.hasOwn(named, encodingKey)) return;
+      if (codec !== "h264" && codec !== "av1") return fail();
+      const encoding = values[keys.length];
+      if (encoding !== "auto" && encoding !== "re-encode") return fail();
+      keys.push(encodingKey);
+      if (encoding === "re-encode") {
+        const crf = values[keys.length];
+        if (typeof crf !== "number" || !Number.isFinite(crf) || crf < 0 || crf > (codec === "h264" ? 51 : 63))
+          return fail();
+        keys.push(encodingKey + ".crf");
+      }
+    };
+    codecWidgets("format.codec", codecs);
+    // The frontend may still persist the separate compatibility selector.
+    // Preserve it only at its exact location; it is not the active codec.
+    if (hasNames && Object.hasOwn(named, "codec")) codecWidgets("codec", allCodecs);
+  }
+  if (values.length !== keys.length || (named !== undefined &&
+      (!hasNames || Object.keys(named).length !== keys.length ||
+        keys.some((key, index) => !Object.hasOwn(named, key) || !Object.is(named[key], values[index]))))) return fail();
+  return Object.fromEntries(keys.map((key, index) => [key, values[index]]));
+}
+
 /** A promoted widget on a modern subgraph is a literal at one of its typed input ports. */
 function subgraphWidgets(
   node: UiNode, def: UiSubgraphDefinition, subgraphs: ReadonlyMap<string, UiSubgraphDefinition>,
@@ -641,8 +695,12 @@ export function convertWorkflowToApi(
     // 1. Resolve all widget values first
     const def = objectInfo?.[node.type];
     const widgetNames = Object.hasOwn(BUILTIN_WIDGET_FALLBACKS, node.type) ? BUILTIN_WIDGET_FALLBACKS[node.type] : undefined;
+    const offlineExporter = def === undefined && Array.isArray(node.widgets_values) && node.widgets_values.length
+      ? offlineExporterWidgets(node, node.widgets_values) : undefined;
 
-    if (node.type === "PreviewAny" && Array.isArray(node.widgets_values) &&
+    if (offlineExporter) {
+      Object.assign(inputs, offlineExporter);
+    } else if (node.type === "PreviewAny" && Array.isArray(node.widgets_values) &&
       node.widgets_values.length <= 3 && node.widgets_values.every(value => value === null) &&
       (def === undefined || (isRecord(def) && def.python_module === stockPreviewAnyModule &&
         isRecord(def.input?.required) && Object.keys(def.input.required).length === 1 &&

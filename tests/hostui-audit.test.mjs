@@ -389,10 +389,13 @@ test('settings, preset save and unsupported downloads all fail visibly without u
   ]};
   let attemptedSave;
   const { f, errors } = await fixture(t, 'studio.html', async (name, args) => {
-    if (name === 'comfyui_ui_state') return { ws: { connected: true }, settings: { language: 'zh-CN' }, jobs: [], assets: [], logs: [], workflows: [preset] };
+    if (name === 'comfyui_ui_state') return { activeComfyUrl:'http://127.0.0.1:8188', ws: { connected: true }, settings: { language: 'zh-CN' }, jobs: [], assets: [], logs: [], workflows: [preset] };
     operations.push(args.action);
     if (args.action === 'auto_detect') return { ok: true, candidates: [] };
-    if (args.action === 'reconnect_ws') throw Error('Reconnect was rejected');
+    if (args.action === 'reconnect_ws') {
+      assert.equal(args.expectedComfyUrl,'http://127.0.0.1:8188');
+      throw Error('Reconnect was rejected');
+    }
     if (args.action === 'update_params') {
       attemptedSave = args;
       throw Error('Default save was rejected');
@@ -413,6 +416,18 @@ test('settings, preset save and unsupported downloads all fail visibly without u
   assert.deepEqual(operations, ['auto_detect', 'reconnect_ws', 'update_params'], 'unsupported downloads do not fetch the entire preset');
   assert.deepEqual(attemptedSave, {action:'update_params', workflowId:'A', params:{steps:12}, expectedWorkflowUpdatedAt:savedRevision});
   assert.deepEqual(errors, []);
+});
+
+test('a WebSocket connected flag is not a device address for a Settings reconnect',browserOptions,async t=>{
+  const sent=[];
+  const {f}=await fixture(t,'studio.html',async (name,args)=>{
+    if(name==='comfyui_ui_state')return {ws:{connected:true},settings:{language:'zh-CN'},jobs:[],assets:[],logs:[],workflows:[]};
+    sent.push(args.action);
+    throw Error('No action should be issued without a displayed target');
+  });
+  await f.getByRole('button',{name:'设置',exact:true}).click();
+  const reconnect=f.getByRole('button',{name:'重连 WS',exact:true});
+  await reconnect.waitFor();assert.equal(await reconnect.isDisabled(),true);assert.deepEqual(sent,[]);
 });
 
 test('variable-size queue/asset pages advance contiguously and Back restores visited offsets', browserOptions, async t => {

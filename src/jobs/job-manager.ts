@@ -208,7 +208,7 @@ export interface QueueMutationReceipt {
 
 export type JobReadbackReceipt =
   | { status: "observed"; source: "device_history" | "device_queue"; endpoint: string; observedStatus: ComfyJob["status"] }
-  | { status: "inconclusive"; reason: "prompt_not_observed" | "history_not_bound" | "history_outcome_unverified" | "terminal_outputs_not_verified" | "queue_snapshot_superseded"; endpoint: string }
+  | { status: "inconclusive"; reason: "prompt_not_observed" | "history_not_bound" | "history_outcome_unverified" | "terminal_outputs_not_verified" | "queue_snapshot_superseded" | "stale_pending_after_start"; endpoint: string }
   | { status: "not_checked"; reason: "job_not_found" | "original_device_not_selected" | "archived_terminal"; endpoint: string }
   | { status: "unavailable"; reason: "endpoint_changed" | "device_read_failed"; endpoint: string };
 
@@ -256,6 +256,13 @@ function mutationWriteFailure(target: MutationTarget, error: unknown): QueueMuta
 function verificationFailure(target: MutationTarget, requestStatus: QueueMutationReceipt["requestStatus"], error: unknown,
   reason: "endpoint_changed" | "verification_failed" = "verification_failed"): QueueMutationReceipt {
   return { ...target, requestStatus, verificationStatus: "failed", reason, diagnostic: mutationDiagnostic("verify", error) };
+}
+
+// For a single bound device prompt, a cached queue row cannot undo a
+// previously observed start. Keep the marker even on older issue records
+// that were already downgraded to queued/unresolved by stale readback.
+function witnessedRunning(job: ComfyJob) {
+  return job.status === "running" || !!job.startedAt;
 }
 
 function queueIds(rows: ComfyQueueResponse["queue_pending"]) {
@@ -446,6 +453,7 @@ export class JobManager extends EventEmitter {
     };
     const run = () => {
       void check().catch((e) => {
+        if (this.recoveries.get(job.id) !== tracker) return;
         this.clearRecovery(job.id);
         logger.warn(
           "job-manager",
@@ -457,6 +465,15 @@ export class JobManager extends EventEmitter {
   }
 
   private identityEpoch = 0;
+  // Background reads belong to a monitor run, not just a URL. Stopping
+  // and restarting on the same device must not leave the previous run's
+  // queue/history bodies alive. This signal never controls a mutation.
+  private recoveryLifecycle = new AbortController();
+
+  private observationSignal(selection = this.client.getEndpointSignal?.()) {
+    const run = this.recoveryLifecycle.signal;
+    return selection ? AbortSignal.any([selection, run]) : run;
+  }
   private early = new Map<
     string,
     { at: number; endpoint: string; events: Array<[string, any]> }
@@ -565,8 +582,9 @@ export class JobManager extends EventEmitter {
     const matches = (row: unknown, pid: string) => provesNativePrompt(j, row, pid);
     const epoch = this.identityEpoch;
     const selection = this.client.getEndpointSignal?.();
-    const signal = request && selection ? AbortSignal.any([request,selection]) : request ?? selection;
-    const sameTarget = () => !signal?.aborted && epoch === this.identityEpoch && this.current(j);
+    const signal = request ? (selection ? AbortSignal.any([request, selection]) : request)
+      : this.observationSignal(selection);
+    const sameTarget = () => !signal.aborted && epoch === this.identityEpoch && this.current(j);
     const candidates = new Set<string>();
     try {
       const q = await this.client.getQueue(signal);
@@ -930,7 +948,7 @@ export class JobManager extends EventEmitter {
           if (!isTerminal(this.store.getJob(job.id)?.status ?? "unresolved")) incomplete = true;
           continue;
         }
-        if (live.status !== "queued") { incomplete = true; continue; }
+        if (live.status !== "queued" || witnessedRunning(live)) { incomplete = true; continue; }
         if (this.finalizeCanceled({ ...live }, "已清空等待队列", before)) clearedQueuedJobs++;
         else if (!isTerminal(this.store.getJob(job.id)?.status ?? "unresolved")) incomplete = true;
       }
@@ -1054,6 +1072,9 @@ export class JobManager extends EventEmitter {
       this.early.clear();
       this.externalExecution = null;
       this.identityEpoch++;
+      const previous = this.recoveryLifecycle;
+      this.recoveryLifecycle = new AbortController();
+      previous.abort(new Error("ComfyUI monitor stopped or changed endpoint."));
     };
     this.ws.on("stopped", stopRecoveries);
     this.ws.on("endpoint_changing", stopRecoveries);
@@ -1082,7 +1103,7 @@ export class JobManager extends EventEmitter {
 
     this.ws.on("reconnected", () => {
       this.resetQueueDrain();
-      const endpoint = this.client.getEndpointSignal?.();
+      const endpoint = this.observationSignal();
       const epoch = this.identityEpoch;
       void this.ws
         .refreshRunningIds(async () => {
@@ -1960,7 +1981,7 @@ export class JobManager extends EventEmitter {
           }
         } else {
           if (active) return observe("still_active", "target_still_active");
-          if (hasHistory || live.status === "running" || !matchesObservation(live, before))
+          if (hasHistory || witnessedRunning(live) || !matchesObservation(live, before))
             return observe("inconclusive", "target_not_verified");
           const committed = this.finalizeCanceled({ ...live }, "Canceled (deleted_pending)", before);
           return committed ? observe("confirmed", "pending_removal_observed")
@@ -2045,8 +2066,9 @@ export class JobManager extends EventEmitter {
   ): Promise<void> {
     const endpoint = this.client.getBaseUrl();
     const selection = this.client.getEndpointSignal?.();
+    const signal = this.observationSignal(selection);
     const epoch = this.identityEpoch;
-    const sameTarget = () => !selection?.aborted && epoch === this.identityEpoch && this.client.getBaseUrl() === endpoint;
+    const sameTarget = () => !signal.aborted && epoch === this.identityEpoch && this.client.getBaseUrl() === endpoint;
     const sameAttempt = (prior?: {endpoint: string; selection?: AbortSignal; epoch: number}) =>
       prior?.endpoint === endpoint && prior.selection === selection && prior.epoch === epoch;
     const checkUnresolved = (): Promise<void> | undefined => {
@@ -2131,7 +2153,7 @@ export class JobManager extends EventEmitter {
 
       let queue;
       try {
-        queue = await this.client.getQueue(selection);
+        queue = await this.client.getQueue(signal);
       } catch {
         // A queue route may be temporarily unavailable or malformed while
         // exact history still works. It proves neither rank nor absence;
@@ -2162,14 +2184,14 @@ export class JobManager extends EventEmitter {
         )
           continue;
         const entry = located.get(live.promptId);
-        if (entry && matchesBoundPrompt(live, entry.row)) {
+        if (entry && matchesBoundPrompt(live, entry.row) && (entry.position === 0 || !witnessedRunning(live))) {
           const running = entry.position === 0;
           this.recordQueueReadback(live, running ? "running" : "queued",
             running || pending.exact ? entry.position : undefined, before);
           continue;
         }
-        // A bulk sweep already attempted the queue snapshot. Only this
-        // job's exact history needs a follow-up read, never another queue scan.
+        // Missing, conflicting and stale pending rows all fall through to
+        // exact history. The queue has already been read for this entire sweep.
         missing.push(live.id);
       }
       let next = 0;
@@ -2201,8 +2223,9 @@ export class JobManager extends EventEmitter {
     const before = this.store.getJob(jobId);
     const epoch = this.identityEpoch, endpoint = this.client.getBaseUrl();
     const selection = this.client.getEndpointSignal?.();
-    const signal = request && selection ? AbortSignal.any([request, selection]) : request ?? selection;
-    const sameTarget = () => !selection?.aborted && epoch === this.identityEpoch && this.client.getBaseUrl() === endpoint;
+    const signal = request ? (selection ? AbortSignal.any([request, selection]) : request)
+      : this.observationSignal(selection);
+    const sameTarget = () => !signal.aborted && epoch === this.identityEpoch && this.client.getBaseUrl() === endpoint;
     const changed = {status:"unavailable", reason:"endpoint_changed", endpoint} as const;
     const missing = {status:"not_checked", reason:"job_not_found", endpoint} as const;
     if (!before) return missing;
@@ -2241,6 +2264,14 @@ export class JobManager extends EventEmitter {
           const matches = running.length + pending.rows.filter(row => row[1] === job.promptId).length;
           if (matches === 1 && matchesBoundPrompt(job, running[0] ?? pending.rows[rank])) {
             const status = running.length ? "running" : "queued";
+            if (status === "queued" && witnessedRunning(job)) {
+              // Rejecting the old row must not bypass the peer refresh that a
+              // normal observation would perform. Return the newer owner's record.
+              this.store.syncIfModifiedExternally();
+              const latest = this.store.getJob(job.id);
+              return {status:"inconclusive", reason:latest && matchesObservation(latest,observed)
+                ? "stale_pending_after_start" : "queue_snapshot_superseded", endpoint};
+            }
             if (!this.recordQueueReadback(job, status, running.length ? 0 : pos, observed))
               return {status:"inconclusive",reason:"queue_snapshot_superseded",endpoint};
             return {status:"observed", source:"device_queue", endpoint, observedStatus:status};

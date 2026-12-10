@@ -81,6 +81,22 @@ const MANAGED_SYNC_ENTRIES = [
 export type InstallMode = "git" | "managed" | "bundle" | "host-profile";
 export type UpdateReason = "version_newer" | "commit_ahead" | "commit_unknown" | "branch_changed" | "up_to_date" | "version_match_only" | "local_ahead";
 
+// Git can report a clean worktree while a user is bisecting, paused at a
+// rebase edit, or finishing a merge. Only inspect this worktree's state, not
+// its shared common dir: another linked worktree may have an independent task.
+const operationMarkers = [
+  ["BISECT_START","bisect"], ["rebase-merge","rebase"], ["rebase-apply","rebase/am"],
+  ["MERGE_HEAD","merge"], ["CHERRY_PICK_HEAD","cherry-pick"], ["REVERT_HEAD","revert"],
+  ["sequencer","sequencer"],
+] as const;
+type GitOperation = typeof operationMarkers[number][1];
+function currentGitOperation(root: string): GitOperation | undefined {
+  const dir = runGit(root, ["rev-parse","--absolute-git-dir"],5000);
+  return operationMarkers.find(([name]) => fs.lstatSync(path.join(dir,name), {throwIfNoEntry:false}))?.[1];
+}
+const gitOperationAdvice = (kind: GitOperation) =>
+  `当前 Git 工作树正在进行 ${kind}。自动更新不会继续、重置或切换此次操作；请先自行处理，然后重新检测。`;
+
 export interface LocalInstallInfo {
   pluginRoot: string;
   installMode: InstallMode;
@@ -92,6 +108,7 @@ export interface LocalInstallInfo {
   localBranch?: string;
   dirty?: boolean;
   gitIndexLimited?: true;
+  gitOperation?: GitOperation;
   receiptSidecar?: boolean;
   lastCheckedAt?: string;
   lastUpdatedAt?: string;
@@ -109,6 +126,7 @@ export interface UpdateCheckResult {
   localBranch?: string;
   dirty?: boolean;
   gitIndexLimited?: true;
+  gitOperation?: GitOperation;
   remoteVersion: string;
   remoteIsTestBuild: boolean;
   localBuildKind: BuildKind;
@@ -410,10 +428,12 @@ function inspectPluginRoot(pluginRoot: string, dataDir?: string): LocalInstallIn
     let dirty: boolean | undefined;
     let top: string | undefined;
     let limited = false;
+    let gitOperation: GitOperation | undefined;
     try {
       top = runGit(pluginRoot, ["rev-parse", "--show-toplevel"], 5000);
       localCommitSha = runGit(pluginRoot, ["rev-parse", "HEAD"], 5000);
       localBranch = runGit(pluginRoot, ["rev-parse", "--abbrev-ref", "HEAD"], 5000);
+      gitOperation = currentGitOperation(pluginRoot);
       limited = limitedCheckoutIndex(pluginRoot);
       const observedEdits = runGit(pluginRoot, ["status", "--porcelain", "--untracked-files=normal"], 5000).length > 0;
       dirty = observedEdits || (limited ? undefined : false);
@@ -428,6 +448,7 @@ function inspectPluginRoot(pluginRoot: string, dataDir?: string): LocalInstallIn
       isTestBuild: isTestVersion(currentVersion),
       buildKind: dirty === undefined ? "unknown" : buildKind(localCommitSha,formal,dirty),
       ...(limited ? {gitIndexLimited:true as const} : {}),
+      ...(gitOperation ? {gitOperation} : {}),
       officialCommitSha: formal,
       localCommitSha,
       localBranch,
@@ -563,6 +584,7 @@ function hasMixedInstall(root: string) {
 
 function buildManualCommands(info: LocalInstallInfo, branch: string, commit?: string): string[] {
   if (info.installMode === "host-profile") return [hostProfileAdvice];
+  if (info.gitOperation) return [gitOperationAdvice(info.gitOperation)];
   if (info.gitIndexLimited) return [limitedIndexAdvice];
   if (hasMixedInstall(info.pluginRoot)) return [mixedInstallAdvice];
   if (info.installMode === "managed" && !isStandardManagedPath(info.pluginRoot))
@@ -670,6 +692,7 @@ async function checkUpdateForInstall(options: UpdateOptions, info: LocalInstallI
     commitCheckNote ??= `清单版本一致，但提交无法核实。请重新检查 ${branch} 分支。`;
   }
 
+  if (info.gitOperation) commitCheckNote = [commitCheckNote,gitOperationAdvice(info.gitOperation)].filter(Boolean).join(" ");
   if (info.gitIndexLimited) {
     if (updateReason === "up_to_date") updateReason = "version_match_only";
     commitCheckNote = [commitCheckNote,limitedIndexAdvice].filter(Boolean).join(" ");
@@ -692,6 +715,7 @@ async function checkUpdateForInstall(options: UpdateOptions, info: LocalInstallI
     remoteVersion,
     remoteIsTestBuild: isTestVersion(remoteVersion),
     ...(info.gitIndexLimited ? {gitIndexLimited:true as const} : {}),
+    ...(info.gitOperation ? {gitOperation:info.gitOperation} : {}),
     localBuildKind: info.installMode === "git" && info.dirty === undefined ? "unknown" : buildKind(info.localCommitSha,localFormal,info.dirty),
     remoteBuildKind: buildKind(remoteCommitSha,remoteFormal),
     officialCommitSha:localFormal,
@@ -870,9 +894,11 @@ export async function applyPluginUpdate(options: UpdateOptions = {}): Promise<Up
 }
 async function applyCheckedUpdate(options: UpdateOptions, root: string): Promise<UpdateApplyResult> {
   const before = inspectPluginRoot(root, options.dataDir);
+  if (before.gitOperation) throw Error(gitOperationAdvice(before.gitOperation));
   if (before.gitIndexLimited) throw Error(limitedIndexAdvice);
   const check = await checkUpdateForInstall(options, before);
   const info = inspectPluginRoot(root, options.dataDir);
+  if (info.gitOperation) throw Error(gitOperationAdvice(info.gitOperation));
   if (info.currentVersion !== before.currentVersion || info.installMode !== before.installMode ||
       info.localCommitSha !== before.localCommitSha || info.localBranch !== before.localBranch ||
       info.dirty !== before.dirty || info.gitIndexLimited !== before.gitIndexLimited || info.receiptSidecar !== before.receiptSidecar)
@@ -973,6 +999,8 @@ async function applyCheckedUpdate(options: UpdateOptions, root: string): Promise
     const branchHead = switching ? readBranchHead() : info.localCommitSha;
     if (branchHead && runGit(info.pluginRoot, ["merge-base", branchHead, fetched],5000) !== branchHead)
       throw Error(`本地 ${branch} 领先或与官方提交分叉，无法快进。`);
+    const activeOperation = currentGitOperation(info.pluginRoot);
+    if (activeOperation) throw Error(gitOperationAdvice(activeOperation));
     if (limitedCheckoutIndex(info.pluginRoot)) throw Error(limitedIndexAdvice);
     if (runGit(info.pluginRoot,["status","--porcelain","--untracked-files=normal"],5000) ||
         runGit(info.pluginRoot,["rev-parse","HEAD"],5000) !== info.localCommitSha ||

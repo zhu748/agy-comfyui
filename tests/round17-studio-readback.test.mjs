@@ -148,3 +148,34 @@ test('inline card drops private preview and error on a same-job progress-only up
   assert.equal(await f.getByRole('button',{name:'核对原任务结果'}).count(),0);
   assert.deepEqual(errors,[]);
 });
+
+test('Studio requires saved-settings receipt and accepted post-save snapshot to agree',opts,async t=>{
+  let settings={},attempt=0;
+  const writes=[];
+  const {f,errors}=await fixture(t,{handler(name,args){
+    if(name==='comfyui_ui_state')return state(settings);
+    assert.equal(name,'comfyui_ui_settings_action');
+    assert.equal(args.action,'save');
+    writes.push(args.settings);
+    // A different process has already superseded the first receipt, so
+    // the requested setting cannot yet be confirmed in the visible state.
+    if(++attempt>1)settings={...settings,...args.settings};
+    return reply({ok:true,settings:args.settings});
+  }});
+  await f.getByRole('button',{name:'设置',exact:true}).click();
+  const mode=f.getByLabel(/任务完成通知策略/);
+  const save=f.getByRole('button',{name:'保存设置',exact:true});
+  const confirm=f.getByRole('button',{name:'确认保存完成通知策略'});
+  await mode.selectOption('sidecar_new_conversation');
+  await save.click();
+  await confirm.click();
+  const stale=f.getByText(/未核实这些设置已保存/), saved=f.getByText('设置已保存。',{exact:true});
+  await stale.or(saved).waitFor();
+  assert.equal(await saved.count(),0,'the stale snapshot must not produce a success claim');
+  assert.equal(await mode.inputValue(),'sidecar_new_conversation','unverified write retains the draft');
+  await save.click();
+  await confirm.click();
+  await f.getByText('设置已保存。',{exact:true}).waitFor();
+  assert.deepEqual(writes,[{notifyMode:'sidecar_new_conversation'},{notifyMode:'sidecar_new_conversation'}]);
+  assert.deepEqual(errors,[]);
+});

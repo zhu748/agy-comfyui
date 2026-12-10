@@ -18,7 +18,7 @@ import { projectJob,projectJobStatus,projectFlow,parseAsset } from '../merged/pr
 import { studioTextPreview } from './job-text-preview.js';
 import { boundWorkflowPage, guardedWorkflowIndex, nativeWorkflowCatalogStamp, savedWorkflowCatalogChanged,
   savedWorkflowCatalogRevision, workflowCatalogRow } from './workflow-catalog.js';
-import { mergeCatalogPage, newestFirst, type CatalogPage } from './catalog-page.js';
+import { jobCatalogStamp, mergeCatalogPage, newestFirst, type CatalogPage } from './catalog-page.js';
 import { assertNativeNodePolicy } from '../merged/node-policy.js';
 import { findSubmission,replaySubmission,reserveSubmission,withLinkedSubmissionKeys } from '../merged/submissions.js';
 import { waitForStudioChange } from '../merged/ui-events.js';
@@ -69,6 +69,10 @@ function boundedStudio(snapshot:Obj){
 const unpack=(r:CallToolResult):Obj=>r.structuredContent??JSON.parse((r.content.find(b=>b.type==='text') as {text:string}).text);
 const keep=(o:Obj)=>Object.fromEntries(Object.entries(o).filter(([,v])=>v!==undefined));
 const requiredKey=(k?:string)=>{if(!k)throw Error('请先在同一 Studio 的设置中恢复此旧工作区；不会查找或猜测其他工作区。');return k;};
+const jobCatalogChanged=()=>text({code:'JOB_CATALOG_CHANGED',
+  error:'任务索引、当前视图或筛选已变化。未返回续页；请从 offset:0 重新读取，不要重新提交任务。'},true);
+const jobCatalogUnavailable=()=>text({code:'JOB_CATALOG_REVISION_UNAVAILABLE',
+  error:'无法复核统一任务索引的版本。未返回续页；请从 offset:0 重新读取，不要重新提交任务。'},true);
 const outputCatalogChanged=()=>text({code:'OUTPUT_CATALOG_CHANGED',
   error:'输出索引、当前视图或筛选已变化。未返回资产元数据或图像；请从 offset:0 重新读取。'},true);
 const outputCatalogUnavailable=()=>text({code:'OUTPUT_CATALOG_REVISION_UNAVAILABLE',
@@ -118,7 +122,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
   const handlers=new Map<string,{schema:Shape;cb:Handler}>();
   const advertised:Tool[]=[];
   const instance=randomUUID();
-  const workflowCatalogKey=randomBytes(32),outputCatalogKey=randomBytes(32);
+  const workflowCatalogKey=randomBytes(32),outputCatalogKey=randomBytes(32),jobCatalogKey=randomBytes(32);
   const visibleNativeJob=(id:string)=>{const j=ctx.store.getJob(id);if(!visibleJob(j)) throw Error('当前上下文没有此任务');return j!;};
   const callback=async(k:string,a:Obj,e:Extra)=>{const t=handlers.get(k);if(!t)throw Error('操作不可用：'+k);return t.cb(t.schema.parse(a),e);};
   function legacyWorkflowIntersection(ids:string[],key:string,signal:AbortSignal){
@@ -195,6 +199,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     if(k==='upload_media' && explicit && raw.expectedComfyUrl!==undefined)
       return text({code:'MEDIA_UPLOAD_PIN_UNSUPPORTED',submitted:false,error:'旧工作区使用独立设备设置；原生设备锁不适用。未上传。'},true);
     if(explicit && has(k)){
+      if(k==='list_jobs'&&raw.expectedJobRevision!==undefined)return jobCatalogUnavailable();
       if(k==='get_outputs'&&raw.expectedOutputRevision!==undefined)return outputCatalogUnavailable();
       if(k==='list_workflows'&&raw.expectedWorkflowRevision!==undefined)
         return text({code:'WORKFLOW_CATALOG_REVISION_UNAVAILABLE',
@@ -785,10 +790,45 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       const cid=a.currentConversationOnly?contexts.trustedConversationId(e):undefined;
       const allowed=!a.currentConversationOnly||!!cid;
       // Sort and merge by lightweight row keys, summarizing only the selected jobs.
-      const jobs=allowed ? ctx.store.listJobs({status,conversationId:cid}).filter(visibleJob).map(j=>({id:j.id,createdAt:j.createdAt,nativeJob:j})): [];
+      const nativeJobs=()=>allowed?ctx.store.listJobs({status,conversationId:cid},isJobs).filter(visibleJob)
+        .map(j=>({id:j.id,createdAt:j.createdAt,nativeJob:j})):[];
+      let jobs:ReturnType<typeof nativeJobs>;
+      try{jobs=nativeJobs();}
+      catch(error){if(isJobs)return jobCatalogUnavailable();throw error;}
       // Linking an old workspace grants a view, not proof that its imported jobs
       // originated in this conversation. Never label them current-chat results.
-      const page=await mergeCatalogPage(jobs,allowed&&!a.currentConversationOnly?read('jobs',{status}):undefined,offset,limit);
+      const reader=allowed&&!a.currentConversationOnly?read('jobs',keep({status,
+        ...(isJobs?{includeCatalogStamp:true}:{})})):undefined;
+      let page:CatalogPage;
+      try{page=await mergeCatalogPage(jobs,reader,offset,limit);}
+      catch(error){
+        e.signal.throwIfAborted();
+        if(isJobs&&a.expectedJobRevision!==undefined)return jobCatalogUnavailable();
+        throw error;
+      }
+      if(isJobs){
+        const stamp=jobCatalogStamp(jobs); // mergeCatalogPage has sorted these exact rows
+        if(reader)try{
+          const current=await contexts.resolve(e);
+          e.signal.throwIfAborted();
+          if(current.sessionKey!==key||jobCatalogStamp(nativeJobs().sort(newestFirst))!==stamp)
+            return jobCatalogChanged();
+        }catch{
+          e.signal.throwIfAborted();
+          return jobCatalogUnavailable();
+        }
+        const revision=(!reader||page.catalogStamp&&/^[a-f0-9]{64}$/.test(page.catalogStamp))
+          ? createHmac('sha256',jobCatalogKey).update(JSON.stringify(['job-catalog/v1',
+            scopeId.startsWith('u:')?'anonymous-native':scopeId,reader?key:null,
+            status??null,!!a.currentConversationOnly,cid??null,stamp,page.catalogStamp??null])).digest('hex')
+          : undefined;
+        if(a.expectedJobRevision!==undefined){
+          if(revision===undefined)return jobCatalogUnavailable();
+          if(a.expectedJobRevision!==revision)return jobCatalogChanged();
+        }
+        if(revision!==undefined)s.jobRevision=revision;
+        else s.jobRevisionUnavailable=true;
+      }
       s.jobs=page.rows.map(row=>{
         const j=row.nativeJob as ComfyJob|undefined;
         const view=j?{...summarizeJobForModel({...j,textOutputs:undefined,outputs:j.outputs.slice(0,10)}),outputCount:j.outputs.length,

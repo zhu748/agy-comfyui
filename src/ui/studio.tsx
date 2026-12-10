@@ -111,6 +111,7 @@ interface UpdateCheckView {
   localCommitSha?: string;
   localBranch?: string;
   dirty?: boolean;
+  gitOperation?: string;
   remoteVersion: string;
   remoteIsTestBuild: boolean;
   localBuildKind?: "official" | "experimental" | "unknown";
@@ -543,7 +544,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
 
   const handleApplyUpdate = async () => {
     const app = appRef.current, quote = updateQuote;
-    if (!app || updateLock.current || !updateConfirm || !updateCheck?.updateAvailable || updateCheck.installMode === "host-profile" ||
+    if (!app || updateLock.current || !updateConfirm || !updateCheck?.updateAvailable || updateCheck.installMode === "host-profile" || updateCheck.gitOperation ||
       !quote || !currentUpdateVisit(quote.visit) || !updateCheck.remoteCommitSha) return;
     const current=()=>appRef.current===app && currentUpdateVisit(quote.visit);
     updateLock.current = true;
@@ -1056,16 +1057,53 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     }
   };
 
-  const runSettingsAction = async (action: "auto_detect" | "reconnect_ws") => {
+  const runAutoDetect = async () => {
     const app = appRef.current;
     if (!app) return;
     try {
-      const r = await callServerJson<{ selected?: { url: string } }>(app, "comfyui_ui_settings_action", { action });
+      const r = await callServerJson<{ selected?: { url: string } }>(app, "comfyui_ui_settings_action", { action:"auto_detect" });
       if (appRef.current !== app) return;
-      if (action === "auto_detect" && !r.selected) setStatusBanner(t(lang, "noComfyDetected"));
+      if (!r.selected) setStatusBanner(t(lang, "noComfyDetected"));
       await loadSnapshot();
     } catch (error) {
       if (appRef.current === app) setStatusBanner(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const reconnectLock = useRef(false);
+  const [reconnectingDevice,setReconnectingDevice] = useState(false);
+  const reconnectDevice = async () => {
+    const app = appRef.current, endpoint = studioEndpoint(telemetry.current);
+    const navigation = visibleTab.current.revision, scope = scopeEpoch.current, device = deviceVisit.current;
+    if (!app || !endpoint || visibleTab.current.tab!=="settings" || reconnectLock.current) return;
+    const sameScope = () => appRef.current===app && scope===scopeEpoch.current;
+    const current = () => sameScope() && visibleTab.current.tab==="settings" &&
+      navigation===visibleTab.current.revision && device===deviceVisit.current &&
+      endpoint===studioEndpoint(telemetry.current);
+    const message = (zh:string,en:string) => lang==="en" ? en : zh;
+    let dispatched = false;
+    reconnectLock.current=true;
+    setReconnectingDevice(true);
+    try {
+      const result = await callServerJson<{ok?:boolean;action?:string;reconnectRequested?:boolean;comfyUrl?:string}>(
+        app,"comfyui_ui_settings_action",{action:"reconnect_ws",expectedComfyUrl:endpoint},undefined,()=>{
+          if(!current())throw Error("The original WebSocket reconnect intent has retired.");
+          dispatched=true;
+        });
+      if(current()){
+        if(result.ok!==true || result.action!=="reconnect_ws" || result.reconnectRequested!==true ||
+          result.comfyUrl!==endpoint)
+          throw Error(message("未核实原设备是否收到重连请求；请查看连接状态。",
+            "No reconnect request was verified for the original device. Check connection status."));
+        setStatusBanner(message("已请求原设备 WebSocket 重连；尚未核实连接已建立。",
+          "WebSocket reconnect was requested for the original device. Connection is not yet verified."));
+      }
+    }catch(error){
+      if(current())setStatusBanner(error instanceof Error ? error.message : String(error));
+    }finally{
+      if(dispatched && sameScope())void loadSnapshot();
+      reconnectLock.current=false;
+      setReconnectingDevice(false);
     }
   };
 
@@ -2295,9 +2333,15 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
           ? "The settings view or draft changed. No settings were saved." : "设置页面或草稿已切换；未保存设置。");
       });
       if(appRef.current!==app)return;
-      await loadSnapshot();
+      // A coalesced snapshot issued before the save cannot confirm this write.
+      // Require an accepted read issued after the receipt, not just an echo.
+      const preRead=issued.current;
+      await snapshotFlight.current;
       if(appRef.current!==app || scopeEpoch.current!==intent.scope)return;
-      if(result.ok!==true || !matchesSavedSettings(submitted,result.settings)){
+      await loadSnapshot();
+      if(appRef.current!==app || !currentSettingsApproval(intent))return;
+      if(result.ok!==true || !matchesSavedSettings(submitted,result.settings) ||
+        accepted.current<=preRead || !matchesSavedSettings(submitted,telemetry.current?.settings)){
         if(currentSettingsApproval(intent))setStatusBanner(lang==="en"
           ? "The settings save could not be verified. The draft was kept; check server settings before retrying."
           : "未核实这些设置已保存。已保留草稿，请先检查服务端设置。");
@@ -2470,7 +2514,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
             <div class="toolbar-group">
               <button
                 class="btn sm"
-                onClick={() => void runSettingsAction("auto_detect")}
+                onClick={() => void runAutoDetect()}
               >
                 <IconRefresh size={12} />
                 {t(lang, "autoDetect")}
@@ -4165,7 +4209,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                     <IconRefresh size={12} />
                     {updateChecking ? t(lang, "checkingUpdate") : t(lang, "checkUpdate")}
                   </button>
-                  {updateCheck?.updateAvailable && updateCheck.installMode !== "host-profile" && updateCheck.remoteCommitSha &&
+                  {updateCheck?.updateAvailable && updateCheck.installMode !== "host-profile" && !updateCheck.gitOperation && updateCheck.remoteCommitSha &&
                     (updateConfirm ? (
                       <span style={{ display: "inline-flex", gap: "6px", alignItems: "center" }}>
                         <button class="btn sm" onClick={() => setUpdateConfirm(null)}>
@@ -4501,7 +4545,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                   </button>
                   <button
                     class="btn sm"
-                    onClick={() => void runSettingsAction("reconnect_ws")}
+                    disabled={reconnectingDevice || !deviceCanConfirm}
+                    onClick={() => void reconnectDevice()}
                   >
                     <IconRefresh size={12} />
                     {t(lang, "reconnectWs")}

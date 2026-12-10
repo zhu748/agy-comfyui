@@ -622,7 +622,9 @@ export class PluginStore {
     status?: ComfyJob["status"];
     conversationId?: string;
     limit?: number;
-  }): ComfyJob[] {
+  }, requireCurrent = false): ComfyJob[] {
+    // Catalog revisions cannot attest to a cached index after a failed refresh.
+    if (requireCurrent && this.fileStamp() !== this.stamp) this.reload(true);
     let jobs = Object.values(this.state.jobs).filter(j => !j.archiveIndexOnly);
     if (filter?.status) {
       jobs = jobs.filter((j) => j.status === filter.status);

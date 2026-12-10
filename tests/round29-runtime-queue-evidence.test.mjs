@@ -20,12 +20,12 @@ const objectInfo = {
 };
 const json = { 'content-type': 'application/json' };
 
-async function fixture(t, native, flags) {
+async function fixture(t, native, flags, nativeJobFields) {
   const home = await mkdtemp(path.join(os.tmpdir(), 'agy-r29-queue-evidence-'));
   const opts = { objectInfo, ...flags };
   const device = await mock(opts);
   const local = new ComfyClient(device.base);
-  let owner, peer, job, cancel, read, retry;
+  let owner, peer, job, cancel, read, retry, clear;
   t.after(async () => {
     await Promise.allSettled([peer?.close(), owner?.close()]);
     await device.stop();
@@ -39,10 +39,12 @@ async function fixture(t, native, flags) {
       id: 'r29-job', promptId: ack.prompt_id, clientId: 'r29-native', comfyUrl: device.base,
       workflowName: 'native', mode: 'async', status: 'queued', outputs: [],
       createdAt: new Date().toISOString(), progress: { label: 'queued', isDeterminate: false, percent: null },
+      ...nativeJobFields,
     };
     store.reserveNewJob(job);
     const jobs = new JobManager(store, local, new EventEmitter());
     cancel = () => jobs.cancelJobWithReceipt(job.id);
+    clear = () => jobs.clearPendingQueueWithReceipt();
     read = () => store.getJob(job.id);
   } else {
     owner = new Broker(home);
@@ -56,7 +58,7 @@ async function fixture(t, native, flags) {
     read = async () => (await call('get_job', { jobId: job.id })).job;
     retry = () => call('retry_job', { jobId: job.id, idempotencyKey: 'r29-not-proven' });
   }
-  return { opts, device, job, cancel, read, retry };
+  return { opts, device, job, cancel, read, retry, clear };
 }
 
 for (const { title, status, headers = json, body, legacy = false, invalidRead } of [
@@ -113,5 +115,27 @@ for (const [status, body] of [[200, ''], [204, ''], [200, '{}']]) {
     assert.deepEqual(f.device.cancelRoutes, [{ route:'/queue', body:{delete:[f.job.promptId]} }]);
     assert.equal(f.device.posts.length, 1);
     assert.ok(!f.device.requests.includes('POST /interrupt'));
+  });
+}
+
+for (const action of ['cancel', 'clear']) {
+  test('native ' + action + ' cannot seal a legacy stale pending record with an observed start', async t => {
+    const startedAt = new Date().toISOString();
+    const f = await fixture(t, true, {}, { startedAt });
+    // A legacy readback already downgraded the local record; the proxy serves
+    // the wrong pending row during preflight and omits it during readback.
+    f.opts.onCancelReply = (_route, _req, res) => {
+      f.device.queue.delete(f.job.promptId);
+      res.writeHead(200).end();
+    };
+    const { receipt } = await f[action]();
+    assert.equal(receipt.requestStatus, 'acknowledged');
+    assert.equal(receipt.verificationStatus, 'inconclusive');
+    assert.equal(receipt.reason, 'target_not_verified');
+    const rec = await f.read();
+    assert.equal(rec.status, 'queued', 'incomplete readback cannot seal a job as canceled');
+    assert.equal(rec.startedAt, startedAt);
+    assert.deepEqual(f.device.cancelRoutes.map(x => x.route), ['/queue']);
+    assert.equal(f.device.posts.length, 1);
   });
 }

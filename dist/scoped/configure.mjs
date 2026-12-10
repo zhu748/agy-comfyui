@@ -1776,7 +1776,8 @@ var PluginStore = class {
     });
   }
   // --- Jobs ---
-  listJobs(filter) {
+  listJobs(filter, requireCurrent = !1) {
+    requireCurrent && this.fileStamp() !== this.stamp && this.reload(!0);
     let jobs = Object.values(this.state.jobs).filter((j) => !j.archiveIndexOnly);
     return filter?.status && (jobs = jobs.filter((j) => j.status === filter.status)), filter?.conversationId && (jobs = jobs.filter((j) => j.conversationId === filter.conversationId)), jobs.sort((a, b) => b.createdAt.localeCompare(a.createdAt)), filter?.limit && filter.limit > 0 && (jobs = jobs.slice(0, filter.limit)), jobs;
   }
@@ -3161,7 +3162,20 @@ var UPDATE_REPO_OWNER = "zhu748", UPDATE_REPO_NAME = "agy-comfyui", UPDATE_BRANC
   "ARCHITECTURE.md",
   "RESEARCH.md",
   "TEST_REPORT.md"
+], operationMarkers = [
+  ["BISECT_START", "bisect"],
+  ["rebase-merge", "rebase"],
+  ["rebase-apply", "rebase/am"],
+  ["MERGE_HEAD", "merge"],
+  ["CHERRY_PICK_HEAD", "cherry-pick"],
+  ["REVERT_HEAD", "revert"],
+  ["sequencer", "sequencer"]
 ];
+function currentGitOperation(root) {
+  let dir = runGit(root, ["rev-parse", "--absolute-git-dir"], 5e3);
+  return operationMarkers.find(([name]) => fs12.lstatSync(path12.join(dir, name), { throwIfNoEntry: !1 }))?.[1];
+}
+var gitOperationAdvice = (kind) => `\u5F53\u524D Git \u5DE5\u4F5C\u6811\u6B63\u5728\u8FDB\u884C ${kind}\u3002\u81EA\u52A8\u66F4\u65B0\u4E0D\u4F1A\u7EE7\u7EED\u3001\u91CD\u7F6E\u6216\u5207\u6362\u6B64\u6B21\u64CD\u4F5C\uFF1B\u8BF7\u5148\u81EA\u884C\u5904\u7406\uFF0C\u7136\u540E\u91CD\u65B0\u68C0\u6D4B\u3002`;
 function officialCommit(version, catalog = release_commits_default) {
   let key = version.replace(/^v/, "");
   if (!catalog || typeof catalog != "object" || !Object.hasOwn(catalog, key)) return;
@@ -3329,9 +3343,9 @@ function inspectPluginRoot(pluginRoot, dataDir) {
     };
   }
   if (!fs12.existsSync(receiptFile) && fs12.existsSync(gitDir)) {
-    let localCommitSha, localBranch, dirty, top, limited = !1;
+    let localCommitSha, localBranch, dirty, top, limited = !1, gitOperation;
     try {
-      top = runGit(pluginRoot, ["rev-parse", "--show-toplevel"], 5e3), localCommitSha = runGit(pluginRoot, ["rev-parse", "HEAD"], 5e3), localBranch = runGit(pluginRoot, ["rev-parse", "--abbrev-ref", "HEAD"], 5e3), limited = limitedCheckoutIndex(pluginRoot), dirty = runGit(pluginRoot, ["status", "--porcelain", "--untracked-files=normal"], 5e3).length > 0 || (limited ? void 0 : !1);
+      top = runGit(pluginRoot, ["rev-parse", "--show-toplevel"], 5e3), localCommitSha = runGit(pluginRoot, ["rev-parse", "HEAD"], 5e3), localBranch = runGit(pluginRoot, ["rev-parse", "--abbrev-ref", "HEAD"], 5e3), gitOperation = currentGitOperation(pluginRoot), limited = limitedCheckoutIndex(pluginRoot), dirty = runGit(pluginRoot, ["status", "--porcelain", "--untracked-files=normal"], 5e3).length > 0 || (limited ? void 0 : !1);
     } catch {
     }
     return top !== void 0 && assertCheckoutRoot(pluginRoot, top), {
@@ -3341,6 +3355,7 @@ function inspectPluginRoot(pluginRoot, dataDir) {
       isTestBuild: isTestVersion(currentVersion),
       buildKind: dirty === void 0 ? "unknown" : buildKind(localCommitSha, formal, dirty),
       ...limited ? { gitIndexLimited: !0 } : {},
+      ...gitOperation ? { gitOperation } : {},
       officialCommitSha: formal,
       localCommitSha,
       localBranch,
@@ -3443,6 +3458,7 @@ function hasMixedInstall(root) {
 }
 function buildManualCommands(info, branch, commit) {
   if (info.installMode === "host-profile") return [hostProfileAdvice];
+  if (info.gitOperation) return [gitOperationAdvice(info.gitOperation)];
   if (info.gitIndexLimited) return [limitedIndexAdvice];
   if (hasMixedInstall(info.pluginRoot)) return [mixedInstallAdvice];
   if (info.installMode === "managed" && !isStandardManagedPath(info.pluginRoot))
@@ -3494,7 +3510,7 @@ async function checkUpdateForInstall(options, info) {
       } catch {
       }
   } else info.dirty && remoteCommitSha && info.installMode !== "git" ? (updateAvailable = !0, updateReason = "commit_ahead", commitCheckNote ??= "\u5F53\u524D\u5B89\u88C5\u5305\u7531\u542B\u672C\u5730\u4FEE\u6539\u7684\u6E90\u7801\u6784\u5EFA\u3002\u786E\u8BA4\u66F4\u65B0\u53EF\u5B89\u88C5\u5DF2\u6838\u5BF9\u7684\u5206\u652F\u5185\u5BB9\u3002") : (!info.localCommitSha || !remoteCommitSha) && (updateReason = "version_match_only", commitCheckNote ??= `\u6E05\u5355\u7248\u672C\u4E00\u81F4\uFF0C\u4F46\u63D0\u4EA4\u65E0\u6CD5\u6838\u5B9E\u3002\u8BF7\u91CD\u65B0\u68C0\u67E5 ${branch} \u5206\u652F\u3002`);
-  info.gitIndexLimited && (updateReason === "up_to_date" && (updateReason = "version_match_only"), commitCheckNote = [commitCheckNote, limitedIndexAdvice].filter(Boolean).join(" ")), info.installMode === "host-profile" && (commitCheckNote = [commitCheckNote, hostProfileAdvice].filter(Boolean).join(" "));
+  info.gitOperation && (commitCheckNote = [commitCheckNote, gitOperationAdvice(info.gitOperation)].filter(Boolean).join(" ")), info.gitIndexLimited && (updateReason === "up_to_date" && (updateReason = "version_match_only"), commitCheckNote = [commitCheckNote, limitedIndexAdvice].filter(Boolean).join(" ")), info.installMode === "host-profile" && (commitCheckNote = [commitCheckNote, hostProfileAdvice].filter(Boolean).join(" "));
   let checkedAt = (/* @__PURE__ */ new Date()).toISOString();
   return writeUpdateState(options.dataDir, { pluginRoot: info.pluginRoot, lastCheckedAt: checkedAt }), {
     ok: !0,
@@ -3510,6 +3526,7 @@ async function checkUpdateForInstall(options, info) {
     remoteVersion,
     remoteIsTestBuild: isTestVersion(remoteVersion),
     ...info.gitIndexLimited ? { gitIndexLimited: !0 } : {},
+    ...info.gitOperation ? { gitOperation: info.gitOperation } : {},
     localBuildKind: info.installMode === "git" && info.dirty === void 0 ? "unknown" : buildKind(info.localCommitSha, localFormal, info.dirty),
     remoteBuildKind: buildKind(remoteCommitSha, remoteFormal),
     officialCommitSha: localFormal,
@@ -3635,8 +3652,10 @@ async function applyPluginUpdate(options = {}) {
 }
 async function applyCheckedUpdate(options, root) {
   let before = inspectPluginRoot(root, options.dataDir);
+  if (before.gitOperation) throw Error(gitOperationAdvice(before.gitOperation));
   if (before.gitIndexLimited) throw Error(limitedIndexAdvice);
   let check = await checkUpdateForInstall(options, before), info = inspectPluginRoot(root, options.dataDir);
+  if (info.gitOperation) throw Error(gitOperationAdvice(info.gitOperation));
   if (info.currentVersion !== before.currentVersion || info.installMode !== before.installMode || info.localCommitSha !== before.localCommitSha || info.localBranch !== before.localBranch || info.dirty !== before.dirty || info.gitIndexLimited !== before.gitIndexLimited || info.receiptSidecar !== before.receiptSidecar)
     throw Error("\u68C0\u6D4B\u540E\u672C\u5730\u5B89\u88C5\u5DF2\u53D8\u5316\uFF0C\u672A\u66F4\u65B0\u3002\u8BF7\u91CD\u65B0\u68C0\u67E5\u3002");
   if (info.installMode === "host-profile") throw Error(hostProfileAdvice);
@@ -3714,6 +3733,8 @@ async function applyCheckedUpdate(options, root) {
     }, branchHead = switching ? readBranchHead() : info.localCommitSha;
     if (branchHead && runGit(info.pluginRoot, ["merge-base", branchHead, fetched], 5e3) !== branchHead)
       throw Error(`\u672C\u5730 ${branch} \u9886\u5148\u6216\u4E0E\u5B98\u65B9\u63D0\u4EA4\u5206\u53C9\uFF0C\u65E0\u6CD5\u5FEB\u8FDB\u3002`);
+    let activeOperation = currentGitOperation(info.pluginRoot);
+    if (activeOperation) throw Error(gitOperationAdvice(activeOperation));
     if (limitedCheckoutIndex(info.pluginRoot)) throw Error(limitedIndexAdvice);
     if (runGit(info.pluginRoot, ["status", "--porcelain", "--untracked-files=normal"], 5e3) || runGit(info.pluginRoot, ["rev-parse", "HEAD"], 5e3) !== info.localCommitSha || runGit(info.pluginRoot, ["rev-parse", "--abbrev-ref", "HEAD"], 5e3) !== info.localBranch || switching && readBranchHead() !== branchHead)
       throw Error("\u68C0\u6D4B\u540E\u672C\u5730\u5DE5\u4F5C\u533A\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u68C0\u67E5\u3002");

@@ -122,10 +122,14 @@ bounded('control and Studio reconnect acknowledge a socket restart without waiti
   let restarts=0, reconciles=0;
   runtime.ws.reconnectNow=()=>{restarts++;};
   runtime.jobManager.reconcileActiveJobs=async()=>{reconciles++;};
-  const refused=await call('control',{action:'reconnect_ws',expectedComfyUrl:'http://127.0.0.1:8199'});
-  assert.equal(refused.isError,true);
+  for(const name of ['control','ui_settings_action']){
+    const refused=await call(name,{action:'reconnect_ws',expectedComfyUrl:'http://127.0.0.1:8199'});
+    assert.equal(refused.isError,true);
+    assert.equal(unpack(refused).code,'COMFY_ENDPOINT_MISMATCH');
+    assert.equal(unpack(refused).submitted,false);
+  }
   assert.equal(restarts,0);
-  for(const [name,args] of [['control',{expectedComfyUrl:endpoint}],['ui_settings_action',{}]]){
+  for(const [name,args] of [['control',{expectedComfyUrl:endpoint}],['ui_settings_action',{expectedComfyUrl:endpoint}]]){
     const result=await ok(name,{...args,action:'reconnect_ws'});
     assert.equal(result.reconnectRequested,true);
     assert.equal(result.comfyUrl,endpoint);

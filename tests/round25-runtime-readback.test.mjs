@@ -68,10 +68,13 @@ test('explicit MCP job read confirms native queue stage and rank without overwri
   });
   await runtime.server.connect(server);
   await client.connect(local);
+  let readback;
   const get = async (reconcile = true, jobId = id) => {
     const reply = await client.callTool({ name:'comfyui_get_job', arguments:{jobId,reconcile}, _meta:owner });
     assert.equal(reply.isError ?? false, false, reply.content[0]?.text);
-    return (reply.structuredContent ?? JSON.parse(reply.content[0].text)).job;
+    const body=reply.structuredContent ?? JSON.parse(reply.content[0].text);
+    readback=body.readback;
+    return body.job;
   };
   const pathToHistory = `GET /history/${pid}`;
   assert.equal((await get(false)).progress.queuePosition, undefined);
@@ -105,11 +108,13 @@ test('explicit MCP job read confirms native queue stage and rank without overwri
   gate = undefined;
   assert.equal(job.status, 'running');
   assert.equal(job.progress.percent, 67, 'late queue response cannot rewind a newer live revision');
+  assert.equal(readback.reason,'queue_snapshot_superseded');
   job = await get();
-  assert.equal(job.status, 'queued');
-  assert.equal(job.progress.queuePosition, 1);
-  assert.equal(job.progress.step, undefined);
-  assert.equal(job.progress.isDeterminate, false, 'old sampler progress must not describe a queued job');
+  assert.equal(readback.reason,'stale_pending_after_start');
+  assert.equal(job.status, 'running');
+  assert.equal(job.progress.queuePosition, 0);
+  assert.equal(job.progress.step, 2);
+  assert.equal(job.progress.percent, 67, 'a repeated stale pending row is not fresh proof that the running sampler restarted');
 
   const older = { ...previous, id:'older-job', promptId:'older-prompt', comfyUrl:undefined, status:'queued' };
   peer.reserveNewJob(older);

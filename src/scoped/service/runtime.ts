@@ -1,5 +1,5 @@
 import { projectAssets,projectJob } from '../../merged/projection.js';
-import { newestFirst } from '../../mcp/catalog-page.js';
+import { jobCatalogStamp, newestFirst } from '../../mcp/catalog-page.js';
 import { formatJobTextView, parseJobTextView } from '../../shared/job-text-view.js';
 import { studioMediaUploadLimit, studioMediaUploadIssue } from '../../shared/studio-media-upload.js';
 import { promises as fs } from 'node:fs';
@@ -420,7 +420,8 @@ export class Runtime {
     if (a.collection === 'jobs') {
       const keys = jobs.filter(j => !a.status || catalogStatuses[j.status] === a.status)
         .map(j => ({ id: j.id, createdAt: projectedDate(j.createdAt), job: j })).sort(newestFirst);
-      return { total: keys.length, rows: keys.slice(offset, offset + limit).map(({ job }) => projectJob(this.summary(s, job, hidden))), revision: s.rev };
+      return { total: keys.length, rows: keys.slice(offset, offset + limit).map(({ job }) => projectJob(this.summary(s, job, hidden))), revision: s.rev,
+        ...(a.includeCatalogStamp===true?{catalogStamp:jobCatalogStamp(keys)}:{}) };
     }
 
     // All outputs from a job share a timestamp and a unique job-derived ID

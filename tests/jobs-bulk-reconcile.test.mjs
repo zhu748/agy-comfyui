@@ -22,6 +22,7 @@ test("stdio bulk recovery uses one queue snapshot; explicit readback still check
   const metadata = { "antigravity.google/root_conversation_id": scope };
   const requests = [];
   let queue = { queue_running: [], queue_pending: [[9, promptId("pending")]] };
+  let completedAfterStale = false;
   const result = { status: { status_str: "success", completed: true }, outputs: { final: { text: "recovered output" } } };
   const device = createServer((req, res) => {
     requests.push(`${req.method} ${req.url}`);
@@ -30,6 +31,7 @@ test("stdio bulk recovery uses one queue snapshot; explicit readback still check
       : req.url === "/system_stats" ? { system: { comfyui_version: "fixture" }, devices: [] }
       : req.url === "/queue" ? queue
       : req.url === `/history/${promptId("completing")}` ? { [promptId("completing")]: result }
+      : req.url === `/history/${promptId("missing-a")}` && completedAfterStale ? { [promptId("missing-a")]: result }
       : req.url?.startsWith("/history/") ? {}
       : undefined;
     res.statusCode = response === undefined ? 404 : 200;
@@ -86,5 +88,25 @@ test("stdio bulk recovery uses one queue snapshot; explicit readback still check
   queue = { ...queue, queue_running: [[10, promptId("missing-a")]] };
   const { job } = await call("get_job", { jobId: "missing-a", reconcile: true });
   assert.equal(job.status, "running");
-  assert.deepEqual(requests, [`GET /history/${promptId("missing-a")}`, "GET /queue"]);
+  assert.deepEqual(requests, [`GET /history/${promptId("missing-a")}`, "GET /queue"]);  requests.length = 0;
+
+  // One device prompt never moves back to pending after it starts.
+  queue = { queue_running: [], queue_pending: [[10, promptId("missing-a")], [11, promptId("pending")]] };
+  const stale = await call("get_job", { jobId: "missing-a", reconcile: true });
+  assert.equal(stale.job.status, "running");
+  assert.equal(stale.job.startedAt, job.startedAt);
+  assert.deepEqual(stale.job.progress, job.progress, "a stale heap row cannot replace running progress with rank");
+  assert.deepEqual(stale.readback, { status: "inconclusive", reason: "stale_pending_after_start", endpoint });
+  assert.deepEqual(requests.splice(0), [`GET /history/${promptId("missing-a")}`, "GET /queue"]);
+
+  // The bulk sweep starts with the queue; it must not let that stale
+  // row suppress exact terminal history or repeat the submission.
+  completedAfterStale = true;
+  assert.equal((await call("connect", { url: endpoint, autoDetect: false })).connected, true);
+  assert.deepEqual(requests.splice(0).sort(), [
+    "GET /system_stats", "GET /queue", `GET /history/${promptId("missing-a")}`, `GET /history/${promptId("missing-b")}`,
+  ].sort());
+  store.syncIfModifiedExternally();
+  assert.equal(store.getJob("missing-a").status, "completed");
+  assert.equal(store.getJob("missing-a").textOutputs[0].text, "recovered output");
 });

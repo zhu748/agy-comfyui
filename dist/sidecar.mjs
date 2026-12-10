@@ -3874,7 +3874,7 @@ var require_websocket = __commonJS({
     var net = __require("net");
     var querystring = __require("querystring");
     var tls = __require("tls");
-    var { randomBytes: randomBytes6, createHash: createHash11 } = __require("crypto");
+    var { randomBytes: randomBytes6, createHash: createHash12 } = __require("crypto");
     var { Duplex, Readable } = __require("stream");
     var { URL: URL2 } = __require("url");
     var PerMessageDeflate2 = require_permessage_deflate();
@@ -4571,7 +4571,7 @@ var require_websocket = __commonJS({
           abortHandshake(websocket, socket, "Invalid Upgrade header");
           return;
         }
-        const digest2 = createHash11("sha1").update(key + GUID).digest("base64");
+        const digest2 = createHash12("sha1").update(key + GUID).digest("base64");
         if (res.headers["sec-websocket-accept"] !== digest2) {
           abortHandshake(websocket, socket, "Invalid Sec-WebSocket-Accept header");
           return;
@@ -4956,7 +4956,7 @@ var require_websocket_server = __commonJS({
     var EventEmitter6 = __require("events");
     var http2 = __require("http");
     var { Duplex } = __require("stream");
-    var { createHash: createHash11 } = __require("crypto");
+    var { createHash: createHash12 } = __require("crypto");
     var extension2 = require_extension();
     var PerMessageDeflate2 = require_permessage_deflate();
     var subprotocol2 = require_subprotocol();
@@ -5266,7 +5266,7 @@ var require_websocket_server = __commonJS({
           );
         }
         if (this._state > RUNNING) return abortHandshake(socket, 503);
-        const digest2 = createHash11("sha1").update(key + GUID).digest("base64");
+        const digest2 = createHash12("sha1").update(key + GUID).digest("base64");
         const headers = [
           "HTTP/1.1 101 Switching Protocols",
           "Upgrade: websocket",
@@ -9472,6 +9472,9 @@ function mutationWriteFailure(target, error) {
 function verificationFailure(target, requestStatus, error, reason = "verification_failed") {
   return { ...target, requestStatus, verificationStatus: "failed", reason, diagnostic: mutationDiagnostic("verify", error) };
 }
+function witnessedRunning(job) {
+  return job.status === "running" || !!job.startedAt;
+}
 function queueIds(rows) {
   return rows.flatMap((row) => typeof row?.[1] === "string" && row[1] ? [row[1]] : []);
 }
@@ -9612,6 +9615,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
     };
     const run = () => {
       void check().catch((e) => {
+        if (this.recoveries.get(job.id) !== tracker) return;
         this.clearRecovery(job.id);
         logger.warn(
           "job-manager",
@@ -9622,6 +9626,14 @@ var JobManager = class _JobManager extends EventEmitter2 {
     run();
   }
   identityEpoch = 0;
+  // Background reads belong to a monitor run, not just a URL. Stopping
+  // and restarting on the same device must not leave the previous run's
+  // queue/history bodies alive. This signal never controls a mutation.
+  recoveryLifecycle = new AbortController();
+  observationSignal(selection = this.client.getEndpointSignal?.()) {
+    const run = this.recoveryLifecycle.signal;
+    return selection ? AbortSignal.any([selection, run]) : run;
+  }
   early = /* @__PURE__ */ new Map();
   ackTimers = /* @__PURE__ */ new Map();
   ownPendingPosts = /* @__PURE__ */ new Set();
@@ -9701,8 +9713,8 @@ var JobManager = class _JobManager extends EventEmitter2 {
     const matches = (row, pid) => provesNativePrompt(j, row, pid);
     const epoch = this.identityEpoch;
     const selection = this.client.getEndpointSignal?.();
-    const signal = request && selection ? AbortSignal.any([request, selection]) : request ?? selection;
-    const sameTarget = () => !signal?.aborted && epoch === this.identityEpoch && this.current(j);
+    const signal = request ? selection ? AbortSignal.any([request, selection]) : request : this.observationSignal(selection);
+    const sameTarget = () => !signal.aborted && epoch === this.identityEpoch && this.current(j);
     const candidates = /* @__PURE__ */ new Set();
     try {
       const q = await this.client.getQueue(signal);
@@ -10001,7 +10013,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
           if (!isTerminal(this.store.getJob(job.id)?.status ?? "unresolved")) incomplete = true;
           continue;
         }
-        if (live.status !== "queued") {
+        if (live.status !== "queued" || witnessedRunning(live)) {
           incomplete = true;
           continue;
         }
@@ -10131,6 +10143,9 @@ var JobManager = class _JobManager extends EventEmitter2 {
       this.early.clear();
       this.externalExecution = null;
       this.identityEpoch++;
+      const previous = this.recoveryLifecycle;
+      this.recoveryLifecycle = new AbortController();
+      previous.abort(new Error("ComfyUI monitor stopped or changed endpoint."));
     };
     this.ws.on("stopped", stopRecoveries);
     this.ws.on("endpoint_changing", stopRecoveries);
@@ -10155,7 +10170,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
     });
     this.ws.on("reconnected", () => {
       this.resetQueueDrain();
-      const endpoint = this.client.getEndpointSignal?.();
+      const endpoint = this.observationSignal();
       const epoch = this.identityEpoch;
       void this.ws.refreshRunningIds(async () => {
         const q = await this.client.getQueue(endpoint);
@@ -10914,7 +10929,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
           }
         } else {
           if (active2) return observe("still_active", "target_still_active");
-          if (hasHistory || live.status === "running" || !matchesObservation(live, before))
+          if (hasHistory || witnessedRunning(live) || !matchesObservation(live, before))
             return observe("inconclusive", "target_not_verified");
           const committed = this.finalizeCanceled({ ...live }, "Canceled (deleted_pending)", before);
           return committed ? observe("confirmed", "pending_removal_observed") : isTerminal(readLive().status) ? observe("confirmed", "target_terminal") : observe("inconclusive", "target_not_verified");
@@ -10982,8 +10997,9 @@ var JobManager = class _JobManager extends EventEmitter2 {
   async reconcileActiveJobs(options = {}) {
     const endpoint = this.client.getBaseUrl();
     const selection = this.client.getEndpointSignal?.();
+    const signal = this.observationSignal(selection);
     const epoch = this.identityEpoch;
-    const sameTarget = () => !selection?.aborted && epoch === this.identityEpoch && this.client.getBaseUrl() === endpoint;
+    const sameTarget = () => !signal.aborted && epoch === this.identityEpoch && this.client.getBaseUrl() === endpoint;
     const sameAttempt = (prior) => prior?.endpoint === endpoint && prior.selection === selection && prior.epoch === epoch;
     const checkUnresolved = () => {
       if (!sameTarget()) return;
@@ -11047,7 +11063,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       if (!observed.length) return;
       let queue;
       try {
-        queue = await this.client.getQueue(selection);
+        queue = await this.client.getQueue(signal);
       } catch {
       }
       if (!sameTarget()) return;
@@ -11064,7 +11080,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
         if (!live || !this.current(live) || isTerminal(live.status) || (live.revision ?? 0) !== before.revision || live.promptId !== before.promptId || live.comfyUrl !== before.comfyUrl)
           continue;
         const entry = located.get(live.promptId);
-        if (entry && matchesBoundPrompt(live, entry.row)) {
+        if (entry && matchesBoundPrompt(live, entry.row) && (entry.position === 0 || !witnessedRunning(live))) {
           const running = entry.position === 0;
           this.recordQueueReadback(
             live,
@@ -11100,8 +11116,8 @@ var JobManager = class _JobManager extends EventEmitter2 {
     const before = this.store.getJob(jobId);
     const epoch = this.identityEpoch, endpoint = this.client.getBaseUrl();
     const selection = this.client.getEndpointSignal?.();
-    const signal = request && selection ? AbortSignal.any([request, selection]) : request ?? selection;
-    const sameTarget = () => !selection?.aborted && epoch === this.identityEpoch && this.client.getBaseUrl() === endpoint;
+    const signal = request ? selection ? AbortSignal.any([request, selection]) : request : this.observationSignal(selection);
+    const sameTarget = () => !signal.aborted && epoch === this.identityEpoch && this.client.getBaseUrl() === endpoint;
     const changed = { status: "unavailable", reason: "endpoint_changed", endpoint };
     const missing = { status: "not_checked", reason: "job_not_found", endpoint };
     if (!before) return missing;
@@ -11136,6 +11152,11 @@ var JobManager = class _JobManager extends EventEmitter2 {
           const matches = running.length + pending.rows.filter((row) => row[1] === job.promptId).length;
           if (matches === 1 && matchesBoundPrompt(job, running[0] ?? pending.rows[rank])) {
             const status = running.length ? "running" : "queued";
+            if (status === "queued" && witnessedRunning(job)) {
+              this.store.syncIfModifiedExternally();
+              const latest = this.store.getJob(job.id);
+              return { status: "inconclusive", reason: latest && matchesObservation(latest, observed) ? "stale_pending_after_start" : "queue_snapshot_superseded", endpoint };
+            }
             if (!this.recordQueueReadback(job, status, running.length ? 0 : pos, observed))
               return { status: "inconclusive", reason: "queue_snapshot_superseded", endpoint };
             return { status: "observed", source: "device_queue", endpoint, observedStatus: status };
@@ -11930,10 +11951,16 @@ function projectJob(j) {
 }
 
 // src/mcp/catalog-page.ts
+import { createHash as createHash7 } from "node:crypto";
 var newestFirst = (a, b) => {
   const at = String(a.createdAt ?? ""), bt = String(b.createdAt ?? "");
   return at > bt ? -1 : at < bt ? 1 : String(a.id).localeCompare(String(b.id), "en");
 };
+function jobCatalogStamp(rows) {
+  const hash = createHash7("sha256").update("job-catalog-membership/v1");
+  for (const row of rows) hash.update("\n").update(JSON.stringify([row.id, row.createdAt]));
+  return hash.digest("hex");
+}
 
 // src/shared/job-text-view.ts
 var JOB_TEXT_VIEW_REVISION = /^[0-9a-f]{64}$/;
@@ -12123,12 +12150,12 @@ var EndpointGate = class {
 // src/scoped/service/runtime.ts
 import { EventEmitter as EventEmitter4 } from "node:events";
 import { spawn as spawn2 } from "node:child_process";
-import { createHash as createHash10, randomBytes as randomBytes4, createHmac } from "node:crypto";
+import { createHash as createHash11, randomBytes as randomBytes4, createHmac } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
 // src/scoped/engine/index.ts
 import { EventEmitter as EventEmitter3 } from "node:events";
-import { createHash as createHash8, randomUUID as randomUUID4 } from "node:crypto";
+import { createHash as createHash9, randomUUID as randomUUID4 } from "node:crypto";
 import { setTimeout as pause2 } from "node:timers/promises";
 
 // node_modules/ws/wrapper.mjs
@@ -12145,7 +12172,7 @@ var wrapper_default = import_websocket.default;
 // src/scoped/engine/store.ts
 import { mkdir, readFile, readdir, rename, open, unlink, lstat } from "node:fs/promises";
 import { resolve, join } from "node:path";
-import { randomUUID as randomUUID3, createHash as createHash7 } from "node:crypto";
+import { randomUUID as randomUUID3, createHash as createHash8 } from "node:crypto";
 
 // src/scoped/engine/types.ts
 var validNotificationTag = (v) => typeof v === "string" && /^[A-Za-z0-9_.:-]{1,145}$/.test(v);
@@ -12255,7 +12282,7 @@ var Store = class _Store {
   static async open(root, projectId) {
     const dir = join(
       resolve(root),
-      "engine-" + createHash7("sha256").update(projectId).digest("hex").slice(0, 24)
+      "engine-" + createHash8("sha256").update(projectId).digest("hex").slice(0, 24)
     );
     await mkdir(dir, { recursive: true, mode: 448 });
     if (!(await lstat(dir)).isDirectory()) throw Error("Invalid engine data directory.");
@@ -12390,7 +12417,7 @@ var OutputRangeUnsupported = class extends Error {
 var clone = (x) => structuredClone(x);
 var done = (s) => ["succeeded", "failed", "cancelled"].includes(s);
 var active = (s) => !done(s.job.status);
-var witnessedRunning = (s) => s.job.status === "running" || s.job.startedAt !== void 0;
+var witnessedRunning2 = (s) => s.job.status === "running" || s.job.startedAt !== void 0;
 var delay2 = (ms) => new Promise((r) => setTimeout(r, ms));
 function waitForCaller(operation, stop) {
   if (!stop) return operation;
@@ -12429,7 +12456,7 @@ function fingerprint(s) {
       );
     return v;
   };
-  return createHash8("sha256").update(JSON.stringify(sorted(s))).digest("hex");
+  return createHash9("sha256").update(JSON.stringify(sorted(s))).digest("hex");
 }
 function checkGraph(graph) {
   if (!isObj(graph) || Array.isArray(graph.nodes) || !Object.keys(graph).length || Object.keys(graph).length > 2500)
@@ -13625,7 +13652,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
         const marked = fromMarker && byPid.get(fromMarker.pid) === fromMarker ? fromMarker : void 0;
         const conflicting = fromPrompt === null || fromMarker === null || fromMarker && !marked || exact && marked && exact !== marked || s.acknowledged && marked && marked.pid !== s.job.promptId;
         const ent = conflicting ? void 0 : exact ?? (s.acknowledged ? void 0 : marked);
-        if (ent?.state === "queued" && witnessedRunning(s)) {
+        if (ent?.state === "queued" && witnessedRunning2(s)) {
           stalePending.add(s);
           missing.push(s);
           continue;
@@ -13692,7 +13719,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
             return;
           }
           if (history === "terminal" || stalePending.has(s) || !provesAbsence || !unchanged(s)) return;
-          if (history === "absent" && absent.has(s) && s.job.cancelRequested && s.queuedCancel && !witnessedRunning(s)) {
+          if (history === "absent" && absent.has(s) && s.job.cancelRequested && s.queuedCancel && !witnessedRunning2(s)) {
             this.setTerminal(s, "cancelled", "Job removed from queue.");
             return;
           }
@@ -13870,7 +13897,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
         throw Error("ComfyUI did not confirm targeted cancellation.");
       declined = res.cancelled === false;
       if (res.cancelled && !done(s.job.status)) {
-        s.queuedCancel = before === "queued" && !witnessedRunning(s);
+        s.queuedCancel = before === "queued" && !witnessedRunning2(s);
         s.job.cancelRequested = true;
         this.changed(s, true);
       }
@@ -13880,7 +13907,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
       const fallback = await liveState();
       if (fallback === "terminal" || done(s.job.status)) return clone(s.job);
       checkPreDispatch();
-      if (fallback === "queued" && !witnessedRunning(s)) {
+      if (fallback === "queued" && !witnessedRunning2(s)) {
         try {
           await deletePending(s.server, pid, this.httpMs);
           checkReadback();
@@ -13890,7 +13917,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
         }
         if (!done(s.job.status)) {
           queuedOnly = true;
-          s.queuedCancel = !witnessedRunning(s);
+          s.queuedCancel = !witnessedRunning2(s);
           s.job.cancelRequested = true;
           this.changed(s, true);
         }
@@ -13905,7 +13932,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     checkReadback();
     if (declined && !done(s.job.status))
       throw Error("ComfyUI did not confirm cancellation. Check the job status before trying again.");
-    if (queuedOnly && !done(s.job.status) && witnessedRunning(s)) {
+    if (queuedOnly && !done(s.job.status) && witnessedRunning2(s)) {
       delete s.job.cancelRequested;
       delete s.queuedCancel;
       this.changed(s, true);
@@ -14072,7 +14099,7 @@ function validReferenceName(name) {
 }
 
 // src/scoped/library/index.ts
-import { createHash as createHash9, randomUUID as randomUUID5 } from "node:crypto";
+import { createHash as createHash10, randomUUID as randomUUID5 } from "node:crypto";
 import { constants as constants2, closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync, readdirSync } from "node:fs";
 import { mkdir as mkdir2, readdir as readdir2, writeFile, lstat as lstat2, realpath } from "node:fs/promises";
 import { isAbsolute, join as join2, relative, sep } from "node:path";
@@ -14231,7 +14258,7 @@ var WorkflowLibrary = class _WorkflowLibrary {
     const workflows = rows.slice(offset, offset + limit).map(summaryOf);
     if (!indexEvidence) return { workflows, offset, total: rows.length };
     const ids = [...this.summaries.keys()].sort();
-    const digest2 = createHash9("sha256").update("guarded-workflow-index/v1");
+    const digest2 = createHash10("sha256").update("guarded-workflow-index/v1");
     for (const s of rows) digest2.update("\n").update(JSON.stringify(s));
     digest2.update("\n").update(JSON.stringify(ids));
     return { workflows, offset, total: rows.length, workflowIndex: { stamp: digest2.digest("hex"), ids } };
@@ -14264,7 +14291,7 @@ var WorkflowLibrary = class _WorkflowLibrary {
       }
       const graph = normalizeWorkflow(input.graph), ps = normalizedParameters(graph);
       const serialized = JSON.stringify(graph);
-      const s = { id: "wf_" + randomUUID5(), name, category, tags, createdAt: Date.now(), description, format: "api", nodeCount: Object.keys(graph).length, sha256: createHash9("sha256").update(serialized).digest("hex") };
+      const s = { id: "wf_" + randomUUID5(), name, category, tags, createdAt: Date.now(), description, format: "api", nodeCount: Object.keys(graph).length, sha256: createHash10("sha256").update(serialized).digest("hex") };
       const dir = join2(this.root, s.id);
       if (realpathSync(this.root) !== this.root)
         throw Error("\u5DE5\u4F5C\u6D41\u5E93\u8DEF\u5F84\u5DF2\u66F4\u6539\u3002");
@@ -14288,7 +14315,7 @@ var WorkflowLibrary = class _WorkflowLibrary {
   }
   source(id) {
     const s = this.meta(id), bytes = readText(this.root, [id, "workflow.json"], MAX_GRAPH_BYTES * 5);
-    if (createHash9("sha256").update(bytes).digest("hex") !== s.sha256)
+    if (createHash10("sha256").update(bytes).digest("hex") !== s.sha256)
       throw Error("\u5DE5\u4F5C\u6D41\u6587\u4EF6\u4E0E\u5BFC\u5165\u5FEB\u7167\u4E0D\u4E00\u81F4\uFF1B\u8BF7\u4ECE\u6E90\u7801\u91CD\u65B0\u5BFC\u5165\u65B0\u526F\u672C\u3002");
     return { summary: s, graph: normalizeWorkflow(JSON.parse(bytes)) };
   }
@@ -14401,7 +14428,7 @@ function uriSafeRelative(sub, name) {
   return path12.join(sub, name);
 }
 var policyFor = readOperator;
-var h = (s) => createHash10("sha256").update(s).digest("hex");
+var h = (s) => createHash11("sha256").update(s).digest("hex");
 var Runtime = class {
   constructor(base) {
     this.base = base;
@@ -14658,12 +14685,17 @@ var Runtime = class {
     const jobs = s.engine.catalogJobs(s.key, a.jobId);
     if (a.collection === "jobs") {
       const keys2 = jobs.filter((j) => !a.status || catalogStatuses[j.status] === a.status).map((j) => ({ id: j.id, createdAt: projectedDate(j.createdAt), job: j })).sort(newestFirst);
-      return { total: keys2.length, rows: keys2.slice(offset, offset + limit).map(({ job }) => projectJob(this.summary(s, job, hidden))), revision: s.rev };
+      return {
+        total: keys2.length,
+        rows: keys2.slice(offset, offset + limit).map(({ job }) => projectJob(this.summary(s, job, hidden))),
+        revision: s.rev,
+        ...a.includeCatalogStamp === true ? { catalogStamp: jobCatalogStamp(keys2) } : {}
+      };
     }
     const keys = jobs.filter((j) => j.outputs.length).map((j) => ({ id: "m_" + j.id, createdAt: projectedDate(j.finishedAt ?? j.createdAt), job: j })).sort(newestFirst);
     const rows = [];
     let total = 0;
-    const stamp = a.includeCatalogStamp === true && createHash10("sha256").update("legacy-output-catalog/v1");
+    const stamp = a.includeCatalogStamp === true && createHash11("sha256").update("legacy-output-catalog/v1");
     for (const { job } of keys) {
       const fullParams = query ? this.params(s, job) : void 0;
       const matchedJob = query && JSON.stringify([job.label, fullParams]).toLowerCase().includes(query);
@@ -15254,7 +15286,7 @@ var Runtime = class {
             media = stored;
           } else {
             media = await s.engine.readPreview(s.key, a.jobId);
-            frameId = createHash10("sha256").update(media.bytes).digest("hex");
+            frameId = createHash11("sha256").update(media.bytes).digest("hex");
             if (media.bytes.length > limit) {
               const k = ck + ":" + frameId;
               this.frames.delete(k);
@@ -16924,7 +16956,8 @@ var PluginStore = class {
     });
   }
   // --- Jobs ---
-  listJobs(filter) {
+  listJobs(filter, requireCurrent = false) {
+    if (requireCurrent && this.fileStamp() !== this.stamp) this.reload(true);
     let jobs = Object.values(this.state.jobs).filter((j) => !j.archiveIndexOnly);
     if (filter?.status) {
       jobs = jobs.filter((j) => j.status === filter.status);

@@ -277,3 +277,32 @@ test('pressing Enter on the workflow preset control opens the native file choose
   assert.equal(calls.length,1);
   assert.deepEqual(errors,[]);
 });
+
+test('queued WebSocket reconnect cannot survive a Settings visit, but a new click pins its device',opts,async t=>{
+  const release=defer(t);
+  const endpoint='http://127.0.0.1:8188';
+  const batches=['a','b','c'].map(c=>({id:'batch_'+c.repeat(32),name:'Active '+c,createdAt:'2026-01-01',
+    paused:false,canceled:false,waitingForDevice:false,entries:[{jobId:'job_'+c.repeat(32),status:'staged'}]}));
+  const {f,calls,errors}=await fixture(t,{snapshot:()=>({batches}),tool:async(name,args)=>{
+    if(name==='comfyui_batch_control'){await release.promise;return reply({batch:{id:args.batchId,paused:true}});}
+    assert.equal(name,'comfyui_ui_settings_action');
+    return reply({ok:true,action:'reconnect_ws',reconnectRequested:true,comfyUrl:endpoint,ws:{connected:false}});
+  }});
+  const tabs=f.locator('.tab-btn');
+  for(const c of ['a','b','c'])await visible(f.locator('.batch-card').filter({hasText:'Active '+c}),'暂停提交').click();
+  await t.waitFor(()=>assert.equal(calls.length,3));
+  await tabs.nth(3).click();
+  const reconnect=visible(f,'重连 WS');
+  await reconnect.click();
+  assert.equal(calls.length,3);
+  await tabs.nth(2).click();
+  await tabs.nth(3).click();
+  release.resolve();
+  await t.waitFor(async()=>assert.equal(await reconnect.isEnabled(),true));
+  await reconnect.click();
+  await f.getByText('已请求原设备 WebSocket 重连；尚未核实连接已建立。',{exact:true}).waitFor();
+  assert.deepEqual(calls.filter(([,args])=>args.action==='reconnect_ws'),[
+    ['comfyui_ui_settings_action',{action:'reconnect_ws',expectedComfyUrl:endpoint}],
+  ]);
+  assert.deepEqual(errors,[]);
+});

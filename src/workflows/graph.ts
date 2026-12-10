@@ -15,6 +15,7 @@ export interface UiNode {
   title?: string;
   mode?: number; // 0 = active, 2 = muted/disabled, 4 = bypassed
   widgets_values?: unknown;
+  widgets_values_named?: unknown;
   inputs?: Array<{
     name: string;
     type?: string | string[] | number;

@@ -1,3 +1,5 @@
+import {createHash} from 'node:crypto';
+
 // Merge independently sorted, authorized catalogs without loading either archive over IPC.
 // Binary-search the partition at the requested offset; transfer only O(log N + page-size) rows.
 export type CatalogRow = Record<string,any>;
@@ -6,6 +8,13 @@ export const newestFirst=(a:CatalogRow,b:CatalogRow)=>{
   const at=String(a.createdAt??''),bt=String(b.createdAt??'');
   return at>bt?-1:at<bt?1:String(a.id).localeCompare(String(b.id),'en');
 };
+// Keys of already filtered/sorted jobs only. Progress/output changes do not
+// move this index and should not invalidate a metadata-only continuation.
+export function jobCatalogStamp(rows:ReadonlyArray<{id:string;createdAt?:string}>) {
+  const hash=createHash('sha256').update('job-catalog-membership/v1');
+  for(const row of rows)hash.update('\n').update(JSON.stringify([row.id,row.createdAt]));
+  return hash.digest('hex');
+}
 export async function mergeCatalogPage(native:CatalogRow[], reader:((offset:number,limit:number)=>Promise<CatalogPage>)|undefined, start:number, size:number):Promise<CatalogPage>{
   native.sort(newestFirst);
   if(!reader)return {rows:native.slice(start,start+size),total:native.length};
