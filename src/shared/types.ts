@@ -116,6 +116,8 @@ export interface JobProgress {
   cachedNodeCount?: number;
   executedNodeCount?: number;
   totalNodes?: number;
+  /** Internal native lower-bound evidence (legacy summary numbers were unverified). */
+  nativeNodeCountEvidence?: { cached?: number; processed: number };
   nodeStates?: Record<string, JobNodeProgressState>;
 }
 
@@ -231,6 +233,9 @@ export interface WorkflowParamSpec {
   min?: number;
   max?: number;
   step?: number;
+  /** An exposed selector observed in the device's V3 input schema. Saved hints
+   * only trigger another live read; they never authorize discarding a field. */
+  dynamicSelector?: true;
   choices?: string[];
   loadAreaSlot?: string; // mapped load area slot for media inputs e.g. "image_1"
   description?: string;

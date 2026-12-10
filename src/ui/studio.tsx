@@ -89,7 +89,7 @@ interface PluginInfoView {
   version: string;
   isTestBuild: boolean;
   channel: string;
-  installMode?: "git" | "managed" | "bundle";
+  installMode?: "git" | "managed" | "bundle" | "host-profile";
   localCommitSha?: string;
   officialCommitSha?: string;
   buildKind?: "official" | "experimental" | "unknown";
@@ -102,7 +102,7 @@ interface UpdateCheckView {
   repository: string;
   branch: string;
   pluginRoot?: string;
-  installMode: "git" | "managed" | "bundle";
+  installMode: "git" | "managed" | "bundle" | "host-profile";
   currentVersion: string;
   isTestBuild: boolean;
   localCommitSha?: string;
@@ -162,6 +162,19 @@ interface StudioStatePayload {
 
 const studioEndpoint = (snapshot?: StudioStatePayload | null) =>
   snapshot?.activeComfyUrl ?? snapshot?.settings?.comfyUrl;
+
+function matchesSavedSettings(draft: Partial<PluginSettings>, saved: Partial<PluginSettings> | undefined) {
+  if (!saved) return false;
+  return (Object.keys(draft) as Array<keyof PluginSettings>).every(key => {
+    if (key !== "comfyUrl") return Object.is(saved[key],draft[key]);
+    try {
+      const raw=draft.comfyUrl?.trim() || "";
+      const url=new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `http://${raw}`);
+      if(url.username || url.password || url.search || url.hash)return false;
+      return saved.comfyUrl===url.origin+url.pathname.replace(/\/+$/, "");
+    }catch{return false;}
+  });
+}
 
 type TabKey = "queue" | "workflows" | "assets" | "settings";
 const MAX_CHAT_IMAGE = 650*1024;
@@ -510,7 +523,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
 
   const handleApplyUpdate = async () => {
     const app = appRef.current, quote = updateQuote;
-    if (!app || updateLock.current || !updateConfirm || !updateCheck?.updateAvailable ||
+    if (!app || updateLock.current || !updateConfirm || !updateCheck?.updateAvailable || updateCheck.installMode === "host-profile" ||
       !quote || !currentUpdateVisit(quote.visit) || !updateCheck.remoteCommitSha) return;
     const current=()=>appRef.current===app && currentUpdateVisit(quote.visit);
     updateLock.current = true;
@@ -916,8 +929,6 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       | "interrupt_current"
       | "delete_asset"
       | "open_dir"
-      | "free_memory"
-      | "free_memory_only"
       | "clear_logs",
     extraArgs: Record<string, unknown> = {},
     isCurrent: () => boolean = () => true,
@@ -983,6 +994,39 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   useLayoutEffect(() => {
     if (confirmDelete && !archiveTargetCurrent(confirmDelete)) setConfirmDelete(null);
   });
+
+  const memoryLock = useRef(false);
+  const [memoryBusy, setMemoryBusy] = useState(false);
+  const runMemoryControl = async (action: "free_memory" | "free_memory_only") => {
+    const app=appRef.current, endpoint=studioEndpoint(telemetry.current);
+    const visit=deviceVisit.current, scope=scopeEpoch.current;
+    if(!app || !endpoint || memoryLock.current)return;
+    const sameScope=()=>appRef.current===app && scopeEpoch.current===scope;
+    const current=()=>sameScope() && visit===deviceVisit.current && studioEndpoint(telemetry.current)===endpoint;
+    const message=(zh:string,en:string)=>lang==="en"?en:zh;
+    const unknown=()=>message("未核实所选设备的内存操作响应；请先核对原设备。",
+      "No memory control response was verified for the selected device. Check the original device first.");
+    memoryLock.current=true;setMemoryBusy(true);setStatusBanner(null);
+    try{
+      const result=await callServerJson<{ok?:boolean;action?:string;comfyUrl?:string;receipt?:{requestStatus?:string}}>(
+        app,"comfyui_ui_job_action",{action,expectedComfyUrl:endpoint},undefined,()=>{
+          if(!current())throw Error(message("原设备已切换；未发送内存操作请求。",
+            "The original device has changed. No memory control request was sent."));
+        });
+      if(!sameScope())return;
+      if(!current() || result.ok!==true || result.action!==action || result.comfyUrl!==endpoint ||
+        result.receipt?.requestStatus!=="acknowledged"){
+        setStatusBanner(unknown());return;
+      }
+      setStatusBanner(message("ComfyUI 已响应内存操作请求；未验证显存或内存实际释放。",
+        "ComfyUI acknowledged the memory request. Actual VRAM or RAM release was not verified."));
+    }catch(error){
+      if(sameScope())setStatusBanner(error instanceof Error?error.message:String(error));
+    }finally{
+      if(sameScope())void loadSnapshot();
+      memoryLock.current=false;setMemoryBusy(false);
+    }
+  };
 
   const runSettingsAction = async (action: "auto_detect" | "reconnect_ws") => {
     const app = appRef.current;
@@ -2171,14 +2215,22 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     const submitted=intent.draft;
     settingsSaveLock.current=true;setSavingSettings(true);
     try{
-      await callServerJson(app,'comfyui_ui_settings_action',{action:'save',settings:submitted},undefined,()=>{
+      const result=await callServerJson<{ok?:boolean;settings?:Partial<PluginSettings>}>(app,'comfyui_ui_settings_action',{action:'save',settings:submitted},undefined,()=>{
         if(appRef.current!==app || !currentSettingsApproval(intent))throw Error(lang==="en"
           ? "The settings view or draft changed. No settings were saved." : "设置页面或草稿已切换；未保存设置。");
       });
-      await loadSnapshot();
       if(appRef.current!==app)return;
-      setSettingsDraft(current=>current===submitted?{}:current);setStatusBanner('设置已保存。');
-    }catch(e){if(appRef.current===app)setStatusBanner(String(e));}
+      await loadSnapshot();
+      if(appRef.current!==app || scopeEpoch.current!==intent.scope)return;
+      if(result.ok!==true || !matchesSavedSettings(submitted,result.settings)){
+        if(currentSettingsApproval(intent))setStatusBanner(lang==="en"
+          ? "The settings save could not be verified. The draft was kept; check server settings before retrying."
+          : "未核实这些设置已保存。已保留草稿，请先检查服务端设置。");
+        return;
+      }
+      if(currentSettingsApproval(intent))setStatusBanner(lang==="en" ? "Settings saved." : "设置已保存。");
+      setSettingsDraft(current=>current===submitted?{}:current);
+    }catch(e){if(appRef.current===app && currentSettingsApproval(intent))setStatusBanner(String(e));}
     finally{settingsSaveLock.current=false;setSavingSettings(false);setNotifyApproval(undefined);}
   };
   const wsConnected = state?.ws.connected;
@@ -2339,11 +2391,13 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                 <IconRefresh size={12} />
                 {t(lang, "autoDetect")}
               </button>
-              <button class="btn sm" onClick={() => void runJobAction("free_memory_only")}>
+              <button class="btn sm" disabled={memoryBusy || !deviceCanConfirm}
+                onClick={() => void runMemoryControl("free_memory_only")}>
                 <IconSpark size={12} />
                 {t(lang, "freeCacheOnly")}
               </button>
-              <button class="btn sm" onClick={() => void runJobAction("free_memory")}>
+              <button class="btn sm" disabled={memoryBusy || !deviceCanConfirm}
+                onClick={() => void runMemoryControl("free_memory")}>
                 <IconMemory size={12} />
                 {t(lang, "freeVram")}
               </button>
@@ -4060,7 +4114,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                     <IconRefresh size={12} />
                     {updateChecking ? t(lang, "checkingUpdate") : t(lang, "checkUpdate")}
                   </button>
-                  {updateCheck?.updateAvailable && updateCheck.remoteCommitSha &&
+                  {updateCheck?.updateAvailable && updateCheck.installMode !== "host-profile" && updateCheck.remoteCommitSha &&
                     (updateConfirm ? (
                       <span style={{ display: "inline-flex", gap: "6px", alignItems: "center" }}>
                         <button class="btn sm" onClick={() => setUpdateConfirm(null)}>

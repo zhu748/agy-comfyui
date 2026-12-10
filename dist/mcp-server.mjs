@@ -44065,16 +44065,31 @@ var ComfyClient = class {
     );
     return projectComfySystemStats(stats);
   }
-  async getFeatures(signal) {
+  async readDiagnostic(route, valid, timeoutMs, limit, signal) {
+    let bytes;
     try {
-      return await this.requestJson(
-        "/features",
-        { signal },
-        5e3
-      );
-    } catch {
-      return {};
+      const response = await this.requestRaw(route, { signal }, timeoutMs);
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {
+        });
+        signal?.throwIfAborted();
+        return { status: "unavailable", reason: "http_error", statusCode: response.status };
+      }
+      bytes = await readBounded(response, limit);
+    } catch (error62) {
+      signal?.throwIfAborted();
+      return { status: "unavailable", reason: error62 instanceof ComfyResponseTooLargeError ? "response_too_large" : "read_failed" };
     }
+    signal?.throwIfAborted();
+    try {
+      const data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+      if (valid(data)) return { status: "available", data };
+    } catch {
+    }
+    return { status: "unavailable", reason: "invalid_response" };
+  }
+  async getFeatures(signal) {
+    return this.readDiagnostic("/features", (value) => value !== null && typeof value === "object" && !Array.isArray(value), 5e3, 128 * 1024, signal);
   }
   async getObjectInfo(nodeType, signal) {
     const route = nodeType ? `/object_info/${encodeURIComponent(nodeType)}` : "/object_info";
@@ -44211,18 +44226,18 @@ var ComfyClient = class {
     if (pending.length + running.length > 1 || live && guard.matchesRow?.(live) === false)
       throw new ComfyQueueIdentityError();
     if (pending.length) {
-      await this.queueMutation("/queue", { delete: [promptId] }, false, guard.beforeDispatch);
+      await this.queueMutation("/queue", { delete: [promptId] }, false, guard.beforeDispatch, guard.readSignal);
       return { action: "deleted_pending", requestStatus: "acknowledged" };
     }
     if (running.length) {
-      const canceled = await this.cancelRunningPrompt(promptId, guard.beforeDispatch);
+      const canceled = await this.cancelRunningPrompt(promptId, guard.beforeDispatch, guard.readSignal);
       return { action: canceled ? "interrupted_running" : "not_found", requestStatus: "acknowledged" };
     }
     return { action: "not_found", requestStatus: "not_needed" };
   }
   /** The device checks the prompt ID at dispatch, even if it just finished. */
-  async cancelRunningPrompt(promptId, beforeDispatch) {
-    return this.queueMutation("/api/jobs/" + encodeURIComponent(promptId) + "/cancel", {}, true, beforeDispatch);
+  async cancelRunningPrompt(promptId, beforeDispatch, signal) {
+    return this.queueMutation("/api/jobs/" + encodeURIComponent(promptId) + "/cancel", {}, true, beforeDispatch, signal);
   }
   async clearPendingQueue(beforeDispatch, signal) {
     await this.queueMutation("/queue", { clear: true }, false, beforeDispatch, signal);
@@ -44587,21 +44602,20 @@ var ComfyClient = class {
     }
     return {};
   }
+  readDiagnosticNames(route, signal) {
+    return this.readDiagnostic(
+      route,
+      (value) => Array.isArray(value) && value.every((name) => typeof name === "string" && name.length > 0),
+      8e3,
+      1024 * 1024,
+      signal
+    );
+  }
   async getEmbeddings(signal) {
-    try {
-      const data = await this.requestJson("/embeddings", { signal }, 8e3);
-      return Array.isArray(data) ? data.map(String) : [];
-    } catch {
-      return [];
-    }
+    return this.readDiagnosticNames("/embeddings", signal);
   }
   async getExtensions(signal) {
-    try {
-      const data = await this.requestJson("/extensions", { signal }, 8e3);
-      return Array.isArray(data) ? data.map(String) : [];
-    } catch {
-      return [];
-    }
+    return this.readDiagnosticNames("/extensions", signal);
   }
   async listUserDataWorkflows(requestSignal) {
     const selection = this.getEndpointSignal();
@@ -45479,6 +45493,7 @@ import { randomBytes as randomBytes3, createHash as createHash4 } from "node:cry
 import path7 from "node:path";
 var digest = (v) => createHash4("sha256").update(v).digest("hex");
 var validHostId = (s) => typeof s === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,179}$/.test(s);
+var validOperatorNodeClass = (v) => typeof v === "string" && v.trim() === v && /^[\p{L}\p{N}_][\p{L}\p{N}_ .:()/-]{0,159}$/u.test(v) && !["__proto__", "constructor", "prototype"].includes(v);
 async function readOperator(dir) {
   const file3 = path7.join(dir, "operator.json");
   const st = await fs7.lstat(file3).catch((e) => {
@@ -46710,7 +46725,6 @@ function validateWorkflow(raw, info, options2 = {}) {
 
 // src/merged/node-policy.ts
 var policyFile = () => path9.join(dataHome(), "operator", "native-local-nodes-v1.json");
-var validName = (v) => typeof v === "string" && v.trim() === v && /^[\p{L}\p{N}_][\p{L}\p{N}_ .:()/-]{0,159}$/u.test(v) && !["__proto__", "constructor", "prototype"].includes(v);
 async function readGrants() {
   const f = policyFile();
   try {
@@ -46719,7 +46733,7 @@ async function readGrants() {
       throw Error("\u672C\u673A\u8282\u70B9\u6388\u6743\u6587\u4EF6\u4E0D\u53EF\u8BFB\u53D6\u3002");
     const p = JSON.parse(await fs9.readFile(f, "utf8"));
     if (p?.version !== 1 || !record3(p.endpoints) || Object.entries(p.endpoints).some(
-      ([e, n]) => !isLoopbackUrl(e) || !Array.isArray(n) || n.length > 1024 || n.some((x) => !validName(x))
+      ([e, n]) => !isLoopbackUrl(e) || !Array.isArray(n) || n.length > 1024 || n.some((x) => !validOperatorNodeClass(x))
     ))
       throw Error("\u8282\u70B9\u6388\u6743\u6587\u4EF6\u683C\u5F0F\u65E0\u6548\uFF0C\u8BF7\u5728\u672C\u673A\u4FEE\u590D\u3002");
     return p;
@@ -47191,6 +47205,18 @@ function terminalHistory(entry, promptId) {
 }
 function canRecoverTerminalOutputs(job2) {
   return job2.origin !== "external" && !job2.archiveIndexOnly && !job2.comfyEndpointInferred && !!job2.comfyUrl && !!job2.clientId && !job2.pendingPromptAck && job2.submissionStatus !== "rejected";
+}
+function nativeNodeCount(progress, totalNodes, finished, newlyCached) {
+  const previous = progress.nativeNodeCountEvidence;
+  const withinGraph = (n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0 && (totalNodes === void 0 || n <= totalNodes);
+  const cached2 = newlyCached ?? (withinGraph(previous?.cached) ? previous.cached : void 0);
+  const processed = Math.max(finished, cached2 ?? 0, withinGraph(previous?.processed) ? previous.processed : 0);
+  return {
+    totalNodes,
+    cachedNodeCount: cached2,
+    executedNodeCount: processed,
+    nativeNodeCountEvidence: { cached: cached2, processed }
+  };
 }
 var JobManager = class _JobManager extends EventEmitter3 {
   constructor(store, client, ws, archiveLimits = {}) {
@@ -47795,10 +47821,11 @@ var JobManager = class _JobManager extends EventEmitter3 {
     this.ws.on("execution_cached", ({ promptId, nodes }) => {
       const job2 = this.find(promptId);
       if (!job2 || isTerminal2(job2.status)) return;
+      const graph2 = job2.promptGraph;
+      const cachedNodeCount = new Set(graph2 ? nodes.filter((id2) => Object.hasOwn(graph2, id2)) : nodes).size;
       job2.progress = {
         ...job2.progress,
-        cachedNodeCount: nodes.length,
-        executedNodeCount: nodes.length
+        ...nativeNodeCount(job2.progress, graph2 ? Object.keys(graph2).length : job2.progress.totalNodes, 0, cachedNodeCount)
       };
       this.persistAndNotify(job2);
     });
@@ -47895,8 +47922,10 @@ var JobManager = class _JobManager extends EventEmitter3 {
     this.ws.on("progress_state", ({ promptId, nodes }) => {
       const job2 = this.find(promptId);
       if (!job2 || isTerminal2(job2.status)) return;
-      const mapped = {};
+      const mapped = /* @__PURE__ */ Object.create(null);
+      const graph2 = job2.promptGraph;
       let finishedCount = 0;
+      let active2 = false;
       const entries = Object.entries(nodes);
       for (const [id2, s] of entries) {
         if (!s || typeof s !== "object") continue;
@@ -47907,13 +47936,22 @@ var JobManager = class _JobManager extends EventEmitter3 {
           displayNodeId: s.display_node_id,
           realNodeId: s.real_node_id
         };
-        if (s.state === "finished") finishedCount += 1;
+        if (s.state === "running") active2 = true;
+        if (s.state === "finished" && (!graph2 || Object.hasOwn(graph2, id2))) finishedCount += 1;
+      }
+      const resumed = active2 && job2.status === "queued";
+      if (resumed) {
+        job2.status = "running";
+        job2.startedAt ||= (/* @__PURE__ */ new Date()).toISOString();
       }
       job2.progress = {
         ...job2.progress,
+        ...resumed ? { queuePosition: 0, label: "\u6267\u884C\u6062\u590D\u4E2D..." } : {},
         nodeStates: mapped,
-        executedNodeCount: finishedCount,
-        totalNodes: entries.length || job2.progress.totalNodes
+        // Stock progress_state omits pending and cached nodes. It can also
+        // include expanded runtime IDs absent from the submitted graph.
+        // Count the graph, not the sample.
+        ...nativeNodeCount(job2.progress, graph2 ? Object.keys(graph2).length : job2.progress.totalNodes, finishedCount)
       };
       this.persistAndNotify(job2);
     });
@@ -48407,6 +48445,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
     } catch (error62) {
       const receipt = mutationWriteFailure(target, error62);
       if (receipt.requestStatus === "not_sent" && !sameEndpoint()) receipt.reason = "endpoint_changed";
+      else if (receipt.requestStatus === "not_sent" && signal?.aborted) receipt.reason = "request_aborted";
       if (receipt.requestStatus === "unconfirmed" && sameEndpoint()) {
         this.store.syncIfModifiedExternally();
         const live = readLive();
@@ -48453,7 +48492,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
           const current = await verifyQueue();
           if (current !== "running") return current ? observe("still_active", "target_still_active") : observe("inconclusive", "target_not_verified");
           try {
-            const canceled = await this.client.cancelRunningPrompt(job2.promptId, beforeDispatch);
+            const canceled = await this.client.cancelRunningPrompt(job2.promptId, beforeDispatch, signal);
             result3 = { action: canceled ? "interrupted_running" : "not_found", requestStatus: "acknowledged" };
           } catch (error62) {
             const receipt = mutationWriteFailure(target, error62);
@@ -48723,6 +48762,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
           nodeStates: void 0,
           executedNodeCount: void 0,
           cachedNodeCount: void 0,
+          nativeNodeCountEvidence: void 0,
           percent: null,
           isDeterminate: false
         } : {},
@@ -56662,6 +56702,85 @@ async function readNativeCompletion(store, receipt, includeImage = false) {
 // src/mcp/tools.ts
 import { createHmac as createHmac10, randomBytes as randomBytes10, randomUUID as randomUUID12 } from "node:crypto";
 
+// src/workflows/saved-defaults.ts
+function isKnownStockSelector(node2, key2) {
+  return (node2.class_type === "SaveAudioAdvanced" || node2.class_type === "SaveVideo") && key2 === "format" || node2.class_type === "TextGenerateV2" && key2 === "sampling_mode";
+}
+function savedBranchEdits(before, after, written, specs2 = []) {
+  const hinted = /* @__PURE__ */ new Map();
+  for (const param of specs2) {
+    if (!param.dynamicSelector || before[param.nodeId]?.class_type !== param.nodeType) continue;
+    const keys = hinted.get(param.nodeId) ?? /* @__PURE__ */ new Set();
+    keys.add(param.inputName);
+    hinted.set(param.nodeId, keys);
+  }
+  const edits = /* @__PURE__ */ new Map();
+  for (const [id2, keys] of written) {
+    const previous = before[id2], node2 = after[id2];
+    const inputs = Object.keys(previous.inputs);
+    const selectors = [...keys].filter((key2) => typeof previous.inputs[key2] === "string" && !Object.is(previous.inputs[key2], node2.inputs[key2]) && (hinted.get(id2)?.has(key2) || isKnownStockSelector(previous, key2) || inputs.some((child) => child.startsWith(key2 + "."))));
+    if (selectors.length) edits.set(id2, { node: node2, before: previous, written: keys, selectors });
+  }
+  return edits;
+}
+var SavedBranchError = class extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+  }
+};
+function reconcileSavedBranchDefaults(edits, catalog) {
+  const removed = /* @__PURE__ */ new Map();
+  for (const [id2, { node: node2, before, selectors, written }] of edits) {
+    if (!Object.hasOwn(catalog, node2.class_type))
+      throw new SavedBranchError("WORKFLOW_BRANCH_CATALOG_UNAVAILABLE", "\u66F4\u6539\u5305\u542B\u5B50\u8F93\u5165\u7684\u9009\u9879\u524D\uFF0C\u8BF7\u8FDE\u63A5\u80FD\u8BFB\u53D6\u8BE5\u8282\u70B9\u5B9A\u4E49\u7684 ComfyUI \u8BBE\u5907\u3002\u5C1A\u672A\u4FDD\u5B58\u3002");
+    const definition = catalog[node2.class_type];
+    if (!definition || typeof definition !== "object" || !Object.hasOwn(definition, "input"))
+      throw new SavedBranchError("WORKFLOW_BRANCH_CATALOG_UNAVAILABLE", "\u8BBE\u5907\u672A\u8FD4\u56DE\u5B8C\u6574\u8282\u70B9\u5B9A\u4E49\u3002\u5C1A\u672A\u4FDD\u5B58\u3002");
+    const read2 = (n) => (name) => Object.hasOwn(n.inputs, name) ? n.inputs[name] : void 0;
+    const previous = read2(before), next = read2(node2);
+    const fail2 = (key2) => {
+      throw new SavedBranchError(
+        "WORKFLOW_BRANCH_EDIT_REQUIRES_GRAPH",
+        `\u8282\u70B9 ${id2}.${key2} \u65E0\u6CD5\u4FDD\u7559\u6216\u8865\u9F50\u5F53\u524D\u5206\u652F\u7684\u8F93\u5165\u3002\u8BF7\u6838\u5BF9\u9009\u9879\uFF0C\u6216\u5728 ComfyUI \u7F16\u8F91\u540E\u91CD\u65B0\u5BFC\u5165 API \u56FE\u3002\u5C1A\u672A\u4FDD\u5B58\u3002`
+      );
+    };
+    const active2 = [];
+    for (const key2 of selectors) {
+      const old2 = resolveWorkflowInputSpec(definition, key2, previous);
+      const now = resolveWorkflowInputSpec(definition, key2, next);
+      const separator = key2 + ".";
+      if (![old2.spec, now.spec].some((spec) => Array.isArray(spec) && spec[0] === DYNAMIC_COMBO_V3)) {
+        if (old2.spec === void 0 || !Object.keys(before.inputs).filter((child) => child.startsWith(separator)).every((child) => resolveWorkflowInputSpec(definition, child, previous).spec !== void 0)) fail2(key2);
+        continue;
+      }
+      if (!selectedDynamicComboInputs(old2.spec, previous(key2)) || !selectedDynamicComboInputs(now.spec, next(key2))) fail2(key2);
+      active2.push(key2);
+    }
+    if (!active2.length) continue;
+    const retired = new Set(displacedDynamicWidgets(definition, before.inputs, node2.inputs, written));
+    const inBranch = (key2) => active2.some((parent) => key2.startsWith(parent + "."));
+    for (const key2 of Object.keys(node2.inputs)) {
+      if (!inBranch(key2) || retired.has(key2)) continue;
+      const spec = resolveWorkflowInputSpec(definition, key2, next).spec;
+      if (!Array.isArray(spec)) return fail2(key2);
+      const [type, metadata] = spec;
+      const value = next(key2);
+      const choices = Array.isArray(type) ? type : type === "COMBO" ? metadata?.options : void 0;
+      if (type === DYNAMIC_COMBO_V3 && !selectedDynamicComboInputs(spec, value)) fail2(key2);
+      if (!Array.isArray(value) && Array.isArray(choices) && !choices.includes(value)) fail2(key2);
+    }
+    const scan = visitActiveWorkflowInputs(definition, next, 256, (key2) => {
+      if (!inBranch(key2)) return;
+      if (resolveWorkflowInputSpec(definition, key2, next).required && !Object.hasOwn(node2.inputs, key2)) fail2(key2);
+    });
+    if (scan.incomplete) fail2(active2[0]);
+    for (const key2 of retired) delete node2.inputs[key2];
+    if (retired.size) removed.set(id2, retired);
+  }
+  return removed;
+}
+
 // node_modules/@modelcontextprotocol/ext-apps/dist/src/server/index.js
 var D = "ui/resourceUri";
 var L = "text/html;profile=mcp-app";
@@ -57069,6 +57188,15 @@ function liveNodeCatalog(catalog, query, scope) {
 import { createHmac as createHmac8 } from "node:crypto";
 var modelCatalogRevision = /^[a-f0-9]{64}$/;
 var nameBudget = 4096;
+function isCatalogModelType(value) {
+  if (!value.length || value.length > 256 || /[\\\x00-\x1f\x7f]/.test(value) || value.split("/").some((part) => !part || part === "." || part === "..")) return false;
+  try {
+    encodeURIComponent(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
 var pageBudget2 = 60 * 1024;
 var modelCatalogChanged = () => ({
   code: "MODEL_CATALOG_CHANGED",
@@ -57092,7 +57220,7 @@ function modelCatalogPage(list, query, scope) {
   let i = offset, omittedCount = 0, bytes = 0;
   for (; i < hits.length && i < offset + limit; i++) {
     const name = hits[i], cost = Buffer.byteLength(JSON.stringify(name), "utf8") + 1;
-    if (cost > nameBudget || !name) {
+    if (cost > nameBudget || !name || !type && !isCatalogModelType(name)) {
       omittedCount++;
       continue;
     }
@@ -57289,6 +57417,41 @@ function projectNodeSchema(def, cap) {
     if (!(err2 instanceof RangeError) && !(err2 instanceof Error && ["FIELD_BUDGET", "BRANCH_BUDGET"].includes(err2.message))) throw err2;
   }
   return { code: "NODE_SCHEMA_TOO_LARGE", error: "Node schema exceeds the readback budget. Use a smaller maxChoices or an exact choicePage path." };
+}
+
+// src/mcp/system-diagnostics.ts
+var OUTPUT_BUDGET = 32 * 1024;
+var NAME_COUNT_LIMIT = 200;
+var EXACT_NAME_BUDGET = 4096;
+function projectDiagnosticFeatures(result3) {
+  if (result3.status === "unavailable") return { readback: result3 };
+  try {
+    if (Buffer.byteLength(JSON.stringify(result3.data, null, 2), "utf8") <= OUTPUT_BUDGET)
+      return { readback: { status: "available" }, data: result3.data };
+  } catch (error62) {
+    if (!(error62 instanceof RangeError)) throw error62;
+  }
+  const readback = { status: "unavailable", reason: "output_budget" };
+  return { readback };
+}
+function projectDiagnosticNames(result3) {
+  if (result3.status === "unavailable") return { readback: result3 };
+  const data = [];
+  let size = 0;
+  for (const name of result3.data) {
+    const bytes = Buffer.byteLength(JSON.stringify(name), "utf8");
+    if (bytes > EXACT_NAME_BUDGET) continue;
+    if (data.length === NAME_COUNT_LIMIT || size + bytes + 8 > OUTPUT_BUDGET) break;
+    size += bytes + 8;
+    data.push(name);
+  }
+  const total = result3.data.length;
+  return { readback: {
+    status: "available",
+    total,
+    returned: data.length,
+    ...data.length < total ? { truncated: true } : {}
+  }, data };
 }
 
 // src/workflows/convert.ts
@@ -58617,6 +58780,8 @@ function enrichWorkflowParamsLive(params, objectInfo, apiPrompt) {
     if (!Array.isArray(spec)) return param;
     const choices = resolveChoicesFromObjectInfoSpec(spec);
     const enriched = { ...param };
+    if (spec[0] === DYNAMIC_COMBO_V3) enriched.dynamicSelector = true;
+    else delete enriched.dynamicSelector;
     if (choices) enriched.choices = choices;
     else delete enriched.choices;
     const options2 = spec[1];
@@ -58747,14 +58912,14 @@ function applyWorkflowParams(baseApiPrompt, paramSpecs, overrides2 = {}, options
   for (const { nodeId, inputName, value } of pending.values()) {
     if (value !== randomSeedRequest) prompt[nodeId].inputs[inputName] = value;
   }
+  const byNode = /* @__PURE__ */ new Map();
+  for (const { nodeId, inputName } of pending.values()) {
+    const keys = byNode.get(nodeId) ?? /* @__PURE__ */ new Set();
+    keys.add(inputName);
+    byNode.set(nodeId, keys);
+  }
   const catalog = options2.promptRoleCatalog;
   if (catalog) {
-    const byNode = /* @__PURE__ */ new Map();
-    for (const { nodeId, inputName } of pending.values()) {
-      const keys = byNode.get(nodeId) ?? /* @__PURE__ */ new Set();
-      keys.add(inputName);
-      byNode.set(nodeId, keys);
-    }
     for (const [nodeId, keys] of byNode) {
       const { class_type, inputs } = prompt[nodeId];
       if (!Object.hasOwn(catalog, class_type)) continue;
@@ -58770,7 +58935,7 @@ function applyWorkflowParams(baseApiPrompt, paramSpecs, overrides2 = {}, options
     prompt[nodeId].inputs[inputName] = resolved;
     for (const key2 of keys) resolvedParams[key2] = resolved;
   }
-  return { prompt, resolvedParams };
+  return { prompt, resolvedParams, writtenInputs: byNode };
 }
 
 // src/workflows/analyze.ts
@@ -60774,6 +60939,22 @@ function inspectPluginRoot(pluginRoot, dataDir) {
   const receiptFile = path25.join(pluginRoot, "agy-comfyui.install-receipt.json");
   const gitDir = path25.join(pluginRoot, ".git");
   const formal = officialCommit(currentVersion);
+  if (isReceiptlessHostProfile(pluginRoot)) {
+    const origin2 = readBuildOrigin(pluginRoot, currentVersion);
+    return {
+      pluginRoot,
+      installMode: "host-profile",
+      currentVersion,
+      isTestBuild: isTestVersion(currentVersion),
+      localCommitSha: origin2.commit,
+      localBranch: origin2.branch,
+      dirty: origin2.dirty,
+      buildKind: buildKind(origin2.commit, formal, origin2.dirty),
+      officialCommitSha: formal,
+      lastCheckedAt: stored?.lastCheckedAt,
+      lastUpdatedAt: stored?.lastUpdatedAt
+    };
+  }
   if (fs23.existsSync(gitDir)) {
     let localCommitSha;
     let localBranch;
@@ -60897,10 +61078,15 @@ function isStandardManagedPath(root) {
     return false;
   }
 }
+var hostProfileAdvice = "\u5F53\u524D\u4E3A\u5BBF\u4E3B\u6807\u51C6\u63D2\u4EF6\u76EE\u5F55\uFF0C\u6CA1\u6709\u53D7\u7BA1\u5B89\u88C5\u6536\u636E\uFF1B\u8BF7\u7528\u539F\u5B89\u88C5\u65B9\u5F0F\u5347\u7EA7\u3002\u4E0D\u8981\u5728\u6B64\u76EE\u5F55\u6267\u884C\u4FBF\u643A\u8986\u76D6\u3001\u53D7\u7BA1\u5378\u8F7D\u6216\u81EA\u52A8\u6062\u590D\u3002";
+function isReceiptlessHostProfile(root) {
+  return isStandardManagedPath(root) && !fs23.lstatSync(path25.join(root, "agy-comfyui.install-receipt.json"), { throwIfNoEntry: false })?.isFile();
+}
 function commandPath(value) {
   return "'" + value.replaceAll("'", process.platform === "win32" ? "''" : "'\\''") + "'";
 }
 function buildManualCommands(info, branch, commit) {
+  if (info.installMode === "host-profile") return [hostProfileAdvice];
   if (info.installMode === "managed" && !isStandardManagedPath(info.pluginRoot))
     return ["\u5F53\u524D\u76EE\u5F55\u4E0D\u662F\u672C\u673A\u914D\u7F6E\u4E2D\u7684\u6807\u51C6\u53D7\u7BA1\u5B89\u88C5\uFF1B\u8BF7\u4ECE\u5B9E\u9645\u5B89\u88C5\u76EE\u5F55\u91CD\u65B0\u68C0\u6D4B\uFF0C\u4E0D\u8981\u5728\u6B64\u526F\u672C\u6267\u884C\u53D7\u7BA1\u5378\u8F7D\u3002"];
   const configure = `node ${commandPath(path25.join(info.pluginRoot, "dist", "scoped", "configure.mjs"))}`;
@@ -60988,6 +61174,7 @@ async function checkUpdateForInstall(options2, info) {
     updateReason = "version_match_only";
     commitCheckNote ??= `\u6E05\u5355\u7248\u672C\u4E00\u81F4\uFF0C\u4F46\u63D0\u4EA4\u65E0\u6CD5\u6838\u5B9E\u3002\u8BF7\u91CD\u65B0\u68C0\u67E5 ${branch} \u5206\u652F\u3002`;
   }
+  if (info.installMode === "host-profile") commitCheckNote = [commitCheckNote, hostProfileAdvice].filter(Boolean).join(" ");
   const checkedAt = (/* @__PURE__ */ new Date()).toISOString();
   writeUpdateState(options2.dataDir, { pluginRoot: info.pluginRoot, lastCheckedAt: checkedAt });
   return {
@@ -61124,6 +61311,7 @@ async function applyPluginUpdate(options2 = {}) {
     root = path25.resolve(target);
   }
   root = fs23.realpathSync(root);
+  if (isReceiptlessHostProfile(root)) throw Error(hostProfileAdvice);
   const release = await import_proper_lockfile9.default.lock(root, {
     realpath: false,
     stale: 3e5,
@@ -61131,7 +61319,13 @@ async function applyPluginUpdate(options2 = {}) {
     lockfilePath: root + ".agy-comfyui-update.lock"
   });
   try {
-    recoverBundleSwap(root, managedEntries);
+    if (isStandardManagedPath(root)) {
+      if (isReceiptlessHostProfile(root)) throw Error(hostProfileAdvice);
+      if (fs23.lstatSync(path25.join(root, BUNDLE_TRANSACTION_DIR), { throwIfNoEntry: false }))
+        throw Error("\u5BBF\u4E3B\u63D2\u4EF6\u76EE\u5F55\u5B58\u5728\u4FBF\u643A\u66F4\u65B0\u6062\u590D\u8BB0\u5F55\uFF0C\u5DF2\u4FDD\u7559\u76EE\u5F55\u4E0E\u8BB0\u5F55\uFF1B\u8BF7\u6838\u5BF9\u539F\u5B89\u88C5\u65B9\u5F0F\uFF0C\u672A\u81EA\u52A8\u6062\u590D\u3002");
+    } else {
+      recoverBundleSwap(root, managedEntries);
+    }
     const manifest = JSON.parse(fs23.readFileSync(path25.join(root, "plugin.json"), "utf8"));
     if (manifest?.name !== UPDATE_REPO_NAME || typeof manifest.version !== "string" || !parseSemver(manifest.version))
       throw Error("\u5F53\u524D\u5B89\u88C5\u7684 plugin.json \u4E0D\u53EF\u6838\u9A8C\uFF0C\u672A\u66F4\u65B0\u3002");
@@ -61146,6 +61340,7 @@ async function applyCheckedUpdate(options2, root) {
   const info = inspectPluginRoot(root, options2.dataDir);
   if (info.currentVersion !== before.currentVersion || info.installMode !== before.installMode || info.localCommitSha !== before.localCommitSha || info.localBranch !== before.localBranch || info.dirty !== before.dirty || info.receiptSidecar !== before.receiptSidecar)
     throw Error("\u68C0\u6D4B\u540E\u672C\u5730\u5B89\u88C5\u5DF2\u53D8\u5316\uFF0C\u672A\u66F4\u65B0\u3002\u8BF7\u91CD\u65B0\u68C0\u67E5\u3002");
+  if (info.installMode === "host-profile") throw Error(hostProfileAdvice);
   const { archiveUrl } = resolveUpdateEndpoints(options2);
   const branch = check2.branch;
   if (options2.expectedCommitSha !== void 0 && (!COMMIT_ID.test(options2.expectedCommitSha) || options2.expectedCommitSha.toLowerCase() !== check2.remoteCommitSha))
@@ -61938,21 +62133,6 @@ function effectiveVariant(row, catalog, outputNodes) {
   }
   return { ...row, effective };
 }
-function setWorkflowDefaults(workflow2, values) {
-  const previous = workflow2.apiPrompt;
-  const { prompt } = configuredPrompt(previous, workflow2.params, values);
-  workflow2.apiPrompt = prompt;
-  workflow2.params = workflow2.params.map((param) => {
-    const before = previous[param.nodeId]?.inputs?.[param.inputName];
-    const after = prompt[param.nodeId]?.inputs?.[param.inputName];
-    return Object.is(before, after) ? param : { ...param, currentValue: after };
-  });
-  workflow2.loadArea = workflow2.loadArea.map((slot) => {
-    const value = prompt[slot.nodeId]?.inputs?.[slot.inputName];
-    return typeof value === "string" ? { ...slot, filename: value } : slot;
-  });
-  workflow2.verified = false;
-}
 function extendVariant(row, specs2, values) {
   if (row.issue || !row.configured || !Object.keys(values).length) return row;
   const configured = configuredPrompt(row.configured.prompt, specs2, values);
@@ -61963,7 +62143,7 @@ function extendVariant(row, specs2, values) {
     const inputs = configured.prompt[direct[1]].inputs;
     if (Object.hasOwn(inputs, direct[2])) resolvedParams[key2] = inputs[direct[2]];
   }
-  return { index: row.index, redactedSeeds: row.redactedSeeds, configured: { prompt: configured.prompt, resolvedParams } };
+  return { index: row.index, redactedSeeds: row.redactedSeeds, configured: { ...configured, resolvedParams } };
 }
 function prepareWorkflowVariants(base, specs2, args, catalog, media) {
   const count = variantCount(args), selection = args.outputNodes;
@@ -62196,6 +62376,38 @@ function registerComfyTools(server, ctx) {
         error: "\u8BFB\u53D6\u671F\u95F4\u8BBE\u5907\u9009\u62E9\u5DF2\u53D8\u5316\uFF1B\u8BF7\u6838\u5BF9\u8BBE\u5907\u540E\u91CD\u65B0\u8BFB\u53D6\u3002"
       }, [], true)
     };
+  }
+  async function setWorkflowDefaults(workflow2, values, signal) {
+    const previous = workflow2.apiPrompt;
+    const { prompt, writtenInputs } = configuredPrompt(previous, workflow2.params, values);
+    const candidates = savedBranchEdits(previous, prompt, writtenInputs, workflow2.params);
+    const catalog = /* @__PURE__ */ Object.create(null);
+    if (candidates.size) {
+      const target = readbackSelection();
+      const classes = [...new Set([...candidates.values()].map(({ node: node2 }) => node2.class_type))];
+      if (classes.length > 16 || classes.some((cls) => !isCatalogClass(cls)))
+        throw new SavedBranchError("WORKFLOW_BRANCH_CATALOG_UNAVAILABLE", "\u8BF7\u5206\u6279\u6838\u5BF9\u5E26\u5206\u652F\u9009\u9879\u7684\u8282\u70B9\u3002\u5C1A\u672A\u4FDD\u5B58\u3002");
+      const request = AbortSignal.any([target.signal(signal), AbortSignal.timeout(5e3)]);
+      const results = await Promise.all(classes.map(async (cls) => [cls, await ctx.client.getObjectInfo(cls, request).catch(() => void 0)]));
+      signal.throwIfAborted();
+      if (target.changed())
+        throw new SavedBranchError("COMFY_READBACK_CHANGED", "\u6838\u5BF9\u5206\u652F\u671F\u95F4\u8BBE\u5907\u9009\u62E9\u5DF2\u53D8\u5316\u3002\u5C1A\u672A\u4FDD\u5B58\u3002");
+      for (const [cls, info] of results) if (info && Object.hasOwn(info, cls)) catalog[cls] = info[cls];
+    }
+    const retired = reconcileSavedBranchDefaults(candidates, catalog);
+    workflow2.apiPrompt = prompt;
+    workflow2.params = enrichWorkflowParamsLive(workflow2.params.flatMap((param) => {
+      if (retired.get(param.nodeId)?.has(param.inputName)) return [];
+      const before = previous[param.nodeId]?.inputs?.[param.inputName];
+      const after = prompt[param.nodeId]?.inputs?.[param.inputName];
+      return [Object.is(before, after) ? param : { ...param, currentValue: after }];
+    }), catalog, prompt);
+    workflow2.loadArea = workflow2.loadArea.flatMap((slot) => {
+      if (retired.get(slot.nodeId)?.has(slot.inputName)) return [];
+      const value = prompt[slot.nodeId]?.inputs?.[slot.inputName];
+      return [typeof value === "string" ? { ...slot, filename: value } : slot];
+    });
+    workflow2.verified = false;
   }
   function requestWebSocketReconnect(target, signal) {
     signal.throwIfAborted();
@@ -62865,7 +63077,7 @@ function registerComfyTools(server, ctx) {
     "comfyui_system_info",
     {
       title: "ComfyUI System & Queue Info",
-      description: "Inspect local ComfyUI GPU/VRAM/RAM stats, server version, queue counts, WebSocket status, active agy-comfyui job counts, and optional bounded logs/extensions/embeddings. Pin expectedComfyUrl to check the reviewed device.",
+      description: "Inspect local ComfyUI GPU/VRAM/RAM stats, server version, queue counts, WebSocket status, active agy-comfyui job counts, and optional bounded logs/extensions/embeddings. Pin expectedComfyUrl to check the reviewed device. Per-route diagnosticReadbacks distinguish unavailable data from confirmed empty responses and indicate when lists are truncated.",
       annotations: { readOnlyHint: true, openWorldHint: false },
       inputSchema: external_exports.strictObject({
         includeQueueDetails: external_exports.boolean().optional().default(false),
@@ -62885,15 +63097,15 @@ function registerComfyTools(server, ctx) {
         ctx.client.getFeatures(signal),
         ctx.client.getQueue(signal),
         includeLogs ? ctx.client.getLogs(signal).catch(() => void 0) : void 0,
-        includeEmbeddings ? ctx.client.getEmbeddings(signal).catch(() => []) : void 0,
-        includeExtensions ? ctx.client.getExtensions(signal).catch(() => []) : void 0
+        includeEmbeddings ? ctx.client.getEmbeddings(signal) : void 0,
+        includeExtensions ? ctx.client.getExtensions(signal) : void 0
       ]).catch((error62) => {
         extra.signal.throwIfAborted();
         if (!target.changed()) throw error62;
         return [];
       });
       extra.signal.throwIfAborted();
-      if (target.changed() || !queue) return target.staleReply();
+      if (target.changed() || !queue || !features) return target.staleReply();
       const jobs = ctx.store.listJobs().filter((j) => visibleJob(j) && (!j.comfyUrl || j.comfyUrl === endpoint));
       const jobsByPrompt = new Map(jobs.filter((job2) => job2.comfyUrl === endpoint && !job2.comfyEndpointInferred).map((job2) => [job2.promptId, job2]));
       const summarizeQueueItem = (row) => {
@@ -62932,13 +63144,20 @@ function registerComfyTools(server, ctx) {
         } else if (logs?.raw) extras.logs = { raw: logs.raw.slice(-8192), ...logs.raw.length > 8192 ? { truncated: true } : {} };
         else extras.logs = { unavailable: true };
       }
-      if (embeddings) extras.embeddings = embeddings.slice(0, 200);
-      if (extensions) extras.extensions = extensions.slice(0, 200);
+      const caps = projectDiagnosticFeatures(features);
+      const diagnosticReadbacks = { features: caps.readback };
+      for (const [key2, result3] of [["embeddings", embeddings], ["extensions", extensions]]) {
+        if (!result3) continue;
+        const projected = projectDiagnosticNames(result3);
+        diagnosticReadbacks[key2] = projected.readback;
+        if (projected.data !== void 0) extras[key2] = projected.data;
+      }
       return jsonTextResult({
         url: endpoint,
         ws: ctx.ws.getStatus(),
         systemStats: stats,
-        features,
+        features: caps.data,
+        diagnosticReadbacks,
         queue: {
           runningCount: queue.queue_running?.length || 0,
           pendingCount: queue.queue_pending?.length || 0
@@ -63081,11 +63300,11 @@ function registerComfyTools(server, ctx) {
     "comfyui_list_models",
     {
       title: "List Local ComfyUI Models",
-      description: "List model folders (omit type) or exact model names in one folder. Use nextOffset to continue; for live ComfyUI, send the previous revision as expectedRevision with the same type and search so you do not mix devices or changed model lists.",
+      description: "List model categories (omit type) or exact model names in one category. Use nextOffset to continue; for live ComfyUI, send the previous revision as expectedRevision with the same type and search so you do not mix devices or changed model lists.",
       annotations: { readOnlyHint: true, openWorldHint: false },
       inputSchema: external_exports.strictObject({
         fromDirectory: external_exports.boolean().optional().describe("Only on explicit request: list names in the operator-granted local models directory instead of querying ComfyUI (one level, never reads model binaries)"),
-        type: external_exports.string().min(1).max(256).refine((v) => v !== "." && v !== ".." && !/[\\/\x00-\x1f\x7f]/.test(v)).optional().describe("One exact model folder name, e.g. checkpoints, loras, vae, diffusion_models"),
+        type: external_exports.string().refine(isCatalogModelType).optional().describe("Exact category key from a live device, e.g. checkpoints or addon/custom-models. With fromDirectory, select one local folder name."),
         search: external_exports.string().max(512).optional().describe("Optional case-insensitive substring filter"),
         offset: external_exports.number().int().min(0).max(1e6).optional().default(0),
         limit: external_exports.number().int().min(1).max(300).optional().default(80),
@@ -63100,6 +63319,11 @@ function registerComfyTools(server, ctx) {
           return jsonTextResult({
             code: "MODEL_CATALOG_OPTION_CONFLICT",
             error: "Device and live catalog pins do not apply to an operator-granted directory."
+          }, [], true);
+        if (type?.includes("/"))
+          return jsonTextResult({
+            code: "MODEL_CATALOG_DIRECTORY_TYPE_INVALID",
+            error: "An operator-granted models directory requires exactly one folder name. Namespaced category keys are only for live ComfyUI."
           }, [], true);
         ctx.store.syncIfModifiedExternally();
         return jsonTextResult(listDirectoryModels(ctx.store, type, search, offset, limit));
@@ -63563,7 +63787,7 @@ function registerComfyTools(server, ctx) {
         params: external_exports.record(external_exports.string(), external_exports.unknown()).optional()
       })
     },
-    async ({ workflowId, expectedWorkflowUpdatedAt, name, category, tags, description, notes, params }) => {
+    async ({ workflowId, expectedWorkflowUpdatedAt, name, category, tags, description, notes, params }, extra) => {
       validateSkillReferenceImports(notes, void 0);
       ctx.store.syncIfModifiedExternally();
       let wf;
@@ -63583,7 +63807,13 @@ function registerComfyTools(server, ctx) {
         return jsonTextResult({ error: `Workflow "${workflowId}" not found.` }, [], true);
       }
       const expectedUpdatedAt = wf.updatedAt;
-      if (params && Object.keys(params).length > 0) setWorkflowDefaults(wf, params);
+      try {
+        if (params && Object.keys(params).length > 0) await setWorkflowDefaults(wf, params, extra.signal);
+        extra.signal.throwIfAborted();
+      } catch (error62) {
+        if (error62 instanceof SavedBranchError) return jsonTextResult({ ok: false, code: error62.code, error: error62.message }, [], true);
+        throw error62;
+      }
       if (name !== void 0) wf.name = name;
       if (category !== void 0) wf.category = category;
       if (tags !== void 0) wf.tags = tags;
@@ -65182,7 +65412,7 @@ function registerComfyTools(server, ctx) {
           const wf = expected !== void 0 ? pinnedWorkflow(ctx.store, expected, args.workflowId, args.jsonText !== void 0) : ctx.store.getWorkflow(args.workflowId, true);
           if (!wf) return jsonTextResult({ error: "Workflow not found." }, [], true);
           const expectedUpdatedAt = expected ?? wf.updatedAt;
-          if (Object.keys(args.params).length) setWorkflowDefaults(wf, args.params);
+          if (Object.keys(args.params).length) await setWorkflowDefaults(wf, args.params, extra.signal);
           wf.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
           extra.signal.throwIfAborted();
           let saved;
@@ -65196,6 +65426,7 @@ function registerComfyTools(server, ctx) {
           ensureWorkflowSkillPack(ctx.store.paths.skillsDir, saved);
           return jsonTextResult({ ok: true, workflow: expected !== void 0 ? { id: saved.id, updatedAt: saved.updatedAt } : summarizeWorkflowForUi(saved, listSkillPackFiles(ctx.store.paths.skillsDir, saved.id)) });
         } catch (error62) {
+          if (error62 instanceof SavedBranchError) return jsonTextResult({ ok: false, code: error62.code, error: error62.message }, [], true);
           if (error62 instanceof WorkflowRevisionError) return jsonTextResult({
             ok: false,
             ...error62.detail,

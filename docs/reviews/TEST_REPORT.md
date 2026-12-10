@@ -1,3 +1,24 @@
+# 第三十九轮：从保存分支到核对正式安装
+
+基线 `721f486d8f11436b2b4503721c341892d0f6522d`，本系列第 25 轮。按 Git 清单分区：466 条跟踪路径，其中源码 105、测试及夹具 280、脚本 23、文档 19、打包入口 7。其余包含 PowerShell 启动器、CI、清单与锁文件、资源、6 项示例文件、规则和技能。下面区分实际运行、源码核对、未覆盖条件；总数不是全平台覆盖率。
+
+| 审阅链路 | 可复验的结果和限制 |
+| --- | --- |
+| MCP/AI：`src/mcp/{server,tools,scoped-registry,call-scope,live-node-catalog,model-catalog-page,workflow-catalog,ui-bridge}`、`src/merged/{context,projection,receipts,guarded-ui,submissions}`、`mcp_config.json`、规则/技能及示例参数 | 真实 stdio 对照：旧版把 503 和异常列表都说成没有嵌入文件；设备实际登记的命名空间分类可列却不能选。新测试 `fresh25-mcp-{diagnostic-evidence,model-categories}` 区分真实空值、失败、超限和裁剪，验证修订游标继续前进、目录模式不会转成设备访问。响应限制分别应用于读取与投影。已有设备切换、合并工作室归属和批次重放测试继续验证旧证据不会冒充新选择。未扩大目录许可，也未模拟所有扩展。 |
+| 工作流：`src/workflows/{graph,convert,input-schema,params,analyze,conditioning,outputs,seed,connection-view,edge-draft,node-dependencies,transfer,skillpack}`、兼容图库、模板保存/参数页、`examples/` | 基线可在同一次调用的预检中排除不再使用的质量选项，正式保存时却写入失效字段。现以明确修改的位置和当前设备的**精确类**（每次至多 16 类）处理；不会为缺失必填值造默认、丢连接、丢显式输入或因获取定义失败而写入半成品。测试含先从 MP3 转 FLAC、再反向切换，以及首次导入的无子项 FLAC、修订检查、两种保存入口、无需设备的普通编辑。未带持久提示、没有已存子项且非已知内置类的任意第三方选择器不承诺都可识别。图连接/输出闭包、精确 Seed、旧式画布和预设往返用原有专项复核。 |
+| 运行：`src/comfyui/{client,ws-monitor,queue-readback,discovery,system-stats}`、`src/jobs/{job-manager,managed-batches,batch-terminal,text-retention}`、`src/store/store.ts`、共享终态证据与归档 | stock 的 `comfy_execution/progress.py` 只广播活动节点。旧版四节点图的输出曾显示总数 1/2/3；现在对照提交图，较窄帧不倒退已核对下界，缓存与完成证据不盲相加，动态展开的内部 ID 不扩大原图数。取消的 pending/running 路由分别重放在 GET 中断与 POST 后撤回；前者不写，后者按原任务核对回执。相邻专项覆盖挂载 HTTP、WS 重连、批次保留/暂停/待核对、多写方归档、异常和超限媒体。未把进度识别当成 GPU 时间估计。 |
+| Sidecar/旧工作室：`src/{sidecar,hooks}/main.ts`、`src/scoped/{configure,hook,service,engine,library}`（watcher、operator、broker、runtime、gate、store、transport）、`src/merged/{node-policy,receipts}`、`sidecars/comfyui-watcher/sidecar.json` | 原生接收夹具忽略 SIGTERM 时旧版先报停止、子进程尚在；现两条路径共用无 shell 的直接子进程调用，终止后等待关闭，未知交接不重试。不保证清理宿主另行派生的孙进程。旧授权 CLI 原来拒绝实际可用的 Unicode 类名，改为共用既有校验、仍需显式授权。分别核对关闭通知、绑定撤回、缺失接收器、旧 Hook 线索、失联任务只查精确历史。一次并行运行中旧有的 broker 强制退出接管夹具报 `Broker closed`，单独用基线及本轮重跑通过；不是已证实消除所有异常退出竞态。 |
+| UI：`src/ui/{studio,rpc,inline-card,device-queue,media,archive-thumbnails,workflow-editor,workflow-skill-editor,job-readback,job-text-output,submission-recovery,batch-readback}`、发布的两项 HTML，设置/内存、通知/上传、模板恢复、批次与归档动作 | Chromium 挂载发布页面：旧版清缓存未带设备、两按钮可重复派发、矛盾的设置回执清掉草稿；修后绑定设备和访问时段，区分未派发与未核实，拒绝并发发出。已有页面离开、队列切换、引用不同产物、图参数分多页等专项仍走真实浏览器。修改了原先用重复点击内存按钮“占满槽位”的测试夹具，改用测试宿主暂不回应的其他 RPC，并未在真实设备上重复触发自动发现；未删除对应的操作退场断言。模拟宿主不是正式 AGY 内嵌聊天测试。 |
+| 平台：`src/config/{updater,bundle-checksums,bundle-update,managed-backup,paths}`、`Install.ps1/Uninstall.ps1`、`scripts/{windows,verify}/*`、build/test/package、源码/安装包布局、CI、README/Windows 指南及宿主绑定 | 旧版在标准宿主目录内无收据时选择 `bundle`，真的替换了本地运行目录；还可能处理旧便携恢复日志。公开 configure 更新入口现在拒绝此类写入，不下载候选、不删除局部日志；受管目录遇到便携事务也保留供核对。官方直接安装到真实临时 profile（无包装收据）后，读取正确模式，确认拒绝更新，程序字节及宿主登记保持；从原 CLI 卸载。便携目录、Git 与有收据受管安装有各自独立回归。Windows CI 扩展了这一专项；没有把 Linux 跑 CI 命令当作实测 Windows。 |
+
+**CPU 与宿主分开验收。** 临时 HOME 内从安装 ZIP 用 Linux 正式 AGY CLI 1.5.28 安装，查唯一 MCP `comfyui`、规则 `AGENTS.md`、技能 `comfyui-studio`、Hook `comfyui-events`、启用状态与 verified/recognized 收据。默认安装不注册 Sidecar 定义。后续直接启动包内 MCP/Sidecar，**不通过 AGY 调用模型、不登录**；最后从临时 profile 卸载并重新查列表。
+
+- stock ComfyUI 0.48.0 CPU：只读诊断与直接 HTTP 一致（本环境 0 个 embeddings、72 个扩展），额外目录配置声明 `addon/custom-models`，按原类别读到 `nested/review.safetensors`，只是文件名夹具，未加载权重。四节点图终态只有一条历史，返回 29×19 PNG。音频模板保存时无提交；随后单独运行的 FLAC 图只新增一条历史，读取到 8,565 B 的 FLAC。示例 01/04/05 另有 PNG、WebM、FLAC 实物；没有运行依赖模型与自备媒体的 02/03。
+- Chromium 加载 stdio 返回的 Studio：两项内存动作均在显示的设备返回 HTTP 200、`acknowledged/not_checked`；设置值 42 获得一致回执。不是实际内存测量。单独在仅加载一个自写直通节点 `鲜色 (CPU)` 的 CPU 实例上，拒绝未授权→本地显式授予→一项成功、67×51 PNG→撤销后拒绝。Sidecar 的 WS 特性及停止心跳可见，未启动通知接收器。另将一项终态帧暂扣后，用原历史恢复批次，无新增重复提交。
+- 复跑用一台独立、初始无历史的 CPU 实例：按顺序执行 `node tests/real/fresh25-native-progress.mjs "$URL" "$INSTALL"`、`node tests/real/fresh25-workflow-saved-branches.mjs "$URL" "$INSTALL"`。只读目录专项 `fresh25-device-catalogs.mjs` 用相同参数，但须预先用 `--extra-model-paths-config` 登记上述类别和唯一的文件名夹具。`AGY_TEST_CLI=/绝对路径/agy node --test tests/real/fresh25-host-profile.mjs` 自建临时宿主目录。不宜把这些运行用例指向日常队列。
+
+**整套与交付。** Linux 的 Node 22.15.0 与 24.22.3 在独立源码副本、独立 profile、启用 Chromium 158.0.8127.0、正式 AGY 和真实回环 CPU 的条件下分别执行 `npm run verify`。每条线 1030 项：1022 通过，0 失败，0 取消，8 条件跳过（未提供相应的历史发布 ZIP/旧目录）。包含类型检查、重建、宿主严格验证、双 ZIP 文件及来源核对、两种布局各自解包启动 stdio。最终从干净本地提交打包，重验宿主登记与真实 CPU；从源码 ZIP 用两种 Node 各重建 7 个运行文件并逐字节核对。工具数保持 45、UI 资源 2。未验证真实 Windows Desktop、GPU 推理、AGY 聊天界面或实际通知送达。
+
 # 第三十八轮：从草稿的执行来源到最后一张真实产物
 
 本系列第 24 轮从干净基线 `b3f517e71f3fb81b326f8e8f7335b023bfa77fd0` 独立盘点 452 个跟踪路径：104 个源码路径、23 个脚本、267 个测试/夹具、7 个已构建入口、19 个文档，另有启动器、CI、根配置、规则/技能、示例和资源。审阅按下表中的调用链划分；源码清单与测试总数并不表示 Windows、GPU 或所有节点组合都实际运行过。

@@ -350,7 +350,9 @@ test('a failed post-action snapshot restarts the queue watch; wire contents stay
     if (view) capabilities.add(view);
     if (name === 'comfyui_ui_job_action' && args.action === 'free_memory_only') {
       mutation = true;
-      return { ok: true };
+      assert.equal(args.expectedComfyUrl, 'http://127.0.0.1:8188');
+      return { ok: true, action: args.action, comfyUrl: args.expectedComfyUrl,
+        receipt: { requestStatus: 'acknowledged', verificationStatus: 'not_checked' } };
     }
     if (name === 'comfyui_ui_state') {
       reads++;
@@ -359,7 +361,8 @@ test('a failed post-action snapshot restarts the queue watch; wire contents stay
         throw Error('Temporary snapshot interruption');
       }
       return {
-        revision: refused ? 'r2' : 'r1', ws: { connected: true }, settings: { language: 'zh-CN' },
+        revision: refused ? 'r2' : 'r1', ws: { connected: true },
+        settings: { language: 'zh-CN', comfyUrl: 'http://127.0.0.1:8188' },
         jobs: [job(refused ? 'after-refresh' : 'before-refresh')], assets: [], logs: [], workflows: [],
       };
     }

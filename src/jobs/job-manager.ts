@@ -7,7 +7,7 @@ import path from "node:path";
 import locks from "proper-lockfile";
 import { ComfyClientError, ComfyQueueIdentityError, ComfyQueueMutationError, type ComfyClient, type ComfyQueueResponse } from "../comfyui/client.js";
 import { pendingQueueOrder } from "../comfyui/queue-readback.js";
-import type { ComfyWsMonitor } from "../comfyui/ws-monitor.js";
+import type { ComfyWsEventMap, ComfyWsMonitor } from "../comfyui/ws-monitor.js";
 import { safePart, safeSub } from "../scoped/engine/transport.js";
 import {
   atomicWriteFile,
@@ -25,6 +25,7 @@ import type {
   ComfyJob,
   ComfyMediaRef,
   JobOutputMedia,
+  JobProgress,
   RunMode,
 } from "../shared/types.js";
 import type { NativeNoticePlan } from "../shared/types.js";
@@ -278,6 +279,19 @@ function terminalHistory(entry: any, promptId: string) {
 function canRecoverTerminalOutputs(job: ComfyJob) {
   return job.origin !== "external" && !job.archiveIndexOnly && !job.comfyEndpointInferred &&
     !!job.comfyUrl && !!job.clientId && !job.pendingPromptAck && job.submissionStatus !== "rejected";
+}
+
+function nativeNodeCount(progress: JobProgress, totalNodes: number | undefined, finished: number, newlyCached?: number) {
+  const previous = progress.nativeNodeCountEvidence;
+  const withinGraph = (n: number | undefined): n is number =>
+    typeof n === "number" && Number.isSafeInteger(n) && n >= 0 && (totalNodes === undefined || n <= totalNodes);
+  const cached = newlyCached ?? (withinGraph(previous?.cached) ? previous.cached : undefined);
+  // A narrower frame need not repeat previously witnessed nodes. Cache,
+  // finished and prior samples can overlap: retain their greatest proven
+  // lower bound, never sum them or seed from unverified historical counters.
+  const processed = Math.max(finished, cached ?? 0, withinGraph(previous?.processed) ? previous.processed : 0);
+  return { totalNodes, cachedNodeCount: cached, executedNodeCount: processed,
+    nativeNodeCountEvidence: { cached, processed } };
 }
 
 interface JobWaiter {
@@ -999,13 +1013,14 @@ export class JobManager extends EventEmitter {
       }
     });
 
-    this.ws.on("execution_cached", ({ promptId, nodes }) => {
+    this.ws.on("execution_cached", ({ promptId, nodes }: ComfyWsEventMap["execution_cached"][0]) => {
       const job = this.find(promptId);
       if (!job || isTerminal(job.status)) return;
+      const graph = job.promptGraph;
+      const cachedNodeCount = new Set(graph ? nodes.filter(id => Object.hasOwn(graph, id)) : nodes).size;
       job.progress = {
         ...job.progress,
-        cachedNodeCount: nodes.length,
-        executedNodeCount: nodes.length,
+        ...nativeNodeCount(job.progress, graph ? Object.keys(graph).length : job.progress.totalNodes, 0, cachedNodeCount),
       };
       this.persistAndNotify(job);
     });
@@ -1137,12 +1152,14 @@ export class JobManager extends EventEmitter {
       this.persistAndNotify(job);
     });
 
-    this.ws.on("progress_state", ({ promptId, nodes }) => {
+    this.ws.on("progress_state", ({ promptId, nodes }: ComfyWsEventMap["progress_state"][0]) => {
       const job = this.find(promptId);
       if (!job || isTerminal(job.status)) return;
-      const mapped: NonNullable<ComfyJob["progress"]["nodeStates"]> = {};
+      const mapped: NonNullable<ComfyJob["progress"]["nodeStates"]> = Object.create(null);
+      const graph = job.promptGraph;
       let finishedCount = 0;
-      const entries = Object.entries(nodes as Record<string, any>);
+      let active = false;
+      const entries = Object.entries(nodes);
       for (const [id, s] of entries) {
         if (!s || typeof s !== "object") continue;
         mapped[id] = {
@@ -1152,13 +1169,22 @@ export class JobManager extends EventEmitter {
           displayNodeId: s.display_node_id,
           realNodeId: s.real_node_id,
         };
-        if (s.state === "finished") finishedCount += 1;
+        if (s.state === "running") active = true;
+        if (s.state === "finished" && (!graph || Object.hasOwn(graph, id))) finishedCount += 1;
+      }
+      const resumed = active && job.status === "queued";
+      if (resumed) {
+        job.status = "running";
+        job.startedAt ||= new Date().toISOString();
       }
       job.progress = {
         ...job.progress,
+        ...(resumed ? { queuePosition: 0, label: "执行恢复中..." } : {}),
         nodeStates: mapped,
-        executedNodeCount: finishedCount,
-        totalNodes: entries.length || job.progress.totalNodes,
+        // Stock progress_state omits pending and cached nodes. It can also
+        // include expanded runtime IDs absent from the submitted graph.
+        // Count the graph, not the sample.
+        ...nativeNodeCount(job.progress, graph ? Object.keys(graph).length : job.progress.totalNodes, finishedCount),
       };
       this.persistAndNotify(job);
     });
@@ -1708,6 +1734,7 @@ export class JobManager extends EventEmitter {
     } catch (error) {
       const receipt = mutationWriteFailure(target, error);
       if (receipt.requestStatus === "not_sent" && !sameEndpoint()) receipt.reason = "endpoint_changed";
+      else if (receipt.requestStatus === "not_sent" && signal?.aborted) receipt.reason = "request_aborted";
       if (receipt.requestStatus === "unconfirmed" && sameEndpoint()) {
         // A normal terminal WS event may have independently arrived while a
         // write returned no usable acknowledgment. This confirms the job's
@@ -1766,7 +1793,7 @@ export class JobManager extends EventEmitter {
           if (current !== "running") return current ? observe("still_active", "target_still_active")
             : observe("inconclusive", "target_not_verified");
           try {
-            const canceled = await this.client.cancelRunningPrompt(job.promptId, beforeDispatch);
+            const canceled = await this.client.cancelRunningPrompt(job.promptId, beforeDispatch, signal);
             result = {action:canceled?"interrupted_running":"not_found",requestStatus:"acknowledged"};
           } catch (error) {
             const receipt = mutationWriteFailure(target,error);
@@ -2091,7 +2118,7 @@ export class JobManager extends EventEmitter {
         ...(stageChanged ? {
           currentNodeId: undefined, currentNodeTitle: undefined, currentNodeType: undefined,
           step: undefined, maxSteps: undefined, nodeStates: undefined, executedNodeCount: undefined,
-          cachedNodeCount: undefined, percent: null, isDeterminate: false,
+          cachedNodeCount: undefined, nativeNodeCountEvidence: undefined, percent: null, isDeterminate: false,
         } : {}),
         queuePosition,
         label: status === "running" ? stageChanged ? "执行恢复中..." : job.progress.label :

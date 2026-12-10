@@ -4,6 +4,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import locks from "proper-lockfile";
 import { atomic, dataHome } from "../scoped/service/common.js";
+import { validOperatorNodeClass as validName } from "../scoped/service/operator.js";
 import {
   LOCAL_NODE_CLASSES,
   nodeTrustMetadata,
@@ -14,11 +15,6 @@ import {
 import { assertAllowedComfyUrl, isLoopbackUrl } from "../comfyui/discovery.js";
 const policyFile = () =>
   path.join(dataHome(), "operator", "native-local-nodes-v1.json");
-const validName = (v: unknown): v is string =>
-  typeof v === "string" &&
-  v.trim() === v &&
-  /^[\p{L}\p{N}_][\p{L}\p{N}_ .:()/-]{0,159}$/u.test(v) &&
-  !["__proto__", "constructor", "prototype"].includes(v);
 type Grants = { version: 1; endpoints: Record<string, string[]> };
 async function readGrants(): Promise<Grants> {
   const f = policyFile();

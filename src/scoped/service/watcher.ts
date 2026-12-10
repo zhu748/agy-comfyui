@@ -1,50 +1,11 @@
-import { spawn } from "node:child_process";
+import { defaultAgentApi, invokeAgentApi, type AgentApiOutcome } from "./agent-api.js";
 import { watcherProjectAllowed } from "./classic-route.js";
 import { Broker } from "./broker.js";
 import { finalNotice, sleep, KEY, terminal } from "./common.js";
 import { validHostId } from "./operator.js";
-type Outcome =
-  | "accepted"
-  | "project-mismatch"
-  | "agentapi-missing"
-  | "host-refused"
-  | "timeout-or-interrupted"
-  | "route-unavailable";
-export function invokeScopedAgentApi(args: string[], signal: AbortSignal, timeoutMs = 8000): Promise<Outcome> {
-  return new Promise((resolve) => {
-    if (signal.aborted) return resolve("timeout-or-interrupted");
-    const p = spawn(process.platform === "win32" ? "agentapi.exe" : "agentapi", args, {
-      shell: false,
-      stdio: "ignore",
-      windowsHide: true,
-      signal,
-    });
-    const terminate = () => {
-      try { p.kill("SIGKILL"); } catch { /* child already exited */ }
-    };
-    const t = setTimeout(() => {
-      terminate();
-      resolve("timeout-or-interrupted");
-    }, timeoutMs);
-    t.unref();
-    p.once("error", (e) => {
-      clearTimeout(t);
-      if (signal.aborted) terminate();
-      resolve(
-        (e as NodeJS.ErrnoException).code === "ENOENT"
-          ? "agentapi-missing"
-          : signal.aborted
-            ? "timeout-or-interrupted"
-            : "host-refused",
-      );
-    });
-    p.once("close", (code) => {
-      clearTimeout(t);
-      resolve(
-        signal.aborted ? "timeout-or-interrupted" : code === 0 ? "accepted" : "host-refused",
-      );
-    });
-  });
+type Outcome = AgentApiOutcome | "project-mismatch" | "route-unavailable";
+export function invokeScopedAgentApi(args: string[], signal: AbortSignal, timeoutMs = 8000) {
+  return invokeAgentApi(defaultAgentApi, args, signal, timeoutMs);
 }
 export async function runScopedWatcher(signal: AbortSignal) {
   const broker = new Broker();

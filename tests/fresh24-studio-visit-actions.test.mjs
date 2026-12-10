@@ -131,3 +131,74 @@ test('Studio only hands a preset ZIP to the host for the workflow visit that req
   assert.equal(exports,2);
   assert.deepEqual(errors,[]);
 });
+
+test('queued Studio memory controls cannot drift to a different device',opts,async t=>{
+  const release=defer(t),started=defer(t);let endpoint='http://127.0.0.1:8188';
+  const batches=['d','e','f'].map(c=>({id:'batch_'+c.repeat(32),name:'Busy '+c,createdAt:'2026-01-01',
+    paused:false,canceled:false,waitingForDevice:false,entries:[{jobId:'job_'+c.repeat(32),status:'staged'}]}));
+  const {f,calls,errors}=await fixture(t,{snapshot:()=>({activeComfyUrl:endpoint,batches}),tool:async(name,args)=>{
+    if(name==='comfyui_batch_control'){await release.promise;return reply({batch:{id:args.batchId,paused:true}});}
+    started.resolve();
+    return reply({ok:true,action:args.action,comfyUrl:endpoint,receipt:{requestStatus:'acknowledged',verificationStatus:'not_checked'}});
+  }});
+  for(const c of ['d','e','f'])await visible(f.locator('.batch-card').filter({hasText:'Busy '+c}),'暂停提交').click();
+  await t.waitFor(()=>assert.equal(calls.length,3));
+  const memory=visible(f,'释放显存');
+  await memory.click();
+  endpoint='http://127.0.0.1:8189';
+  // Change the server endpoint before the old click can leave the iframe queue.
+  // The queued click must still carry the previously displayed endpoint.
+  release.resolve();
+  await started.promise;
+  assert.deepEqual(calls.at(-1),['comfyui_ui_job_action',{action:'free_memory',expectedComfyUrl:'http://127.0.0.1:8188'}]);
+  assert.deepEqual(errors,[]);
+});
+
+test('memory control only reports an exact acknowledgement and holds a single flight',opts,async t=>{
+  const sent=defer(t),release=defer(t);let wrong=true;
+  const endpoint='http://127.0.0.1:8188';
+  const {f,calls,errors}=await fixture(t,{tool:async(name,args)=>{
+    assert.equal(name,'comfyui_ui_job_action');
+    if(wrong){sent.resolve();await release.promise;}
+    return reply({ok:true,action:args.action,comfyUrl:wrong?'http://127.0.0.1:8189':endpoint,
+      receipt:{requestStatus:'acknowledged',verificationStatus:'not_checked'}});
+  }});
+  const cache=visible(f,'仅清缓存'),memory=visible(f,'释放显存');
+  await cache.click();await sent.promise;
+  assert.equal(await memory.isEnabled(),false);
+  assert.equal(await cache.isEnabled(),false);
+  assert.equal(calls.length,1);
+  release.resolve();
+  await f.getByText('未核实所选设备的内存操作响应；请先核对原设备。',{exact:true}).waitFor();
+  wrong=false;
+  await memory.click();
+  await f.getByText('ComfyUI 已响应内存操作请求；未验证显存或内存实际释放。',{exact:true}).waitFor();
+  assert.deepEqual(calls.map(([,a])=>a),[
+    {action:'free_memory_only',expectedComfyUrl:endpoint},{action:'free_memory',expectedComfyUrl:endpoint}
+  ]);
+  assert.deepEqual(errors,[]);
+});
+
+test('an unrelated settings receipt cannot clear or claim to save the edited draft',opts,async t=>{
+  let timeout=300, confirms=false;
+  const {f,calls,errors}=await fixture(t,{start:'settings',snapshot:()=>({
+    settings:{language:'zh-CN',defaultTimeoutSec:timeout},
+  }),tool:(name,args)=>{
+    assert.equal(name,'comfyui_ui_settings_action');
+    if(confirms)timeout=args.settings.defaultTimeoutSec;
+    return reply({ok:true,settings:{defaultTimeoutSec:timeout}});
+  }});
+  const field=f.getByRole('spinbutton');
+  const save=visible(f,'保存设置');
+  await field.fill('42');
+  await save.click();
+  await f.getByText('未核实这些设置已保存。已保留草稿，请先检查服务端设置。',{exact:true}).waitFor();
+  assert.equal(await field.inputValue(),'42');
+  assert.equal(await f.getByText('设置已保存。',{exact:true}).count(),0);
+  confirms=true;
+  await save.click();
+  await f.getByText('设置已保存。',{exact:true}).waitFor();
+  assert.deepEqual(calls.map(([,a])=>a),Array(2).fill({action:'save',settings:{defaultTimeoutSec:42}}));
+  assert.equal(await field.inputValue(),'42');
+  assert.deepEqual(errors,[]);
+});

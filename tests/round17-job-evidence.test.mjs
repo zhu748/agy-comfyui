@@ -113,7 +113,7 @@ test("native stdio survives malformed WS progress without assigning a terminal h
   const { call, seed, store, device } = await native(t, {
     onQueueSnapshot(q) { q.queue_pending.push(queueRow(pid, {client_id:"fixture-client", agy_job_id:id})); },
   });
-  seed();
+  seed({promptGraph:graph});
   await call("connect", { url: device.base, autoDetect: false });
   const sock = await until(() => device.sockets.values().next().value);
   const send = (type, data) => sock.send(JSON.stringify({type, data}));
@@ -133,6 +133,8 @@ test("native stdio survives malformed WS progress without assigning a terminal h
   });
   const latest = await call("get_job", {jobId:id});
   assert.equal(latest.job.status, "running");
+  assert.equal(latest.job.progress.totalNodes, 2, "MCP uses the submitted graph, not one visible progress row");
+  assert.equal(latest.job.progress.executedNodeCount, 1, "a progress frame does not erase earlier cache evidence");
   assert.equal(store.getJob(id).progress.cachedNodeCount, 1);
   assert.deepEqual(Object.keys(store.getJob(id).progress.nodeStates), ["1"]);
   assert.equal(store.getJob(id).historySignalAt, undefined);

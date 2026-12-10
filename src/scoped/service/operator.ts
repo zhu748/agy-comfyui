@@ -14,6 +14,11 @@ export const digest = (v: string) => createHash('sha256').update(v).digest('hex'
 export const newTicket = () => randomBytes(24).toString('hex');
 export const validHostId = (s: unknown): s is string =>
   typeof s === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,179}$/.test(s);
+export const validOperatorNodeClass = (v: unknown): v is string =>
+  typeof v === "string" &&
+  v.trim() === v &&
+  /^[\p{L}\p{N}_][\p{L}\p{N}_ .:()/-]{0,159}$/u.test(v) &&
+  !["__proto__", "constructor", "prototype"].includes(v);
 export async function readOperator(dir: string): Promise<Operator> {
   const file = path.join(dir, 'operator.json');
   const st = await fs.lstat(file).catch((e: NodeJS.ErrnoException) => {

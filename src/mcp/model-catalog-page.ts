@@ -2,6 +2,16 @@ import { createHmac } from 'node:crypto';
 
 export const modelCatalogRevision = /^[a-f0-9]{64}$/;
 const nameBudget = 4096;
+
+// ComfyUI uses registered category keys, not local paths. Its route accepts a
+// namespaced key as one percent-encoded segment. Preserve exact Unicode keys
+// while rejecting ambiguous dot/control/path forms.
+export function isCatalogModelType(value: string) {
+  if (!value.length || value.length > 256 || /[\\\x00-\x1f\x7f]/.test(value) ||
+      value.split('/').some(part => !part || part === '.' || part === '..')) return false;
+  try { encodeURIComponent(value); return true; }
+  catch { return false; }
+}
 const pageBudget = 60 * 1024;
 export const modelCatalogChanged = () => ({
   code:'MODEL_CATALOG_CHANGED',
@@ -27,7 +37,7 @@ export function modelCatalogPage(list:string[], query:CatalogQuery, scope:Catalo
   for(;i<hits.length&&i<offset+limit;i++){
     const name=hits[i],cost=Buffer.byteLength(JSON.stringify(name),'utf8')+1;
     // Omit an unreturnable name rather than advertise a truncated value that cannot be used.
-    if(cost>nameBudget || !name){omittedCount++;continue;}
+    if(cost>nameBudget || !name || (!type && !isCatalogModelType(name))){omittedCount++;continue;}
     if(bytes+cost>pageBudget)break;
     bytes+=cost;names.push(name);
   }

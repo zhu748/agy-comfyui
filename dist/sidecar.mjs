@@ -7310,16 +7310,31 @@ var ComfyClient = class {
     );
     return projectComfySystemStats(stats);
   }
-  async getFeatures(signal) {
+  async readDiagnostic(route, valid, timeoutMs, limit, signal) {
+    let bytes;
     try {
-      return await this.requestJson(
-        "/features",
-        { signal },
-        5e3
-      );
-    } catch {
-      return {};
+      const response = await this.requestRaw(route, { signal }, timeoutMs);
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {
+        });
+        signal?.throwIfAborted();
+        return { status: "unavailable", reason: "http_error", statusCode: response.status };
+      }
+      bytes = await readBounded(response, limit);
+    } catch (error) {
+      signal?.throwIfAborted();
+      return { status: "unavailable", reason: error instanceof ComfyResponseTooLargeError ? "response_too_large" : "read_failed" };
     }
+    signal?.throwIfAborted();
+    try {
+      const data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+      if (valid(data)) return { status: "available", data };
+    } catch {
+    }
+    return { status: "unavailable", reason: "invalid_response" };
+  }
+  async getFeatures(signal) {
+    return this.readDiagnostic("/features", (value) => value !== null && typeof value === "object" && !Array.isArray(value), 5e3, 128 * 1024, signal);
   }
   async getObjectInfo(nodeType, signal) {
     const route = nodeType ? `/object_info/${encodeURIComponent(nodeType)}` : "/object_info";
@@ -7456,18 +7471,18 @@ var ComfyClient = class {
     if (pending.length + running.length > 1 || live && guard.matchesRow?.(live) === false)
       throw new ComfyQueueIdentityError();
     if (pending.length) {
-      await this.queueMutation("/queue", { delete: [promptId] }, false, guard.beforeDispatch);
+      await this.queueMutation("/queue", { delete: [promptId] }, false, guard.beforeDispatch, guard.readSignal);
       return { action: "deleted_pending", requestStatus: "acknowledged" };
     }
     if (running.length) {
-      const canceled = await this.cancelRunningPrompt(promptId, guard.beforeDispatch);
+      const canceled = await this.cancelRunningPrompt(promptId, guard.beforeDispatch, guard.readSignal);
       return { action: canceled ? "interrupted_running" : "not_found", requestStatus: "acknowledged" };
     }
     return { action: "not_found", requestStatus: "not_needed" };
   }
   /** The device checks the prompt ID at dispatch, even if it just finished. */
-  async cancelRunningPrompt(promptId, beforeDispatch) {
-    return this.queueMutation("/api/jobs/" + encodeURIComponent(promptId) + "/cancel", {}, true, beforeDispatch);
+  async cancelRunningPrompt(promptId, beforeDispatch, signal) {
+    return this.queueMutation("/api/jobs/" + encodeURIComponent(promptId) + "/cancel", {}, true, beforeDispatch, signal);
   }
   async clearPendingQueue(beforeDispatch, signal) {
     await this.queueMutation("/queue", { clear: true }, false, beforeDispatch, signal);
@@ -7832,21 +7847,20 @@ var ComfyClient = class {
     }
     return {};
   }
+  readDiagnosticNames(route, signal) {
+    return this.readDiagnostic(
+      route,
+      (value) => Array.isArray(value) && value.every((name) => typeof name === "string" && name.length > 0),
+      8e3,
+      1024 * 1024,
+      signal
+    );
+  }
   async getEmbeddings(signal) {
-    try {
-      const data = await this.requestJson("/embeddings", { signal }, 8e3);
-      return Array.isArray(data) ? data.map(String) : [];
-    } catch {
-      return [];
-    }
+    return this.readDiagnosticNames("/embeddings", signal);
   }
   async getExtensions(signal) {
-    try {
-      const data = await this.requestJson("/extensions", { signal }, 8e3);
-      return Array.isArray(data) ? data.map(String) : [];
-    } catch {
-      return [];
-    }
+    return this.readDiagnosticNames("/extensions", signal);
   }
   async listUserDataWorkflows(requestSignal) {
     const selection = this.getEndpointSignal();
@@ -7999,6 +8013,7 @@ import { randomBytes as randomBytes2, createHash as createHash3 } from "node:cry
 import path7 from "node:path";
 var digest = (v) => createHash3("sha256").update(v).digest("hex");
 var validHostId = (s) => typeof s === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,179}$/.test(s);
+var validOperatorNodeClass = (v) => typeof v === "string" && v.trim() === v && /^[\p{L}\p{N}_][\p{L}\p{N}_ .:()/-]{0,159}$/u.test(v) && !["__proto__", "constructor", "prototype"].includes(v);
 async function readOperator(dir) {
   const file2 = path7.join(dir, "operator.json");
   const st = await fs7.lstat(file2).catch((e) => {
@@ -8905,7 +8920,6 @@ function validateWorkflow(raw, info, options = {}) {
 
 // src/merged/node-policy.ts
 var policyFile = () => path9.join(dataHome(), "operator", "native-local-nodes-v1.json");
-var validName = (v) => typeof v === "string" && v.trim() === v && /^[\p{L}\p{N}_][\p{L}\p{N}_ .:()/-]{0,159}$/u.test(v) && !["__proto__", "constructor", "prototype"].includes(v);
 async function readGrants() {
   const f = policyFile();
   try {
@@ -8914,7 +8928,7 @@ async function readGrants() {
       throw Error("\u672C\u673A\u8282\u70B9\u6388\u6743\u6587\u4EF6\u4E0D\u53EF\u8BFB\u53D6\u3002");
     const p = JSON.parse(await fs9.readFile(f, "utf8"));
     if (p?.version !== 1 || !record2(p.endpoints) || Object.entries(p.endpoints).some(
-      ([e, n]) => !isLoopbackUrl(e) || !Array.isArray(n) || n.length > 1024 || n.some((x) => !validName(x))
+      ([e, n]) => !isLoopbackUrl(e) || !Array.isArray(n) || n.length > 1024 || n.some((x) => !validOperatorNodeClass(x))
     ))
       throw Error("\u8282\u70B9\u6388\u6743\u6587\u4EF6\u683C\u5F0F\u65E0\u6548\uFF0C\u8BF7\u5728\u672C\u673A\u4FEE\u590D\u3002");
     return p;
@@ -9426,6 +9440,18 @@ function terminalHistory(entry, promptId) {
 }
 function canRecoverTerminalOutputs(job) {
   return job.origin !== "external" && !job.archiveIndexOnly && !job.comfyEndpointInferred && !!job.comfyUrl && !!job.clientId && !job.pendingPromptAck && job.submissionStatus !== "rejected";
+}
+function nativeNodeCount(progress, totalNodes, finished, newlyCached) {
+  const previous = progress.nativeNodeCountEvidence;
+  const withinGraph = (n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0 && (totalNodes === void 0 || n <= totalNodes);
+  const cached = newlyCached ?? (withinGraph(previous?.cached) ? previous.cached : void 0);
+  const processed = Math.max(finished, cached ?? 0, withinGraph(previous?.processed) ? previous.processed : 0);
+  return {
+    totalNodes,
+    cachedNodeCount: cached,
+    executedNodeCount: processed,
+    nativeNodeCountEvidence: { cached, processed }
+  };
 }
 var JobManager = class _JobManager extends EventEmitter2 {
   constructor(store, client, ws, archiveLimits = {}) {
@@ -10030,10 +10056,11 @@ var JobManager = class _JobManager extends EventEmitter2 {
     this.ws.on("execution_cached", ({ promptId, nodes }) => {
       const job = this.find(promptId);
       if (!job || isTerminal(job.status)) return;
+      const graph = job.promptGraph;
+      const cachedNodeCount = new Set(graph ? nodes.filter((id) => Object.hasOwn(graph, id)) : nodes).size;
       job.progress = {
         ...job.progress,
-        cachedNodeCount: nodes.length,
-        executedNodeCount: nodes.length
+        ...nativeNodeCount(job.progress, graph ? Object.keys(graph).length : job.progress.totalNodes, 0, cachedNodeCount)
       };
       this.persistAndNotify(job);
     });
@@ -10130,8 +10157,10 @@ var JobManager = class _JobManager extends EventEmitter2 {
     this.ws.on("progress_state", ({ promptId, nodes }) => {
       const job = this.find(promptId);
       if (!job || isTerminal(job.status)) return;
-      const mapped = {};
+      const mapped = /* @__PURE__ */ Object.create(null);
+      const graph = job.promptGraph;
       let finishedCount = 0;
+      let active2 = false;
       const entries = Object.entries(nodes);
       for (const [id, s] of entries) {
         if (!s || typeof s !== "object") continue;
@@ -10142,13 +10171,22 @@ var JobManager = class _JobManager extends EventEmitter2 {
           displayNodeId: s.display_node_id,
           realNodeId: s.real_node_id
         };
-        if (s.state === "finished") finishedCount += 1;
+        if (s.state === "running") active2 = true;
+        if (s.state === "finished" && (!graph || Object.hasOwn(graph, id))) finishedCount += 1;
+      }
+      const resumed = active2 && job.status === "queued";
+      if (resumed) {
+        job.status = "running";
+        job.startedAt ||= (/* @__PURE__ */ new Date()).toISOString();
       }
       job.progress = {
         ...job.progress,
+        ...resumed ? { queuePosition: 0, label: "\u6267\u884C\u6062\u590D\u4E2D..." } : {},
         nodeStates: mapped,
-        executedNodeCount: finishedCount,
-        totalNodes: entries.length || job.progress.totalNodes
+        // Stock progress_state omits pending and cached nodes. It can also
+        // include expanded runtime IDs absent from the submitted graph.
+        // Count the graph, not the sample.
+        ...nativeNodeCount(job.progress, graph ? Object.keys(graph).length : job.progress.totalNodes, finishedCount)
       };
       this.persistAndNotify(job);
     });
@@ -10642,6 +10680,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
     } catch (error) {
       const receipt = mutationWriteFailure(target, error);
       if (receipt.requestStatus === "not_sent" && !sameEndpoint()) receipt.reason = "endpoint_changed";
+      else if (receipt.requestStatus === "not_sent" && signal?.aborted) receipt.reason = "request_aborted";
       if (receipt.requestStatus === "unconfirmed" && sameEndpoint()) {
         this.store.syncIfModifiedExternally();
         const live = readLive();
@@ -10688,7 +10727,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
           const current = await verifyQueue();
           if (current !== "running") return current ? observe("still_active", "target_still_active") : observe("inconclusive", "target_not_verified");
           try {
-            const canceled = await this.client.cancelRunningPrompt(job.promptId, beforeDispatch);
+            const canceled = await this.client.cancelRunningPrompt(job.promptId, beforeDispatch, signal);
             result = { action: canceled ? "interrupted_running" : "not_found", requestStatus: "acknowledged" };
           } catch (error) {
             const receipt = mutationWriteFailure(target, error);
@@ -10958,6 +10997,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
           nodeStates: void 0,
           executedNodeCount: void 0,
           cachedNodeCount: void 0,
+          nativeNodeCountEvidence: void 0,
           percent: null,
           isDeterminate: false
         } : {},
@@ -11610,8 +11650,38 @@ async function issueNativeReceipt(store, jobId, scope) {
   return { receipt, expiresAt };
 }
 
-// src/scoped/service/watcher.ts
-import { spawn as spawn2 } from "node:child_process";
+// src/scoped/service/agent-api.ts
+import { spawn } from "node:child_process";
+var defaultAgentApi = process.platform === "win32" ? "agentapi.exe" : "agentapi";
+function invokeAgentApi(bin, args, signal, timeoutMs) {
+  return new Promise((resolve2) => {
+    if (signal.aborted) return resolve2("timeout-or-interrupted");
+    let child;
+    try {
+      child = spawn(bin, args, { shell: false, stdio: "ignore", windowsHide: true });
+    } catch {
+      return resolve2("host-refused");
+    }
+    let interrupted = false;
+    const terminate = () => {
+      interrupted = true;
+      child.kill("SIGKILL");
+    };
+    const timer = setTimeout(terminate, timeoutMs);
+    timer.unref();
+    const finish = (outcome) => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", terminate);
+      resolve2(outcome);
+    };
+    child.once("error", (err) => {
+      if (child.pid === void 0)
+        finish(interrupted ? "timeout-or-interrupted" : err.code === "ENOENT" ? "agentapi-missing" : "host-refused");
+    });
+    child.once("close", (code) => finish(interrupted ? "timeout-or-interrupted" : code === 0 ? "accepted" : "host-refused"));
+    signal.addEventListener("abort", terminate, { once: true });
+  });
+}
 
 // src/scoped/service/broker.ts
 var import_proper_lockfile7 = __toESM(require_proper_lockfile(), 1);
@@ -11854,7 +11924,7 @@ var EndpointGate = class {
 
 // src/scoped/service/runtime.ts
 import { EventEmitter as EventEmitter4 } from "node:events";
-import { spawn } from "node:child_process";
+import { spawn as spawn2 } from "node:child_process";
 import { createHash as createHash10, randomBytes as randomBytes4, createHmac } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 
@@ -15082,7 +15152,7 @@ var Runtime = class {
         if (a.openDirectory) {
           if (process.platform !== "win32") fail("\u6253\u5F00\u672C\u5730\u8F93\u51FA\u76EE\u5F55\u4EC5\u9002\u7528\u4E8E Windows\u3002");
           const explorer = path12.join(process.env.SystemRoot || "C:\\Windows", "explorer.exe");
-          const c = spawn(explorer, [dir], { shell: false, stdio: "ignore", windowsHide: true });
+          const c = spawn2(explorer, [dir], { shell: false, stdio: "ignore", windowsHide: true });
           await new Promise((ok, no) => {
             c.once("spawn", ok);
             c.once("error", no);
@@ -15439,39 +15509,7 @@ var Broker = class {
 
 // src/scoped/service/watcher.ts
 function invokeScopedAgentApi(args, signal, timeoutMs = 8e3) {
-  return new Promise((resolve2) => {
-    if (signal.aborted) return resolve2("timeout-or-interrupted");
-    const p = spawn2(process.platform === "win32" ? "agentapi.exe" : "agentapi", args, {
-      shell: false,
-      stdio: "ignore",
-      windowsHide: true,
-      signal
-    });
-    const terminate = () => {
-      try {
-        p.kill("SIGKILL");
-      } catch {
-      }
-    };
-    const t = setTimeout(() => {
-      terminate();
-      resolve2("timeout-or-interrupted");
-    }, timeoutMs);
-    t.unref();
-    p.once("error", (e) => {
-      clearTimeout(t);
-      if (signal.aborted) terminate();
-      resolve2(
-        e.code === "ENOENT" ? "agentapi-missing" : signal.aborted ? "timeout-or-interrupted" : "host-refused"
-      );
-    });
-    p.once("close", (code) => {
-      clearTimeout(t);
-      resolve2(
-        signal.aborted ? "timeout-or-interrupted" : code === 0 ? "accepted" : "host-refused"
-      );
-    });
-  });
+  return invokeAgentApi(defaultAgentApi, args, signal, timeoutMs);
 }
 async function runScopedWatcher(signal) {
   const broker = new Broker();
@@ -15524,7 +15562,6 @@ async function runScopedWatcher(signal) {
 }
 
 // src/sidecar/main.ts
-import { execFile } from "node:child_process";
 import fs15 from "node:fs";
 import path15 from "node:path";
 
@@ -15540,9 +15577,6 @@ function isMainModule(meta) {
     return false;
   }
 }
-
-// src/sidecar/main.ts
-import { promisify } from "node:util";
 
 // src/comfyui/ws-monitor.ts
 import { randomUUID as randomUUID7 } from "node:crypto";
@@ -17077,7 +17111,6 @@ var PluginStore = class {
 };
 
 // src/sidecar/main.ts
-var execFileAsync = promisify(execFile);
 var ComfySidecarDaemon = class {
   store;
   client;
@@ -17093,6 +17126,7 @@ var ComfySidecarDaemon = class {
   observed = /* @__PURE__ */ new Map();
   recovering = false;
   stopped = false;
+  noticeDeliveries = /* @__PURE__ */ new Set();
   stopSignal = new AbortController();
   watcher;
   wakeTimer;
@@ -17112,7 +17146,7 @@ var ComfySidecarDaemon = class {
     });
     this.jobManager = new JobManager(this.store, this.client, this.ws);
     this.batches = new ManagedBatches(this.store, this.jobManager, this.client, this.ws);
-    this.agentApiBin = options.agentApiBin || process.env.AGY_COMFYUI_AGENTAPI_BIN || "agentapi";
+    this.agentApiBin = options.agentApiBin || process.env.AGY_COMFYUI_AGENTAPI_BIN || defaultAgentApi;
     this.reconcileIntervalMs = options.reconcileIntervalMs ?? 5e3;
     this.staleRecoveryMs = options.staleRecoveryMs ?? 15e3;
     this.jobManager.on("job_completed", (job) => {
@@ -17269,11 +17303,20 @@ var ComfySidecarDaemon = class {
     const batchShutdown = this.batches.stop();
     this.ws.stop();
     this.writeHeartbeat(false);
-    return batchShutdown.then(() => {
+    return Promise.all([batchShutdown, Promise.allSettled(this.noticeDeliveries)]).then(() => {
       logger.info("sidecar", "agy-comfyui Sidecar stopped gracefully");
     });
   }
   async handleTerminalJob(job) {
+    const delivery = this.dispatchTerminalJob(job);
+    this.noticeDeliveries.add(delivery);
+    try {
+      return await delivery;
+    } finally {
+      this.noticeDeliveries.delete(delivery);
+    }
+  }
+  async dispatchTerminalJob(job) {
     const signal = this.stopSignal.signal;
     this.syncStore();
     if (job.notifiedAgent || this.store.getJob(job.id)?.notifiedAgent) {
@@ -17330,14 +17373,9 @@ var ComfySidecarDaemon = class {
     }
     const method = plan.mode === "sidecar_send_message" ? "send-message" : "new-conversation";
     const args = method === "send-message" ? [method, job.conversationId, promptText] : [method, promptText];
-    try {
-      await execFileAsync(this.agentApiBin, args, {
-        timeout: 15e3,
-        signal,
-        windowsHide: true
-      });
-    } catch (err) {
-      const missing = err?.code === "ENOENT";
+    const outcome = await invokeAgentApi(this.agentApiBin, args, signal, 15e3);
+    if (outcome !== "accepted") {
+      const missing = outcome === "agentapi-missing";
       const reason = missing ? "agentapi_missing" : "agentapi_exit_or_timeout";
       record4(missing ? "not_sent" : "unknown", reason);
       logger.warn("sidecar", "AgentAPI did not confirm delivery (not automatically retried).");

@@ -871,6 +871,8 @@ export function enrichWorkflowParamsLive(
     if (!Array.isArray(spec)) return param;
     const choices = resolveChoicesFromObjectInfoSpec(spec);
     const enriched = { ...param };
+    if (spec[0] === DYNAMIC_COMBO_V3) enriched.dynamicSelector = true;
+    else delete enriched.dynamicSelector;
     if (choices) enriched.choices = choices;
     else delete enriched.choices;
     const options = spec[1];
@@ -955,7 +957,7 @@ export function applyWorkflowParams(
     /** Internally selected, live-proven output subgraph; not an argument supplied by callers. */
     promptRoleGraph?: Record<string, any>;
   } = {},
-): { prompt: Record<string, any>; resolvedParams: Record<string, unknown> } {
+): { prompt: Record<string, any>; resolvedParams: Record<string, unknown>; writtenInputs: ReadonlyMap<string, ReadonlySet<string>> } {
   const prompt = structuredClone(baseApiPrompt);
   const resolvedParams: Record<string, unknown> = {};
   const specByKey = new Map(paramSpecs.map((s) => [s.key, s]));
@@ -1056,14 +1058,14 @@ export function applyWorkflowParams(
   for (const { nodeId, inputName, value } of pending.values()) {
     if (value !== randomSeedRequest) prompt[nodeId].inputs[inputName] = value;
   }
+  const byNode = new Map<string, Set<string>>();
+  for (const { nodeId, inputName } of pending.values()) {
+    const keys = byNode.get(nodeId) ?? new Set<string>();
+    keys.add(inputName);
+    byNode.set(nodeId, keys);
+  }
   const catalog = options.promptRoleCatalog;
   if (catalog) {
-    const byNode = new Map<string, Set<string>>();
-    for (const { nodeId, inputName } of pending.values()) {
-      const keys = byNode.get(nodeId) ?? new Set<string>();
-      keys.add(inputName);
-      byNode.set(nodeId, keys);
-    }
     for (const [nodeId, keys] of byNode) {
       const { class_type, inputs } = prompt[nodeId];
       if (!Object.hasOwn(catalog, class_type)) continue;
@@ -1083,5 +1085,5 @@ export function applyWorkflowParams(
     prompt[nodeId].inputs[inputName] = resolved;
     for (const key of keys) resolvedParams[key] = resolved;
   }
-  return { prompt, resolvedParams };
+  return { prompt, resolvedParams, writtenInputs: byNode };
 }

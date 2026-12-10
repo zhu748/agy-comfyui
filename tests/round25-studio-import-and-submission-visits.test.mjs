@@ -188,7 +188,7 @@ for (const action of ["import_zip", "import_json", "sync_all_comfy_userdata"]) {
   test(`Studio retires queued ${action} before host dispatch when its approval is no longer displayed`, opts, async t => {
     const release = gate(t);
     const {f, calls, errors} = await fixture(t, async (_name, args, state) => {
-      if (args.action === "free_memory_only") { await release.promise; return reply({}); }
+      if (args.action === "auto_detect") { await release.promise; return reply({selected:{url:api}}); }
       assert.equal(args.action, action);
       if (action === "sync_all_comfy_userdata") {
         assert.equal(args.expectedComfyUrl, api);
@@ -208,8 +208,8 @@ for (const action of ["import_zip", "import_json", "sync_all_comfy_userdata"]) {
       await paste(f).fill('{"1":{"class_type":"PreviewImage","inputs":{}}}');
       await click("导入并提取参数");
     };
-    for (let i=0;i<3;i++) await click("仅清缓存");
-    await t.waitFor(()=>assert.equal(calls.filter(call=>call.args.action==="free_memory_only").length,3));
+    for (let i=0;i<3;i++) await click("自动检测连接");
+    await t.waitFor(()=>assert.equal(calls.filter(call=>call.args.action==="auto_detect").length,3));
     if (action === "sync_all_comfy_userdata") {
       await button.click();
       assert.equal(await button.isDisabled(),true);

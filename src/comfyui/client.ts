@@ -14,6 +14,11 @@ export interface ComfyQueueResponse {
   queue_pending: Array<[number, string, unknown, unknown?, unknown?]>;
 }
 
+export type ComfyDiagnosticUnavailable =
+  | { status: "unavailable"; reason: "http_error"; statusCode: number }
+  | { status: "unavailable"; reason: "invalid_response" | "response_too_large" | "read_failed" | "output_budget" };
+export type ComfyDiagnosticRead<T> = { status: "available"; data: T } | ComfyDiagnosticUnavailable;
+
 export interface ComfyPromptResponse {
   prompt_id: string;
   number: number;
@@ -410,16 +415,32 @@ export class ComfyClient {
     return projectComfySystemStats(stats);
   }
 
-  async getFeatures(signal?: AbortSignal): Promise<Record<string, unknown>> {
+  private async readDiagnostic<T>(route: string, valid: (value: unknown) => value is T,
+    timeoutMs: number, limit: number, signal?: AbortSignal): Promise<ComfyDiagnosticRead<T>> {
+    let bytes: Buffer;
     try {
-      return await this.requestJson<Record<string, unknown>>(
-        "/features",
-        { signal },
-        5000,
-      );
-    } catch {
-      return {};
+      const response = await this.requestRaw(route, { signal }, timeoutMs);
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        signal?.throwIfAborted();
+        return { status: "unavailable", reason: "http_error", statusCode: response.status };
+      }
+      bytes = await readBounded(response, limit);
+    } catch (error) {
+      signal?.throwIfAborted();
+      return { status: "unavailable", reason: error instanceof ComfyResponseTooLargeError ? "response_too_large" : "read_failed" };
     }
+    signal?.throwIfAborted();
+    try {
+      const data: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+      if (valid(data)) return { status: "available", data };
+    } catch {/* An empty, invalid UTF-8 or non-JSON response is not a confirmed empty catalog. */}
+    return { status: "unavailable", reason: "invalid_response" };
+  }
+
+  async getFeatures(signal?: AbortSignal): Promise<ComfyDiagnosticRead<Record<string, unknown>>> {
+    return this.readDiagnostic("/features", (value): value is Record<string, unknown> =>
+      value !== null && typeof value === "object" && !Array.isArray(value), 5000, 128 * 1024, signal);
   }
 
   async getObjectInfo(nodeType?: string, signal?: AbortSignal): Promise<Record<string, any>> {
@@ -589,11 +610,11 @@ export class ComfyClient {
     if (pending.length + running.length > 1 || (live && guard.matchesRow?.(live) === false))
       throw new ComfyQueueIdentityError();
     if (pending.length) {
-      await this.queueMutation("/queue", { delete: [promptId] }, false, guard.beforeDispatch);
+      await this.queueMutation("/queue", { delete: [promptId] }, false, guard.beforeDispatch, guard.readSignal);
       return { action: "deleted_pending", requestStatus: "acknowledged" };
     }
     if (running.length) {
-      const canceled = await this.cancelRunningPrompt(promptId, guard.beforeDispatch);
+      const canceled = await this.cancelRunningPrompt(promptId, guard.beforeDispatch, guard.readSignal);
       return { action: canceled ? "interrupted_running" : "not_found", requestStatus: "acknowledged" };
     }
 
@@ -601,8 +622,8 @@ export class ComfyClient {
   }
 
   /** The device checks the prompt ID at dispatch, even if it just finished. */
-  async cancelRunningPrompt(promptId: string, beforeDispatch?: () => void): Promise<boolean> {
-    return this.queueMutation("/api/jobs/" + encodeURIComponent(promptId) + "/cancel", {}, true, beforeDispatch);
+  async cancelRunningPrompt(promptId: string, beforeDispatch?: () => void, signal?: AbortSignal): Promise<boolean> {
+    return this.queueMutation("/api/jobs/" + encodeURIComponent(promptId) + "/cancel", {}, true, beforeDispatch, signal);
   }
 
   async clearPendingQueue(beforeDispatch?: () => void, signal?: AbortSignal): Promise<void> {
@@ -1060,22 +1081,18 @@ export class ComfyClient {
     return {};
   }
 
-  async getEmbeddings(signal?: AbortSignal): Promise<string[]> {
-    try {
-      const data = await this.requestJson<unknown>("/embeddings", {signal}, 8000);
-      return Array.isArray(data) ? data.map(String) : [];
-    } catch {
-      return [];
-    }
+  private readDiagnosticNames(route: "/embeddings" | "/extensions", signal?: AbortSignal) {
+    return this.readDiagnostic(route, (value): value is string[] =>
+      Array.isArray(value) && value.every(name => typeof name === "string" && name.length > 0),
+    8000, 1024 * 1024, signal);
   }
 
-  async getExtensions(signal?: AbortSignal): Promise<string[]> {
-    try {
-      const data = await this.requestJson<unknown>("/extensions", {signal}, 8000);
-      return Array.isArray(data) ? data.map(String) : [];
-    } catch {
-      return [];
-    }
+  async getEmbeddings(signal?: AbortSignal): Promise<ComfyDiagnosticRead<string[]>> {
+    return this.readDiagnosticNames("/embeddings", signal);
+  }
+
+  async getExtensions(signal?: AbortSignal): Promise<ComfyDiagnosticRead<string[]>> {
+    return this.readDiagnosticNames("/extensions", signal);
   }
 
   async listUserDataWorkflows(requestSignal?: AbortSignal): Promise<string[]> {

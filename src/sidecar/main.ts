@@ -2,11 +2,10 @@ import { ManagedBatches } from "../jobs/managed-batches.js";
 import { issueNativeReceipt } from "../merged/receipts.js";
 import { runScopedWatcher } from "../scoped/service/watcher.js";
 import { captureNativeNoticePlan } from "../scoped/service/classic-route.js";
-import { execFile } from "node:child_process";
+import { defaultAgentApi, invokeAgentApi } from "../scoped/service/agent-api.js";
 import fs from "node:fs";
 import path from "node:path";
 import { isMainModule } from "../../scripts/windows/entrypoint.mjs";
-import { promisify } from "node:util";
 import { ComfyClient } from "../comfyui/client.js";
 import { selectBestComfyEndpoint } from "../comfyui/discovery.js";
 import { ComfyWsMonitor } from "../comfyui/ws-monitor.js";
@@ -15,8 +14,6 @@ import { JobManager } from "../jobs/job-manager.js";
 import { logger } from "../shared/logger.js";
 import type { ComfyJob, PluginSettings } from "../shared/types.js";
 import { PluginStore } from "../store/store.js";
-
-const execFileAsync = promisify(execFile);
 
 export interface SidecarRuntimeOptions {
   dataDir?: string;
@@ -40,6 +37,7 @@ export class ComfySidecarDaemon {
   private observed = new Map<string, { hash: string; at: number }>();
   private recovering = false;
   private stopped = false;
+  private readonly noticeDeliveries = new Set<Promise<unknown>>();
   private stopSignal = new AbortController();
   private watcher?: fs.FSWatcher;
   private wakeTimer?: NodeJS.Timeout;
@@ -60,7 +58,7 @@ export class ComfySidecarDaemon {
     });
     this.jobManager = new JobManager(this.store, this.client, this.ws);
     this.batches = new ManagedBatches(this.store, this.jobManager, this.client, this.ws);
-    this.agentApiBin = options.agentApiBin || process.env.AGY_COMFYUI_AGENTAPI_BIN || "agentapi";
+    this.agentApiBin = options.agentApiBin || process.env.AGY_COMFYUI_AGENTAPI_BIN || defaultAgentApi;
     this.reconcileIntervalMs = options.reconcileIntervalMs ?? 5000;
     this.staleRecoveryMs = options.staleRecoveryMs ?? 15_000;
 
@@ -246,12 +244,22 @@ export class ComfySidecarDaemon {
     const batchShutdown = this.batches.stop();
     this.ws.stop();
     this.writeHeartbeat(false);
-    return batchShutdown.then(() => {
+    return Promise.all([batchShutdown, Promise.allSettled(this.noticeDeliveries)]).then(() => {
       logger.info("sidecar", "agy-comfyui Sidecar stopped gracefully");
     });
   }
 
-  async handleTerminalJob(
+  async handleTerminalJob(job: ComfyJob): Promise<{ dispatched: boolean; method?: string; reason?: string }> {
+    const delivery = this.dispatchTerminalJob(job);
+    this.noticeDeliveries.add(delivery);
+    try {
+      return await delivery;
+    } finally {
+      this.noticeDeliveries.delete(delivery);
+    }
+  }
+
+  private async dispatchTerminalJob(
     job: ComfyJob,
   ): Promise<{ dispatched: boolean; method?: string; reason?: string }> {
     const signal = this.stopSignal.signal;
@@ -328,14 +336,9 @@ export class ComfySidecarDaemon {
     const method = plan.mode === "sidecar_send_message" ? "send-message" : "new-conversation";
     const args =
       method === "send-message" ? [method, job.conversationId!, promptText] : [method, promptText];
-    try {
-      await execFileAsync(this.agentApiBin, args, {
-        timeout: 15000,
-        signal,
-        windowsHide: true,
-      });
-    } catch (err) {
-      const missing = (err as NodeJS.ErrnoException)?.code === "ENOENT";
+    const outcome = await invokeAgentApi(this.agentApiBin, args, signal, 15000);
+    if (outcome !== "accepted") {
+      const missing = outcome === "agentapi-missing";
       const reason = missing ? "agentapi_missing" : "agentapi_exit_or_timeout";
       record(missing ? "not_sent" : "unknown", reason);
       logger.warn("sidecar", "AgentAPI did not confirm delivery (not automatically retried).");

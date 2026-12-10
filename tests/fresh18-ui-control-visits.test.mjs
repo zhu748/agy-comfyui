@@ -100,10 +100,9 @@ test("a Settings update quote and its queued apply cannot survive leaving and re
       if(args.watchMs && congested){heldWatch=true;await hold.promise;}
       return state(A,{revision:"state-revision"});
     }
-    if(name==="comfyui_ui_job_action"){
-      assert.ok(["free_memory_only","free_memory"].includes(args.action));
+    if(name==="comfyui_ui_settings_action" && args.action==="auto_detect"){
       await hold.promise;
-      return reply({});
+      return reply({selected:{url:A}});
     }
     assert.equal(name,"comfyui_ui_settings_action");
     if(args.action==="check_update")return proposed(String(++checks).repeat(40));
@@ -125,10 +124,10 @@ test("a Settings update quote and its queued apply cannot survive leaving and re
   await apply.click();
   await confirm.waitFor();
   congested=true;
-  await en(f,"GC Cache").click();
-  await en(f,"Free VRAM").click();
+  await en(f,"Auto-Detect").click();
+  await en(f,"Auto-Detect").click();
   await t.waitFor(()=>{
-    assert.equal(calls.filter(x=>x.name==="comfyui_ui_job_action").length,2);
+    assert.equal(calls.filter(x=>x.args.action==="auto_detect").length,2);
     assert.ok(heldWatch);
   });
   await confirm.click();
@@ -162,10 +161,10 @@ test("a media upload queued before a verified device switch never leaves Studio"
       if(rotate){await refresh.promise;returned=true;}
       return state(returned?B:A,{workflows:[flow]});
     }
-    if(name==="comfyui_ui_job_action"){
+    if(name==="comfyui_ui_settings_action" && args.action==="auto_detect"){
       maintenance++;
       await held.promise;
-      return reply({});
+      return reply({selected:{url:A}});
     }
     assert.equal(name,"comfyui_ui_workflow_action");
     assert.equal(args.action,"upload_media");
@@ -181,14 +180,14 @@ test("a media upload queued before a verified device switch never leaves Studio"
   // Fill two slots with maintenance calls. Fill the third with a controlled
   // state refresh. One older queued maintenance call receives its slot, so
   // Studio can accept device B before a fourth RPC (the old upload) gets one.
-  await en(f,"GC Cache").click();
-  await en(f,"Free VRAM").click();
+  await en(f,"Auto-Detect").click();
+  await en(f,"Auto-Detect").click();
   await t.waitFor(()=>assert.equal(maintenance,2));
   rotate=true;
   const prior=calls.filter(x=>x.name==="comfyui_ui_state").length;
   await navigate();
   await t.waitFor(()=>assert.ok(calls.filter(x=>x.name==="comfyui_ui_state").length>prior));
-  await en(f,"GC Cache").click();
+  await en(f,"Auto-Detect").click();
   await choose("retired.png");
   await en(f,"恢复原输入").waitFor();
   refresh.resolve();
@@ -310,10 +309,9 @@ test("Studio retires a queued manual attach on navigation and only dispatches a 
       if(args.watchMs && congested){heldWatch=true;await hold.promise;}
       return state(A,{revision:"live"});
     }
-    if(name==="comfyui_ui_job_action"){
-      assert.ok(["free_memory_only","free_memory"].includes(args.action));
+    if(name==="comfyui_ui_settings_action" && args.action==="auto_detect"){
       await hold.promise;
-      return reply({});
+      return reply({selected:{url:A}});
     }
     assert.equal(name,"comfyui_attach_job");
     assert.deepEqual(args,{promptId:"fresh-manual",expectedComfyUrl:A});
@@ -322,10 +320,10 @@ test("Studio retires a queued manual attach on navigation and only dispatches a 
   const target=f.getByLabel("ComfyUI prompt_id"), attach=en(f,"Attach existing job");
   await target.fill("stale-manual");
   congested=true;
-  await en(f,"GC Cache").click();
-  await en(f,"Free VRAM").click();
+  await en(f,"Auto-Detect").click();
+  await en(f,"Auto-Detect").click();
   await t.waitFor(()=>{
-    assert.equal(calls.filter(x=>x.name==="comfyui_ui_job_action").length,2);
+    assert.equal(calls.filter(x=>x.args.action==="auto_detect").length,2);
     assert.ok(heldWatch);
   });
   await attach.click();
@@ -358,10 +356,9 @@ test("a proven queue row cannot be attached from a closed drawer after a local R
         promptId:prior?"closed-row":"fresh-row",queueNumber:1,attachReceipt:prior?receipt:freshReceipt,
       }]});
     }
-    if(name==="comfyui_ui_job_action"){
-      assert.ok(["free_memory_only","free_memory"].includes(args.action));
+    if(name==="comfyui_ui_settings_action" && args.action==="auto_detect"){
       await hold.promise;
-      return reply({});
+      return reply({selected:{url:A}});
     }
     assert.equal(name,"comfyui_attach_job");
     assert.deepEqual(args,{promptId:"fresh-row",attachReceipt:freshReceipt});
@@ -374,10 +371,10 @@ test("a proven queue row cannot be attached from a closed drawer after a local R
   const attach=en(drawer,"Attach");
   await attach.waitFor();
   congested=true;
-  await en(f,"GC Cache").click();
-  await en(f,"Free VRAM").click();
+  await en(f,"Auto-Detect").click();
+  await en(f,"Auto-Detect").click();
   await t.waitFor(()=>{
-    assert.equal(calls.filter(x=>x.name==="comfyui_ui_job_action").length,2);
+    assert.equal(calls.filter(x=>x.args.action==="auto_detect").length,2);
     assert.ok(heldWatch);
   });
   await attach.click();
@@ -413,9 +410,9 @@ test("a queued Skill save cannot leave Studio after the workflow tab is retired"
       if(congested && args.watchMs){heldWatch=true;await held.promise;}
       return state(A,{revision:"skill-save",workflows:[skillFlow]});
     }
-    if(name==="comfyui_ui_job_action"){
+    if(name==="comfyui_ui_settings_action" && args.action==="auto_detect"){
       maintenance++;await held.promise;
-      return reply({});
+      return reply({selected:{url:A}});
     }
     assert.equal(name,"comfyui_ui_workflow_action");
     if(args.action==="read_skill")return reply({ok:true,content:"Original text"});
@@ -426,8 +423,8 @@ test("a queued Skill save cannot leave Studio after the workflow tab is retired"
   await t.waitFor(async()=>assert.equal(await skillText(f).inputValue(),"Original text"));
   await skillText(f).fill("Outdated draft");
   congested=true;
-  await en(f,"GC Cache").click();
-  await en(f,"Free VRAM").click();
+  await en(f,"Auto-Detect").click();
+  await en(f,"Auto-Detect").click();
   await t.waitFor(()=>assert.equal(maintenance,2));
   await t.waitFor(()=>assert.ok(heldWatch));
   await skillSave(f).click();
@@ -569,7 +566,7 @@ test("Studio retires queued row and batch rechecks after navigation and a new vi
       if(congested && args.watchMs){heldWatch=true;await held.promise;}
       return state(A,{revision:"active",jobs:[staleJob],batches:[staleBatch]});
     }
-    if(name==="comfyui_ui_job_action"){maintenance++;await held.promise;return reply({});}
+    if(name==="comfyui_ui_settings_action" && args.action==="auto_detect"){maintenance++;await held.promise;return reply({selected:{url:A}});}
     assert.equal(name,"comfyui_get_job");
     assert.equal(args.reconcile,true);
     return reply({job:{...staleJob,id:args.jobId},readback:{status:"inconclusive",reason:"prompt_not_observed",endpoint:A}});
@@ -578,8 +575,8 @@ test("Studio retires queued row and batch rechecks after navigation and a new vi
   await row.waitFor();
   await batch.waitFor();
   congested=true;
-  await en(f,"GC Cache").click();
-  await en(f,"Free VRAM").click();
+  await en(f,"Auto-Detect").click();
+  await en(f,"Auto-Detect").click();
   await t.waitFor(()=>assert.ok(heldWatch && maintenance===2));
   await row.click();
   await batch.click();
@@ -590,7 +587,7 @@ test("Studio retires queued row and batch rechecks after navigation and a new vi
   congested=false;
   held.resolve();
   // Obtain a telemetry round trip after the queued work drained.
-  await en(f,"GC Cache").click();
+  await en(f,"Auto-Detect").click();
   await t.waitFor(()=>assert.equal(maintenance,3));
   const probes=()=>calls.filter(call=>call.args.reconcile).map(call=>call.args.jobId);
   assert.deepEqual(probes(),[]);

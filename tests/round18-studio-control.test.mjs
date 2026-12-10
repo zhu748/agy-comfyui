@@ -185,3 +185,16 @@ test('Studio stops a restored batch at the reported entry and only looks up that
   assert.equal(lookups,3);
   assert.deepEqual(errors,[]);
 });
+
+test('Studio allows a receiptless host-profile check but never offers the portable apply action',opts,async t=>{
+  const {f,errors}=await fixture(t,{handler:(name,args)=>{
+    if(name==='comfyui_ui_state') return reply({ws:{connected:true},settings:{language:'en'},jobs:[],assets:[],logs:[],workflows:[]});
+    assert.equal(name,'comfyui_ui_settings_action');assert.equal(args.action,'check_update');
+    return reply({...proposed('main','c'.repeat(40)),installMode:'host-profile',commitCheckNote:'Update using the original installer.'});
+  }});
+  await f.getByRole('button',{name:'Settings',exact:true}).click();
+  await f.getByRole('button',{name:'Check Updates',exact:true}).click();
+  await f.getByText('Update using the original installer.',{exact:true}).waitFor();
+  assert.equal(await f.getByRole('button',{name:'Update plugin',exact:true}).count(),0);
+  assert.deepEqual(errors,[]);
+});

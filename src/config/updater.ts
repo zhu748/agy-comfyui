@@ -77,7 +77,7 @@ const MANAGED_SYNC_ENTRIES = [
   "TEST_REPORT.md",
 ];
 
-export type InstallMode = "git" | "managed" | "bundle";
+export type InstallMode = "git" | "managed" | "bundle" | "host-profile";
 export type UpdateReason = "version_newer" | "commit_ahead" | "commit_unknown" | "branch_changed" | "up_to_date" | "version_match_only" | "local_ahead";
 
 export interface LocalInstallInfo {
@@ -372,6 +372,16 @@ function inspectPluginRoot(pluginRoot: string, dataDir?: string): LocalInstallIn
   const gitDir = path.join(pluginRoot, ".git");
   const formal = officialCommit(currentVersion);
 
+  // Direct official-CLI installs and manual copies at the standard host path
+  // have no installer receipt. Neither ZIP checksums nor an embedded .git
+  // directory authorizes the portable updater to replace the host's files.
+  if (isReceiptlessHostProfile(pluginRoot)) {
+    const origin = readBuildOrigin(pluginRoot,currentVersion);
+    return {pluginRoot, installMode:"host-profile", currentVersion, isTestBuild:isTestVersion(currentVersion),
+      localCommitSha:origin.commit, localBranch:origin.branch, dirty:origin.dirty,
+      buildKind:buildKind(origin.commit,formal,origin.dirty), officialCommitSha:formal,
+      lastCheckedAt:stored?.lastCheckedAt, lastUpdatedAt:stored?.lastUpdatedAt};
+  }
   if (fs.existsSync(gitDir)) {
     let localCommitSha: string | undefined;
     let localBranch: string | undefined;
@@ -505,6 +515,11 @@ function isStandardManagedPath(root: string): boolean {
   } catch { return false; }
 }
 
+const hostProfileAdvice = "当前为宿主标准插件目录，没有受管安装收据；请用原安装方式升级。不要在此目录执行便携覆盖、受管卸载或自动恢复。";
+function isReceiptlessHostProfile(root: string): boolean {
+  return isStandardManagedPath(root) && !fs.lstatSync(path.join(root,"agy-comfyui.install-receipt.json"),{throwIfNoEntry:false})?.isFile();
+}
+
 // Quote paths for the documented native PowerShell or POSIX shell. An
 // installed parent directory may legitimately contain spaces or apostrophes.
 function commandPath(value: string): string {
@@ -512,6 +527,7 @@ function commandPath(value: string): string {
 }
 
 function buildManualCommands(info: LocalInstallInfo, branch: string, commit?: string): string[] {
+  if (info.installMode === "host-profile") return [hostProfileAdvice];
   if (info.installMode === "managed" && !isStandardManagedPath(info.pluginRoot))
     return ["当前目录不是本机配置中的标准受管安装；请从实际安装目录重新检测，不要在此副本执行受管卸载。"];
   // Point at the guarded local updater, not a bare uninstall or a recursive
@@ -617,6 +633,7 @@ async function checkUpdateForInstall(options: UpdateOptions, info: LocalInstallI
     commitCheckNote ??= `清单版本一致，但提交无法核实。请重新检查 ${branch} 分支。`;
   }
 
+  if (info.installMode === "host-profile") commitCheckNote = [commitCheckNote,hostProfileAdvice].filter(Boolean).join(" ");
   const checkedAt = new Date().toISOString();
   writeUpdateState(options.dataDir, { pluginRoot: info.pluginRoot, lastCheckedAt: checkedAt });
 
@@ -784,12 +801,19 @@ export async function applyPluginUpdate(options: UpdateOptions = {}): Promise<Up
   // two caller spellings (e.g. a Windows junction and its target) can hold two
   // different locks while renaming files in the same installation.
   root = fs.realpathSync(root);
+  if (isReceiptlessHostProfile(root)) throw Error(hostProfileAdvice);
   const release = await locks.lock(root, { realpath:false, stale:300000, retries:0,
     lockfilePath:root+".agy-comfyui-update.lock" });
   try {
     // This precedes version detection: a crash may have replaced plugin.json but
     // not the runtime, so "up to date" would otherwise leave a mixed install.
-    recoverBundleSwap(root, managedEntries);
+    if (isStandardManagedPath(root)) {
+      if (isReceiptlessHostProfile(root)) throw Error(hostProfileAdvice);
+      if (fs.lstatSync(path.join(root,BUNDLE_TRANSACTION_DIR),{throwIfNoEntry:false}))
+        throw Error("宿主插件目录存在便携更新恢复记录，已保留目录与记录；请核对原安装方式，未自动恢复。");
+    } else {
+      recoverBundleSwap(root, managedEntries);
+    }
     const manifest = JSON.parse(fs.readFileSync(path.join(root, "plugin.json"), "utf8"));
     if (manifest?.name !== UPDATE_REPO_NAME || typeof manifest.version !== "string" || !parseSemver(manifest.version))
       throw Error("当前安装的 plugin.json 不可核验，未更新。");
@@ -804,6 +828,7 @@ async function applyCheckedUpdate(options: UpdateOptions, root: string): Promise
       info.localCommitSha !== before.localCommitSha || info.localBranch !== before.localBranch ||
       info.dirty !== before.dirty || info.receiptSidecar !== before.receiptSidecar)
     throw Error("检测后本地安装已变化，未更新。请重新检查。");
+  if (info.installMode === "host-profile") throw Error(hostProfileAdvice);
   const { archiveUrl } = resolveUpdateEndpoints(options);
   const branch = check.branch;
   if (options.expectedCommitSha !== undefined &&

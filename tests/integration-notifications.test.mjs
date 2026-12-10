@@ -44,7 +44,9 @@ async function setup(t, bin) {
   const stub = path.join(root, "inert.cjs");
   await fs.writeFile(
     stub,
-    `if(['send-message','new-conversation'].includes(require('node:path').basename(process.argv[1]||''))){require('node:fs').appendFileSync(${JSON.stringify(logfile)},JSON.stringify(process.argv.slice(1))+'\\n');process.exit(${bin === "unknown" ? 7 : 0});}`,
+    bin === "stubborn"
+      ? `if (require('node:path').basename(process.argv[1] || '') === 'send-message') { process.on('SIGTERM', () => {}); require('node:fs').writeFileSync(${JSON.stringify(logfile)}, String(process.pid)); setInterval(() => {}, 1000); }`
+      : `if(['send-message','new-conversation'].includes(require('node:path').basename(process.argv[1]||''))){require('node:fs').appendFileSync(${JSON.stringify(logfile)},JSON.stringify(process.argv.slice(1))+'\\n');process.exit(${bin === "unknown" ? 7 : 0});}`,
   );
   process.env.NODE_OPTIONS = (old.NODE_OPTIONS || "") + " --require " + JSON.stringify(stub);
   const daemon = new ComfySidecarDaemon({
@@ -81,7 +83,7 @@ async function setup(t, bin) {
         (await fs.readFile(logfile, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).join(",") +
         "]",
     );
-  return { real, store, daemon, manager, submit, bind, set, lines };
+  return { real, store, daemon, manager, submit, bind, set, lines, logfile };
 }
 test("native submission snapshots local+UI consent: off→on, revoke→rebind, no-plan old records never send", async (t) => {
   const f = await setup(t);
@@ -165,4 +167,30 @@ test("a nonzero host exit is an ambiguous handoff, distinct from missing executa
   assert.equal(f.store.getJob(j.id).notificationDelivery.status, "unknown");
   assert.equal((await f.daemon.handleTerminalJob(end)).reason, "already_notified");
   assert.equal((await f.lines()).length, 1);
+});
+
+test("stopping the native Sidecar reaps a local receiver that ignores SIGTERM", { skip: process.platform === "win32" }, async (t) => {
+  const f = await setup(t, "stubborn");
+  await f.bind();
+  f.set(true);
+  const j = await f.submit();
+  const end = f.store.finishJob({ ...j, status: "completed" });
+  const delivery = f.daemon.handleTerminalJob(end);
+  let child;
+  try {
+    await until(async () => {
+      child = Number(await fs.readFile(f.logfile, "utf8").catch(() => ''));
+      return child > 0;
+    });
+    await f.daemon.stop();
+    assert.throws(() => process.kill(child, 0), { code: 'ESRCH' }, "Sidecar shutdown must not leave the receiver running");
+    assert.equal((await delivery).dispatched, false);
+    f.store.syncIfModifiedExternally();
+    const row = f.store.getJob(j.id);
+    assert.equal(row.notificationDelivery.status, "unknown", "interruption cannot prove whether the receiver acted");
+    assert.equal((await f.daemon.handleTerminalJob(row)).reason, "already_notified");
+  } finally {
+    if (child) try { process.kill(child, 'SIGKILL'); } catch {}
+    await delivery;
+  }
 });

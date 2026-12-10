@@ -91,7 +91,7 @@ test('Studio settings require fresh approval after a notification target change 
     started.resolve();
     await release.promise;
     settings={...settings,...args.settings};
-    return reply({ok:true});
+    return reply({ok:true,settings});
   }});
   await f.getByRole('button',{name:'设置',exact:true}).click();
   const mode=f.getByLabel(/任务完成通知策略/);

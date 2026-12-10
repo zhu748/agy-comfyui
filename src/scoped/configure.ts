@@ -3,7 +3,7 @@ import { configureDirectories } from "../merged/directory-policy.js";
 import { listNativeNodeGrants, setNativeNodeTrust, setNativeNodeTrusts } from "../merged/node-policy.js";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { withOperator, digest, newTicket, validHostId } from "./service/operator.js";
+import { withOperator, digest, newTicket, validHostId, validOperatorNodeClass } from "./service/operator.js";
 import { configureShared, createNativeBindTicket } from "./service/classic-route.js";
 import { fresh } from "./service/common.js";
 import { resolveDataDir } from "../config/paths.js";
@@ -170,7 +170,7 @@ async function main() {
       o.trustedClasses = (o.trustedClasses || []).filter((v) => v !== args["--untrust-node"]);
     if (args["--trust-node"]) {
       const n = String(args["--trust-node"]);
-      if (!/^[A-Za-z0-9_.: -]{1,160}$/.test(n)) throw Error("节点类名无效");
+      if (!validOperatorNodeClass(n)) throw Error("节点类名无效");
       o.trustedClasses = [...new Set([...(o.trustedClasses || []), n])];
     }
     if (args["--disable-notifications"] || args["--new-project"] || args["--bind-current"]) {

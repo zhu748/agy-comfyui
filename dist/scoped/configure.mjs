@@ -2075,9 +2075,59 @@ function configureDirectories(store, entries) {
 }
 
 // src/merged/node-policy.ts
+var import_proper_lockfile3 = __toESM(require_proper_lockfile(), 1);
+import { promises as fs7 } from "node:fs";
+import path7 from "node:path";
+
+// src/scoped/service/operator.ts
 var import_proper_lockfile2 = __toESM(require_proper_lockfile(), 1);
 import { promises as fs6 } from "node:fs";
+import { randomBytes as randomBytes2, createHash } from "node:crypto";
 import path6 from "node:path";
+var digest = (v) => createHash("sha256").update(v).digest("hex"), newTicket = () => randomBytes2(24).toString("hex"), validHostId = (s) => typeof s == "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,179}$/.test(s), validOperatorNodeClass = (v) => typeof v == "string" && v.trim() === v && /^[\p{L}\p{N}_][\p{L}\p{N}_ .:()/-]{0,159}$/u.test(v) && !["__proto__", "constructor", "prototype"].includes(v);
+async function readOperator(dir) {
+  let file2 = path6.join(dir, "operator.json"), st = await fs6.lstat(file2).catch((e) => {
+    if (e.code !== "ENOENT")
+      throw e;
+  });
+  if (st && (!st.isFile() || st.size > 256 * 1024)) throw Error("\u672C\u673A\u6388\u6743\u8BB0\u5F55\u4E0D\u53EF\u8BFB\u53D6\u3002");
+  let record2 = await json(file2, {});
+  if (!record2 || typeof record2 != "object" || Array.isArray(record2))
+    throw Error("\u672C\u673A\u6388\u6743\u8BB0\u5F55\u683C\u5F0F\u65E0\u6548\u3002");
+  let p = record2;
+  if ([
+    "conversation",
+    "outputDirectory",
+    "modelsDirectory",
+    "workflowsDirectory",
+    "ticketHash",
+    "projectId",
+    "workspaceDigest",
+    "bindingId"
+  ].some((k) => p[k] !== void 0 && typeof p[k] != "string") || p.binding !== void 0 && p.binding !== "new-session" && p.binding !== "existing-session" || p.ticketExpiry !== void 0 && !Number.isFinite(p.ticketExpiry) || p.trustedClasses !== void 0 && (!Array.isArray(p.trustedClasses) || p.trustedClasses.some((v) => typeof v != "string")))
+    throw Error("\u672C\u673A\u6388\u6743\u8BB0\u5F55\u683C\u5F0F\u65E0\u6548\u3002");
+  return p;
+}
+async function withOperatorLock(dir, action) {
+  let release = await import_proper_lockfile2.default.lock(dir, {
+    lockfilePath: path6.join(dir, "operator.lock"),
+    retries: { retries: 4, minTimeout: 20, maxTimeout: 80 },
+    stale: 5e3
+  });
+  try {
+    return await action();
+  } finally {
+    await release();
+  }
+}
+async function withOperator(k, action) {
+  let dir = path6.join(dataHome(), "studios", keyOf(k));
+  if (!(await fs6.stat(path6.join(dir, "state.json"))).isFile()) throw Error("\u5DE5\u4F5C\u5BA4\u4E0D\u5B58\u5728");
+  return withOperatorLock(dir, async () => {
+    let o = await readOperator(dir), result = await action(o);
+    return await atomic(path6.join(dir, "operator.json"), o), result;
+  });
+}
 
 // src/workflows/conditioning.ts
 var ZERO_CONDITIONING = "ConditioningZeroOut", conditioningRoutes = new Map([
@@ -2221,16 +2271,16 @@ var specs = {
 };
 
 // src/merged/node-policy.ts
-var policyFile = () => path6.join(dataHome(), "operator", "native-local-nodes-v1.json"), validName = (v) => typeof v == "string" && v.trim() === v && /^[\p{L}\p{N}_][\p{L}\p{N}_ .:()/-]{0,159}$/u.test(v) && !["__proto__", "constructor", "prototype"].includes(v);
+var policyFile = () => path7.join(dataHome(), "operator", "native-local-nodes-v1.json");
 async function readGrants() {
   let f = policyFile();
   try {
-    let st = await fs6.lstat(f);
-    if (!st.isFile() || st.size > 256 * 1024 || path6.relative(path6.resolve(f), await fs6.realpath(f)) !== "")
+    let st = await fs7.lstat(f);
+    if (!st.isFile() || st.size > 256 * 1024 || path7.relative(path7.resolve(f), await fs7.realpath(f)) !== "")
       throw Error("\u672C\u673A\u8282\u70B9\u6388\u6743\u6587\u4EF6\u4E0D\u53EF\u8BFB\u53D6\u3002");
-    let p = JSON.parse(await fs6.readFile(f, "utf8"));
+    let p = JSON.parse(await fs7.readFile(f, "utf8"));
     if (p?.version !== 1 || !record(p.endpoints) || Object.entries(p.endpoints).some(
-      ([e, n]) => !isLoopbackUrl(e) || !Array.isArray(n) || n.length > 1024 || n.some((x) => !validName(x))
+      ([e, n]) => !isLoopbackUrl(e) || !Array.isArray(n) || n.length > 1024 || n.some((x) => !validOperatorNodeClass(x))
     ))
       throw Error("\u8282\u70B9\u6388\u6743\u6587\u4EF6\u683C\u5F0F\u65E0\u6548\uFF0C\u8BF7\u5728\u672C\u673A\u4FEE\u590D\u3002");
     return p;
@@ -2250,13 +2300,13 @@ async function setNativeNodeTrust(className, trusted, endpoint = "http://127.0.0
 async function setNativeNodeTrusts(classNames, trusted, endpoint = "http://127.0.0.1:8188") {
   if (!classNames.length) throw Error("\u8BF7\u63D0\u4F9B\u81F3\u5C11\u4E00\u4E2A\u7CBE\u786E\u7684\u8282\u70B9\u7C7B\u540D\u3002");
   for (let className of classNames)
-    if (!validName(className))
+    if (!validOperatorNodeClass(className))
       throw Error("\u9700\u8981\u7CBE\u786E\u3001\u6709\u6548\u7684\u8282\u70B9\u7C7B\u540D\uFF0C\u4E0D\u80FD\u4F7F\u7528\u901A\u914D\u7B26\u3002");
-  let base = assertAllowedComfyUrl(endpoint, !1), f = policyFile(), dir = path6.dirname(f);
-  if (await fs6.mkdir(dir, { recursive: !0, mode: 448 }), path6.relative(path6.resolve(dir), await fs6.realpath(dir)) !== "")
+  let base = assertAllowedComfyUrl(endpoint, !1), f = policyFile(), dir = path7.dirname(f);
+  if (await fs7.mkdir(dir, { recursive: !0, mode: 448 }), path7.relative(path7.resolve(dir), await fs7.realpath(dir)) !== "")
     throw Error("\u8282\u70B9\u6388\u6743\u76EE\u5F55\u5DF2\u6539\u6307\u3002");
-  let unlock = await import_proper_lockfile2.default.lock(dir, {
-    lockfilePath: path6.join(dir, "native-local-nodes.lock"),
+  let unlock = await import_proper_lockfile3.default.lock(dir, {
+    lockfilePath: path7.join(dir, "native-local-nodes.lock"),
     retries: { retries: 8, minTimeout: 20, maxTimeout: 80 },
     stale: 5e3
   });
@@ -2274,56 +2324,6 @@ async function setNativeNodeTrusts(classNames, trusted, endpoint = "http://127.0
 // src/scoped/configure.ts
 import { promises as fs13 } from "node:fs";
 import path13 from "node:path";
-
-// src/scoped/service/operator.ts
-var import_proper_lockfile3 = __toESM(require_proper_lockfile(), 1);
-import { promises as fs7 } from "node:fs";
-import { randomBytes as randomBytes2, createHash } from "node:crypto";
-import path7 from "node:path";
-var digest = (v) => createHash("sha256").update(v).digest("hex"), newTicket = () => randomBytes2(24).toString("hex"), validHostId = (s) => typeof s == "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,179}$/.test(s);
-async function readOperator(dir) {
-  let file2 = path7.join(dir, "operator.json"), st = await fs7.lstat(file2).catch((e) => {
-    if (e.code !== "ENOENT")
-      throw e;
-  });
-  if (st && (!st.isFile() || st.size > 256 * 1024)) throw Error("\u672C\u673A\u6388\u6743\u8BB0\u5F55\u4E0D\u53EF\u8BFB\u53D6\u3002");
-  let record2 = await json(file2, {});
-  if (!record2 || typeof record2 != "object" || Array.isArray(record2))
-    throw Error("\u672C\u673A\u6388\u6743\u8BB0\u5F55\u683C\u5F0F\u65E0\u6548\u3002");
-  let p = record2;
-  if ([
-    "conversation",
-    "outputDirectory",
-    "modelsDirectory",
-    "workflowsDirectory",
-    "ticketHash",
-    "projectId",
-    "workspaceDigest",
-    "bindingId"
-  ].some((k) => p[k] !== void 0 && typeof p[k] != "string") || p.binding !== void 0 && p.binding !== "new-session" && p.binding !== "existing-session" || p.ticketExpiry !== void 0 && !Number.isFinite(p.ticketExpiry) || p.trustedClasses !== void 0 && (!Array.isArray(p.trustedClasses) || p.trustedClasses.some((v) => typeof v != "string")))
-    throw Error("\u672C\u673A\u6388\u6743\u8BB0\u5F55\u683C\u5F0F\u65E0\u6548\u3002");
-  return p;
-}
-async function withOperatorLock(dir, action) {
-  let release = await import_proper_lockfile3.default.lock(dir, {
-    lockfilePath: path7.join(dir, "operator.lock"),
-    retries: { retries: 4, minTimeout: 20, maxTimeout: 80 },
-    stale: 5e3
-  });
-  try {
-    return await action();
-  } finally {
-    await release();
-  }
-}
-async function withOperator(k, action) {
-  let dir = path7.join(dataHome(), "studios", keyOf(k));
-  if (!(await fs7.stat(path7.join(dir, "state.json"))).isFile()) throw Error("\u5DE5\u4F5C\u5BA4\u4E0D\u5B58\u5728");
-  return withOperatorLock(dir, async () => {
-    let o = await readOperator(dir), result = await action(o);
-    return await atomic(path7.join(dir, "operator.json"), o), result;
-  });
-}
 
 // src/scoped/service/classic-route.ts
 import { promises as fs8 } from "node:fs";
@@ -3252,6 +3252,22 @@ function inspectPluginRoot(pluginRoot, dataDir) {
   } catch {
   }
   let stored = readUpdateState(dataDir, pluginRoot), receiptFile = path12.join(pluginRoot, "agy-comfyui.install-receipt.json"), gitDir = path12.join(pluginRoot, ".git"), formal = officialCommit(currentVersion);
+  if (isReceiptlessHostProfile(pluginRoot)) {
+    let origin2 = readBuildOrigin(pluginRoot, currentVersion);
+    return {
+      pluginRoot,
+      installMode: "host-profile",
+      currentVersion,
+      isTestBuild: isTestVersion(currentVersion),
+      localCommitSha: origin2.commit,
+      localBranch: origin2.branch,
+      dirty: origin2.dirty,
+      buildKind: buildKind(origin2.commit, formal, origin2.dirty),
+      officialCommitSha: formal,
+      lastCheckedAt: stored?.lastCheckedAt,
+      lastUpdatedAt: stored?.lastUpdatedAt
+    };
+  }
   if (fs12.existsSync(gitDir)) {
     let localCommitSha, localBranch, dirty;
     try {
@@ -3353,10 +3369,15 @@ function isStandardManagedPath(root) {
     return !1;
   }
 }
+var hostProfileAdvice = "\u5F53\u524D\u4E3A\u5BBF\u4E3B\u6807\u51C6\u63D2\u4EF6\u76EE\u5F55\uFF0C\u6CA1\u6709\u53D7\u7BA1\u5B89\u88C5\u6536\u636E\uFF1B\u8BF7\u7528\u539F\u5B89\u88C5\u65B9\u5F0F\u5347\u7EA7\u3002\u4E0D\u8981\u5728\u6B64\u76EE\u5F55\u6267\u884C\u4FBF\u643A\u8986\u76D6\u3001\u53D7\u7BA1\u5378\u8F7D\u6216\u81EA\u52A8\u6062\u590D\u3002";
+function isReceiptlessHostProfile(root) {
+  return isStandardManagedPath(root) && !fs12.lstatSync(path12.join(root, "agy-comfyui.install-receipt.json"), { throwIfNoEntry: !1 })?.isFile();
+}
 function commandPath(value) {
   return "'" + value.replaceAll("'", process.platform === "win32" ? "''" : "'\\''") + "'";
 }
 function buildManualCommands(info, branch, commit) {
+  if (info.installMode === "host-profile") return [hostProfileAdvice];
   if (info.installMode === "managed" && !isStandardManagedPath(info.pluginRoot))
     return ["\u5F53\u524D\u76EE\u5F55\u4E0D\u662F\u672C\u673A\u914D\u7F6E\u4E2D\u7684\u6807\u51C6\u53D7\u7BA1\u5B89\u88C5\uFF1B\u8BF7\u4ECE\u5B9E\u9645\u5B89\u88C5\u76EE\u5F55\u91CD\u65B0\u68C0\u6D4B\uFF0C\u4E0D\u8981\u5728\u6B64\u526F\u672C\u6267\u884C\u53D7\u7BA1\u5378\u8F7D\u3002"];
   let configure = `node ${commandPath(path12.join(info.pluginRoot, "dist", "scoped", "configure.mjs"))}`;
@@ -3406,6 +3427,7 @@ async function checkUpdateForInstall(options, info) {
       } catch {
       }
   } else info.dirty && remoteCommitSha && info.installMode !== "git" ? (updateAvailable = !0, updateReason = "commit_ahead", commitCheckNote ??= "\u5F53\u524D\u5B89\u88C5\u5305\u7531\u542B\u672C\u5730\u4FEE\u6539\u7684\u6E90\u7801\u6784\u5EFA\u3002\u786E\u8BA4\u66F4\u65B0\u53EF\u5B89\u88C5\u5DF2\u6838\u5BF9\u7684\u5206\u652F\u5185\u5BB9\u3002") : (!info.localCommitSha || !remoteCommitSha) && (updateReason = "version_match_only", commitCheckNote ??= `\u6E05\u5355\u7248\u672C\u4E00\u81F4\uFF0C\u4F46\u63D0\u4EA4\u65E0\u6CD5\u6838\u5B9E\u3002\u8BF7\u91CD\u65B0\u68C0\u67E5 ${branch} \u5206\u652F\u3002`);
+  info.installMode === "host-profile" && (commitCheckNote = [commitCheckNote, hostProfileAdvice].filter(Boolean).join(" "));
   let checkedAt = (/* @__PURE__ */ new Date()).toISOString();
   return writeUpdateState(options.dataDir, { pluginRoot: info.pluginRoot, lastCheckedAt: checkedAt }), {
     ok: !0,
@@ -3518,7 +3540,7 @@ async function applyPluginUpdate(options = {}) {
       throw error;
     root = path12.resolve(target);
   }
-  root = fs12.realpathSync(root);
+  if (root = fs12.realpathSync(root), isReceiptlessHostProfile(root)) throw Error(hostProfileAdvice);
   let release = await import_proper_lockfile5.default.lock(root, {
     realpath: !1,
     stale: 3e5,
@@ -3526,7 +3548,12 @@ async function applyPluginUpdate(options = {}) {
     lockfilePath: root + ".agy-comfyui-update.lock"
   });
   try {
-    recoverBundleSwap(root, managedEntries);
+    if (isStandardManagedPath(root)) {
+      if (isReceiptlessHostProfile(root)) throw Error(hostProfileAdvice);
+      if (fs12.lstatSync(path12.join(root, BUNDLE_TRANSACTION_DIR), { throwIfNoEntry: !1 }))
+        throw Error("\u5BBF\u4E3B\u63D2\u4EF6\u76EE\u5F55\u5B58\u5728\u4FBF\u643A\u66F4\u65B0\u6062\u590D\u8BB0\u5F55\uFF0C\u5DF2\u4FDD\u7559\u76EE\u5F55\u4E0E\u8BB0\u5F55\uFF1B\u8BF7\u6838\u5BF9\u539F\u5B89\u88C5\u65B9\u5F0F\uFF0C\u672A\u81EA\u52A8\u6062\u590D\u3002");
+    } else
+      recoverBundleSwap(root, managedEntries);
     let manifest = JSON.parse(fs12.readFileSync(path12.join(root, "plugin.json"), "utf8"));
     if (manifest?.name !== UPDATE_REPO_NAME || typeof manifest.version != "string" || !parseSemver(manifest.version))
       throw Error("\u5F53\u524D\u5B89\u88C5\u7684 plugin.json \u4E0D\u53EF\u6838\u9A8C\uFF0C\u672A\u66F4\u65B0\u3002");
@@ -3539,6 +3566,7 @@ async function applyCheckedUpdate(options, root) {
   let before = inspectPluginRoot(root, options.dataDir), check = await checkUpdateForInstall(options, before), info = inspectPluginRoot(root, options.dataDir);
   if (info.currentVersion !== before.currentVersion || info.installMode !== before.installMode || info.localCommitSha !== before.localCommitSha || info.localBranch !== before.localBranch || info.dirty !== before.dirty || info.receiptSidecar !== before.receiptSidecar)
     throw Error("\u68C0\u6D4B\u540E\u672C\u5730\u5B89\u88C5\u5DF2\u53D8\u5316\uFF0C\u672A\u66F4\u65B0\u3002\u8BF7\u91CD\u65B0\u68C0\u67E5\u3002");
+  if (info.installMode === "host-profile") throw Error(hostProfileAdvice);
   let { archiveUrl } = resolveUpdateEndpoints(options), branch = check.branch;
   if (options.expectedCommitSha !== void 0 && (!COMMIT_ID.test(options.expectedCommitSha) || options.expectedCommitSha.toLowerCase() !== check.remoteCommitSha))
     throw Error(`\u68C0\u6D4B\u540E ${branch} \u7684\u76EE\u6807\u63D0\u4EA4\u5DF2\u53D8\u5316\u6216\u65E0\u6CD5\u786E\u8BA4\uFF0C\u8BF7\u91CD\u65B0\u68C0\u6D4B\u540E\u518D\u66F4\u65B0\u3002`);
@@ -3955,7 +3983,7 @@ async function main() {
     if (args["--untrust-node"] && args["--trust-node"]) throw Error("\u540C\u4E00\u6B21\u8C03\u7528\u53EA\u9009\u62E9\u4FE1\u4EFB\u6216\u64A4\u9500\u4FE1\u4EFB\u3002");
     if (args["--untrust-node"] && (o.trustedClasses = (o.trustedClasses || []).filter((v) => v !== args["--untrust-node"])), args["--trust-node"]) {
       let n = String(args["--trust-node"]);
-      if (!/^[A-Za-z0-9_.: -]{1,160}$/.test(n)) throw Error("\u8282\u70B9\u7C7B\u540D\u65E0\u6548");
+      if (!validOperatorNodeClass(n)) throw Error("\u8282\u70B9\u7C7B\u540D\u65E0\u6548");
       o.trustedClasses = [.../* @__PURE__ */ new Set([...o.trustedClasses || [], n])];
     }
     if ((args["--disable-notifications"] || args["--new-project"] || args["--bind-current"]) && (delete o.conversation, delete o.projectId, delete o.ticketHash, delete o.ticketExpiry, delete o.binding, delete o.workspaceDigest, o.bindingId = fresh()), args["--bind-current"]) {

@@ -132,3 +132,15 @@ test('scoped dispatch releases the operator grant lock before the device acknowl
   assert.equal(f.device.posts.length, 1);
   assert.equal((await f.call('find_submission', { idempotencyKey: 'post-awaiting-device-ack' })).found, true);
 });
+
+test('scoped configure grants/revokes an exact Unicode class advertised by the device', { timeout: 10000 }, async t => {
+  const f = await fixture(t, '鲜色 (CPU)');
+  await assert.rejects(f.run('no-local-grant'), /不在已审核的本地节点列表/);
+  assert.equal(f.device.posts.length, 0);
+  f.config('--trust-node');
+  assert.equal((await f.run('with-exact-grant')).job.status, 'queued');
+  assert.equal(f.device.posts.length, 1);
+  f.config('--untrust-node');
+  await assert.rejects(f.run('revoked'), /不在已审核的本地节点列表/);
+  assert.equal(f.device.posts.length, 1);
+});

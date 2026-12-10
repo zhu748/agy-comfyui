@@ -5,6 +5,7 @@ import { managedJobIdPattern } from "../jobs/batch-terminal.js";
 import type { SubmitJobOptions } from "../jobs/job-manager.js";
 import { parseWorkflowJson, seedInteger, seedValue, distinctSeeds, deviceSeedRange, randomSeedInRange } from "../workflows/seed.js";
 import { listOutputNodes, selectOutputGraph } from "../workflows/outputs.js";
+import { reconcileSavedBranchDefaults, savedBranchEdits, SavedBranchError } from "../workflows/saved-defaults.js";
 import {
   RESOURCE_MIME_TYPE,
   RESOURCE_URI_META_KEY,
@@ -26,7 +27,7 @@ import { edgeSaveProofs, isEdgeSaveProof } from "./edge-save-proof.js";
 import { leadingPendingQueue, projectedQueueNumber, QUEUE_READBACK_LIMITS, summarizeQueueGraph } from "../comfyui/queue-readback.js";
 import { readLocalNodeCandidates } from "./node-catalog-snapshot.js";
 import { isCatalogClass, liveNodeCatalog, nodeCatalogChanged } from "./live-node-catalog.js";
-import { modelCatalogChanged, modelCatalogPage, modelCatalogRevision } from "./model-catalog-page.js";
+import { isCatalogModelType, modelCatalogChanged, modelCatalogPage, modelCatalogRevision } from "./model-catalog-page.js";
 import { hasRetrySource } from "./retry-source.js";
 import { localReservationEntries } from "./submission-readback.js";
 import { callScope,visibleAsset,visibleJob } from "./call-scope.js";
@@ -41,6 +42,7 @@ import { ExternalAttachSelectionError, JobWaitTimeoutError, extractMediaRefsFrom
 import { logger } from "../shared/logger.js";
 import { formatJobTextView } from "../shared/job-text-view.js";
 import { nodeChoicePage, projectNodeSchema } from "./node-choice-page.js";
+import { projectDiagnosticFeatures, projectDiagnosticNames } from "./system-diagnostics.js";
 import { jobTextViewSchema } from "./job-text-schema.js";
 import type { ComfyJob, PluginSettings, WorkflowRecord } from "../shared/types.js";
 import { WorkflowRevisionConflictError, WorkflowVariantStoreError, type PluginStore } from "../store/store.js";
@@ -616,22 +618,6 @@ function effectiveVariant(row: PreparedVariant, catalog: Record<string, any> | u
   return {...row,effective};
 }
 
-function setWorkflowDefaults(workflow: WorkflowRecord, values: Record<string, unknown>) {
-  const previous = workflow.apiPrompt;
-  const { prompt } = configuredPrompt(previous, workflow.params, values);
-  workflow.apiPrompt = prompt;
-  workflow.params = workflow.params.map(param => {
-    const before = previous[param.nodeId]?.inputs?.[param.inputName];
-    const after = prompt[param.nodeId]?.inputs?.[param.inputName];
-    return Object.is(before, after) ? param : { ...param, currentValue: after };
-  });
-  workflow.loadArea = workflow.loadArea.map(slot => {
-    const value = prompt[slot.nodeId]?.inputs?.[slot.inputName];
-    return typeof value === "string" ? { ...slot, filename: value } : slot;
-  });
-  workflow.verified = false;
-}
-
 function extendVariant(row: PreparedVariant, specs: WorkflowRecord['params'], values: Record<string, unknown>): PreparedVariant {
   if (row.issue || !row.configured || !Object.keys(values).length) return row;
   // Apply only the next layer. In particular never run the user's original
@@ -646,7 +632,7 @@ function extendVariant(row: PreparedVariant, specs: WorkflowRecord['params'], va
     const inputs = configured.prompt[direct[1]].inputs;
     if (Object.hasOwn(inputs, direct[2])) resolvedParams[key] = inputs[direct[2]];
   }
-  return {index:row.index,redactedSeeds:row.redactedSeeds,configured:{prompt:configured.prompt,resolvedParams}};
+  return {index:row.index,redactedSeeds:row.redactedSeeds,configured:{...configured,resolvedParams}};
 }
 
 function prepareWorkflowVariants(base: Record<string, any>, specs: WorkflowRecord['params'], args: VariantInput,
@@ -855,6 +841,40 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       staleReply:()=>jsonTextResult({code:"COMFY_READBACK_CHANGED",expectedComfyUrl:endpoint,currentComfyUrl:ctx.client.getBaseUrl(),
         error:"读取期间设备选择已变化；请核对设备后重新读取。"},[],true),
     };
+  }
+
+  async function setWorkflowDefaults(workflow: WorkflowRecord, values: Record<string, unknown>, signal: AbortSignal) {
+    const previous = workflow.apiPrompt;
+    const { prompt, writtenInputs } = configuredPrompt(previous, workflow.params, values);
+    const candidates = savedBranchEdits(previous, prompt, writtenInputs, workflow.params);
+    const catalog: Record<string, unknown> = Object.create(null);
+    if (candidates.size) {
+      const target = readbackSelection();
+      const classes = [...new Set([...candidates.values()].map(({ node }) => node.class_type))];
+      if (classes.length > 16 || classes.some(cls => !isCatalogClass(cls)))
+        throw new SavedBranchError("WORKFLOW_BRANCH_CATALOG_UNAVAILABLE", "请分批核对带分支选项的节点。尚未保存。");
+      const request = AbortSignal.any([target.signal(signal), AbortSignal.timeout(5000)]);
+      const results = await Promise.all(classes.map(async cls =>
+        [cls, await ctx.client.getObjectInfo(cls, request).catch(() => undefined)] as const));
+      signal.throwIfAborted();
+      if (target.changed())
+        throw new SavedBranchError("COMFY_READBACK_CHANGED", "核对分支期间设备选择已变化。尚未保存。");
+      for (const [cls, info] of results) if (info && Object.hasOwn(info, cls)) catalog[cls] = info[cls];
+    }
+    const retired = reconcileSavedBranchDefaults(candidates, catalog);
+    workflow.apiPrompt = prompt;
+    workflow.params = enrichWorkflowParamsLive(workflow.params.flatMap(param => {
+      if (retired.get(param.nodeId)?.has(param.inputName)) return [];
+      const before = previous[param.nodeId]?.inputs?.[param.inputName];
+      const after = prompt[param.nodeId]?.inputs?.[param.inputName];
+      return [Object.is(before, after) ? param : { ...param, currentValue: after }];
+    }), catalog, prompt);
+    workflow.loadArea = workflow.loadArea.flatMap(slot => {
+      if (retired.get(slot.nodeId)?.has(slot.inputName)) return [];
+      const value = prompt[slot.nodeId]?.inputs?.[slot.inputName];
+      return [typeof value === "string" ? { ...slot, filename: value } : slot];
+    });
+    workflow.verified = false;
   }
 
   function requestWebSocketReconnect(target: ReturnType<typeof readbackSelection>, signal: AbortSignal) {
@@ -1487,7 +1507,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "ComfyUI System & Queue Info",
       description:
-        "Inspect local ComfyUI GPU/VRAM/RAM stats, server version, queue counts, WebSocket status, active agy-comfyui job counts, and optional bounded logs/extensions/embeddings. Pin expectedComfyUrl to check the reviewed device.",
+        "Inspect local ComfyUI GPU/VRAM/RAM stats, server version, queue counts, WebSocket status, active agy-comfyui job counts, and optional bounded logs/extensions/embeddings. Pin expectedComfyUrl to check the reviewed device. Per-route diagnosticReadbacks distinguish unavailable data from confirmed empty responses and indicate when lists are truncated.",
       annotations: { readOnlyHint: true, openWorldHint: false },
       inputSchema: z.strictObject({
         includeQueueDetails: z.boolean().optional().default(false),
@@ -1505,15 +1525,15 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       const [stats, features, queue, logs, embeddings, extensions] = await Promise.all([
         ctx.client.getSystemStats(signal), ctx.client.getFeatures(signal), ctx.client.getQueue(signal),
         includeLogs ? ctx.client.getLogs(signal).catch(() => undefined) : undefined,
-        includeEmbeddings ? ctx.client.getEmbeddings(signal).catch(() => []) : undefined,
-        includeExtensions ? ctx.client.getExtensions(signal).catch(() => []) : undefined,
+        includeEmbeddings ? ctx.client.getEmbeddings(signal) : undefined,
+        includeExtensions ? ctx.client.getExtensions(signal) : undefined,
       ]).catch(error=>{
         extra.signal.throwIfAborted();
         if(!target.changed())throw error;
         return [] as const;
       });
       extra.signal.throwIfAborted();
-      if(target.changed()||!queue)return target.staleReply();
+      if(target.changed()||!queue||!features)return target.staleReply();
       const jobs = ctx.store.listJobs().filter(j=>visibleJob(j)&&(!j.comfyUrl||j.comfyUrl===endpoint));
       const jobsByPrompt = new Map(jobs.filter(job => job.comfyUrl === endpoint && !job.comfyEndpointInferred)
         .map(job => [job.promptId, job]));
@@ -1555,14 +1575,21 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         } else if(logs?.raw)extras.logs={raw:logs.raw.slice(-8192),...(logs.raw.length>8192?{truncated:true}:{})};
         else extras.logs={unavailable:true};
       }
-      if (embeddings) extras.embeddings = embeddings.slice(0, 200);
-      if (extensions) extras.extensions = extensions.slice(0, 200);
+      const caps = projectDiagnosticFeatures(features);
+      const diagnosticReadbacks: Record<string, unknown> = { features: caps.readback };
+      for (const [key, result] of [['embeddings', embeddings], ['extensions', extensions]] as const) {
+        if (!result) continue;
+        const projected = projectDiagnosticNames(result);
+        diagnosticReadbacks[key] = projected.readback;
+        if (projected.data !== undefined) extras[key] = projected.data;
+      }
 
       return jsonTextResult({
         url: endpoint,
         ws: ctx.ws.getStatus(),
         systemStats: stats,
-        features,
+        features: caps.data,
+        diagnosticReadbacks,
         queue: {
           runningCount: queue.queue_running?.length || 0,
           pendingCount: queue.queue_pending?.length || 0,
@@ -1722,11 +1749,11 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "List Local ComfyUI Models",
       description:
-        "List model folders (omit type) or exact model names in one folder. Use nextOffset to continue; for live ComfyUI, send the previous revision as expectedRevision with the same type and search so you do not mix devices or changed model lists.",
+        "List model categories (omit type) or exact model names in one category. Use nextOffset to continue; for live ComfyUI, send the previous revision as expectedRevision with the same type and search so you do not mix devices or changed model lists.",
       annotations: { readOnlyHint: true, openWorldHint: false },
       inputSchema: z.strictObject({
         fromDirectory: z.boolean().optional().describe("Only on explicit request: list names in the operator-granted local models directory instead of querying ComfyUI (one level, never reads model binaries)"),
-        type: z.string().min(1).max(256).refine(v=>v!=='.'&&v!=='..'&&!/[\\/\x00-\x1f\x7f]/.test(v)).optional().describe("One exact model folder name, e.g. checkpoints, loras, vae, diffusion_models"),
+        type: z.string().refine(isCatalogModelType).optional().describe("Exact category key from a live device, e.g. checkpoints or addon/custom-models. With fromDirectory, select one local folder name."),
         search: z.string().max(512).optional().describe("Optional case-insensitive substring filter"),
         offset:z.number().int().min(0).max(1000000).optional().default(0),
         limit: z.number().int().min(1).max(300).optional().default(80),
@@ -1740,6 +1767,9 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         if(expectedRevision!==undefined||expectedComfyUrl!==undefined)
           return jsonTextResult({code:'MODEL_CATALOG_OPTION_CONFLICT',
             error:'Device and live catalog pins do not apply to an operator-granted directory.'},[],true);
+        if(type?.includes('/'))
+          return jsonTextResult({code:'MODEL_CATALOG_DIRECTORY_TYPE_INVALID',
+            error:'An operator-granted models directory requires exactly one folder name. Namespaced category keys are only for live ComfyUI.'},[],true);
         ctx.store.syncIfModifiedExternally();
         return jsonTextResult(listDirectoryModels(ctx.store,type,search,offset,limit));
       }
@@ -2193,7 +2223,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         params: z.record(z.string(), z.unknown()).optional(),
       }),
     },
-    async ({ workflowId, expectedWorkflowUpdatedAt, name, category, tags, description, notes, params }) => {
+    async ({ workflowId, expectedWorkflowUpdatedAt, name, category, tags, description, notes, params }, extra) => {
       validateSkillReferenceImports(notes, undefined);
       ctx.store.syncIfModifiedExternally();
       let wf: WorkflowRecord | undefined;
@@ -2213,7 +2243,13 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         return jsonTextResult({ error: `Workflow "${workflowId}" not found.` }, [], true);
       }
       const expectedUpdatedAt = wf.updatedAt;
-      if (params && Object.keys(params).length > 0) setWorkflowDefaults(wf, params);
+      try {
+        if (params && Object.keys(params).length > 0) await setWorkflowDefaults(wf, params, extra.signal);
+        extra.signal.throwIfAborted();
+      } catch (error) {
+        if (error instanceof SavedBranchError) return jsonTextResult({ok:false,code:error.code,error:error.message},[],true);
+        throw error;
+      }
       if (name !== undefined) wf.name = name;
       if (category !== undefined) wf.category = category;
       if (tags !== undefined) wf.tags = tags;
@@ -3794,7 +3830,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           const wf=expected!==undefined ? pinnedWorkflow(ctx.store,expected,args.workflowId,args.jsonText!==undefined) : ctx.store.getWorkflow(args.workflowId!,true);
           if (!wf) return jsonTextResult({ error: "Workflow not found." }, [], true);
           const expectedUpdatedAt=expected??wf.updatedAt;
-          if (Object.keys(args.params).length) setWorkflowDefaults(wf, args.params);
+          if (Object.keys(args.params).length) await setWorkflowDefaults(wf, args.params, extra.signal);
           wf.updatedAt = new Date().toISOString();
           extra.signal.throwIfAborted();
           let saved: WorkflowRecord;
@@ -3811,6 +3847,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           return jsonTextResult({ok:true,workflow:expected!==undefined?{id:saved.id,updatedAt:saved.updatedAt}:
             summarizeWorkflowForUi(saved,listSkillPackFiles(ctx.store.paths.skillsDir,saved.id))});
         } catch(error) {
+          if(error instanceof SavedBranchError)return jsonTextResult({ok:false,code:error.code,error:error.message},[],true);
           if(error instanceof WorkflowRevisionError)return jsonTextResult({ok:false,...error.detail,
             error:error.detail.code==='WORKFLOW_REVISION_MISMATCH'?'已保存工作流已编辑或删除；未保存本次参数。':error.detail.error,
             nextStep:'重新读取当前版本并检查编辑内容，然后重新保存。'},[],true);
