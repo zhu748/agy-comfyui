@@ -1,4 +1,4 @@
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 
 // Saved-workflow listings are inventories, not copies of saved parameters.
 // Keep exact actionable identifiers; never replace an oversized key with an
@@ -59,4 +59,32 @@ export function userDataWorkflowPage(filenames:string[], offset:number, limit:nu
   return {comfyUserDataWorkflows:rows,comfyUserDataOffset:offset,comfyUserDataListedCount:ordered.length,comfyUserDataRevision,
     ...(ordered.length>=maxObserved?{comfyUserDataMayBeTruncated:true}:{}),
     ...(i<ordered.length?{comfyUserDataNextOffset:i}:{}),...(omitted?{comfyUserDataOmittedCount:omitted}:{})};
+}
+
+export const savedWorkflowCatalogChanged = () => ({
+  code:'WORKFLOW_CATALOG_CHANGED',
+  error:'The saved workflow index, filter, or selected view changed. Discard the previous page and start at offset 0.',
+});
+const catalogRevisionPattern = /^[a-f0-9]{64}$/;
+export const savedWorkflowCatalogRevisionPattern = catalogRevisionPattern;
+
+/** Order and version matter; never scan or serialize saved parameters or prompt graphs. */
+export function nativeWorkflowCatalogStamp(workflows:Iterable<{id:string;updatedAt:string}>) {
+  const digest=createHash('sha256').update('native-workflow-index/v1');
+  for(const {id,updatedAt} of workflows)digest.update('\n').update(JSON.stringify([id,updatedAt]));
+  return digest.digest('hex');
+}
+
+export function guardedWorkflowIndex(value:unknown) {
+  if(!value||typeof value!=='object'||Array.isArray(value))return;
+  const {stamp,ids}=value as {stamp?:unknown;ids?:unknown};
+  if(typeof stamp!=='string'||!catalogRevisionPattern.test(stamp)||!Array.isArray(ids)||ids.length>500||
+    ids.some(id=>typeof id!=='string'||!/^wf_[a-f0-9-]{36}$/.test(id))||new Set(ids).size!==ids.length)return;
+  return {stamp,ids:new Set<string>(ids)};
+}
+
+export function savedWorkflowCatalogRevision(key:Buffer, view:string, sessionKey:string|undefined,
+  nativeStamp:string, guardedStamp:string|undefined, filters:{category?:string;search?:string;tag?:string}) {
+  return createHmac('sha256',key).update(JSON.stringify(['workflow-catalog/v1',view,sessionKey??null,
+    nativeStamp,guardedStamp??null,filters.category??'',filters.search??'',filters.tag??''])).digest('hex');
 }

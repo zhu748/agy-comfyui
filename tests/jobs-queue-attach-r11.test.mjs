@@ -229,3 +229,32 @@ test("legacy rows whose endpoint was inferred cannot become a visible device map
   assert.equal(pending.find(r=>r.promptId===other).knownJobId,known.job.id);
   assert.match(pending.find(r=>r.promptId===shared).attachReceipt,receiptPattern);
 });
+
+test("manual exact prompt IDs pin the reviewed device and refuse an in-flight reselection", {timeout:16000}, async t=>{
+  const f=await fixture(t), c=await f.start();
+  const schema=(await c.client.listTools()).tools.find(tool=>tool.name==="comfyui_attach_job");
+  assert.ok(schema.inputSchema.properties.expectedComfyUrl);
+  await c.connect(f.b.endpoint);
+  const beforeB=f.b.reads().slice();
+  const wrong=await c.raw("attach_job",{promptId:shared,expectedComfyUrl:f.a.endpoint});
+  assert.equal(wrong.isError,true);
+  assert.equal(unpack(wrong).code,"COMFY_ENDPOINT_MISMATCH");
+  assert.equal(unpack(wrong).attached,false);
+  assert.deepEqual(f.b.reads(),beforeB);
+
+  await c.connect(f.a.endpoint);
+  const gate=f.a.hold("/history/"+historyId);
+  const pending=c.raw("attach_job",{promptId:historyId,expectedComfyUrl:f.a.endpoint});
+  await gate.started;
+  await c.connect(f.b.endpoint);
+  gate.finish();
+  const raced=await pending;
+  assert.equal(raced.isError,true);
+  assert.equal(unpack(raced).code,"QUEUE_ATTACH_DEVICE_CHANGED");
+  assert.equal(unpack(raced).attached,false);
+  assert.deepEqual(f.jobs(),[]);
+  const ok=await c.call("attach_job",{promptId:historyId,expectedComfyUrl:f.b.endpoint});
+  assert.equal(ok.job.promptId,historyId);
+  assert.equal(f.jobs()[0].comfyUrl,f.b.endpoint);
+  assert.deepEqual([...f.a.writes(),...f.b.writes()],[]);
+});

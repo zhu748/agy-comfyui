@@ -15,11 +15,17 @@ export function dynamicComboOptions(spec: unknown): readonly unknown[] | undefin
   if (Array.isArray(options) && options.length <= MAX_BRANCHES) return options;
 }
 
+function record(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 function branchInputs(branch: unknown): Record<string, unknown> | undefined {
   const inputs = own(branch, "inputs");
   if (inputs === undefined) return {};
-  if (inputs !== null && typeof inputs === "object" && !Array.isArray(inputs))
-    return inputs as Record<string, unknown>;
+  if (!record(inputs)) return;
+  for (const group of ["required", "optional"])
+    if (Object.hasOwn(inputs, group) && !record(inputs[group])) return;
+  return inputs;
 }
 
 /** Keep wire indices (including rejected entries) so a cursor advances past bad
@@ -67,10 +73,16 @@ export function resolveWorkflowInputSpec(definition: unknown, inputName: string,
     const spec = field(schema, remaining);
     if (spec !== undefined) return { spec, dynamicPath };
     const dot = remaining.indexOf(".");
-    if (dot <= 0 || dot === remaining.length - 1) break;
+    if (dot <= 0 || dot === remaining.length - 1) {
+      return dynamicPath ? { dynamicPath, absentFromResolvedBranch: true } : { dynamicPath };
+    }
     const name = remaining.slice(0, dot);
     const selector = field(schema, name);
-    if (!Array.isArray(selector) || selector[0] !== DYNAMIC_COMBO_V3) break;
+    if (!Array.isArray(selector) || selector[0] !== DYNAMIC_COMBO_V3) {
+      // An already resolved branch does not declare this descendant. Avoid
+      // asserting absence when walking stopped on an invalid selector.
+      return dynamicPath ? { dynamicPath, absentFromResolvedBranch: true } : { dynamicPath };
+    }
     dynamicPath = true;
     schema = selectedDynamicComboInputs(selector, readInput(prefix + name));
     if (!schema) break;
@@ -78,6 +90,34 @@ export function resolveWorkflowInputSpec(definition: unknown, inputName: string,
     remaining = remaining.slice(dot + 1);
   }
   return { dynamicPath };
+}
+
+/**
+ * Find old scalar widgets displaced by explicit edits to live V3 selectors.
+ * Require the old and new paths to be provable. In particular, unknown or
+ * linked selectors, undocumented inputs, connected inputs and user-provided
+ * writes are never discarded as a side effect of a format change.
+ */
+export function displacedDynamicWidgets(
+  definition: unknown,
+  before: Readonly<Record<string, unknown>>,
+  after: Readonly<Record<string, unknown>>,
+  writtenInputs: ReadonlySet<string>,
+): string[] {
+  const read = (inputs: Readonly<Record<string, unknown>>) => (key: string) => own(inputs, key);
+  const previous = read(before), current = read(after);
+  if (![...writtenInputs].some(key => {
+    if (Object.is(previous(key), current(key))) return false;
+    const { spec } = resolveWorkflowInputSpec(definition, key, previous);
+    return Array.isArray(spec) && spec[0] === DYNAMIC_COMBO_V3;
+  })) return [];
+  return Object.keys(before).filter(key => {
+    if (!key.includes('.') || writtenInputs.has(key) ||
+        !['string', 'number', 'boolean'].includes(typeof before[key])) return false;
+    const old = resolveWorkflowInputSpec(definition, key, previous);
+    if (!old.dynamicPath || old.spec === undefined) return false;
+    return resolveWorkflowInputSpec(definition, key, current).absentFromResolvedBranch === true;
+  });
 }
 
 export function parameterInputLookup(params: readonly WorkflowParamSpec[], catalog?: Record<string, unknown>, apiPrompt?: Record<string, unknown>) {

@@ -10,7 +10,7 @@ import { homedir, tmpdir } from "node:os";
 import { join, dirname, resolve, relative, isAbsolute, delimiter, extname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
-import { comfyHookBindingErrors, comfySidecarBindingErrors, comfySidecarManifest, comfySidecarRuntime, verifyRuntime } from "./verify-runtime.mjs";
+import { comfyMcpBindingErrors, comfyHookBindingErrors, comfySidecarBindingErrors, comfySidecarManifest, comfySidecarRuntime, verifyRuntime } from "./verify-runtime.mjs";
 import { parseReleaseChecksums, releasePathRegistry } from "./release-paths.mjs";
 
 const id = "agy-comfyui";
@@ -206,6 +206,10 @@ async function missingGuidance(dir, files) {
       return rel;
   }
 }
+async function mcpBindingErrors(dir) {
+  try { return comfyMcpBindingErrors(JSON.parse(await readFile(join(dir, "mcp_config.json"), "utf8"))); }
+  catch { return ["Cannot read valid mcp_config.json."]; }
+}
 async function hookBindingErrors(dir) {
   try {
     return comfyHookBindingErrors(JSON.parse(await readFile(join(dir, "hooks.json"), "utf8")));
@@ -299,6 +303,7 @@ async function readInstalled() {
     listsOnly(registration.rules, "AGENTS.md") &&
     listsOnly(registration.skills, "comfyui-studio") &&
     !(await missingGuidance(target, got)) &&
+    !(await mcpBindingErrors(target)).length &&
     !(await hookBindingErrors(target)).length &&
     (saved.marker !== marker || !sidecarDefinition || !(await sidecarBindingErrors(target)).length);
   return {
@@ -433,6 +438,8 @@ async function install({ sidecar, checkOnly, validateOnly }) {
     const missing = await missingGuidance(stage, files);
     if (missing)
       fail("Missing or empty ComfyUI guidance file " + missing + ". Nothing installed.");
+    const mcpErrors = await mcpBindingErrors(stage);
+    if (mcpErrors.length) fail(mcpErrors.join(" ") + " Nothing installed.");
     const hookErrors = await hookBindingErrors(stage);
     if (hookErrors.length) fail(hookErrors.join(" ") + " Nothing installed.");
     if (sidecar) {

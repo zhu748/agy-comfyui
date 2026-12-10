@@ -311,6 +311,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     id:string; revision:string; endpoint:string; device:number; scope:number; navigation:number;
   } | null>(null);
   const [externalId,setExternalId] = useState("");
+  const manualPromptVisit=useRef(0);
   const [attachBusy,setAttachBusy]=useState(false),attachLock=useRef(false);
   const [externalCancel,setExternalCancel] = useState<QueueJobTarget|null>(null);
   const cancelingJobs = useRef(new Set<string>());
@@ -558,7 +559,10 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const nextJobOffset=pageContinuation(jobPageReady,state?.jobNextOffset,state?.jobTotal,jobOffset,state?.jobs.length ?? 0,jobWindow.current);
   const nextAssetOffset=pageContinuation(assetPageReady,state?.assetNextOffset,state?.assetTotal,assetOffset,state?.assets.length ?? 0,assetWindow.current);
   const requestState = async (app:ReturnType<typeof createStudioApp>, wait = false, signal?:AbortSignal) => {
-    const n=++issued.current, queryKey=listQueryKey.current,revision=telemetry.current?.revision;
+    const n=++issued.current, queryKey=listQueryKey.current;
+    // A feed revision from another list cannot supply the first page of this
+    // query. Reissue a snapshot instead of waiting for an unrelated change.
+    const revision=acceptedQuery.current===queryKey ? telemetry.current?.revision : undefined;
     const fresh=()=>!signal?.aborted && appRef.current===app && n>=accepted.current &&
       queryKey===listQueryKey.current && queryKey===wantedQuery.current;
     const next=await callServerJson<StudioStatePayload>(app, "comfyui_ui_state", {
@@ -679,7 +683,12 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   }, []);
 
   useEffect(()=>{
-    if(desiredQueryKey===listQueryKey.current)return;
+    if(desiredQueryKey===listQueryKey.current){
+      // A rapid A -> B -> A can abort A's in-flight page read before the
+      // debounce sends B. Its aborted cleanup won't restart the feed.
+      if(!snapshotFlight.current)resetWatch.current(true);
+      return;
+    }
     const key=desiredQueryKey;
     const searchChanged=tab==='assets' && desiredQuery.assetSearch!==listQuery.current.assetSearch;
     const ac=new AbortController();
@@ -1958,17 +1967,25 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     if (!app || !promptId || attachLock.current ||
       source.mode==="snapshot" && (!source.current() || !isQueueAttachReceipt(source.attachReceipt))) return;
     const scope=scopeEpoch.current,endpoint=studioEndpoint(telemetry.current),legacy=telemetry.current?.linkedLegacy;
-    const navigation=visibleTab.current.revision;
-    const sameView=()=>appRef.current===app && visibleTab.current.revision===navigation && scope===scopeEpoch.current &&
-      legacy===telemetry.current?.linkedLegacy;
-    const fresh=()=>sameView() && endpoint===studioEndpoint(telemetry.current) &&
-      (source.mode==="manual" || source.current());
+    const navigation=visibleTab.current.revision, device=deviceVisit.current, manualVisit=manualPromptVisit.current;
+    const sameView=()=>appRef.current===app && visibleTab.current.tab==="queue" && visibleTab.current.revision===navigation &&
+      scope===scopeEpoch.current && legacy===telemetry.current?.linkedLegacy;
+    const fresh=()=>sameView() && device===deviceVisit.current && endpoint===studioEndpoint(telemetry.current) &&
+      (source.mode==="manual" ? manualVisit===manualPromptVisit.current : source.current());
+    const notSent = lang==="en"
+      ? "The original prompt or device selection changed. No attach request was sent."
+      : "原任务或设备选择已变更；未发送接管请求。";
+    let dispatched=false;
     attachLock.current=true;setAttachBusy(true);
     try {
       // These action paths never substitute for each other. A refusal or a
       // missing acknowledgement cannot authorize an unbound manual attach.
-      const args=source.mode==="snapshot" ? {promptId,attachReceipt:source.attachReceipt} : {promptId};
-      const result=await callServerJson<{job:ComfyJob}>(app,"comfyui_attach_job",args);
+      const args=source.mode==="snapshot" ? {promptId,attachReceipt:source.attachReceipt}
+        : {promptId,...(endpoint ? {expectedComfyUrl:endpoint} : {})};
+      const result=await callServerJson<{job:ComfyJob}>(app,"comfyui_attach_job",args,undefined,()=>{
+        if(!fresh())throw Error(notSent);
+        dispatched=true;
+      });
       if(!fresh())return;
       if(typeof result.job?.id!=="string" || !result.job.id ||
         (source.mode==="snapshot" || result.job.promptId!==undefined) && result.job.promptId!==promptId)
@@ -1979,11 +1996,15 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     } catch(error) {
       const data=error instanceof ServerToolError && error.data && typeof error.data==="object"
         ? error.data as Record<string,unknown> : undefined;
-      if(source.mode==="snapshot" && sameView() && data?.code==="QUEUE_ATTACH_READBACK_CHANGED" &&
+      if(!dispatched){
+        if(appRef.current===app && scope===scopeEpoch.current)setStatusBanner(notSent);
+        return;
+      }
+      if(sameView() && data?.code==="QUEUE_ATTACH_READBACK_CHANGED" &&
         data.attached===true && typeof data.jobId==="string" && /^[A-Za-z0-9_-]{1,128}$/.test(data.jobId)){
         // The owned association is already written. Only its own drawer may
         // be retired; don't open details through a possibly different device.
-        source.invalidate();
+        if(source.mode==="snapshot")source.invalidate();
         setStatusBanner(lang==="en"
           ? `Job ${data.jobId} is already attached on the original device. Readback was interrupted by a device change. Return to the original device and check this job; do not attach it again.`
           : `已在原设备关联任务 ${data.jobId}。设备切换中断了回读；请回到原设备核对这条任务，不要再次接管。`);
@@ -2356,7 +2377,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                   aria-label="ComfyUI prompt_id"
                   placeholder="ComfyUI prompt_id"
                   value={externalId}
-                  onInput={(e) => setExternalId(e.currentTarget.value)}
+                  onInput={(e) => {manualPromptVisit.current++;setExternalId(e.currentTarget.value);}}
                 />
                 <button class="btn sm" disabled={!externalId.trim() || attachBusy} onClick={() => void attachExternal()}>
                   {lang === "en" ? "Attach existing job" : "接管现有任务"}

@@ -1503,8 +1503,8 @@ var PluginStore = class {
     );
   }
   // --- Workflows ---
-  listWorkflows() {
-    return Object.values(this.state.workflows).sort(
+  listWorkflows(requireCurrent = !1) {
+    return requireCurrent && this.fileStamp() !== this.stamp && this.reload(!0), Object.values(this.state.workflows).sort(
       (a, b) => b.updatedAt.localeCompare(a.updatedAt)
     );
   }
@@ -1693,8 +1693,44 @@ var PluginStore = class {
       if (options.expectedUpdatedAt !== void 0 && existing?.updatedAt !== options.expectedUpdatedAt)
         throw new WorkflowRevisionConflictError(existing?.updatedAt);
       if (!existing) return !1;
-      let floor = Math.max(this.workflowUpdatedAtFloor(), workflowTime(this.state.workflows[id].updatedAt)), wfFile = path4.join(this.paths.workflowsDir, `${id}.json`);
-      return fs4.existsSync(wfFile) && fs4.rmSync(wfFile, { force: !0 }), delete this.state.workflows[id], this.state.workflowUpdatedAtFloor = floor, this.save(), !0;
+      let floor = Math.max(this.workflowUpdatedAtFloor(), workflowTime(this.state.workflows[id].updatedAt)), wfFile = path4.join(this.paths.workflowsDir, `${id}.json`), commitIndex = () => {
+        delete this.state.workflows[id], this.state.workflowUpdatedAtFloor = floor, this.save();
+      }, original = fs4.lstatSync(wfFile, { bigint: !0, throwIfNoEntry: !1 });
+      if (!original)
+        return commitIndex(), !0;
+      if (!original.isFile()) throw Error("\u539F\u59CB\u5DE5\u4F5C\u6D41\u8DEF\u5F84\u5E76\u975E\u666E\u901A\u6587\u4EF6\uFF1B\u672A\u5220\u9664\u3002");
+      let recovery = path4.join(this.paths.workflowsDir, `.workflow-delete-${randomUUID()}.bak`), preserveCopy = (from, to) => {
+        try {
+          fs4.linkSync(from, to);
+        } catch (cause) {
+          if (!["EPERM", "ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EXDEV"].includes(cause.code ?? ""))
+            throw cause;
+          fs4.copyFileSync(from, to, fs4.constants.COPYFILE_EXCL);
+        }
+      }, backedUp = !1, removed = !1, keepRecovery = !1;
+      try {
+        preserveCopy(wfFile, recovery), backedUp = !0;
+        let current = fs4.lstatSync(wfFile, { bigint: !0, throwIfNoEntry: !1 });
+        if (!current?.isFile() || current.dev !== original.dev || current.ino !== original.ino || current.size !== original.size || current.mtimeNs !== original.mtimeNs)
+          throw Error("\u539F\u59CB\u5DE5\u4F5C\u6D41\u6587\u4EF6\u5DF2\u66F4\u6539\uFF1B\u672A\u5220\u9664\u3002");
+        fs4.rmSync(wfFile), removed = !0, commitIndex();
+      } catch (cause) {
+        if (removed)
+          try {
+            preserveCopy(recovery, wfFile);
+          } catch {
+            throw keepRecovery = !0, Error(`\u5DE5\u4F5C\u6D41\u7D22\u5F15\u672A\u80FD\u4FDD\u5B58\uFF0C\u4E14\u539F\u8DEF\u5F84\u65E0\u6CD5\u5B89\u5168\u6062\u590D\uFF1B\u539F\u59CB\u6587\u4EF6\u4FDD\u7559\u4E3A ${path4.basename(recovery)}\u3002`, { cause });
+          }
+        throw cause;
+      } finally {
+        if (backedUp && !keepRecovery)
+          try {
+            fs4.rmSync(recovery, { force: !0 });
+          } catch {
+            logger.warn("store", "Unable to clean up workflow delete recovery file.", { id });
+          }
+      }
+      return !0;
     });
   }
   // --- Jobs ---

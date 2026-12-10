@@ -162,11 +162,19 @@ export class WorkflowLibrary {
     list(filter: WorkflowFilter = {}): WorkflowSummary[] {
         return this.page(filter, 0, this.summaries.size).workflows;
     }
-    page(filter: WorkflowFilter, offset: number, limit: number) {
+    page(filter: WorkflowFilter, offset: number, limit: number, indexEvidence = false) {
         const q = line(filter.query ?? '', '搜索词', 160, false).toLocaleLowerCase();
         const rows = [...this.summaries.values()].filter(s => (!filter.category || s.category === filter.category) && (!filter.tag || s.tags.includes(filter.tag)) &&
             (!q || [s.name, s.category, s.description, ...s.tags].join(' ').toLocaleLowerCase().includes(q))).sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
-        return { workflows: rows.slice(offset, offset + limit).map(summaryOf), offset, total: rows.length };
+        const workflows=rows.slice(offset, offset + limit).map(summaryOf);
+        if (!indexEvidence) return { workflows, offset, total: rows.length };
+        // Snapshot membership for handle resolution at the same instant as the
+        // page. Bounded by the existing 500-item archive limit; no graph reads.
+        const ids=[...this.summaries.keys()].sort();
+        const digest=createHash('sha256').update('guarded-workflow-index/v1');
+        for(const s of rows)digest.update('\n').update(JSON.stringify(s));
+        digest.update('\n').update(JSON.stringify(ids));
+        return {workflows,offset,total:rows.length,workflowIndex:{stamp:digest.digest('hex'),ids}};
     }
     private meta(id: string): WorkflowSummary { if (typeof id !== 'string' || !idPattern.test(id) || !this.summaries.has(id))
         throw Error('本工作区没有这个工作流 ID。'); return this.summaries.get(id)!; }

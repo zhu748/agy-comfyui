@@ -264,3 +264,133 @@ test("Studio accepts a historical native receipt alias in reverse, but not an ar
   await modern.f.getByText("Deletion was not confirmed. Check the workflow library before trying again.",{exact:true}).waitFor();
   assert.deepEqual(modern.errors,[]);
 });
+
+test("returning to the active asset search after an aborted read restarts the feed",options,async t=>{
+  const held=latch(t);
+  let searches=0;
+  const asset={
+    id:"alpha-output",jobId:"alpha-job",filename:"alpha.mp4",
+    kind:"video",workflowName:"Alpha workflow",createdAt:"2026-12-10T08:00:00.000Z",
+  };
+  const {f,calls,aborts,errors}=await scene(t,async(name,args)=>{
+    assert.equal(name,"comfyui_ui_state");
+    if(args.assetSearch==="alpha"){
+      if(++searches===1){await held.promise;return state(A,{revision:"old"});}
+      return state(A,{revision:"alpha-ready",assets:[asset],assetTotal:1});
+    }
+    assert.equal(args.assetSearch,undefined,"the intermediate debounced search should not be sent");
+    return state(A,{revision:"initial"});
+  },{initialTab:"assets"});
+  const search=f.getByPlaceholder("搜索文件名、模型或工作流...");
+  await search.fill("alpha");
+  await t.waitFor(()=>assert.equal(searches,1));
+  const stale=calls.find(x=>x.args.assetSearch==="alpha");
+  // Dispatch input in separate browser tasks so Preact commits the first
+  // change; return to the original key before the search debounce elapses.
+  await search.evaluate(el=>new Promise(resolve=>{
+    const change = value => {
+      el.value=value;
+      el.dispatchEvent(new Event("input",{bubbles:true}));
+    };
+    change("beta");
+    setTimeout(()=>{change("alpha");resolve();},20);
+  }));
+  await t.waitFor(()=>assert.ok(aborts.includes(stale.id)));
+  await f.getByText("alpha.mp4",{exact:true}).waitFor();
+  await t.waitFor(()=>assert.ok(calls.some(x=>x.args.assetSearch==="alpha" && x.args.afterRevision==="alpha-ready" && x.args.watchMs)));
+  held.resolve();
+  assert.deepEqual(errors,[]);
+});
+
+test("Studio retires a queued manual attach on navigation and only dispatches a fresh exact prompt",options,async t=>{
+  const hold=latch(t);
+  let congested=false, heldWatch=false;
+  const {f,calls,errors}=await scene(t,async(name,args)=>{
+    if(name==="comfyui_ui_state"){
+      if(args.watchMs && congested){heldWatch=true;await hold.promise;}
+      return state(A,{revision:"live"});
+    }
+    if(name==="comfyui_ui_job_action"){
+      assert.ok(["free_memory_only","free_memory"].includes(args.action));
+      await hold.promise;
+      return reply({});
+    }
+    assert.equal(name,"comfyui_attach_job");
+    assert.deepEqual(args,{promptId:"fresh-manual",expectedComfyUrl:A});
+    return {isError:true,...reply({error:"No such fixture prompt"})};
+  });
+  const target=f.getByLabel("ComfyUI prompt_id"), attach=en(f,"Attach existing job");
+  await target.fill("stale-manual");
+  congested=true;
+  await en(f,"GC Cache").click();
+  await en(f,"Free VRAM").click();
+  await t.waitFor(()=>{
+    assert.equal(calls.filter(x=>x.name==="comfyui_ui_job_action").length,2);
+    assert.ok(heldWatch);
+  });
+  await attach.click();
+  await t.waitFor(async()=>assert.ok(await attach.isDisabled()));
+  await f.getByRole("button",{name:/^Workflows/}).click();
+  await f.getByRole("button",{name:/^Queue/}).click();
+  congested=false;
+  hold.resolve();
+  await f.getByText("The original prompt or device selection changed. No attach request was sent.",{exact:true}).waitFor();
+  assert.deepEqual(calls.filter(x=>x.name==="comfyui_attach_job"),[]);
+  await target.fill("fresh-manual");
+  await attach.click();
+  await f.getByText(/No such fixture prompt/).waitFor();
+  assert.deepEqual(calls.filter(x=>x.name==="comfyui_attach_job").map(x=>x.args),[{promptId:"fresh-manual",expectedComfyUrl:A}]);
+  assert.deepEqual(errors,[]);
+});
+
+test("a proven queue row cannot be attached from a closed drawer after a local RPC slot opens",options,async t=>{
+  const hold=latch(t);
+  let congested=false, heldWatch=false, reads=0;
+  const receipt="qar1."+"a".repeat(64), freshReceipt="qar1."+"b".repeat(64);
+  const {f,calls,errors}=await scene(t,async(name,args)=>{
+    if(name==="comfyui_ui_state"){
+      if(args.watchMs && congested){heldWatch=true;await hold.promise;}
+      return state(A,{revision:"live"});
+    }
+    if(name==="comfyui_get_queue"){
+      const prior=++reads===1;
+      return reply({url:A,running:[],pending:[{
+        promptId:prior?"closed-row":"fresh-row",queueNumber:1,attachReceipt:prior?receipt:freshReceipt,
+      }]});
+    }
+    if(name==="comfyui_ui_job_action"){
+      assert.ok(["free_memory_only","free_memory"].includes(args.action));
+      await hold.promise;
+      return reply({});
+    }
+    assert.equal(name,"comfyui_attach_job");
+    assert.deepEqual(args,{promptId:"fresh-row",attachReceipt:freshReceipt});
+    return {
+      isError:true,...reply({code:"QUEUE_ATTACH_READBACK_CHANGED",attached:true,jobId:"original-job",error:"Switched device"}),
+    };
+  });
+  const drawer = f.getByRole("region",{name:"Device Queue & History"});
+  await en(f,"Device Queue & History").click();
+  const attach=en(drawer,"Attach");
+  await attach.waitFor();
+  congested=true;
+  await en(f,"GC Cache").click();
+  await en(f,"Free VRAM").click();
+  await t.waitFor(()=>{
+    assert.equal(calls.filter(x=>x.name==="comfyui_ui_job_action").length,2);
+    assert.ok(heldWatch);
+  });
+  await attach.click();
+  await t.waitFor(async()=>assert.ok(await attach.isDisabled()));
+  await en(drawer,"Close device queue").click();
+  congested=false;
+  hold.resolve();
+  await f.getByText("The original prompt or device selection changed. No attach request was sent.",{exact:true}).waitFor();
+  assert.deepEqual(calls.filter(x=>x.name==="comfyui_attach_job"),[]);
+  await en(f,"Device Queue & History").click();
+  await attach.click();
+  await f.getByText(/Job original-job is already attached on the original device/).waitFor();
+  assert.deepEqual(calls.filter(x=>x.name==="comfyui_attach_job").map(x=>x.args),
+    [{promptId:"fresh-row",attachReceipt:freshReceipt}]);
+  assert.deepEqual(errors,[]);
+});

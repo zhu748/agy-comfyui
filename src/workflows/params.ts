@@ -1,5 +1,5 @@
 import { conditioningTextFields, primitiveTextNodes, promptRoleEvidence, textNodes } from "./conditioning.js";
-import { DYNAMIC_COMBO_V3, dynamicComboChoiceSlots, parameterInputLookup } from "./input-schema.js";
+import { DYNAMIC_COMBO_V3, displacedDynamicWidgets, dynamicComboChoiceSlots, parameterInputLookup } from "./input-schema.js";
 import { isApiLink } from "./graph.js";
 import { isSeedInput, isTextSamplingSeed, seedInteger, seedValue, type SeedTarget } from "./seed.js";
 import { randomInt } from "node:crypto";
@@ -959,8 +959,11 @@ export function applyWorkflowParams(
 
   // Preserve current param values first and index an exact socket's aliases.
   for (const spec of paramSpecs) {
-    const actual = prompt[spec.nodeId]?.inputs?.[spec.inputName];
-    const val = actual ?? spec.currentValue ?? spec.defaultValue;
+    const inputs = prompt[spec.nodeId]?.inputs;
+    const present = inputs && Object.hasOwn(inputs, spec.inputName);
+    // Do not report saved values for sockets absent from the actual payload.
+    // Empty reviewed media placeholders remain available for assignment.
+    const val = present ? inputs[spec.inputName] : spec.loadAreaSlot ? spec.currentValue ?? spec.defaultValue : undefined;
     if (val !== undefined) resolvedParams[spec.key] = val;
     const location = locationKey(spec.nodeId, spec.inputName);
     const related = specsByLocation.get(location) ?? [];
@@ -1046,6 +1049,24 @@ export function applyWorkflowParams(
   // branch inference must see the final selector, not object-key order.
   for (const { nodeId, inputName, value } of pending.values()) {
     if (value !== randomSeedRequest) prompt[nodeId].inputs[inputName] = value;
+  }
+  const catalog = options.promptRoleCatalog;
+  if (catalog) {
+    const byNode = new Map<string, Set<string>>();
+    for (const { nodeId, inputName } of pending.values()) {
+      const keys = byNode.get(nodeId) ?? new Set<string>();
+      keys.add(inputName);
+      byNode.set(nodeId, keys);
+    }
+    for (const [nodeId, keys] of byNode) {
+      const { class_type, inputs } = prompt[nodeId];
+      if (!Object.hasOwn(catalog, class_type)) continue;
+      const removed = displacedDynamicWidgets(catalog[class_type], baseApiPrompt[nodeId].inputs, inputs, keys);
+      for (const key of removed) {
+        delete inputs[key];
+        for (const spec of specsByLocation.get(locationKey(nodeId, key)) ?? []) delete resolvedParams[spec.key];
+      }
+    }
   }
   for (const { nodeId, inputName, value, keys } of pending.values()) {
     const resolved = value === randomSeedRequest

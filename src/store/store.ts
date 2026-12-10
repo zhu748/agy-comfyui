@@ -291,7 +291,10 @@ export class PluginStore {
 
   // --- Workflows ---
 
-  listWorkflows(): WorkflowRecord[] {
+  listWorkflows(requireCurrent = false): WorkflowRecord[] {
+    // Paged catalog evidence must not silently attest to cached entries
+    // while a different writer's index is unreadable or absent.
+    if (requireCurrent && this.fileStamp() !== this.stamp) this.reload(true);
     return Object.values(this.state.workflows).sort((a, b) =>
       b.updatedAt.localeCompare(a.updatedAt),
     );
@@ -536,12 +539,59 @@ export class PluginStore {
       if (!existing) return false;
       const floor = Math.max(this.workflowUpdatedAtFloor(), workflowTime(this.state.workflows[id].updatedAt));
       const wfFile = path.join(this.paths.workflowsDir, `${id}.json`);
-      if (fs.existsSync(wfFile)) {
-        fs.rmSync(wfFile, { force: true });
+      const commitIndex = () => {
+        delete this.state.workflows[id];
+        this.state.workflowUpdatedAtFloor = floor;
+        this.save();
+      };
+      const original = fs.lstatSync(wfFile, { bigint: true, throwIfNoEntry: false });
+      if (!original) {
+        commitIndex();
+        return true;
       }
-      delete this.state.workflows[id];
-      this.state.workflowUpdatedAtFloor = floor;
-      this.save();
+      if (!original.isFile()) throw Error("原始工作流路径并非普通文件；未删除。");
+      // Deregistration and raw-file cleanup span two filesystem entries.
+      // Retain a private recovery name until the index replacement succeeds.
+      // Never overwrite a concurrently recreated file when restoring.
+      const recovery = path.join(this.paths.workflowsDir, `.workflow-delete-${randomUUID()}.bak`);
+      const preserveCopy = (from: string, to: string) => {
+        try { fs.linkSync(from, to); }
+        catch (cause) {
+          if (!['EPERM', 'ENOSYS', 'ENOTSUP', 'EOPNOTSUPP', 'EXDEV'].includes((cause as NodeJS.ErrnoException).code ?? ''))
+            throw cause;
+          fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL);
+        }
+      };
+      let backedUp = false, removed = false, keepRecovery = false;
+      try {
+        preserveCopy(wfFile, recovery);
+        backedUp = true;
+        const current = fs.lstatSync(wfFile, { bigint: true, throwIfNoEntry: false });
+        // A hard link itself changes ctime. Match the original inode and
+        // file contents metadata instead of mistaking that for an edit.
+        if (!current?.isFile() || current.dev !== original.dev || current.ino !== original.ino ||
+            current.size !== original.size || current.mtimeNs !== original.mtimeNs)
+          throw Error("原始工作流文件已更改；未删除。");
+        fs.rmSync(wfFile);
+        removed = true;
+        commitIndex();
+      } catch (cause) {
+        if (removed) {
+          try { preserveCopy(recovery, wfFile); }
+          catch {
+            keepRecovery = true;
+            throw Error(`工作流索引未能保存，且原路径无法安全恢复；原始文件保留为 ${path.basename(recovery)}。`, { cause });
+          }
+        }
+        throw cause;
+      } finally {
+        if (backedUp && !keepRecovery) {
+          try { fs.rmSync(recovery, { force: true }); }
+          catch {
+            logger.warn("store", "Unable to clean up workflow delete recovery file.", { id });
+          }
+        }
+      }
       return true;
     });
   }

@@ -75,24 +75,37 @@ export function comfyHookBindingErrors(hooks) {
   return errors;
 }
 
-export async function verifyRuntime(stage, expectedVersion) {
-  const spec = JSON.parse(await readFile(path.join(stage, "mcp_config.json"), "utf8"))?.mcpServers;
+// The native CLI validates the general manifest schema; an intentionally
+// disabled server or hidden tool is valid there. Discovery here launches an
+// isolated child directly, so check the host-facing configuration separately.
+export function comfyMcpBindingErrors(config) {
+  const spec = config?.mcpServers;
   const cfg = spec?.comfyui;
-  if (
-    !cfg ||
-    Object.keys(spec).length !== 1 ||
-    cfg.command !== "node" ||
-    !Array.isArray(cfg.args) ||
-    cfg.args.length !== 1 ||
-    cfg.args[0] !== "${PLUGIN_ROOT}/dist/mcp-server.mjs" ||
-    cfg.env?.AGY_COMFYUI_NATIVE_HOST !== "1"
-  )
-    throw Error("Expected one canonical local stdio entrypoint in mcp_config.json.");
+  const errors = [];
+  if (!isObject(spec) || Object.keys(spec).length !== 1 || !isObject(cfg) ||
+      cfg.command !== "node" || !Array.isArray(cfg.args) || cfg.args.length !== 1 ||
+      cfg.args[0] !== "${PLUGIN_ROOT}/dist/mcp-server.mjs" || cfg.env?.AGY_COMFYUI_NATIVE_HOST !== "1")
+    return ["Expected one canonical local stdio entrypoint in mcp_config.json."];
+  if (cfg.disabled !== undefined && cfg.disabled !== false)
+    errors.push("The ComfyUI MCP server must not be disabled in the release configuration.");
+  if (cfg.disabledTools !== undefined && (!Array.isArray(cfg.disabledTools) || cfg.disabledTools.length))
+    errors.push("The release configuration must not hide ComfyUI MCP tools with disabledTools.");
+  if (cfg.enabledTools !== undefined)
+    errors.push("The release configuration must not restrict discovery with an enabledTools allowlist.");
   if (cfg.env?.AGY_COMFYUI_PLUGIN_DATA !== "${PLUGIN_DATA}")
-    throw Error("Expected AGY_COMFYUI_PLUGIN_DATA to bind the host's ${PLUGIN_DATA} in mcp_config.json.");
-  if (!cfg.tools || typeof cfg.tools !== "object" || Array.isArray(cfg.tools) ||
-      cfg.tools.comfyui_wait_job?.background !== "always")
-    throw Error("Expected comfyui_wait_job to be configured for background execution.");
+    errors.push("Expected AGY_COMFYUI_PLUGIN_DATA to bind the host's ${PLUGIN_DATA} in mcp_config.json.");
+  if (!isObject(cfg.env) || Object.keys(cfg.env).some(k => !["AGY_COMFYUI_NATIVE_HOST", "AGY_COMFYUI_PLUGIN_DATA"].includes(k)))
+    errors.push("The bundled MCP environment must contain only the two published host bindings; remove extra launch or data overrides.");
+  if (!isObject(cfg.tools) || cfg.tools.comfyui_wait_job?.background !== "always")
+    errors.push("Expected comfyui_wait_job to be configured for background execution.");
+  return errors;
+}
+
+export async function verifyRuntime(stage, expectedVersion) {
+  const config = JSON.parse(await readFile(path.join(stage, "mcp_config.json"), "utf8"));
+  const errors = comfyMcpBindingErrors(config);
+  if (errors.length) throw Error(errors.join(" "));
+  const cfg = config.mcpServers.comfyui;
   const expectedTools = new Set([...modelTools, ...studioTools, ...Object.keys(cfg.tools)]);
   const configuredEntry = cfg.args[0].replace("${PLUGIN_ROOT}", stage);
   const dir = await mkdtemp(path.join(tmpdir(), "agy-runtime-preflight-"));

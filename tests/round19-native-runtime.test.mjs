@@ -17,9 +17,14 @@ import { PNG } from './scoped/engine/mock.mjs';
 
 process.env.AGY_COMFYUI_NO_POINTER = '1';
 const json = (res, data) => res.writeHead(200, {'content-type':'application/json'}).end(JSON.stringify(data));
-async function fixture(t, handler) {
+async function fixture(t, handler, { stockWelcome = false } = {}) {
   const http = createServer(handler);
   const ws = new WebSocketServer({server: http, path: '/ws'});
+  if (stockWelcome) ws.on('connection', (socket, req) => {
+    const sid = new URL(req.url, 'http://127.0.0.1').searchParams.get('clientId');
+    assert.ok(sid, 'the scoped client requests its own session');
+    socket.send(JSON.stringify({type:'status', data:{sid, status:{exec_info:{queue_remaining:0}}}}));
+  });
   await new Promise(resolve => http.listen(0, '127.0.0.1', resolve));
   t.after(async () => {
     for (const socket of ws.clients) socket.terminate();
@@ -197,7 +202,7 @@ test('compatibility engine verifies HTTP on a proposed device before giving up i
     if (req.url === '/system_stats') return json(res, {system:{os:'fixture'}, devices:[]});
     if (req.url === '/queue') return json(res, {queue_running:[], queue_pending:[]});
     res.writeHead(404).end();
-  });
+  }, { stockWelcome: true });
   const seen = [];
   const wrong = await fixture(t, (req, res) => {
     seen.push([req.method,req.url]);

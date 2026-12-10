@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { comfyHookBindingErrors, comfySidecarBindingErrors, comfySidecarManifest, comfySidecarRuntime } from "./windows/verify-runtime.mjs";
+import { comfyMcpBindingErrors, comfyHookBindingErrors, comfySidecarBindingErrors, comfySidecarManifest, comfySidecarRuntime } from "./windows/verify-runtime.mjs";
 import { isMainModule } from "./windows/entrypoint.mjs";
 
 const ALLOWED_PLUGIN_KEYS = new Set([
@@ -93,6 +93,7 @@ export function validatePluginDirectory(targetDir) {
     errors.push("Missing mcp_config.json.");
   } else {
     const mcp = readObject("mcp_config.json");
+    if (mcp) errors.push(...comfyMcpBindingErrors(mcp));
     const servers = mcp?.mcpServers;
     if (mcp && (!isObject(servers) || !Object.keys(servers).length)) {
       errors.push("mcp_config.json has no entries under mcpServers.");

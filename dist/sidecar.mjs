@@ -6449,11 +6449,16 @@ function dynamicComboOptions(spec) {
   const options = own(spec[1], "options");
   if (Array.isArray(options) && options.length <= MAX_BRANCHES) return options;
 }
+function record(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
 function branchInputs(branch) {
   const inputs = own(branch, "inputs");
   if (inputs === void 0) return {};
-  if (inputs !== null && typeof inputs === "object" && !Array.isArray(inputs))
-    return inputs;
+  if (!record(inputs)) return;
+  for (const group of ["required", "optional"])
+    if (Object.hasOwn(inputs, group) && !record(inputs[group])) return;
+  return inputs;
 }
 function dynamicComboChoiceSlots(spec) {
   const options = dynamicComboOptions(spec);
@@ -6490,10 +6495,14 @@ function resolveWorkflowInputSpec(definition, inputName, readInput) {
     const spec = field(schema, remaining);
     if (spec !== void 0) return { spec, dynamicPath };
     const dot = remaining.indexOf(".");
-    if (dot <= 0 || dot === remaining.length - 1) break;
+    if (dot <= 0 || dot === remaining.length - 1) {
+      return dynamicPath ? { dynamicPath, absentFromResolvedBranch: true } : { dynamicPath };
+    }
     const name = remaining.slice(0, dot);
     const selector = field(schema, name);
-    if (!Array.isArray(selector) || selector[0] !== DYNAMIC_COMBO_V3) break;
+    if (!Array.isArray(selector) || selector[0] !== DYNAMIC_COMBO_V3) {
+      return dynamicPath ? { dynamicPath, absentFromResolvedBranch: true } : { dynamicPath };
+    }
     dynamicPath = true;
     schema = selectedDynamicComboInputs(selector, readInput(prefix + name));
     if (!schema) break;
@@ -7920,10 +7929,10 @@ async function readOperator(dir) {
     throw e;
   });
   if (st && (!st.isFile() || st.size > 256 * 1024)) throw Error("\u672C\u673A\u6388\u6743\u8BB0\u5F55\u4E0D\u53EF\u8BFB\u53D6\u3002");
-  const record3 = await json2(file2, {});
-  if (!record3 || typeof record3 !== "object" || Array.isArray(record3))
+  const record4 = await json2(file2, {});
+  if (!record4 || typeof record4 !== "object" || Array.isArray(record4))
     throw Error("\u672C\u673A\u6388\u6743\u8BB0\u5F55\u683C\u5F0F\u65E0\u6548\u3002");
-  const p = record3;
+  const p = record4;
   const keys = [
     "conversation",
     "outputDirectory",
@@ -8207,7 +8216,7 @@ var MAX_GRAPH_BYTES = 1024 * 1024;
 var danger = /* @__PURE__ */ new Set(["prototype", "__proto__", "constructor"]);
 var idRe = /^[a-zA-Z0-9_:-]{1,96}$/;
 var own2 = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
-var record = (v) => v !== null && typeof v === "object" && !Array.isArray(v) && [Object.prototype, null].includes(Object.getPrototypeOf(v));
+var record2 = (v) => v !== null && typeof v === "object" && !Array.isArray(v) && [Object.prototype, null].includes(Object.getPrototypeOf(v));
 var LOCAL_NODE_CLASSES = new Set(`
 CheckpointLoader CheckpointLoaderSimple unCLIPCheckpointLoader VAELoader UNETLoader CLIPLoader DualCLIPLoader TripleCLIPLoader QuadrupleCLIPLoader CLIPVisionLoader CLIPVisionEncode AudioEncoderLoader
 LoraLoader LoraLoaderModelOnly UpscaleModelLoader LatentUpscaleModelLoader ImageUpscaleWithModel HypernetworkLoader PhotoMakerLoader CLIPSetLastLayer
@@ -8309,7 +8318,7 @@ function guardJSON(x, depth = 0, count = { n: 0 }) {
       guardJSON(y, depth + 1, count);
     return;
   }
-  if (!record(x))
+  if (!record2(x))
     throw Error("\u5DE5\u4F5C\u6D41\u53EA\u5141\u8BB8\u666E\u901A JSON \u6570\u636E\u3002");
   for (const [k, v] of Object.entries(x)) {
     if (danger.has(k) || k.length > 160 || /[\x00-\x1f]/.test(k))
@@ -8330,7 +8339,7 @@ function sourceValue(raw) {
   return raw;
 }
 function identifySource(src) {
-  if (!record(src)) return void 0;
+  if (!record2(src)) return void 0;
   try {
     return identifyWorkflowSource(src);
   } catch {
@@ -8352,12 +8361,12 @@ function normalizeWorkflow(raw) {
     throw Error("\u5355\u5DE5\u4F5C\u6D41\u6700\u591A 1,024 \u4E2A\u8282\u70B9\u3002");
   const out = /* @__PURE__ */ Object.create(null);
   for (const [id, val] of Object.entries(x)) {
-    if (!idRe.test(id) || danger.has(id) || !record(val) || typeof val.class_type !== "string" || !record(val.inputs))
+    if (!idRe.test(id) || danger.has(id) || !record2(val) || typeof val.class_type !== "string" || !record2(val.inputs))
       throw Error("\u65E0\u6548\u8282\u70B9 ID \u6216\u8282\u70B9\u7ED3\u6784\u3002");
     if (val.class_type.length > 160 || /[\x00-\x1f]/.test(val.class_type) || Object.keys(val.inputs).length > 256)
       throw Error("\u8282\u70B9\u7C7B\u578B\u6216\u8F93\u5165\u6570\u91CF\u65E0\u6548\u3002");
     const n = { class_type: val.class_type, inputs: structuredClone(val.inputs) };
-    if (record(val._meta) && typeof val._meta.title === "string")
+    if (record2(val._meta) && typeof val._meta.title === "string")
       n._meta = { title: val._meta.title.slice(0, 160) };
     out[id] = n;
   }
@@ -8380,18 +8389,18 @@ function nodeTrustMetadata(def) {
 }
 function nodeSchema(info, cls) {
   const x = info && own2(info, cls) ? info[cls] : void 0;
-  return record(x) ? x : void 0;
+  return record2(x) ? x : void 0;
 }
 function schemaInputs(def, inputs) {
   const fields2 = /* @__PURE__ */ Object.create(null), required = /* @__PURE__ */ new Set(), selectors = /* @__PURE__ */ new Set();
   const unresolvedSelectors = /* @__PURE__ */ new Set();
   let count = 0;
   const walk = (i, prefix, depth) => {
-    if (!record(i) || depth > 6 || count > 2048)
+    if (!record2(i) || depth > 6 || count > 2048)
       return;
     for (const kind of ["optional", "required"]) {
       const section = i[kind];
-      if (!record(section))
+      if (!record2(section))
         continue;
       for (const [name, spec] of Object.entries(section)) {
         if (++count > 2048)
@@ -8410,7 +8419,7 @@ function schemaInputs(def, inputs) {
         if (!own2(inputs, k) || Array.isArray(inputs[k])) continue;
         const branch = selectedDynamicComboInputs(spec, inputs[k]);
         if (branch) walk(branch, k, depth + 1);
-        else if (dynamicComboOptions(spec)?.some((option) => record(option) && option.key === inputs[k]))
+        else if (dynamicComboOptions(spec)?.some((option) => record2(option) && option.key === inputs[k]))
           unresolvedSelectors.add(k);
       }
     }
@@ -8421,7 +8430,7 @@ function schemaInputs(def, inputs) {
 function getSpec(spec) {
   if (!Array.isArray(spec))
     return { type: void 0, meta: {} };
-  const type = spec[0], meta = record(spec[1]) ? spec[1] : {};
+  const type = spec[0], meta = record2(spec[1]) ? spec[1] : {};
   return { type, meta, options: Array.isArray(type) ? type : type === "COMBO" && Array.isArray(meta.options) ? meta.options : void 0 };
 }
 var numericNodeKeys = {
@@ -8595,7 +8604,7 @@ function alignInstalledModelOptions(graph, info) {
 }
 function applyOverrides(raw, overrides = {}, info, options = {}) {
   let g = normalizeWorkflow(raw);
-  if (!record(overrides) || Object.keys(overrides).length > 256)
+  if (!record2(overrides) || Object.keys(overrides).length > 256)
     throw Error("\u53C2\u6570\u8986\u76D6\u5FC5\u987B\u662F\u6700\u591A 256 \u9879\u7684\u5BF9\u8C61\u3002");
   const byKey = new Map(normalizedParameters(g).map((p) => [p.key, p]));
   const previous = /* @__PURE__ */ new Map();
@@ -8649,7 +8658,7 @@ function validateWorkflow(raw, info, options = {}) {
   } catch (e) {
     return { valid: false, errors: [String(e instanceof Error ? e.message : e)], warnings, liveValidated: false };
   }
-  const liveValidated = record(info) && Object.keys(info).length > 0;
+  const liveValidated = record2(info) && Object.keys(info).length > 0;
   if (info !== void 0 && !liveValidated)
     add("\u5F53\u524D ComfyUI \u7684 /object_info \u6CA1\u6709\u8FD4\u56DE\u6240\u7528\u8282\u70B9\uFF0C\u4E0D\u80FD\u6807\u8BB0\u4E3A\u5DF2\u9A8C\u8BC1\u3002");
   if (!liveValidated)
@@ -8665,7 +8674,7 @@ function validateWorkflow(raw, info, options = {}) {
     const def = nodeSchema(info, cls);
     if (liveValidated && !def)
       add(prefix + "\uFF1A\u5F53\u524D ComfyUI \u7F3A\u5C11\u6B64\u8282\u70B9\u3002");
-    if (def && (!record(def.input) || !Array.isArray(def.output)))
+    if (def && (!record2(def.input) || !Array.isArray(def.output)))
       add(prefix + "\uFF1A\u5F53\u524D\u8282\u70B9\u58F0\u660E\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u5237\u65B0 /object_info\u3002");
     if (def) {
       const { cloud, custom } = nodeTrustMetadata(def);
@@ -8691,7 +8700,7 @@ function validateWorkflow(raw, info, options = {}) {
         add(loc + "\uFF1A\u5F53\u524D\u672C\u673A\u672A\u552F\u4E00\u58F0\u660E\u6240\u9009\u7684\u52A8\u6001\u5206\u652F\u3002");
         continue;
       }
-      if (def && !own2(fields2, k) && record(i))
+      if (def && !own2(fields2, k) && record2(i))
         add(loc + "\uFF1A\u5F53\u524D\u672C\u673A\u8282\u70B9\u672A\u58F0\u660E\u6B64\u8F93\u5165\u3002");
       else if (def && typeof type !== "string" && !Array.isArray(type))
         add(loc + "\uFF1A\u5F53\u524D\u672C\u673A\u6CA1\u6709\u53EF\u8BC6\u522B\u7684\u8F93\u5165\u7C7B\u578B\u58F0\u660E\u3002");
@@ -8776,7 +8785,7 @@ async function readGrants() {
     if (!st.isFile() || st.size > 256 * 1024 || path9.relative(path9.resolve(f), await fs9.realpath(f)) !== "")
       throw Error("\u672C\u673A\u8282\u70B9\u6388\u6743\u6587\u4EF6\u4E0D\u53EF\u8BFB\u53D6\u3002");
     const p = JSON.parse(await fs9.readFile(f, "utf8"));
-    if (p?.version !== 1 || !record(p.endpoints) || Object.entries(p.endpoints).some(
+    if (p?.version !== 1 || !record2(p.endpoints) || Object.entries(p.endpoints).some(
       ([e, n]) => !isLoopbackUrl(e) || !Array.isArray(n) || n.length > 1024 || n.some((x) => !validName(x))
     ))
       throw Error("\u8282\u70B9\u6388\u6743\u6587\u4EF6\u683C\u5F0F\u65E0\u6548\uFF0C\u8BF7\u5728\u672C\u673A\u4FEE\u590D\u3002");
@@ -8794,7 +8803,7 @@ async function checkNativeNodePolicy(graph, objectInfo, endpoint, options = {}) 
     errors,
     warnings: []
   });
-  if (!record(objectInfo) || !Object.keys(objectInfo).length)
+  if (!record2(objectInfo) || !Object.keys(objectInfo).length)
     return bad([
       "\u4E0D\u80FD\u4ECE\u539F ComfyUI \u8BBE\u5907\u83B7\u53D6 /object_info\uFF1B\u79BB\u7EBF\u9759\u6001\u68C0\u67E5\u4E0D\u80FD\u6388\u6743\u6267\u884C\u3002"
     ]);
@@ -8809,13 +8818,13 @@ async function checkNativeNodePolicy(graph, objectInfo, endpoint, options = {}) 
     trustedClasses: grants,
     deviceInputMedia: options.mediaInputs
   });
-  if (!record(graph)) return result;
+  if (!record2(graph)) return result;
   const cloudNodes = /* @__PURE__ */ new Set();
   const untrustedMap = /* @__PURE__ */ new Map();
   for (const [nodeId, n] of Object.entries(graph)) {
-    if (!record(n) || typeof n.class_type !== "string") continue;
+    if (!record2(n) || typeof n.class_type !== "string") continue;
     const cls = n.class_type, def = Object.hasOwn(objectInfo, cls) ? objectInfo[cls] : void 0;
-    if (!record(def)) continue;
+    if (!record2(def)) continue;
     const { pythonModule, cloud, custom } = nodeTrustMetadata(def);
     if (cloud) {
       cloudNodes.add(cls);
@@ -8897,14 +8906,14 @@ function pendingQueueOrder(rows) {
 }
 
 // src/shared/terminal-evidence.ts
-var record2 = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+var record3 = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 function terminalEvidence(status, promptId) {
-  const s = record2(status) ? status : {};
+  const s = record3(status) ? status : {};
   const messages = Array.isArray(s.messages) ? s.messages : [];
   let interrupted = false, successEvent = false, error;
   for (const item of messages) {
     if (!Array.isArray(item) || !["execution_interrupted", "execution_error", "execution_success"].includes(item[0])) continue;
-    const data = record2(item[1]) ? item[1] : {};
+    const data = record3(item[1]) ? item[1] : {};
     if (Object.hasOwn(data, "prompt_id") && data.prompt_id !== promptId) return;
     if (item[0] === "execution_interrupted") interrupted = true;
     else if (item[0] === "execution_error") error ??= data;
@@ -9009,14 +9018,14 @@ function textOutputCatalogRevision(jobId, nodes, nodeLossEvidence) {
 }
 function readTextOutputChunk(jobId, entries, nodeId, options = {}) {
   if (!isTextOutputNodeId(nodeId) || !Array.isArray(entries)) return { ok: false, code: "NOT_FOUND" };
-  let record3;
+  let record4;
   for (let i = 0; i < Math.min(entries.length, TEXT_OUTPUT_LIMITS.maxNodes); i++) {
     if (entries[i]?.nodeId !== nodeId) continue;
-    record3 = boundedRecord(jobId, entries[i]);
-    if (record3) break;
+    record4 = boundedRecord(jobId, entries[i]);
+    if (record4) break;
   }
-  if (!record3) return { ok: false, code: "NOT_FOUND" };
-  const { node, text } = record3;
+  if (!record4) return { ok: false, code: "NOT_FOUND" };
+  const { node, text } = record4;
   const { revision, storedUnits } = node;
   if (options.expectedRevision !== void 0 && options.expectedRevision !== revision)
     return { ok: false, code: "STALE_REVISION", revision, storedUnits };
@@ -9829,9 +9838,14 @@ var JobManager = class _JobManager extends EventEmitter2 {
       const endpoint = this.client.getEndpointSignal?.();
       const epoch = this.identityEpoch;
       void this.ws.refreshRunningIds(async () => {
-        const q = await this.client.getQueue();
+        const q = await this.client.getQueue(endpoint);
         endpoint?.throwIfAborted();
-        return (q.queue_running || []).map((row) => String(row?.[1] || "")).filter(Boolean);
+        const running = q.queue_running;
+        if (running.length !== 1) return [];
+        const row = running[0];
+        const metadata = row[3];
+        if (metadata?.client_id !== this.ws.getClientId() || q.queue_pending.some((pending) => pending[1] === row[1])) return [];
+        return [row[1]];
       }).catch(() => {
       }).finally(() => {
         if (endpoint?.aborted || epoch !== this.identityEpoch) return;
@@ -11391,7 +11405,7 @@ async function issueNativeReceipt(store, jobId, scope) {
   const now = Date.now(), expiresAt = now + LIFETIME, dir = location(store), receipt = randomBytes3(24).toString("hex");
   await fs11.mkdir(dir, { recursive: true, mode: 448 });
   await checkPrivateDir(dir);
-  const record3 = {
+  const record4 = {
     v: 1,
     id: j.id,
     fingerprint: identity(j),
@@ -11400,7 +11414,7 @@ async function issueNativeReceipt(store, jobId, scope) {
   if (!store.retainForReceipt(j, expiresAt)) return denied();
   await fs11.writeFile(
     path11.join(dir, "r-" + hex(receipt) + ".json"),
-    JSON.stringify(record3),
+    JSON.stringify(record4),
     { flag: "wx", mode: 384 }
   );
   await reap(dir, now).catch(() => {
@@ -11826,25 +11840,25 @@ var Store = class _Store {
     let total = 0;
     for (const file2 of names) {
       const id = file2.slice(0, -9);
-      const record3 = JSON.parse((await small(join(this.dir, file2), 2 * 1024 * 1024)).toString());
-      if (!isObj(record3) || record3.version !== 1 || !isObj(record3.job) || record3.job?.id !== id || typeof record3.job?.scope !== "string" || !Array.isArray(record3.job?.outputs) || !["queued", "running", "submitting", "unknown", "failed", "cancelled", "succeeded"].includes(
-        record3.job?.status
+      const record4 = JSON.parse((await small(join(this.dir, file2), 2 * 1024 * 1024)).toString());
+      if (!isObj(record4) || record4.version !== 1 || !isObj(record4.job) || record4.job?.id !== id || typeof record4.job?.scope !== "string" || !Array.isArray(record4.job?.outputs) || !["queued", "running", "submitting", "unknown", "failed", "cancelled", "succeeded"].includes(
+        record4.job?.status
       ))
         throw Error("Invalid stored job; no source files have been deleted.");
       const graphBytes = await smallFileSize(join(this.dir, id + ".input.json"), GRAPH_LIMIT);
       total += graphBytes;
       if (total > 192 * 1024 * 1024) throw Error("Saved workflows exceed engine memory quota.");
-      const graph = deferTerminalGraphs && terminal3.has(record3.job.status) ? void 0 : await this.readGraph(id);
-      loopbackBase(record3.server);
-      if (record3.notificationTag !== void 0 && !validNotificationTag(record3.notificationTag))
+      const graph = deferTerminalGraphs && terminal3.has(record4.job.status) ? void 0 : await this.readGraph(id);
+      loopbackBase(record4.server);
+      if (record4.notificationTag !== void 0 && !validNotificationTag(record4.notificationTag))
         throw Error("Invalid stored notification grant; no notification has been sent.");
-      if (record3.job.outputs.some(
+      if (record4.job.outputs.some(
         (o) => !isObj(o) || !safePart(o.filename) || !safeSub(o.subfolder) || !["temp", "output"].includes(o.type)
       ))
         throw Error("Invalid saved output reference.");
-      const text = deferTerminalGraphs && !terminal3.has(record3.job.status) && record3.textCaptureVersion === 1 ? await this.readText(id) : void 0;
+      const text = deferTerminalGraphs && !terminal3.has(record4.job.status) && record4.textCaptureVersion === 1 ? await this.readText(id) : void 0;
       if (text) this.writtenText.add(text);
-      out.push({ row: { ...record3, graph, localText: text }, graphBytes });
+      out.push({ row: { ...record4, graph, localText: text }, graphBytes });
     }
     return out;
   }
@@ -12255,7 +12269,27 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
       clearTimeout(this.reconnect);
       this.reconnect = void 0;
     }
-    return this.attachWs(this.createWs(this.base));
+    const base = this.base;
+    const selection = this.recoveryAbort.signal;
+    const stop = AbortSignal.any([selection, this.shutdownAdmission.signal]);
+    const p = this.verifiedWs(base, stop, (sock, welcome) => this.attachWs(sock, welcome));
+    this.opening = p;
+    p.then(() => {
+      if (this.opening === p) this.opening = void 0;
+    }, (e) => {
+      if (this.opening === p) this.opening = void 0;
+      if (stop.aborted) return;
+      this.lastError = safeError(e instanceof Error ? e.message : String(e));
+      this.emit("connection", this.connection());
+      this.schedule();
+      if (this.tries >= 2 && Date.now() - this.lastOfflineCheck >= 3e3) {
+        this.lastOfflineCheck = Date.now();
+        void this.recover({ offline: true }).catch(() => {
+        });
+      }
+    }).catch(() => {
+    });
+    return p;
   }
   createWs(base) {
     const u = new URL("/ws", base);
@@ -12268,69 +12302,96 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
       handshakeTimeout: this.wsMs
     });
   }
-  attachWs(sock, opened = false) {
-    this.auto = true;
-    this.socket = sock;
-    const p = new Promise((resolve2, reject) => {
-      const start = () => {
-        if (this.socket !== sock || this.closed) {
-          sock.terminate();
-          reject(Error("Connection superseded."));
+  verifiedWs(base, signal, accept) {
+    signal.throwIfAborted();
+    const sock = this.createWs(base);
+    return new Promise((resolve2, reject) => {
+      const clear = () => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", abort);
+        sock.off("error", error);
+        sock.off("close", close);
+        sock.off("message", welcome);
+      };
+      const fail2 = (cause) => {
+        clear();
+        sock.on("error", () => {
+        });
+        sock.terminate();
+        reject(cause);
+      };
+      const abort = () => fail2(signal.reason);
+      const error = (cause) => fail2(Error("WebSocket unavailable: " + safeError(cause.message)));
+      const close = () => fail2(Error("Comfy WebSocket closed before confirming the client identifier."));
+      const welcome = (raw, binary) => {
+        if (binary) return;
+        const data = Buffer.isBuffer(raw) ? raw : Array.isArray(raw) ? Buffer.concat(raw) : Buffer.from(raw);
+        if (data.length > 64 * 1024) return;
+        let m;
+        try {
+          m = JSON.parse(data.toString("utf8"));
+        } catch {
           return;
         }
-        this.lastError = void 0;
-        this.tries = 0;
-        this.alive = true;
-        sock.send(JSON.stringify({ type: "feature_flags", data: { supports_preview_metadata: true } }));
-        this.pulse = setInterval(() => {
-          if (!this.alive) return sock.terminate();
-          this.alive = false;
-          if (sock.readyState === wrapper_default.OPEN) sock.ping();
-        }, 25e3);
-        this.pulse.unref();
-        this.resetReconnectRecovery();
-        this.emit("connection", this.connection());
-        void this.recover().catch(() => {
-        });
-        resolve2();
-      };
-      sock.on("pong", () => {
-        if (this.socket === sock) this.alive = true;
-      });
-      sock.on("message", (data, isBinary) => {
-        if (this.socket === sock && !this.closed) this.message(data, isBinary);
-      });
-      sock.on("error", (err) => {
-        const reason = "WebSocket unavailable: " + safeError(err.message);
-        if (this.socket === sock) this.lastError = reason;
-        reject(Error(reason));
-      });
-      sock.once("close", () => {
-        reject(Error("Comfy WebSocket closed."));
-        if (this.socket !== sock) return;
-        this.socket = void 0;
-        this.queueRemaining = void 0;
-        clearInterval(this.pulse);
-        this.pulse = void 0;
-        if (!this.closed && !this.shutdownAdmission.signal.aborted) {
-          this.emit("connection", this.connection());
-          this.schedule();
-          if (this.tries >= 2 && Date.now() - this.lastOfflineCheck >= 3e3) {
-            this.lastOfflineCheck = Date.now();
-            void this.recover({ offline: true }).catch(() => {
-            });
-          }
+        if (!isObj(m) || m.type !== "status" || !isObj(m.data) || !Object.hasOwn(m.data, "sid")) return;
+        if (m.data.sid !== this.store.clientId) {
+          fail2(Error("ComfyUI returned a different WebSocket client identifier."));
+          return;
         }
-      });
-      if (opened) start();
-      else sock.once("open", start);
+        try {
+          signal.throwIfAborted();
+          clear();
+          accept(sock, raw);
+          resolve2();
+        } catch (e) {
+          fail2(e);
+        }
+      };
+      const timer = setTimeout(() => fail2(Error("Comfy WebSocket did not confirm the client identifier.")), this.wsMs);
+      timer.unref();
+      signal.addEventListener("abort", abort, { once: true });
+      sock.once("error", error);
+      sock.once("close", close);
+      sock.on("message", welcome);
     });
-    this.opening = p;
-    p.finally(() => {
-      if (this.opening === p) this.opening = void 0;
-    }).catch(() => {
+  }
+  attachWs(sock, welcome) {
+    this.auto = true;
+    this.socket = sock;
+    this.lastError = void 0;
+    this.tries = 0;
+    this.alive = true;
+    sock.on("pong", () => {
+      if (this.socket === sock) this.alive = true;
     });
-    return p;
+    sock.on("message", (data, isBinary) => {
+      if (this.socket === sock && !this.closed) this.message(data, isBinary);
+    });
+    sock.on("error", (err) => {
+      if (this.socket === sock) this.lastError = "WebSocket unavailable: " + safeError(err.message);
+    });
+    sock.once("close", () => {
+      if (this.socket !== sock) return;
+      this.socket = void 0;
+      this.queueRemaining = void 0;
+      clearInterval(this.pulse);
+      this.pulse = void 0;
+      if (!this.closed && !this.shutdownAdmission.signal.aborted) {
+        this.emit("connection", this.connection());
+        this.schedule();
+      }
+    });
+    sock.send(JSON.stringify({ type: "feature_flags", data: { supports_preview_metadata: true } }));
+    this.pulse = setInterval(() => {
+      if (!this.alive) return sock.terminate();
+      this.alive = false;
+      if (sock.readyState === wrapper_default.OPEN) sock.ping();
+    }, 25e3);
+    this.pulse.unref();
+    this.resetReconnectRecovery();
+    this.message(welcome, false);
+    void this.recover().catch(() => {
+    });
   }
   switchBase(target) {
     const old = this.socket;
@@ -12360,43 +12421,6 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     this.emit("connection", this.connection());
     if (!this.shutdownAdmission.signal.aborted) this.schedule(0);
   }
-  stageEndpoint(target, verify, signal) {
-    signal.throwIfAborted();
-    const candidate = this.createWs(target);
-    return new Promise((resolve2, reject) => {
-      const clear = () => {
-        signal.removeEventListener("abort", abort);
-        candidate.off("error", error);
-        candidate.off("close", close);
-        candidate.off("open", adopt);
-      };
-      const fail2 = (cause) => {
-        clear();
-        candidate.on("error", () => {
-        });
-        candidate.terminate();
-        reject(cause);
-      };
-      const abort = () => fail2(signal.reason);
-      const error = (cause) => fail2(Error("WebSocket unavailable: " + safeError(cause.message)));
-      const close = () => fail2(Error("Comfy WebSocket closed."));
-      const adopt = () => {
-        try {
-          verify();
-        } catch (e) {
-          fail2(e);
-          return;
-        }
-        clear();
-        this.switchBase(target);
-        this.attachWs(candidate, true).then(resolve2, reject);
-      };
-      signal.addEventListener("abort", abort, { once: true });
-      candidate.once("error", error);
-      candidate.once("close", close);
-      candidate.once("open", adopt);
-    });
-  }
   async connect(baseUrl, signal) {
     this.enforceOpen();
     signal?.throwIfAborted();
@@ -12420,10 +12444,12 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     verify();
     if (target !== before) {
       permitSwitch();
-      await this.stageEndpoint(target, () => {
+      await this.verifiedWs(target, stop, (sock, welcome) => {
         verify();
         permitSwitch();
-      }, stop);
+        this.switchBase(target);
+        this.attachWs(sock, welcome);
+      });
       return this.connection();
     }
     const alreadyConnected = this.socket?.readyState === wrapper_default.OPEN;
@@ -12747,7 +12773,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     }
     if (!isObj(m) || typeof m.type !== "string" || !isObj(m.data)) return;
     if (m.type === "status") {
-      if (m.data.sid && m.data.sid !== this.store.clientId) {
+      if (Object.hasOwn(m.data, "sid") && m.data.sid !== this.store.clientId) {
         this.lastError = "ComfyUI returned a different WebSocket client identifier.";
         this.socket?.terminate();
         return;
@@ -13572,7 +13598,7 @@ function readText(root, segments, max) {
   }
 }
 function parseSummary(v, id) {
-  if (!record(v) || v.id !== id || v.format !== "api" || !Array.isArray(v.tags) || v.tags.length > 24 || typeof v.createdAt !== "number" || !Number.isFinite(v.createdAt) || typeof v.nodeCount !== "number" || !Number.isSafeInteger(v.nodeCount) || typeof v.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(v.sha256))
+  if (!record2(v) || v.id !== id || v.format !== "api" || !Array.isArray(v.tags) || v.tags.length > 24 || typeof v.createdAt !== "number" || !Number.isFinite(v.createdAt) || typeof v.nodeCount !== "number" || !Number.isSafeInteger(v.nodeCount) || typeof v.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(v.sha256))
     throw Error("\u5DE5\u4F5C\u6D41\u76EE\u5F55\u5143\u6570\u636E\u4E0D\u5B8C\u6574\u3002");
   return { id, name: line(v.name, "\u540D\u79F0", 128), category: line(v.category, "\u5206\u7C7B", 80), tags: v.tags.map((t) => line(t, "\u6807\u7B7E", 48)), createdAt: v.createdAt, description: boundedText(v.description, "\u7B80\u4ECB", 2048), format: "api", nodeCount: v.nodeCount, sha256: v.sha256 };
 }
@@ -13661,10 +13687,16 @@ var WorkflowLibrary = class _WorkflowLibrary {
   list(filter = {}) {
     return this.page(filter, 0, this.summaries.size).workflows;
   }
-  page(filter, offset, limit) {
+  page(filter, offset, limit, indexEvidence = false) {
     const q = line(filter.query ?? "", "\u641C\u7D22\u8BCD", 160, false).toLocaleLowerCase();
     const rows = [...this.summaries.values()].filter((s) => (!filter.category || s.category === filter.category) && (!filter.tag || s.tags.includes(filter.tag)) && (!q || [s.name, s.category, s.description, ...s.tags].join(" ").toLocaleLowerCase().includes(q))).sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
-    return { workflows: rows.slice(offset, offset + limit).map(summaryOf), offset, total: rows.length };
+    const workflows = rows.slice(offset, offset + limit).map(summaryOf);
+    if (!indexEvidence) return { workflows, offset, total: rows.length };
+    const ids = [...this.summaries.keys()].sort();
+    const digest2 = createHash9("sha256").update("guarded-workflow-index/v1");
+    for (const s of rows) digest2.update("\n").update(JSON.stringify(s));
+    digest2.update("\n").update(JSON.stringify(ids));
+    return { workflows, offset, total: rows.length, workflowIndex: { stamp: digest2.digest("hex"), ids } };
   }
   meta(id) {
     if (typeof id !== "string" || !idPattern.test(id) || !this.summaries.has(id))
@@ -13672,7 +13704,7 @@ var WorkflowLibrary = class _WorkflowLibrary {
     return this.summaries.get(id);
   }
   async import(input) {
-    if (!record(input))
+    if (!record2(input))
       throw Error("\u5BFC\u5165\u8BF7\u6C42\u65E0\u6548\u3002");
     if (this.summaries.size + this.pending >= 500)
       throw Error("\u5DF2\u8FBE\u6BCF\u4E2A\u5DE5\u4F5C\u533A\u7684\u5DE5\u4F5C\u6D41\u5305\u4E0A\u9650\uFF08500\uFF09\u3002");
@@ -13683,7 +13715,7 @@ var WorkflowLibrary = class _WorkflowLibrary {
         throw Error("\u6807\u7B7E\u6700\u591A 24 \u9879\u3002");
       const tags = Array.from(new Set((input.tags ?? []).map((t) => line(t, "\u6807\u7B7E", 48))));
       const refFiles = input.references ?? {};
-      if (!record(refFiles) || Object.keys(refFiles).length > 16)
+      if (!record2(refFiles) || Object.keys(refFiles).length > 16)
         throw Error("\u53C2\u8003\u6587\u4EF6\u6700\u591A 16 \u9879\u3002");
       const entries = Object.entries(refFiles), names = /* @__PURE__ */ new Set(["parameters.md", "notes.md"]);
       for (const [n, txt] of entries) {
@@ -13776,6 +13808,27 @@ function resolvedClaim(state, id, disposition) {
   return { claims, delivered };
 }
 var safeURL = loopbackBase;
+function catalogNames(rows, offset, limit, byteLimit = 32 * 1024) {
+  const names = [];
+  let at = offset, bytes = 0, omittedCount = 0;
+  for (; at < rows.length && at - offset < limit; at++) {
+    const cost = Buffer.byteLength(JSON.stringify(rows[at]), "utf8") + 1;
+    if (cost > 8192) {
+      omittedCount++;
+      continue;
+    }
+    if (bytes + cost > byteLimit) break;
+    names.push(rows[at]);
+    bytes += cost;
+  }
+  return {
+    names,
+    offset,
+    total: rows.length,
+    ...at < rows.length ? { nextOffset: at } : {},
+    ...omittedCount ? { omittedCount } : {}
+  };
+}
 function sig(signal, fn) {
   if (signal?.aborted) throw Error("\u5DF2\u53D6\u6D88\u7B49\u5F85\u3002");
   return fn();
@@ -14451,34 +14504,17 @@ var Runtime = class {
         const n = await s.engine.listNodes(a.className, signal);
         if (a.className) return { nodes: n };
         const names = Object.keys(n || {}).filter((n2) => !a.query || n2.toLowerCase().includes(a.query.toLowerCase())).sort();
-        const offset = a.offset || 0;
-        return { nodes: names.slice(offset, offset + (a.limit || 100)), total: names.length, offset };
+        const { names: nodes, ...page } = catalogNames(names, a.offset || 0, a.limit || 100, 16 * 1024);
+        return { nodes, ...page };
       }
       case "list_models": {
         this.pinnedHttp(s);
-        const rows = await s.engine.listModels(a.folder, signal), offset = a.offset || 0;
-        const models = [];
-        let at = offset, bytes = 0, omittedCount = 0;
-        for (; at < rows.length && at - offset < (a.limit || 100); at++) {
-          const cost = Buffer.byteLength(JSON.stringify(rows[at]), "utf8") + 1;
-          if (cost > 8192) {
-            omittedCount++;
-            continue;
-          }
-          if (bytes + cost > 32 * 1024) break;
-          models.push(rows[at]);
-          bytes += cost;
-        }
-        return {
-          models,
-          offset,
-          total: rows.length,
-          ...at < rows.length ? { nextOffset: at } : {},
-          ...omittedCount ? { omittedCount } : {}
-        };
+        const rows = await s.engine.listModels(a.folder, signal);
+        const { names: models, ...page } = catalogNames(rows, a.offset || 0, a.limit || 100);
+        return { models, ...page };
       }
       case "list_workflows": {
-        return s.lib.page(a, a.offset || 0, a.limit || 100);
+        return s.lib.page(a, a.offset || 0, a.limit || 100, a.internalWorkflowIndex === true);
       }
       case "get_workflow": {
         const w = s.lib.describe(a.id);
@@ -15307,7 +15343,7 @@ var ComfyWsMonitor = class extends EventEmitter5 {
     this.runningRevision++;
     this.runningIds.clear();
     for (const id of ids) {
-      if (id) this.runningIds.add(id);
+      if (promptIdPattern.test(id)) this.runningIds.add(id);
     }
   }
   /** A reconnect's HTTP snapshot may seed identity only if its socket and
@@ -15650,6 +15686,11 @@ var ComfyWsMonitor = class extends EventEmitter5 {
     const nodeIds = (value) => Array.isArray(value) ? value.slice(0, 2500).map(nodeId).filter((id) => id !== void 0) : [];
     const clip = (value, cap) => typeof value === "string" ? value.slice(0, cap) : void 0;
     const timestamp = typeof data.timestamp === "number" && Number.isFinite(data.timestamp) ? data.timestamp : void 0;
+    if ((type === "execution_error" || type === "execution_interrupted") && !exactPrompt && promptId) {
+      this.finishPrompt(promptId);
+      this.emit("executing", { promptId, nodeId: null });
+      return;
+    }
     switch (type) {
       case "feature_flags":
         this.serverFeatures = projectServerFeatures(data);
@@ -15730,10 +15771,10 @@ var ComfyWsMonitor = class extends EventEmitter5 {
         }
         break;
       case "execution_error":
-        if (promptId) {
-          this.finishPrompt(promptId);
+        if (exactPrompt) {
+          this.finishPrompt(exactPrompt);
           this.emit("execution_error", {
-            promptId,
+            promptId: exactPrompt,
             nodeId: nodeId(data.node_id),
             nodeType: clip(data.node_type, 160),
             exceptionMessage: clip(data.exception_message, 1600),
@@ -15743,10 +15784,10 @@ var ComfyWsMonitor = class extends EventEmitter5 {
         }
         break;
       case "execution_interrupted":
-        if (promptId) {
-          this.finishPrompt(promptId);
+        if (exactPrompt) {
+          this.finishPrompt(exactPrompt);
           this.emit("execution_interrupted", {
-            promptId,
+            promptId: exactPrompt,
             nodeId: nodeId(data.node_id),
             nodeType: clip(data.node_type, 160),
             executed: Array.isArray(data.executed) ? nodeIds(data.executed) : void 0
@@ -16034,7 +16075,8 @@ var PluginStore = class {
     );
   }
   // --- Workflows ---
-  listWorkflows() {
+  listWorkflows(requireCurrent = false) {
+    if (requireCurrent && this.fileStamp() !== this.stamp) this.reload(true);
     return Object.values(this.state.workflows).sort(
       (a, b) => b.updatedAt.localeCompare(a.updatedAt)
     );
@@ -16083,14 +16125,14 @@ var PluginStore = class {
     while (occupied.has(variantIdKey(`${base}-${idx}`))) idx++;
     return `${base}-${idx}`;
   }
-  upsertWorkflow(record3, options = {}) {
+  upsertWorkflow(record4, options = {}) {
     return this.change(() => {
-      if (!/^[\p{L}\p{N}_-]{1,80}$/u.test(record3.id) || ["__proto__", "constructor", "prototype"].includes(record3.id))
+      if (!/^[\p{L}\p{N}_-]{1,80}$/u.test(record4.id) || ["__proto__", "constructor", "prototype"].includes(record4.id))
         throw new Error("Invalid workflow identifier");
-      const existing = Object.hasOwn(this.state.workflows, record3.id);
-      if (options.expectedUpdatedAt !== void 0 && (!existing || this.state.workflows[record3.id].updatedAt !== options.expectedUpdatedAt))
-        throw new WorkflowRevisionConflictError(this.state.workflows[record3.id]?.updatedAt);
-      let id = record3.id;
+      const existing = Object.hasOwn(this.state.workflows, record4.id);
+      if (options.expectedUpdatedAt !== void 0 && (!existing || this.state.workflows[record4.id].updatedAt !== options.expectedUpdatedAt))
+        throw new WorkflowRevisionConflictError(this.state.workflows[record4.id]?.updatedAt);
+      let id = record4.id;
       if (!existing || !options.overwrite) {
         const occupied = this.occupiedWorkflowIds();
         if (occupied.has(variantIdKey(id))) {
@@ -16101,11 +16143,11 @@ var PluginStore = class {
       }
       const prior = this.state.workflows[id];
       const last = Math.max(this.workflowUpdatedAtFloor(), workflowTime(prior?.updatedAt));
-      const writeTime = Math.max(Date.now(), workflowTime(record3.updatedAt), last + 1);
+      const writeTime = Math.max(Date.now(), workflowTime(record4.updatedAt), last + 1);
       if (writeTime > MAX_WORKFLOW_TIME)
         throw Error("Cannot assign a newer workflow version; check the shared store's workflow timestamps.");
       const updatedAt = new Date(writeTime).toISOString();
-      const saved = { ...record3, id, updatedAt, skillId: `wf-${id}` };
+      const saved = { ...record4, id, updatedAt, skillId: `wf-${id}` };
       options.prepare?.(saved);
       saved.updatedAt = updatedAt;
       atomicWriteJson(
@@ -16262,12 +16304,56 @@ var PluginStore = class {
       if (!existing) return false;
       const floor = Math.max(this.workflowUpdatedAtFloor(), workflowTime(this.state.workflows[id].updatedAt));
       const wfFile = path14.join(this.paths.workflowsDir, `${id}.json`);
-      if (fs14.existsSync(wfFile)) {
-        fs14.rmSync(wfFile, { force: true });
+      const commitIndex = () => {
+        delete this.state.workflows[id];
+        this.state.workflowUpdatedAtFloor = floor;
+        this.save();
+      };
+      const original = fs14.lstatSync(wfFile, { bigint: true, throwIfNoEntry: false });
+      if (!original) {
+        commitIndex();
+        return true;
       }
-      delete this.state.workflows[id];
-      this.state.workflowUpdatedAtFloor = floor;
-      this.save();
+      if (!original.isFile()) throw Error("\u539F\u59CB\u5DE5\u4F5C\u6D41\u8DEF\u5F84\u5E76\u975E\u666E\u901A\u6587\u4EF6\uFF1B\u672A\u5220\u9664\u3002");
+      const recovery = path14.join(this.paths.workflowsDir, `.workflow-delete-${randomUUID8()}.bak`);
+      const preserveCopy = (from, to) => {
+        try {
+          fs14.linkSync(from, to);
+        } catch (cause) {
+          if (!["EPERM", "ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EXDEV"].includes(cause.code ?? ""))
+            throw cause;
+          fs14.copyFileSync(from, to, fs14.constants.COPYFILE_EXCL);
+        }
+      };
+      let backedUp = false, removed = false, keepRecovery = false;
+      try {
+        preserveCopy(wfFile, recovery);
+        backedUp = true;
+        const current = fs14.lstatSync(wfFile, { bigint: true, throwIfNoEntry: false });
+        if (!current?.isFile() || current.dev !== original.dev || current.ino !== original.ino || current.size !== original.size || current.mtimeNs !== original.mtimeNs)
+          throw Error("\u539F\u59CB\u5DE5\u4F5C\u6D41\u6587\u4EF6\u5DF2\u66F4\u6539\uFF1B\u672A\u5220\u9664\u3002");
+        fs14.rmSync(wfFile);
+        removed = true;
+        commitIndex();
+      } catch (cause) {
+        if (removed) {
+          try {
+            preserveCopy(recovery, wfFile);
+          } catch {
+            keepRecovery = true;
+            throw Error(`\u5DE5\u4F5C\u6D41\u7D22\u5F15\u672A\u80FD\u4FDD\u5B58\uFF0C\u4E14\u539F\u8DEF\u5F84\u65E0\u6CD5\u5B89\u5168\u6062\u590D\uFF1B\u539F\u59CB\u6587\u4EF6\u4FDD\u7559\u4E3A ${path14.basename(recovery)}\u3002`, { cause });
+          }
+        }
+        throw cause;
+      } finally {
+        if (backedUp && !keepRecovery) {
+          try {
+            fs14.rmSync(recovery, { force: true });
+          } catch {
+            logger.warn("store", "Unable to clean up workflow delete recovery file.", { id });
+          }
+        }
+      }
       return true;
     });
   }
@@ -16925,7 +17011,7 @@ var ComfySidecarDaemon = class {
     if (!await allowed()) return { dispatched: false, reason: "local_route_required" };
     if (!this.store.claimAgentNotice(job.id, plan))
       return { dispatched: false, reason: "already_notified" };
-    const record3 = (status, reason) => {
+    const record4 = (status, reason) => {
       this.store.recordAgentDelivery(job.id, {
         status,
         at: (/* @__PURE__ */ new Date()).toISOString(),
@@ -16941,12 +17027,12 @@ var ComfySidecarDaemon = class {
       promptText += ` \u8BF7\u7528 comfyui_read_completion \u8BFB\u53D6\u6B64\u4EFB\u52A1\uFF0C\u53EA\u8BFB\u56DE\u6267\uFF1A${attestation.receipt}\u3002`;
     } catch {
       if (settings.notifyMode === "sidecar_new_conversation") {
-        record3("not_sent", "no_authorized_receipt");
+        record4("not_sent", "no_authorized_receipt");
         return { dispatched: false, reason: "no_authorized_receipt" };
       }
     }
     if (!await allowed()) {
-      record3("not_sent", "revoked_or_stopped");
+      record4("not_sent", "revoked_or_stopped");
       return { dispatched: false, reason: "revoked_or_stopped" };
     }
     const method = plan.mode === "sidecar_send_message" ? "send-message" : "new-conversation";
@@ -16960,11 +17046,11 @@ var ComfySidecarDaemon = class {
     } catch (err) {
       const missing = err?.code === "ENOENT";
       const reason = missing ? "agentapi_missing" : "agentapi_exit_or_timeout";
-      record3(missing ? "not_sent" : "unknown", reason);
+      record4(missing ? "not_sent" : "unknown", reason);
       logger.warn("sidecar", "AgentAPI did not confirm delivery (not automatically retried).");
       return { dispatched: false, reason };
     }
-    record3("accepted");
+    record4("accepted");
     this.store.consumeWakeup(job.id);
     return { dispatched: true, method };
   }

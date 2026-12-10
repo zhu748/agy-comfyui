@@ -156,7 +156,7 @@ export class ComfyWsMonitor extends EventEmitter {
     this.runningRevision++;
     this.runningIds.clear();
     for (const id of ids) {
-      if (id) this.runningIds.add(id);
+      if (promptIdPattern.test(id)) this.runningIds.add(id);
     }
   }
 
@@ -564,6 +564,15 @@ export class ComfyWsMonitor extends EventEmitter {
     const clip = (value: unknown, cap: number) => typeof value === "string" ? value.slice(0, cap) : undefined;
     const timestamp = typeof data.timestamp === "number" && Number.isFinite(data.timestamp) ? data.timestamp : undefined;
 
+    // Legacy terminal errors can trigger a read-only exact-history check,
+    // but must not set a durable outcome or store unbound error content.
+    // Explicitly malformed prompt IDs were already excluded above.
+    if ((type === "execution_error" || type === "execution_interrupted") && !exactPrompt && promptId) {
+      this.finishPrompt(promptId);
+      this.emit("executing", { promptId, nodeId: null });
+      return;
+    }
+
     switch (type) {
       case "feature_flags":
         this.serverFeatures = projectServerFeatures(data);
@@ -660,10 +669,13 @@ export class ComfyWsMonitor extends EventEmitter {
         break;
 
       case "execution_error":
-        if (promptId) {
-          this.finishPrompt(promptId);
+        // Unlike success/end hints (verified against HTTP history), these
+        // events can set durable terminal state. Never infer their owner
+        // from another frame or an older queue snapshot.
+        if (exactPrompt) {
+          this.finishPrompt(exactPrompt);
           this.emit("execution_error", {
-            promptId,
+            promptId: exactPrompt,
             nodeId: nodeId(data.node_id),
             nodeType: clip(data.node_type, 160),
             exceptionMessage: clip(data.exception_message, 1600),
@@ -676,10 +688,10 @@ export class ComfyWsMonitor extends EventEmitter {
         break;
 
       case "execution_interrupted":
-        if (promptId) {
-          this.finishPrompt(promptId);
+        if (exactPrompt) {
+          this.finishPrompt(exactPrompt);
           this.emit("execution_interrupted", {
-            promptId,
+            promptId: exactPrompt,
             nodeId: nodeId(data.node_id),
             nodeType: clip(data.node_type, 160),
             executed: Array.isArray(data.executed) ? nodeIds(data.executed) : undefined,

@@ -914,11 +914,20 @@ export class JobManager extends EventEmitter {
       const epoch = this.identityEpoch;
       void this.ws
         .refreshRunningIds(async () => {
-          const q = await this.client.getQueue();
+          const q = await this.client.getQueue(endpoint);
           endpoint?.throwIfAborted();
-          return (q.queue_running || [])
-            .map((row) => String(row?.[1] || ""))
-            .filter(Boolean);
+          // /queue is device-wide, while a stock reconnect's untagged
+          // executing/preview frames are socket-local. A unique running row
+          // can seed attribution only when it names this exact socket and
+          // that ID does not also occur in any other running/pending row.
+          // ID-less and conflicting rows carry no binding evidence.
+          const running = q.queue_running;
+          if (running.length !== 1) return [];
+          const row = running[0];
+          const metadata = row[3] as { client_id?: unknown } | undefined;
+          if (metadata?.client_id !== this.ws.getClientId() ||
+              q.queue_pending.some(pending => pending[1] === row[1])) return [];
+          return [row[1]];
         })
         .catch(() => {})
         .finally(() => {

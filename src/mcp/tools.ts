@@ -18,7 +18,7 @@ import { nativeOutputPath, readNativeArchiveInlineMedia, readNativeCatalogImage,
 import { waitForStudioChange } from '../merged/ui-events.js';
 import { studioWorkflowRow } from "./studio-workflow-summary.js";
 import { studioTextPreview } from "./job-text-preview.js";
-import { userDataCatalogChanged, userDataWorkflowPage, workflowCatalogRow } from "./workflow-catalog.js";
+import { savedWorkflowCatalogRevisionPattern, userDataCatalogChanged, userDataWorkflowPage, workflowCatalogRow } from "./workflow-catalog.js";
 import { workflowParameterRevision } from "./workflow-parameter-revision.js";
 import { queueAttachPromptId, queueAttachReceipts } from "./queue-attach-receipt.js";
 import { edgeSaveProofs, isEdgeSaveProof } from "./edge-save-proof.js";
@@ -542,7 +542,7 @@ const PLAN_ID_LIMIT = 24;
 const safePlanNodeId = /^[a-zA-Z0-9_:-]{1,96}$/;
 const seedEffectKey=(nodeId:string,inputName:string)=>nodeId+'\0'+inputName;
 function summarizeParameterEffects(base: Record<string, any>, configured: Record<string, any>, selected?: Record<string, any>, redactedSeeds?:Set<string>) {
-  let changedInputCount = 0, retainedChangedInputCount = 0, changedNodeCount = 0;
+  let changedInputCount = 0, retainedChangedInputCount = 0, changedNodeCount = 0, removedInactiveInputCount = 0;
   const changedNodeIds: string[] = [];
   for (const [id, node] of Object.entries(configured)) {
     let changed = false;
@@ -554,12 +554,22 @@ function summarizeParameterEffects(base: Record<string, any>, configured: Record
       changedInputCount++;
       if (selected && Object.hasOwn(selected, id)) retainedChangedInputCount++;
     }
+    // A selector change can also remove scalar defaults declared by the
+    // formerly active branch. Count that effect without exposing names/values.
+    for (const [key, value] of Object.entries(base[id]?.inputs ?? {})) {
+      if (Object.hasOwn(node.inputs ?? {}, key) || !['string', 'number', 'boolean'].includes(typeof value)) continue;
+      changed = true;
+      changedInputCount++;
+      removedInactiveInputCount++;
+      if (selected && Object.hasOwn(selected, id)) retainedChangedInputCount++;
+    }
     if (changed) {
       changedNodeCount++;
       if (changedNodeIds.length < PLAN_ID_LIMIT && safePlanNodeId.test(id)) changedNodeIds.push(id);
     }
   }
   return { changedInputCount, changedNodeCount, changedNodeIds,
+    ...(removedInactiveInputCount ? { removedInactiveInputCount } : {}),
     ...(redactedSeeds?.size ? { generatedSeedEffectsOmitted:true } : {}),
     ...(changedNodeCount > changedNodeIds.length ? { changedNodeIdsTruncated: true } : {}),
     ...(selected ? { retainedChangedInputCount, excludedChangedInputCount: changedInputCount - retainedChangedInputCount } : {}),
@@ -1788,7 +1798,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "List Saved Workflows",
       description:
-        "Page through compact registered workflow records (nextOffset when more remain). Get exact parameter definitions and values from comfyui_get_workflow. When includeComfyUserData is true, the selected device's separate filename listing uses comfyUserDataOffset and comfyUserDataNextOffset. Send comfyUserDataExpectedRevision from the previous page's comfyUserDataRevision and pin expectedComfyUrl to avoid mixing pages across devices or listing changes. comfyUserDataMayBeTruncated means more files may exist past the scan window. The revision does not validate any file contents.",
+        "Page through compact saved workflow records (nextOffset when more remain). Pass workflowRevision as expectedWorkflowRevision with the same filters before combining saved pages. This is separate from the Desktop filename revision. Get exact parameter definitions and values from comfyui_get_workflow. When includeComfyUserData is true, the selected device's separate filename listing uses comfyUserDataOffset and comfyUserDataNextOffset. Send comfyUserDataExpectedRevision from the previous page's comfyUserDataRevision and pin expectedComfyUrl to avoid mixing pages across devices or listing changes. comfyUserDataMayBeTruncated means more files may exist past the scan window. The revision does not validate any file contents.",
       annotations: { readOnlyHint: true, openWorldHint: false },
       inputSchema: z.strictObject({
         category: z.string().optional(),
@@ -1796,6 +1806,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         tag: z.string().optional(),
         offset:z.number().int().min(0).max(1000000).optional().default(0),
         limit:z.number().int().min(1).max(250).optional().default(50),
+        expectedWorkflowRevision: z.string().regex(savedWorkflowCatalogRevisionPattern).optional().describe("Revision of the saved workflow catalog from a previous page in this view, with the same category, search, and tag."),
         includeComfyUserData: z.boolean().optional().default(false),
         comfyUserDataOffset: z.number().int().min(0).max(1000000).optional(),
         comfyUserDataLimit: z.number().int().min(1).max(250).optional(),
@@ -2998,14 +3009,15 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     "comfyui_attach_job",
     {
       title: "Attach Existing ComfyUI Job",
-      description: "Attach one existing prompt_id from the current ComfyUI to this Studio. For a queue/history selection, pass the row's attachReceipt to refuse a changed device. Manual exact prompt IDs can omit it.",
+      description: "Attach one existing prompt_id from the current ComfyUI to this Studio. For a queue/history selection, pass the row's attachReceipt to refuse a changed device. Manual exact prompt IDs can omit it and pin the reviewed device with expectedComfyUrl.",
       inputSchema: z.strictObject({
         promptId: z.string().regex(queueAttachPromptId), name: z.string().trim().min(1).max(120).optional(),
         attachReceipt: z.string().max(96).optional(),
+        expectedComfyUrl: expectedComfyUrlSchema,
       }),
       annotations: { openWorldHint: false },
     },
-    async ({ promptId, name, attachReceipt }, extra) => {
+    async ({ promptId, name, attachReceipt, expectedComfyUrl }, extra) => {
       const scope = callScope();
       if (!scope || ("ownerAvailable" in scope && scope.ownerAvailable===false)) throw Error("当前调用没有 Studio 所属上下文。");
       extra.signal.throwIfAborted();
@@ -3013,18 +3025,22 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         error:"设备任务快照已失效；请回原设备重新读取队列后再关联。"},[],true);
       const endpoint=ctx.client.getBaseUrl(),serial=epoch.value,connection=ctx.client.getEndpointSignal();
       const stillSelected=()=>!connection.aborted && serial===epoch.value && ctx.client.getBaseUrl()===endpoint;
+      const mismatch=endpointMismatch(expectedComfyUrl,endpoint);
+      if(mismatch)return jsonTextResult({...mismatch,attached:false},[],true);
       if(attachReceipt!==undefined && !attachReceipts.verify({endpoint,serial,connection,scope:scope.contextId,promptId},attachReceipt))
         return stale();
       try {
         const job = await ctx.jobManager.attachExternalJob(promptId, scope.contextId, name,
-          {signal:extra.signal,...(attachReceipt!==undefined?{stillSelected}:{})});
-        if(attachReceipt!==undefined && !stillSelected())throw new ExternalAttachSelectionError(job.id);
+          {signal:extra.signal,stillSelected});
+        if(!stillSelected())throw new ExternalAttachSelectionError(job.id);
         return jsonTextResult({ job: summarizeJobForModel(job) });
       } catch(error) {
         if(error instanceof ExternalAttachSelectionError) {
           if(error.associatedJobId)return jsonTextResult({code:"QUEUE_ATTACH_READBACK_CHANGED",attached:true,
             jobId:error.associatedJobId,error:error.message},[],true);
           if(attachReceipt!==undefined)return stale();
+          return jsonTextResult({code:"QUEUE_ATTACH_DEVICE_CHANGED",attached:false,
+            expectedComfyUrl:endpoint,currentComfyUrl:ctx.client.getBaseUrl(),error:error.message},[],true);
         }
         throw error;
       }

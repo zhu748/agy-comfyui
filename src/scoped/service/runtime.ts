@@ -80,6 +80,21 @@ type Session = {
   touched: number;
 };
 const safeURL = loopbackBase;
+// Advance through inspected catalog rows, not returned rows, so callers can
+// continue even when a name cannot be represented within the reply budget.
+function catalogNames(rows: string[], offset: number, limit: number, byteLimit = 32 * 1024) {
+  const names: string[] = [];
+  let at = offset, bytes = 0, omittedCount = 0;
+  for (; at < rows.length && at - offset < limit; at++) {
+    const cost = Buffer.byteLength(JSON.stringify(rows[at]), 'utf8') + 1;
+    if (cost > 8192) { omittedCount++; continue; }
+    if (bytes + cost > byteLimit) break;
+    names.push(rows[at]);
+    bytes += cost;
+  }
+  return { names, offset, total: rows.length,
+    ...(at < rows.length ? { nextOffset: at } : {}), ...(omittedCount ? { omittedCount } : {}) };
+}
 function sig<T>(signal: AbortSignal | undefined, fn: () => Promise<T>) {
   if (signal?.aborted) throw Error('已取消等待。');
   return fn();
@@ -837,27 +852,19 @@ export class Runtime {
         const names = Object.keys(n || {})
           .filter((n) => !a.query || n.toLowerCase().includes(a.query.toLowerCase()))
           .sort();
-        const offset = a.offset || 0;
-        return { nodes: names.slice(offset, offset + (a.limit || 100)), total: names.length, offset };
+        // This page also fits the text-only MCP response, including its cursor.
+        const { names: nodes, ...page } = catalogNames(names, a.offset || 0, a.limit || 100, 16 * 1024);
+        return { nodes, ...page };
       }
       case 'list_models': {
         this.pinnedHttp(s);
-        const rows = await s.engine.listModels(a.folder, signal), offset = a.offset || 0;
-        // Keep exact server order/identifiers, even when one filename cannot be
-        // represented in a useful reply. The cursor advances by consumed rows.
-        const models: string[] = [];
-        let at = offset, bytes = 0, omittedCount = 0;
-        for (; at < rows.length && at - offset < (a.limit || 100); at++) {
-          const cost = Buffer.byteLength(JSON.stringify(rows[at]), 'utf8') + 1;
-          if (cost > 8192) { omittedCount++; continue; }
-          if (bytes + cost > 32 * 1024) break;
-          models.push(rows[at]); bytes += cost;
-        }
-        return { models, offset, total: rows.length,
-          ...(at < rows.length ? { nextOffset: at } : {}), ...(omittedCount ? { omittedCount } : {}) };
+        // Preserve exact server order and identifiers.
+        const rows = await s.engine.listModels(a.folder, signal);
+        const { names: models, ...page } = catalogNames(rows, a.offset || 0, a.limit || 100);
+        return { models, ...page };
       }
       case 'list_workflows': {
-        return s.lib.page(a, a.offset || 0, a.limit || 100);
+        return s.lib.page(a, a.offset || 0, a.limit || 100, a.internalWorkflowIndex === true);
       }
       case 'get_workflow': {
         const w = s.lib.describe(a.id);

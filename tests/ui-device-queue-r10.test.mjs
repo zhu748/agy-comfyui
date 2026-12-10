@@ -172,7 +172,7 @@ test('R11 attach/import refuses stale or foreign queue receipts for the same pro
       if(args.attachReceipt)return {...reply({
         code:'QUEUE_ATTACH_RECEIPT_STALE',attached:false,error:'opaque stale or foreign receipt',
       }),isError:true};
-      assert.deepEqual(args,{promptId:identical});
+      assert.deepEqual(args,{promptId:identical,expectedComfyUrl:b});
       return reply({job:{...attached,promptId:identical}});
     }
     if(name==='comfyui_get_job')return reply({job:attached});
@@ -212,7 +212,7 @@ test('R11 attach/import refuses stale or foreign queue receipts for the same pro
   assert.equal(attempted.length,2);
   await f.getByRole('button',{name:'接管现有任务',exact:true}).click();
   await f.getByRole('dialog',{name:'任务详情'}).getByText('Attached fixture',{exact:true}).waitFor();
-  assert.deepEqual(attempted[2],{promptId:identical});
+  assert.deepEqual(attempted[2],{promptId:identical,expectedComfyUrl:b});
   assert.deepEqual(errors,[]);
 });
 

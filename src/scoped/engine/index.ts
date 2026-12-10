@@ -449,7 +449,25 @@ export class JobEngine extends EventEmitter {
       clearTimeout(this.reconnect);
       this.reconnect = undefined;
     }
-    return this.attachWs(this.createWs(this.base));
+    const base = this.base;
+    const selection = this.recoveryAbort.signal;
+    const stop = AbortSignal.any([selection, this.shutdownAdmission.signal]);
+    const p = this.verifiedWs(base, stop, (sock, welcome) => this.attachWs(sock, welcome));
+    this.opening = p;
+    p.then(() => {
+      if (this.opening === p) this.opening = undefined;
+    }, (e) => {
+      if (this.opening === p) this.opening = undefined;
+      if (stop.aborted) return;
+      this.lastError = safeError(e instanceof Error ? e.message : String(e));
+      this.emit('connection', this.connection());
+      this.schedule();
+      if (this.tries >= 2 && Date.now() - this.lastOfflineCheck >= 3000) {
+        this.lastOfflineCheck = Date.now();
+        void this.recover({ offline: true }).catch(() => {});
+      }
+    }).catch(() => {});
+    return p;
   }
   private createWs(base: string) {
     const u = new URL('/ws', base);
@@ -462,69 +480,95 @@ export class JobEngine extends EventEmitter {
       handshakeTimeout: this.wsMs,
     });
   }
-  private attachWs(sock: WebSocket, opened = false): Promise<void> {
-    this.auto = true;
-    this.socket = sock;
-    const p = new Promise<void>((resolve, reject) => {
-      const start = () => {
-        if (this.socket !== sock || this.closed) {
-          sock.terminate();
-          reject(Error('Connection superseded.'));
+  private verifiedWs(base: string, signal: AbortSignal, accept: (sock: WebSocket, welcome: RawData) => void) {
+    signal.throwIfAborted();
+    const sock = this.createWs(base);
+    return new Promise<void>((resolve, reject) => {
+      const clear = () => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', abort);
+        sock.off('error', error);
+        sock.off('close', close);
+        sock.off('message', welcome);
+      };
+      const fail = (cause: unknown) => {
+        clear();
+        // Terminating an in-progress handshake emits an asynchronous ws error.
+        sock.on('error', () => {});
+        sock.terminate();
+        reject(cause);
+      };
+      const abort = () => fail(signal.reason);
+      const error = (cause: Error) => fail(Error('WebSocket unavailable: ' + safeError(cause.message)));
+      const close = () => fail(Error('Comfy WebSocket closed before confirming the client identifier.'));
+      const welcome = (raw: RawData, binary: boolean) => {
+        if (binary) return;
+        const data = Buffer.isBuffer(raw) ? raw : Array.isArray(raw) ? Buffer.concat(raw) : Buffer.from(raw);
+        if (data.length > 64 * 1024) return;
+        let m: unknown;
+        try { m = JSON.parse(data.toString('utf8')); } catch { return; }
+        if (!isObj(m) || m.type !== 'status' || !isObj(m.data) || !Object.hasOwn(m.data, 'sid')) return;
+        if (m.data.sid !== this.store.clientId) {
+          fail(Error('ComfyUI returned a different WebSocket client identifier.'));
           return;
         }
-        this.lastError = undefined;
-        this.tries = 0;
-        this.alive = true;
-        sock.send(JSON.stringify({ type: 'feature_flags', data: { supports_preview_metadata: true } }));
-        this.pulse = setInterval(() => {
-          if (!this.alive) return sock.terminate();
-          this.alive = false;
-          if (sock.readyState === WebSocket.OPEN) sock.ping();
-        }, 25000);
-        this.pulse.unref();
-        // Do not join a pre-disconnect pass that captured an older job list;
-        // a new WS can be the first chance to recover work submitted since then.
-        this.resetReconnectRecovery();
-        this.emit('connection', this.connection());
-        void this.recover().catch(() => {});
-        resolve();
-      };
-      sock.on('pong', () => {
-        if (this.socket === sock) this.alive = true;
-      });
-      sock.on('message', (data, isBinary) => {
-        if (this.socket === sock && !this.closed) this.message(data, isBinary);
-      });
-      sock.on('error', (err) => {
-        const reason = 'WebSocket unavailable: ' + safeError(err.message);
-        if (this.socket === sock) this.lastError = reason;
-        reject(Error(reason));
-      });
-      sock.once('close', () => {
-        reject(Error('Comfy WebSocket closed.'));
-        if (this.socket !== sock) return;
-        this.socket = undefined;
-        this.queueRemaining = undefined;
-        clearInterval(this.pulse);
-        this.pulse = undefined;
-        if (!this.closed && !this.shutdownAdmission.signal.aborted) {
-          this.emit('connection', this.connection());
-          this.schedule();
-          // Recovery traffic only while WS is down, never a healthy-connection poll.
-          if (this.tries >= 2 && Date.now() - this.lastOfflineCheck >= 3000) {
-            this.lastOfflineCheck = Date.now();
-            void this.recover({ offline: true }).catch(() => {});
-          }
+        try {
+          signal.throwIfAborted();
+          clear();
+          // Adopt synchronously: subsequent frames from this packet now
+          // belong to the verified route and can reach the live handlers.
+          accept(sock, raw);
+          resolve();
+        } catch (e) {
+          fail(e);
         }
-      });
-      if (opened) start();
-      else sock.once('open', start);
+      };
+      const timer = setTimeout(() => fail(Error('Comfy WebSocket did not confirm the client identifier.')), this.wsMs);
+      timer.unref();
+      signal.addEventListener('abort', abort, { once: true });
+      sock.once('error', error);
+      sock.once('close', close);
+      sock.on('message', welcome);
     });
-    this.opening = p;
-    p.finally(() => {
-      if (this.opening === p) this.opening = undefined;
-    }).catch(() => {});
-    return p;
+  }
+  private attachWs(sock: WebSocket, welcome: RawData) {
+    this.auto = true;
+    this.socket = sock;
+    this.lastError = undefined;
+    this.tries = 0;
+    this.alive = true;
+    sock.on('pong', () => {
+      if (this.socket === sock) this.alive = true;
+    });
+    sock.on('message', (data, isBinary) => {
+      if (this.socket === sock && !this.closed) this.message(data, isBinary);
+    });
+    sock.on('error', (err) => {
+      if (this.socket === sock) this.lastError = 'WebSocket unavailable: ' + safeError(err.message);
+    });
+    sock.once('close', () => {
+      if (this.socket !== sock) return;
+      this.socket = undefined;
+      this.queueRemaining = undefined;
+      clearInterval(this.pulse);
+      this.pulse = undefined;
+      if (!this.closed && !this.shutdownAdmission.signal.aborted) {
+        this.emit('connection', this.connection());
+        this.schedule();
+      }
+    });
+    sock.send(JSON.stringify({ type: 'feature_flags', data: { supports_preview_metadata: true } }));
+    this.pulse = setInterval(() => {
+      if (!this.alive) return sock.terminate();
+      this.alive = false;
+      if (sock.readyState === WebSocket.OPEN) sock.ping();
+    }, 25000);
+    this.pulse.unref();
+    // Do not join a pre-disconnect pass that captured an older job list; a
+    // verified new WS can be the first chance to recover jobs submitted since.
+    this.resetReconnectRecovery();
+    this.message(welcome, false);
+    void this.recover().catch(() => {});
   }
   private switchBase(target: string) {
     const old = this.socket;
@@ -554,45 +598,6 @@ export class JobEngine extends EventEmitter {
     this.emit('connection', this.connection());
     if (!this.shutdownAdmission.signal.aborted) this.schedule(0);
   }
-  private stageEndpoint(target: string, verify: () => void, signal: AbortSignal) {
-    signal.throwIfAborted();
-    const candidate = this.createWs(target);
-    return new Promise<void>((resolve, reject) => {
-      const clear = () => {
-        signal.removeEventListener('abort', abort);
-        candidate.off('error', error);
-        candidate.off('close', close);
-        candidate.off('open', adopt);
-      };
-      const fail = (cause: unknown) => {
-        clear();
-        // Terminating an in-progress handshake emits an asynchronous ws error.
-        candidate.on('error', () => {});
-        candidate.terminate();
-        reject(cause);
-      };
-      const abort = () => fail(signal.reason);
-      const error = (cause: Error) => fail(Error('WebSocket unavailable: ' + safeError(cause.message)));
-      const close = () => fail(Error('Comfy WebSocket closed.'));
-      const adopt = () => {
-        try {
-          verify();
-        } catch (e) {
-          fail(e);
-          return;
-        }
-        clear();
-        this.switchBase(target);
-        // Register handlers in the open callback itself so an initial status
-        // in the upgrade packet isn't dropped before this socket is adopted.
-        this.attachWs(candidate, true).then(resolve, reject);
-      };
-      signal.addEventListener('abort', abort, { once: true });
-      candidate.once('error', error);
-      candidate.once('close', close);
-      candidate.once('open', adopt);
-    });
-  }
   async connect(baseUrl?: string, signal?: AbortSignal): Promise<Connection> {
     this.enforceOpen();
     signal?.throwIfAborted();
@@ -621,10 +626,12 @@ export class JobEngine extends EventEmitter {
     verify();
     if (target !== before) {
       permitSwitch();
-      await this.stageEndpoint(target, () => {
+      await this.verifiedWs(target, stop, (sock, welcome) => {
         verify();
         permitSwitch();
-      }, stop);
+        this.switchBase(target);
+        this.attachWs(sock, welcome);
+      });
       return this.connection();
     }
     const alreadyConnected = this.socket?.readyState === WebSocket.OPEN;
@@ -1026,7 +1033,7 @@ export class JobEngine extends EventEmitter {
     }
     if (!isObj(m) || typeof m.type !== 'string' || !isObj(m.data)) return;
     if (m.type === 'status') {
-      if (m.data.sid && m.data.sid !== this.store.clientId) {
+      if (Object.hasOwn(m.data, 'sid') && m.data.sid !== this.store.clientId) {
         this.lastError = 'ComfyUI returned a different WebSocket client identifier.';
         this.socket?.terminate();
         return;

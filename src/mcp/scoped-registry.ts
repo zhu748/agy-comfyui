@@ -1,7 +1,7 @@
 import { decodeWorkflowHandle,historicId,intersectWorkflowIds,qualifyWorkflowReply,replyWorkflowReferences } from '../merged/workflow-identity.js';
 // One upstream MCP catalog. Previous data stays in its original directories, and
 // is projected in-place only after possession of a valid capability is proven.
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
@@ -16,7 +16,8 @@ import { callScopes, visibleJob, visibleAsset } from './call-scope.js';
 import { StudioContexts, inlineWatchMeta } from '../merged/context.js';
 import { projectJob,projectJobStatus,projectFlow,parseAsset } from '../merged/projection.js';
 import { studioTextPreview } from './job-text-preview.js';
-import { boundWorkflowPage, workflowCatalogRow } from './workflow-catalog.js';
+import { boundWorkflowPage, guardedWorkflowIndex, nativeWorkflowCatalogStamp, savedWorkflowCatalogChanged,
+  savedWorkflowCatalogRevision, workflowCatalogRow } from './workflow-catalog.js';
 import { mergeCatalogPage, type CatalogPage } from './catalog-page.js';
 import { assertNativeNodePolicy } from '../merged/node-policy.js';
 import { findSubmission,replaySubmission,reserveSubmission } from '../merged/submissions.js';
@@ -124,6 +125,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
   const handlers=new Map<string,{schema:Shape;cb:Handler}>();
   const advertised:Tool[]=[];
   const instance=randomUUID();
+  const workflowCatalogKey=randomBytes(32);
   const visibleNativeJob=(id:string)=>{const j=ctx.store.getJob(id);if(!visibleJob(j)) throw Error('当前上下文没有此任务');return j!;};
   const callback=async(k:string,a:Obj,e:Extra)=>{const t=handlers.get(k);if(!t)throw Error('操作不可用：'+k);return t.cb(t.schema.parse(a),e);};
   function legacyWorkflowIntersection(ids:string[],key:string,signal:AbortSignal){
@@ -195,6 +197,9 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     if(k==='upload_media' && explicit && raw.expectedComfyUrl!==undefined)
       return text({code:'MEDIA_UPLOAD_PIN_UNSUPPORTED',submitted:false,error:'旧工作区使用独立设备设置；原生设备锁不适用。未上传。'},true);
     if(explicit && has(k)){
+      if(k==='list_workflows'&&raw.expectedWorkflowRevision!==undefined)
+        return text({code:'WORKFLOW_CATALOG_REVISION_UNAVAILABLE',
+          error:'The direct legacy endpoint cannot continue a combined saved workflow catalog. Read through the linked Studio view.'},true);
       // Previous programmatic clients retain exact input/output semantics.
       if(!KEY.test(raw.sessionKey||''))throw Error('旧工作区密钥无效。');
       if(unsupportedLegacyRead())return legacyReadError();
@@ -641,6 +646,9 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
           }
         }catch{/* A watch grant failure must not turn a committed submission into a tool failure. */}
       }
+      // A revisioned workflow list has already resolved any historic handles
+      // from the index snapshots. Never replace that proof with a second query.
+      if(k==='list_workflows'&&result.structuredContent?.workflowRevision)return result;
       const refs=replyWorkflowReferences(result),qualified=new Set<string>(),references:string[]=[];
       for(const id of refs.native){
         // A receipt can point at a template deleted by this very dispatch,
@@ -710,6 +718,11 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     const rev=hash(old);
     // merged() will read, authorize and page jobs/assets below. Don't sort both
     // full native collections just to serialize a single row and discard it.
+    const takeWorkflowStamp=()=>nativeWorkflowCatalogStamp(ctx.store.listWorkflows(true));
+    const unavailableWorkflowStamp=()=>text({code:'WORKFLOW_CATALOG_REVISION_UNAVAILABLE',
+      error:'The local saved workflow index could not be verified; no workflow page was returned.'},true);
+    let firstWorkflowStamp:string|undefined;
+    if(isFlows)try{firstWorkflowStamp=takeWorkflowStamp();}catch{return unavailableWorkflowStamp();}
     const base=app ? await callScopes.run({...callScopes.getStore()!,mergeStudioBase:true},()=>callback(nativeName,nativeArgs,e))
       : isFlows ? await callback(nativeName,nativeArgs,e) : text({});
     if(base.isError)return base;const s=unpack(base);
@@ -752,17 +765,53 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     }
     if(isFlows){
       const offset=s.offset??0, limit=a.limit??50, nativeTotal=s.total??0;
+      const filters={search:a.search??a.query,tag:a.tag,category:a.category};
+      let guardedIndex:ReturnType<typeof guardedWorkflowIndex>;
       if(key){
         // Native-first order is the original catalog contract. The older engine
         // is queried only for the remainder of this page and its total count.
         const take=limit-s.workflows.length;
-        const old=await broker.call('list_workflows',keep({sessionKey:key,query:a.search??a.query,tag:a.tag,category:a.category,
-          offset:Math.max(0,offset-nativeTotal),limit:Math.max(1,take)}),e.signal);
+        let old:Obj;
+        try {
+          old=await broker.call('list_workflows',keep({sessionKey:key,query:filters.search,tag:filters.tag,category:filters.category,
+            offset:Math.max(0,offset-nativeTotal),limit:Math.max(1,take),internalWorkflowIndex:true}),e.signal);
+        } catch (error) {
+          e.signal.throwIfAborted();
+          if(a.expectedWorkflowRevision!==undefined)
+            return text({code:'WORKFLOW_CATALOG_REVISION_UNAVAILABLE',
+              error:'The linked workflow index could not be verified; no continuation page was returned.'},true);
+          throw error;
+        }
+        guardedIndex=guardedWorkflowIndex(old.workflowIndex);
         s.total=nativeTotal+old.total;
         if(take>0)s.workflows.push(...old.workflows.slice(0,take).map((row:Obj)=>workflowCatalogRow(row,true)));
       }
+      e.signal.throwIfAborted();
+      if((await contexts.resolve(e)).sessionKey!==key)return text(savedWorkflowCatalogChanged(),true);
+      e.signal.throwIfAborted();
+      try{if(takeWorkflowStamp()!==firstWorkflowStamp)return text(savedWorkflowCatalogChanged(),true);}
+      catch{return unavailableWorkflowStamp();}
+      // Native workspaces have a shared catalog even if a host fails to supply
+      // an owner. Never carry a private legacy key into that anonymous view.
+      const revision=(!key||guardedIndex)
+        ? savedWorkflowCatalogRevision(workflowCatalogKey, scopeId.startsWith('u:')?'anonymous-native':scopeId,
+          key,firstWorkflowStamp!,guardedIndex?.stamp,filters)
+        : undefined;
+      if(a.expectedWorkflowRevision!==undefined && revision===undefined)
+        return text({code:'WORKFLOW_CATALOG_REVISION_UNAVAILABLE',
+          error:'The linked legacy coordinator does not support revisioned workflow pages; no continuation page was returned.'},true);
+      if(a.expectedWorkflowRevision!==undefined && a.expectedWorkflowRevision!==revision)
+        return text(savedWorkflowCatalogChanged(),true);
+      if(revision!==undefined)s.workflowRevision=revision;
+      else s.workflowRevisionUnavailable=true;
       s.workflows=boundWorkflowPage(s.workflows);
       if(s.workflows.length&&offset+s.workflows.length<s.total)s.nextOffset=offset+s.workflows.length;
+      if(revision!==undefined){
+        const collisions=new Set<string>();
+        for(const row of s.workflows)
+          if(historicId(row.id)&&guardedIndex?.ids.has(row.id)&&ctx.store.hasExactWorkflowId(row.id))collisions.add(row.id);
+        return qualifyWorkflowReply(text(s),collisions);
+      }
     }
     if(app&&key){
       const max=500;
