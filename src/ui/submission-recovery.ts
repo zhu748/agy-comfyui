@@ -7,6 +7,11 @@ export interface SubmissionLookup {
   batch?: { id?: string };
   jobIds?: string[];
   pendingConfirmation?: boolean;
+  code?: string;
+  stopReason?: string;
+  batchCount?: number;
+  failedBatchIndex?: number;
+  remainingUnattempted?: number;
 }
 
 export type SubmissionRecovery =
@@ -38,6 +43,16 @@ export function jobSubmissionState(reply: SubmissionLookup): "recorded" | "uncon
   if (reply.pendingConfirmation || reply.job?.submissionStatus === "unconfirmed" ||
       (!reply.job?.submissionStatus && reply.job?.status === "unresolved")) return "unconfirmed";
   return reply.job?.submissionStatus === "rejected" ? "rejected" : "recorded";
+}
+
+/** An immediate native batch may return a local job for its first entry
+ * without dispatching the whole batch. Reserved IDs are not job evidence. */
+export function nativeBatchStop(reply: SubmissionLookup, count: number) {
+  const index = reply.failedBatchIndex;
+  if (reply.code !== "BATCH_DISPATCH_INTERRUPTED" || reply.batch || reply.batchCount !== count ||
+      count < 2 || count > 8 || typeof index !== "number" || !Number.isInteger(index) ||
+      index < 0 || index >= count || reply.remainingUnattempted !== count - index - 1) return;
+  return { entry: index + 1, remaining: reply.remainingUnattempted, reason: reply.stopReason };
 }
 
 /** This identity stays inside the mounted view. Compare the actual request,

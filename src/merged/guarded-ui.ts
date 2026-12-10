@@ -15,6 +15,11 @@ type Obj=Record<string,any>;
 const uuid=/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const result=(payload: Obj):CallToolResult=>({content:[{type:'text',text:JSON.stringify(payload,(k,v)=>k==='dataUrl'||k==='base64'?'[see structuredContent]':v)}],structuredContent:payload});
 const imageOrMedia=/^(?:image\/(?:png|jpeg|webp|gif|avif)|video\/(?:mp4|webm|quicktime|ogg)|audio\/(?:mpeg|mp4|aac|wav|x-wav|flac|ogg|webm))$/i;
+export function legacyBatchKeys(key:string,count:number):string[]{
+  if(!Number.isInteger(count)||count<1||count>8)throw Error('批次数应为 1–8。');
+  if(count>1&&key.length>126)throw Error('旧工作流的批量幂等键最多 126 个字符；未提交。');
+  return Array.from({length:count},(_,i)=>i?key+':'+i:key);
+}
 export async function guardedUiAction(k:string,a:Obj,sessionKey:string,broker:Broker,extra:ScopedCallContext):Promise<CallToolResult|undefined>{
   const call=async(name:ToolName,args:Obj)=>broker.call(name,definitions[name][0].parse({...args,sessionKey}) as Obj,extra.signal);
   const asset=parseAsset(a.assetId), jobId=asset?.jobId??a.jobId, wid=a.workflowId;
@@ -77,9 +82,7 @@ export async function guardedUiAction(k:string,a:Obj,sessionKey:string,broker:Br
       return result({ok:true,validation:{...v,issues:[...(v.errors||[]).map((s:unknown)=>({severity:'error',message:vmsg(s)})),...(v.warnings||[]).map((s:unknown)=>({severity:'warning',message:vmsg(s)}))]}});
     }
     if(a.action==='run'){
-      const count=a.batchCount??1,key=a.idempotencyKey||randomUUID();
-      if(!Number.isInteger(count)||count<1||count>8)throw Error('批次数应为 1–8。');
-      if(count>1&&key.length>126)throw Error('旧工作流的批量幂等键最多 126 个字符；未提交。');
+      const keys=legacyBatchKeys(a.idempotencyKey||randomUUID(),a.batchCount??1),count=keys.length;
       const jobs:Obj[]=[];
       const entries:{index:number;idempotencyKey:string;jobId?:string;lastRecordedStatus?:string}[]=[];
       const stopped=(index:number,reason:string,detail?:string)=>({
@@ -91,7 +94,7 @@ export async function guardedUiAction(k:string,a:Obj,sessionKey:string,broker:Br
       });
       for(let i=0;i<count;i++){
         extra.signal.throwIfAborted();
-        const idempotencyKey=i?key+':'+i:key;
+        const idempotencyKey=keys[i];
         try {
           const r=await call('run_workflow',{workflowId:wid,overrides:a.params||{},mode:'async',idempotencyKey});
           extra.signal.throwIfAborted();

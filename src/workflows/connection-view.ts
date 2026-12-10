@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { LOCAL_NODE_CLASSES, nodeTrustMetadata, normalizeWorkflow } from "../scoped/library/graph.js";
 import { isApiLink } from "./graph.js";
+import { resolveWorkflowInputSpec, visitActiveWorkflowInputs } from "./input-schema.js";
 
 export const WORKFLOW_CONNECTION_LIMITS = Object.freeze({
   nodes: 1024, inputs: 50_000, portsPerNode: 256, outputSlots: 128, candidates: 4096, page: 24, identifierBytes: 160,
@@ -146,14 +147,6 @@ function reviewed(node: GraphNode, def: Row) {
   return !trust.cloud && !trust.custom;
 }
 
-function inputDeclaration(def: Row | undefined, inputName: string) {
-  const input = own(def, "input");
-  for (const section of ["required", "optional"] as const) {
-    const group = own(input, section);
-    if (record(group) && Object.hasOwn(group, inputName)) return { spec: group[inputName], required: section === "required" };
-  }
-}
-
 function currentInput(raw: unknown, node: GraphNode, inputName: string, catalog: unknown): CurrentInput {
   if (!Object.hasOwn(node.inputs, inputName)) return { state: "missing" };
   const value = node.inputs[inputName];
@@ -174,9 +167,10 @@ function describePort(raw: unknown, node: GraphNode, inputName: string, catalog:
   const result = { inputName, current };
   const def = liveDef(catalog, node);
   if (!def) return { ...result, declaration: "unknown_catalog" };
-  const field = inputDeclaration(def, inputName);
-  if (!field) return { ...result, declaration: "not_declared" };
-  const { required, spec } = field;
+  const { spec, required, dynamicPath, absentFromResolvedBranch } =
+    resolveWorkflowInputSpec(def, inputName, name => own(node.inputs, name));
+  if (spec === undefined)
+    return { ...result, declaration: dynamicPath && !absentFromResolvedBranch ? "unknown_socket" : "not_declared" };
   if (!reviewed(node, def)) return { ...result, required, declaration: "unknown_node_policy" };
   if (pathSockets.has(inputName) ||
       (node.classType === "LoadVideo" && (inputName === "file" || inputName === "video")) ||
@@ -213,22 +207,20 @@ function connectionEvidence(
 
   if (node && kind === "inputs") {
     const names = new Set<string>();
-    const include = (input: unknown) => {
-      if (!record(input)) return;
-      let scanned = 0;
-      for (const name in input) {
-        if (!Object.hasOwn(input, name)) continue;
-        if (++scanned > limits.portsPerNode) { incomplete = true; break; }
-        if (!isConnectionInputName(name)) { incomplete = true; continue; }
-        if (names.has(name)) continue;
-        if (names.size >= limits.portsPerNode) { incomplete = true; break; }
-        names.add(name);
-      }
+    const include = (name: string) => {
+      if (!isConnectionInputName(name)) { incomplete = true; return; }
+      if (names.has(name)) return;
+      if (names.size >= limits.portsPerNode) { incomplete = true; return; }
+      names.add(name);
     };
-    include(node.inputs);
-    const input = own(liveDef(catalog, node), "input");
-    include(own(input, "required"));
-    include(own(input, "optional"));
+    let scanned = 0;
+    for (const name in node.inputs) {
+      if (!Object.hasOwn(node.inputs, name)) continue;
+      if (++scanned > limits.portsPerNode) { incomplete = true; break; }
+      include(name);
+    }
+    if (visitActiveWorkflowInputs(liveDef(catalog, node), name => own(node.inputs, name), limits.portsPerNode, include).incomplete)
+      incomplete = true;
     for (const name of names) items.push(describePort(apiPrompt, node, name, catalog));
   } else if (node && isConnectionInputName(request.inputName)) {
     target = describePort(apiPrompt, node, request.inputName, catalog);

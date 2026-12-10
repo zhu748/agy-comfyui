@@ -6441,7 +6441,14 @@ var ManagedBatches = class extends EventEmitter {
 
 // src/workflows/input-schema.ts
 var own = (value, key) => value !== null && typeof value === "object" && !Array.isArray(value) && Object.hasOwn(value, key) ? value[key] : void 0;
-var field = (inputs, name) => own(own(inputs, "required"), name) ?? own(own(inputs, "optional"), name);
+var sections = ["required", "optional"];
+function field(inputs, name) {
+  for (const section of sections) {
+    const spec = own(own(inputs, section), name);
+    if (spec != null) return { spec, required: section === "required" };
+  }
+  return {};
+}
 var DYNAMIC_COMBO_V3 = "COMFY_DYNAMICCOMBO_V3";
 var MAX_BRANCHES = 2048;
 var MAX_DEPTH = 6;
@@ -6493,14 +6500,14 @@ function resolveWorkflowInputSpec(definition, inputName, readInput) {
   let dynamicPath = false;
   if (inputName.length > 256) return { dynamicPath };
   for (let depth = 0; depth <= MAX_DEPTH; depth++) {
-    const spec = field(schema, remaining);
-    if (spec !== void 0) return { spec, dynamicPath };
+    const declared = field(schema, remaining);
+    if (declared.spec !== void 0) return { ...declared, dynamicPath };
     const dot = remaining.indexOf(".");
     if (dot <= 0 || dot === remaining.length - 1) {
       return dynamicPath ? { dynamicPath, absentFromResolvedBranch: true } : { dynamicPath };
     }
     const name = remaining.slice(0, dot);
-    const selector = field(schema, name);
+    const { spec: selector } = field(schema, name);
     if (!Array.isArray(selector) || selector[0] !== DYNAMIC_COMBO_V3) {
       return dynamicPath ? { dynamicPath, absentFromResolvedBranch: true } : { dynamicPath };
     }
@@ -9188,6 +9195,7 @@ var MAX_STEP_PREVIEW_BYTES = 1024 * 1024;
 var MAX_ARCHIVE_JOB_BYTES = 768 * 1024 * 1024;
 var MAX_ARCHIVE_FILE_BYTES = 256 * 1024 * 1024;
 var MAX_TERMINAL_OUTPUT_REFERENCES = 256;
+var STANDARD_MEDIA_COLLECTIONS = ["images", "gifs", "videos", "audio", "audios"];
 function checkedArchiveDir(dir, root) {
   const st = fs10.lstatSync(dir);
   if (!st.isDirectory() || st.isSymbolicLink() || assertPathAuthorized(dir, [root]) !== dir)
@@ -9326,7 +9334,10 @@ function terminalHistory(entry, promptId) {
   const evidence = terminalEvidence(entry?.status, promptId);
   if (!evidence) return;
   const outputs2 = entry?.outputs;
-  const outputMap = outputs2 && typeof outputs2 === "object" && !Array.isArray(outputs2) && Object.values(outputs2).every((value) => value && typeof value === "object" && !Array.isArray(value)) ? outputs2 : void 0;
+  const outputMap = outputs2 && typeof outputs2 === "object" && !Array.isArray(outputs2) && // A standard collection that is present but not yet an array is not
+  // an empty result. Keep history recoverable instead of permanently
+  // publishing a partial archive (or sealing failed-job media readback).
+  Object.values(outputs2).every((value) => value && typeof value === "object" && !Array.isArray(value) && STANDARD_MEDIA_COLLECTIONS.every((field2) => !Object.hasOwn(value, field2) || Array.isArray(value[field2]))) ? outputs2 : void 0;
   const status = evidence.outcome ?? (!entry?.status && outputMap ? "completed" : void 0);
   return { status, error: evidence.error, outputMap };
 }
@@ -11316,7 +11327,7 @@ function extractMediaRefsFromOutputMap(outputs2, limit = Infinity) {
   const seen = /* @__PURE__ */ new Map();
   for (const [nodeId, nodeOut] of Object.entries(outputs2 || {})) {
     if (!nodeOut || typeof nodeOut !== "object") continue;
-    const first = ["images", "gifs", "videos", "audio", "audios"];
+    const first = STANDARD_MEDIA_COLLECTIONS;
     for (const field2 of [
       ...first,
       ...Object.keys(nodeOut).filter((k) => k !== "text" && !first.includes(k))
@@ -12080,6 +12091,8 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
   auto = false;
   lastError;
   queueRemaining;
+  queueDrainRevision = 0;
+  queueDrainReads = /* @__PURE__ */ new WeakMap();
   lastEventAt;
   nodeCache;
   nodeFlight;
@@ -12726,12 +12739,14 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     }
     this.index(s);
     this.pendingHttp.add(id);
+    let drainAtDispatch;
     try {
       let post;
       let stopped = "Request stopped before dispatch; no workflow was submitted.";
       const startPost = () => {
         if (post || this.closed || admission.aborted || this.base !== target) return;
         this.sendJob(s);
+        drainAtDispatch = this.queueDrainRevision;
         post = json(s.server, "/prompt", body, this.httpMs, 1024 * 1024);
         void post.catch(() => {
         });
@@ -12777,6 +12792,8 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
       this.pendingHttp.delete(id);
       if (s.job.status === "unknown" && !this.closed) void this.recover({ target: s }).catch(() => {
       });
+      else if (drainAtDispatch !== void 0 && drainAtDispatch !== this.queueDrainRevision && this.queueRemaining === 0)
+        this.readDrainedJob(s);
     }
   }
   replay(pid) {
@@ -12836,7 +12853,14 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
         return;
       }
       const q = m.data.status?.exec_info?.queue_remaining ?? m.data.exec_info?.queue_remaining;
-      if (Number.isSafeInteger(q) && q >= 0) this.queueRemaining = q;
+      if (Number.isSafeInteger(q) && q >= 0) {
+        const drained = q === 0 && (this.queueRemaining ?? 0) > 0;
+        this.queueRemaining = q;
+        if (drained) {
+          this.queueDrainRevision++;
+          for (const s of this.jobs.values()) this.readDrainedJob(s);
+        }
+      }
       this.emit("connection", this.connection());
       return;
     }
@@ -12935,7 +12959,23 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     }
     this.changed(s);
   }
-  async history(s, enrich = false, timeoutMs = this.httpMs, signal) {
+  readDrainedJob(s) {
+    const signal = this.reconnectRecoveryAbort.signal;
+    const eligible = () => !this.closed && !signal.aborted && s.server === this.base && s.acknowledged && !this.pendingHttp.has(s.job.id) && (s.job.status === "queued" || s.job.status === "running") && !this.terminalChecks.has(s.job.id);
+    if (!eligible() || this.queueDrainReads.get(s)?.signal === signal) return;
+    const observation2 = { revision: this.queueDrainRevision, signal };
+    this.queueDrainReads.set(s, observation2);
+    void this.recoveryHistory(false, async () => {
+      if (eligible()) await this.history(s, false, this.httpMs, signal, true);
+    }, signal).catch(() => {
+    }).finally(() => {
+      if (this.queueDrainReads.get(s) !== observation2) return;
+      this.queueDrainReads.delete(s);
+      if (eligible() && this.queueRemaining === 0 && this.queueDrainRevision !== observation2.revision)
+        this.readDrainedJob(s);
+    });
+  }
+  async history(s, enrich = false, timeoutMs = this.httpMs, signal, requireOwnership = false) {
     if (!s.job.promptId || done(s.job.status) && !enrich || s.server !== this.base)
       return done(s.job.status) ? "terminal" : "unverified";
     const pid = s.job.promptId;
@@ -12951,6 +12991,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     if (!isObj(result)) return "unverified";
     if (!Object.hasOwn(result, pid)) return Object.keys(result).length ? "unverified" : "absent";
     const entry = result[pid];
+    if (requireOwnership && !this.ownsOutputHistory(s, pid, entry)) return "unverified";
     const previousText = enrich && s.textCaptureVersion === 1 && isObj(entry?.outputs) && this.ownsOutputHistory(s, pid, entry) ? s.localText ?? await this.store.readText(s.job.id) : void 0;
     if (signal?.aborted) return done(s.job.status) ? "terminal" : "unverified";
     return this.applyHistory(
@@ -13867,7 +13908,8 @@ function resolvedClaim(state, id, disposition) {
   return { claims, delivered };
 }
 var safeURL = loopbackBase;
-function catalogNames(rows, offset, limit, byteLimit = 32 * 1024) {
+function catalogNames(rows, offset, limit) {
+  const byteLimit = 16 * 1024;
   const names = [];
   let at = offset, bytes = 0, omittedCount = 0;
   for (; at < rows.length && at - offset < limit; at++) {
@@ -13936,7 +13978,8 @@ var Runtime = class {
   serial = Promise.resolve();
   frames = /* @__PURE__ */ new Map();
   fallbackMedia;
-  uploads = /* @__PURE__ */ new Set();
+  calls = /* @__PURE__ */ new Set();
+  stopCalls = new AbortController();
   closing = false;
   shutdown;
   lastSidecar = 0;
@@ -14453,6 +14496,16 @@ var Runtime = class {
   }
   async dispatch(method, a, signal) {
     if (this.closing) fail("\u6B63\u5728\u9000\u51FA\u3002");
+    const shutdown = this.stopCalls.signal;
+    const call = this.dispatchActive(method, a, signal ? AbortSignal.any([signal, shutdown]) : shutdown);
+    this.calls.add(call);
+    try {
+      return await call;
+    } finally {
+      this.calls.delete(call);
+    }
+  }
+  async dispatchActive(method, a, signal) {
     if (method === "internal_take_notice") return this.notice(signal);
     if (method === "internal_run_guarded_dispatch") method = "run_workflow";
     if (method === "internal_retry_guarded_dispatch" || method === "internal_retry_exact_parent") method = "retry_job";
@@ -14564,7 +14617,7 @@ var Runtime = class {
         const n = await s.engine.listNodes(a.className, signal);
         if (a.className) return { nodes: n };
         const names = Object.keys(n || {}).filter((n2) => !a.query || n2.toLowerCase().includes(a.query.toLowerCase())).sort();
-        const { names: nodes, ...page } = catalogNames(names, a.offset || 0, a.limit || 100, 16 * 1024);
+        const { names: nodes, ...page } = catalogNames(names, a.offset || 0, a.limit || 100);
         return { nodes, ...page };
       }
       case "list_models": {
@@ -14681,6 +14734,7 @@ var Runtime = class {
             signal,
             a.jobId ? "job:" + a.jobId : "wake"
           );
+        signal?.throwIfAborted();
         const changed = () => a.after !== revision() || !!a.serverInstanceId && a.serverInstanceId !== this.instance;
         if (!a.jobId && a.internalRevisionOnly === true) return { ...this.snapshotRevision(s), changed: changed() };
         return {
@@ -14701,6 +14755,7 @@ var Runtime = class {
             signal,
             () => wseq(s.bus, Math.max(1, deadline - Date.now()), signal, "job:" + a.jobId)
           );
+          signal?.throwIfAborted();
           status = s.engine.status(s.key, a.jobId);
         }
         const job = s.engine.get(s.key, a.jobId);
@@ -14813,26 +14868,18 @@ var Runtime = class {
         }
         confirmUploadActive();
         const baseUrl = s.state.settings.baseUrl;
-        const sent = (async () => {
-          const uploaded = await s.engine.uploadMedia({ filename: a.filename, bytes: b, mime: a.mime }, signal);
-          try {
-            await this.persist(s, (current) => ({
-              uploaded: [
-                ...(current.uploaded || []).filter((x) => x.relativePath !== uploaded.relativePath),
-                { relativePath: uploaded.relativePath, mime: a.mime, baseUrl }
-              ].slice(-1e3)
-            }));
-          } catch {
-            fail("\u8BBE\u5907\u5DF2\u786E\u8BA4\u4E0A\u4F20\uFF0C\u4F46\u5DE5\u4F5C\u5BA4\u672A\u80FD\u4FDD\u5B58\u4E0A\u4F20\u8BB0\u5F55\u3002\u8BF7\u68C0\u67E5\u5199\u5165\u6743\u9650\uFF1B\u4E0D\u8981\u76F2\u76EE\u91CD\u590D\u4E0A\u4F20\u3002");
-          }
-          return uploaded;
-        })();
-        this.uploads.add(sent);
+        const uploaded = await s.engine.uploadMedia({ filename: a.filename, bytes: b, mime: a.mime }, signal);
         try {
-          return await sent;
-        } finally {
-          this.uploads.delete(sent);
+          await this.persist(s, (current) => ({
+            uploaded: [
+              ...(current.uploaded || []).filter((x) => x.relativePath !== uploaded.relativePath),
+              { relativePath: uploaded.relativePath, mime: a.mime, baseUrl }
+            ].slice(-1e3)
+          }));
+        } catch {
+          fail("\u8BBE\u5907\u5DF2\u786E\u8BA4\u4E0A\u4F20\uFF0C\u4F46\u5DE5\u4F5C\u5BA4\u672A\u80FD\u4FDD\u5B58\u4E0A\u4F20\u8BB0\u5F55\u3002\u8BF7\u68C0\u67E5\u5199\u5165\u6743\u9650\uFF1B\u4E0D\u8981\u76F2\u76EE\u91CD\u590D\u4E0A\u4F20\u3002");
         }
+        return uploaded;
       }
       case "forget_asset": {
         if (a.confirm !== true) fail("\u5FC5\u987B\u660E\u786E\u786E\u8BA4\u79FB\u9664\u6B64\u8BB0\u5F55\u3002");
@@ -14942,13 +14989,15 @@ var Runtime = class {
     }
   }
   close() {
-    this.closing = true;
-    return this.shutdown ??= this.closeSessions();
+    if (!this.shutdown) {
+      this.closing = true;
+      this.shutdown = Promise.resolve().then(() => this.closeSessions());
+      this.stopCalls.abort(new DOMException("\u5DE5\u4F5C\u5BA4\u6B63\u5728\u9000\u51FA\uFF1B\u8BF7\u6C42\u5DF2\u505C\u6B62\u3002", "AbortError"));
+    }
+    return this.shutdown;
   }
   async closeSessions() {
-    this.bus.emit("wake");
-    await this.serial;
-    await Promise.allSettled(this.uploads);
+    await Promise.allSettled(this.calls);
     for (const v of this.sessions.values()) {
       const s = await v.catch(() => null);
       if (s) {

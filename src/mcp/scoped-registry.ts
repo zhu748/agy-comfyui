@@ -22,7 +22,7 @@ import { mergeCatalogPage, type CatalogPage } from './catalog-page.js';
 import { assertNativeNodePolicy } from '../merged/node-policy.js';
 import { findSubmission,replaySubmission,reserveSubmission } from '../merged/submissions.js';
 import { waitForStudioChange } from '../merged/ui-events.js';
-import { guardedUiAction } from '../merged/guarded-ui.js';
+import { guardedUiAction,legacyBatchKeys } from '../merged/guarded-ui.js';
 import { wholeLegacyMedia } from '../merged/legacy-media.js';
 import * as native from '../merged/receipts.js';
 import { summarizeJobForModel,compactDetailParams,submissionState,openLocalFolder,endpointMismatch,expectedComfyUrlSchema, type ToolRuntimeContext } from './tools.js';
@@ -399,14 +399,25 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       if(submissionOp&&key&&raw.idempotencyKey){
         // Older engines used independent per-workspace key namespaces. Once a studio
         // links one, never turn an ambiguous replay into an extra submission.
-        const foreign=targetPrivate?await findSubmission(ctx.store.paths.dataDir,scope.contextId,raw.idempotencyKey):
-          await broker.call('find_submission',{sessionKey:key,idempotencyKey:raw.idempotencyKey},e.signal).then(read=>{
-            if(typeof read?.found!=='boolean'||(read.found&&!legacyJob(read.job?.id)))
-              throw Error('未能核对旧工作区的幂等键；请保留原键，未再次提交。');
-            return read.found;
-          });
-        e.signal.throwIfAborted();
-        if(foreign)throw Error('此幂等键在另一份已授权记录中已使用。请用 find_submission 查看原任务；未再提交。');
+        if(targetPrivate){
+          const keys=k==='ui_workflow_action'&&raw.action==='run'
+            ?legacyBatchKeys(raw.idempotencyKey,raw.batchCount??1):[raw.idempotencyKey];
+          // The adapter dispatches each legacy batch item under its own key.
+          // Check the entire bounded key list before shipping entry zero.
+          for(const [conflictingIndex,idempotencyKey] of keys.entries()){
+            e.signal.throwIfAborted();
+            const foreign=await findSubmission(ctx.store.paths.dataDir,scope.contextId,idempotencyKey);
+            e.signal.throwIfAborted();
+            if(foreign)return text({code:'SUBMISSION_KEY_OTHER_SCOPE',submitted:false,conflictingIndex,
+              error:'此幂等键在另一份已授权记录中已使用。请用 find_submission 查看原任务；未再提交。'},true);
+          }
+        }else{
+          const read=await broker.call('find_submission',{sessionKey:key,idempotencyKey:raw.idempotencyKey},e.signal);
+          e.signal.throwIfAborted();
+          if(typeof read?.found!=='boolean'||(read.found&&!legacyJob(read.job?.id)))
+            throw Error('未能核对旧工作区的幂等键；请保留原键，未再次提交。');
+          if(read.found)throw Error('此幂等键在另一份已授权记录中已使用。请用 find_submission 查看原任务；未再提交。');
+        }
       }
       if(targetPrivate && ((k==='validate_workflow'||k==='ui_workflow_action'&&raw.action==='validate') && (raw.batchCount??1)>1 || raw.loadArea!==undefined || raw.outputNodes || raw.managedBatch || raw.startPaused || raw.seedStrategy || raw.seedKey || raw.front || raw.paramOverrides))throw Error('已恢复的旧流程请导入当前工作流库后再使用增强运行选项。');
       if(targetPrivate && ['update_workflow','delete_workflow'].includes(k))throw Error('已恢复的旧流程为只读资料，请先导入当前工作流库后再修改或删除。');

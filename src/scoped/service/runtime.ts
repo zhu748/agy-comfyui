@@ -82,7 +82,10 @@ type Session = {
 const safeURL = loopbackBase;
 // Advance through inspected catalog rows, not returned rows, so callers can
 // continue even when a name cannot be represented within the reply budget.
-function catalogNames(rows: string[], offset: number, limit: number, byteLimit = 32 * 1024) {
+function catalogNames(rows: string[], offset: number, limit: number) {
+  // Keep the complete catalog page (rows and continuation) in MCP text,
+  // not only structuredContent. Leave room for the surrounding metadata.
+  const byteLimit = 16 * 1024;
   const names: string[] = [];
   let at = offset, bytes = 0, omittedCount = 0;
   for (; at < rows.length && at - offset < limit; at++) {
@@ -154,7 +157,8 @@ export class Runtime {
     { key: string; at: number; bytes: Buffer; mime: string; filename: string }
   >();
   private fallbackMedia?: { key: string; at: number; bytes: Buffer; mime: string; filename: string };
-  private readonly uploads = new Set<Promise<Obj>>();
+  private readonly calls = new Set<Promise<Obj>>();
+  private readonly stopCalls = new AbortController();
   private closing = false;
   private shutdown?: Promise<void>;
   private lastSidecar = 0;
@@ -728,6 +732,16 @@ export class Runtime {
   }
   async dispatch(method: string, a: Obj, signal?: AbortSignal): Promise<Obj> {
     if (this.closing) fail('正在退出。');
+    const shutdown = this.stopCalls.signal;
+    const call = this.dispatchActive(method, a, signal ? AbortSignal.any([signal, shutdown]) : shutdown);
+    this.calls.add(call);
+    try {
+      return await call;
+    } finally {
+      this.calls.delete(call);
+    }
+  }
+  private async dispatchActive(method: string, a: Obj, signal: AbortSignal): Promise<Obj> {
     if (method === 'internal_take_notice') return this.notice(signal);
     if (method === 'internal_run_guarded_dispatch') method = 'run_workflow';
     // Older peers can still use the exact-parent path when this newer owner
@@ -855,8 +869,7 @@ export class Runtime {
         const names = Object.keys(n || {})
           .filter((n) => !a.query || n.toLowerCase().includes(a.query.toLowerCase()))
           .sort();
-        // This page also fits the text-only MCP response, including its cursor.
-        const { names: nodes, ...page } = catalogNames(names, a.offset || 0, a.limit || 100, 16 * 1024);
+        const { names: nodes, ...page } = catalogNames(names, a.offset || 0, a.limit || 100);
         return { nodes, ...page };
       }
       case 'list_models': {
@@ -978,6 +991,7 @@ export class Runtime {
             signal,
             a.jobId ? 'job:' + a.jobId : 'wake',
           );
+        signal?.throwIfAborted();
         const changed = () => a.after !== revision() || (!!a.serverInstanceId && a.serverInstanceId !== this.instance);
         if (!a.jobId && a.internalRevisionOnly === true) return { ...this.snapshotRevision(s), changed: changed() };
         return {
@@ -999,6 +1013,7 @@ export class Runtime {
           await sig(signal, () =>
             wseq(s.bus, Math.max(1, deadline - Date.now()), signal, 'job:' + a.jobId),
           );
+          signal?.throwIfAborted();
           status = s.engine.status(s.key, a.jobId);
         }
         const job = s.engine.get(s.key, a.jobId);
@@ -1119,26 +1134,18 @@ export class Runtime {
         }
         confirmUploadActive();
         const baseUrl = s.state.settings.baseUrl; // endpoint read gate remains held through persistence
-        const sent = (async () => {
-          const uploaded = await s.engine.uploadMedia({ filename: a.filename, bytes: b, mime: a.mime }, signal);
-          try {
-            await this.persist(s, (current) => ({
-              uploaded: [
-                ...(current.uploaded || []).filter((x) => x.relativePath !== uploaded.relativePath),
-                { relativePath: uploaded.relativePath, mime: a.mime, baseUrl },
-              ].slice(-1000),
-            }));
-          } catch {
-            fail('设备已确认上传，但工作室未能保存上传记录。请检查写入权限；不要盲目重复上传。');
-          }
-          return uploaded;
-        })();
-        this.uploads.add(sent);
+        const uploaded = await s.engine.uploadMedia({ filename: a.filename, bytes: b, mime: a.mime }, signal);
         try {
-          return await sent;
-        } finally {
-          this.uploads.delete(sent);
+          await this.persist(s, (current) => ({
+            uploaded: [
+              ...(current.uploaded || []).filter((x) => x.relativePath !== uploaded.relativePath),
+              { relativePath: uploaded.relativePath, mime: a.mime, baseUrl },
+            ].slice(-1000),
+          }));
+        } catch {
+          fail('设备已确认上传，但工作室未能保存上传记录。请检查写入权限；不要盲目重复上传。');
         }
+        return uploaded;
       }
       case 'forget_asset': {
         if (a.confirm !== true) fail('必须明确确认移除此记录。');
@@ -1258,17 +1265,19 @@ export class Runtime {
     }
   }
   close() {
-    this.closing = true;
-    return this.shutdown ??= this.closeSessions();
+    if (!this.shutdown) {
+      this.closing = true;
+      this.shutdown = Promise.resolve().then(() => this.closeSessions());
+      this.stopCalls.abort(new DOMException('工作室正在退出；请求已停止。', 'AbortError'));
+    }
+    return this.shutdown;
   }
   private async closeSessions() {
-    this.bus.emit('wake');
-    // A closing coordinator must finish rolling back a claim it never
-    // handed off before a replacement coordinator reads the studio state.
-    await this.serial;
-    // A dispatched upload can still reach ComfyUI after the requester leaves.
-    // Keep the writer role until acknowledged upload records finish saving.
-    await Promise.allSettled(this.uploads);
+    // Stop waits, queued operations and preflight via the runtime signal,
+    // but drain admitted calls before releasing the writer lock. A durable
+    // write, claim rollback, or acknowledgement of an already-dispatched
+    // POST can still be in progress even if the caller stopped waiting.
+    await Promise.allSettled(this.calls);
     for (const v of this.sessions.values()) {
       const s = await v.catch(() => null);
       if (s) {

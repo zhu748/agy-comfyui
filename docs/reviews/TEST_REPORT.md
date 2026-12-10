@@ -1,3 +1,31 @@
+# 第三十五轮：从部分派发到可验证的源文件和设备产物
+
+连续审查第 21 轮；干净基线 `74f0bb32f433322ff22445c8f45127667d5dcbba`。先按 Git 索引枚举 **422 个受控路径**：101 个 src、21 个 scripts、242 个 tests、7 个 dist、19 个 docs、17 个根文件，另有 CI、资产、规则、侧车、技能、示例 15 项。按五个独立子区追踪真实入口，另单独审了安装/更新、打包、集成和文档。下面的“检查”不等于对每个文件做了动态覆盖。
+
+| 检查分区、关键路径和入口 | 前后证据 / 不变边界 |
+| --- | --- |
+| MCP/Agent：`src/mcp/{server,tools,scoped-registry,scoped-calls,call-scope,ui-bridge}`，catalog/page、工作流版本、`src/merged/{context,submissions,guarded-ui,receipts,projection}`；stdio 的 run/retry/find、Studio 路由与授权视图 | 基线三项即时批次的第 1 或 2 项被明确拒绝时，都发了 3 次 POST；恢复旧库时，原生已占第 2 个派生键，却另外提交整批。如今对应为 **1 / 2 / 0 次新 POST**。检查完整键集后才开始，保留拒绝、已受理和仅预留的不同回执；同键重放增加 0 次。不承诺多进程间横跨两份库的键核对具备原子性。 |
+| 工作流与图：`src/workflows/{graph,convert,input-schema,connection-view,edge-draft,analyze,params,parameter-page,seed,conditioning,outputs,transfer,skillpack}`，`src/scoped/library/{graph,index}`；画布/子图、API 导入、读插口/候选、预演、另存、实时验证和运行 | 基线把真实 SaveVideo 的已连 `format.codec.encoding.crf` 报成 `not_declared`。现在沿已选 mp4 → H.264 → re-encode 的实际定义列出 FLOAT 输入和在图来源；不把选择器本身当线，不展示非活动分支。测试检查截断、分支不确定和分页，只改目标边；测试没有运行任意第三方节点。 |
+| 原生设备/任务/Sidecar：`src/comfyui/{client,discovery,ws-monitor,queue-readback,system-stats}`、`src/jobs/{job-manager,managed-batches,batch-terminal,text-retention}`、`src/{store/store,sidecar/main,shared/terminal-evidence}`，Hook 入口、侧车清单；HTTP/WS → 持久化 → 输出 | 使用已构建侧车：基线把一个正常图片列表和另一个尚为 null 的标准媒体集合当作完整结果，另会封存失败任务的未成形视频字段；补齐后仍缺媒体。修后成功任务只在清单成形后归档两张图片，失败状态不变并可按原任务显式补读。只针对标准字段的容器形状；不能凭空知道服务端以后会新增哪些字段。 |
+| 受限工作室：`src/scoped/engine/{index,transport,store,text-output,types}`、`service/{broker,runtime,gate,operator,watcher,classic-route,common}`、`contracts/configure/hook`，`src/hooks/main`；连接/换机、关停、队列/任务、通知领取、目录读取 | (1) 旧 owner 退出后仍可把继任者确认的 8000 ms 覆盖成 5000 ms；本版等待准入调用排空，终止本地 watch/wait 而非取消设备任务。(2) 基线 WS 保持连接但漏终态时会滞留 queued。现在只在观察到忙→闲等条件后按任务查历史，核对原 prompt、客户端和插件作业标记；还覆盖 idle 先于 HTTP ACK 的到达次序，不常驻轮询。(3) 141 行模型目录夹具中基线纯文本丢失 `nextOffset:131`，结构化回信仍有；现按字节分页，文本与结构化页相同，无法容纳的单行显式计数，不丢后续顺序。 |
+| Studio 和任务卡：`src/ui/{studio,rpc,inline-card,submission-recovery,workflow-editor,workflow-readback,job-tools,media,device-queue}`、新 `workflow-skill-editor.ts`；资源服务、沙箱 iframe、3 个 RPC 槽、任务恢复、表单/切页 | 同一份旧 HTML 在五个新 Chromium 场景均失败：离开后排队的 Skill 保存照发、迟到反馈污染新文件、畸形确认也报成功、部分批次只显示第一项“已提交”、跨库写入前拒绝却变成未知派发。新用例覆盖已发出回信不污染、一次点击序列只写一次、失败保留正文、停止原因和未尝试数量。部分原生即时批次 UI 回信用不同版本宿主夹具模拟；当前匹配版 Studio 对多项原生操作默认发的是托管批次。 |
+| 配置/安装/平台与交付：`src/config/{paths,updater,bundle-update,bundle-checksums,managed-backup}`，根及 scripts/ 下 PowerShell/CMD、`scripts/windows/{manage,verify-runtime,host-proof,smoke,release-paths,entrypoint,loopback}`、build/package/snapshot/verify、CI、锁文件、manifest/MCP/hooks/sidecars、规则/技能/示例和两套 inventory | 在基线真实打包后，用完整安装 ZIP 替换源码 ZIP：原 `scripts/verify/packages.mjs` 顺利给出两次握手和校验通过；修后在握手前指出缺少 `src/comfyui/client.ts`。分别对 Git 索引、源码 ZIP 清单或无索引裸源码核对每种产品允许/必须的路径与当前输入字节，两个 ZIP 共享运行文件仍须相同。旧版 ZIP 即使版本字符串相同也不能代替改过的源码输入。这是本地产物核对，不是发行签名。Windows CI 增加对应回归；本次不是 Windows CI 实跑。 |
+
+**两条全量门均通过。** Node 22.15.0 与 24.22.3 各发现 960 项，952 通过、8 个原版历史发行物夹具跳过、0 失败/取消。初次整合的旧测试等候“第 2 项拒绝后仍发第 3 项”，与新约定冲突；改为在第 2 项确认前后读同一预留，保留已受理、未确认、拒绝、仅预留、归档裁剪与脱敏检查。使用两个全新 CPU 目录分别运行需要空历史的实验，不改已有设备记录。45 个工具和 2 个 UI 资源保持原清单。
+
+**实际设备与宿主分开验收。** 正式 Linux AGY CLI 1.5.28 在独立 HOME 驱动安装版 ZIP 的 `scripts/windows/manage.mjs install`。用 `agy plugin list --json` 和 `inspect` 核对一项版本 0.0.1、启用、唯一 MCP `comfyui`、Hook `comfyui-events`、规则、技能和 `integrity:verified / hostRegistration:recognized`；默认没有安装可选 Sidecar 定义。卸载后该 HOME 的列表为空。没有登录，也没有通过 AGY 聊天或调用插件工具。
+
+另由独立 MCP 客户端从**已安装目录**启动 stdio，连接真实 stock ComfyUI 0.48.0 CPU；生成仅写临时目录。下面的代理只为制造明确的故障时序，验证和执行仍发生在真正的 ComfyUI，不能据此声称正常链路会自行产生这种故障。
+
+- `tests/real/fresh21-mcp-batch-admission.mjs`：三项中第 2 次转发改成无效测试 prompt ID，真实设备依次给 200、400。总 POST 2 次、第 3 项只预留；原键重放不增加写入。已受理项的同一历史和 /view 返回 64×48 PNG（408 B），最终空队列。
+- `tests/real/fresh21-workflow-active-connections.mjs`：读候选 → 预演 → 另存，没有新增设备历史，源图不变；单独运行新副本才多一条历史，实际 CRF 连线是 `["5",0]`，回读 2,204 B MP4。这里核对容器和终态；另有既有真实视频回归单独逐帧解码。
+- `tests/real/fresh21-scoped-owner-handoff.mjs`：两个独立 stdio 进程，新 owner 接管后用同一把键取回原 job ID。只新增一条历史，取回 606 B PNG。 `fresh21-scoped-queue-drain.mjs` 在同一条 WS 上过滤终态、延迟 HTTP ACK，观察到队列值 0→1→1→0；只有一次 POST、一次精确 history 读取，取回 57×43 PNG。未用重连或额外队列轮询模拟成功。
+- 从已装目录跑 `tests/real/selected-outputs.mjs`、上轮 split-recovery，以及沙箱 Chromium 158 → 生产 MCP resource/stdio → 真实 CPU。既有用例包含嵌套图、精确用户文件/目录、原生选定输出、部分失败仍保全前置 PNG、同名上传、MP4/FLAC、离线读取；丢终态且两个队列端点不可用时，重启独立侧车仅补回原任务 56×44 PNG，没有通知。浏览器点运行只新增一个设备任务，灯箱读到并解码 128×96。Skill 读→写一次→关闭重开读到相同正文另在 `integration-ui-pipeline.test.mjs` 用真实插件 stdio 和沙箱浏览器验证；其设备为协议夹具，不把两者说成同一次操作。
+
+**复跑入口。** 两条 Node 线分别选定 Node 22.15.0 或 24.22.3，用独立 HOME/TMPDIR、保留旧协调器夹具、`AGY_TEST_CLI` / `AGY_REQUIRE_CLI`、`AGY_CHROMIUM`、`AGY_ROUND18_REAL_URL` 指向本轮启动的 CPU 后端后运行 `npm run verify`（typecheck、构建、递归测试、正式 CLI 校验、打包、两个解压入口）。只复跑新增场景可用 `node --import tsx --test tests/fresh21-*.test.mjs tests/scoped/review/fresh21-*.test.mjs tests/fresh18-ui-control-visits.test.mjs tests/integration-ui-pipeline.test.mjs tests/mcp-submission-entries.test.mjs`。上方四个 real 脚本接收临时本机 CPU 服务地址、解压或安装目录；批次拒绝实验要求空历史，应为它单独启动设备，**不要清空自己的历史**。
+
+**验证边界。** 八项依赖未提供的旧版 0.1.0/0.1.1/0.2.0 原始发行包，不能拿工作树另编的包代替。没有运行 Windows Desktop、PowerShell 5.1、Windows 文件系统/共享盘实机、GPU 或权重模型、第三方节点全集、真实 AGY 面板点击和宿主通知投递的验收。完整性清单不代表抑制同一用户下并发改写；停止批次不撤回已发出的 POST。构建包在本地核验，不代表已发布 GitHub Release。
+
 # 第三十四轮：从检查过的意图到真实的设备操作
 
 连续审查第 20 轮。干净起点 `c36d1c7432739327f0eb73b8ae645a2dd6232088`，先以 `git ls-files` 清点 410 个版本控制条目（含 100 个 src、232 个 tests、20 个 scripts、19 个 docs、7 个已构建 dist 项）；由不同审查者分别追踪入口、持久化和设备交接，再在同一份候选上检验组合行为。下面区分源码审查、合成反例和实际设备，不以“总套件通过”代表每类宿主都已验证。

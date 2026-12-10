@@ -43119,7 +43119,14 @@ import { randomBytes as randomBytes2 } from "node:crypto";
 
 // src/workflows/input-schema.ts
 var own2 = (value, key2) => value !== null && typeof value === "object" && !Array.isArray(value) && Object.hasOwn(value, key2) ? value[key2] : void 0;
-var field = (inputs, name) => own2(own2(inputs, "required"), name) ?? own2(own2(inputs, "optional"), name);
+var sections = ["required", "optional"];
+function field(inputs, name) {
+  for (const section of sections) {
+    const spec = own2(own2(inputs, section), name);
+    if (spec != null) return { spec, required: section === "required" };
+  }
+  return {};
+}
 var DYNAMIC_COMBO_V3 = "COMFY_DYNAMICCOMBO_V3";
 var MAX_BRANCHES = 2048;
 var MAX_DEPTH = 6;
@@ -43171,14 +43178,14 @@ function resolveWorkflowInputSpec(definition, inputName, readInput) {
   let dynamicPath = false;
   if (inputName.length > 256) return { dynamicPath };
   for (let depth = 0; depth <= MAX_DEPTH; depth++) {
-    const spec = field(schema, remaining);
-    if (spec !== void 0) return { spec, dynamicPath };
+    const declared = field(schema, remaining);
+    if (declared.spec !== void 0) return { ...declared, dynamicPath };
     const dot = remaining.indexOf(".");
     if (dot <= 0 || dot === remaining.length - 1) {
       return dynamicPath ? { dynamicPath, absentFromResolvedBranch: true } : { dynamicPath };
     }
     const name = remaining.slice(0, dot);
-    const selector = field(schema, name);
+    const { spec: selector } = field(schema, name);
     if (!Array.isArray(selector) || selector[0] !== DYNAMIC_COMBO_V3) {
       return dynamicPath ? { dynamicPath, absentFromResolvedBranch: true } : { dynamicPath };
     }
@@ -43189,6 +43196,38 @@ function resolveWorkflowInputSpec(definition, inputName, readInput) {
     remaining = remaining.slice(dot + 1);
   }
   return { dynamicPath };
+}
+function visitActiveWorkflowInputs(definition, readInput, limit, visit2) {
+  let seen = 0, incomplete = false;
+  const walk = (schema, prefix, depth) => {
+    for (const section of sections) {
+      const group = own2(schema, section);
+      if (!record2(group)) continue;
+      for (const key2 in group) {
+        if (!Object.hasOwn(group, key2)) continue;
+        if (++seen > limit) {
+          incomplete = true;
+          return;
+        }
+        const name = prefix + key2;
+        if (!key2 || name.length > 256) {
+          incomplete = true;
+          continue;
+        }
+        visit2(name);
+        const spec = field(schema, key2).spec;
+        if (!Array.isArray(spec) || spec[0] !== DYNAMIC_COMBO_V3) continue;
+        if (section === "optional" && field(schema, key2).required) continue;
+        const branch = selectedDynamicComboInputs(spec, readInput(name));
+        if (!branch) continue;
+        if (depth >= MAX_DEPTH) incomplete = true;
+        else walk(branch, name + ".", depth + 1);
+        if (seen > limit) return;
+      }
+    }
+  };
+  walk(own2(definition, "input"), "", 0);
+  return { incomplete };
 }
 function displacedDynamicWidgets(definition, before, after, writtenInputs) {
   const read2 = (inputs) => (key2) => own2(inputs, key2);
@@ -46915,6 +46954,7 @@ var MAX_STEP_PREVIEW_BYTES = 1024 * 1024;
 var MAX_ARCHIVE_JOB_BYTES = 768 * 1024 * 1024;
 var MAX_ARCHIVE_FILE_BYTES = 256 * 1024 * 1024;
 var MAX_TERMINAL_OUTPUT_REFERENCES = 256;
+var STANDARD_MEDIA_COLLECTIONS = ["images", "gifs", "videos", "audio", "audios"];
 function checkedArchiveDir(dir, root) {
   const st = fs10.lstatSync(dir);
   if (!st.isDirectory() || st.isSymbolicLink() || assertPathAuthorized(dir, [root]) !== dir)
@@ -47053,7 +47093,10 @@ function terminalHistory(entry, promptId) {
   const evidence = terminalEvidence(entry?.status, promptId);
   if (!evidence) return;
   const outputs2 = entry?.outputs;
-  const outputMap = outputs2 && typeof outputs2 === "object" && !Array.isArray(outputs2) && Object.values(outputs2).every((value) => value && typeof value === "object" && !Array.isArray(value)) ? outputs2 : void 0;
+  const outputMap = outputs2 && typeof outputs2 === "object" && !Array.isArray(outputs2) && // A standard collection that is present but not yet an array is not
+  // an empty result. Keep history recoverable instead of permanently
+  // publishing a partial archive (or sealing failed-job media readback).
+  Object.values(outputs2).every((value) => value && typeof value === "object" && !Array.isArray(value) && STANDARD_MEDIA_COLLECTIONS.every((field2) => !Object.hasOwn(value, field2) || Array.isArray(value[field2]))) ? outputs2 : void 0;
   const status2 = evidence.outcome ?? (!entry?.status && outputMap ? "completed" : void 0);
   return { status: status2, error: evidence.error, outputMap };
 }
@@ -49043,7 +49086,7 @@ function extractMediaRefsFromOutputMap(outputs2, limit = Infinity) {
   const seen = /* @__PURE__ */ new Map();
   for (const [nodeId, nodeOut] of Object.entries(outputs2 || {})) {
     if (!nodeOut || typeof nodeOut !== "object") continue;
-    const first = ["images", "gifs", "videos", "audio", "audios"];
+    const first = STANDARD_MEDIA_COLLECTIONS;
     for (const field2 of [
       ...first,
       ...Object.keys(nodeOut).filter((k) => k !== "text" && !first.includes(k))
@@ -50702,6 +50745,8 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
   auto = false;
   lastError;
   queueRemaining;
+  queueDrainRevision = 0;
+  queueDrainReads = /* @__PURE__ */ new WeakMap();
   lastEventAt;
   nodeCache;
   nodeFlight;
@@ -51348,12 +51393,14 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
     }
     this.index(s);
     this.pendingHttp.add(id2);
+    let drainAtDispatch;
     try {
       let post;
       let stopped = "Request stopped before dispatch; no workflow was submitted.";
       const startPost = () => {
         if (post || this.closed || admission.aborted || this.base !== target) return;
         this.sendJob(s);
+        drainAtDispatch = this.queueDrainRevision;
         post = json(s.server, "/prompt", body, this.httpMs, 1024 * 1024);
         void post.catch(() => {
         });
@@ -51399,6 +51446,8 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
       this.pendingHttp.delete(id2);
       if (s.job.status === "unknown" && !this.closed) void this.recover({ target: s }).catch(() => {
       });
+      else if (drainAtDispatch !== void 0 && drainAtDispatch !== this.queueDrainRevision && this.queueRemaining === 0)
+        this.readDrainedJob(s);
     }
   }
   replay(pid) {
@@ -51458,7 +51507,14 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
         return;
       }
       const q = m.data.status?.exec_info?.queue_remaining ?? m.data.exec_info?.queue_remaining;
-      if (Number.isSafeInteger(q) && q >= 0) this.queueRemaining = q;
+      if (Number.isSafeInteger(q) && q >= 0) {
+        const drained = q === 0 && (this.queueRemaining ?? 0) > 0;
+        this.queueRemaining = q;
+        if (drained) {
+          this.queueDrainRevision++;
+          for (const s of this.jobs.values()) this.readDrainedJob(s);
+        }
+      }
       this.emit("connection", this.connection());
       return;
     }
@@ -51557,7 +51613,23 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
     }
     this.changed(s);
   }
-  async history(s, enrich = false, timeoutMs = this.httpMs, signal) {
+  readDrainedJob(s) {
+    const signal = this.reconnectRecoveryAbort.signal;
+    const eligible = () => !this.closed && !signal.aborted && s.server === this.base && s.acknowledged && !this.pendingHttp.has(s.job.id) && (s.job.status === "queued" || s.job.status === "running") && !this.terminalChecks.has(s.job.id);
+    if (!eligible() || this.queueDrainReads.get(s)?.signal === signal) return;
+    const observation2 = { revision: this.queueDrainRevision, signal };
+    this.queueDrainReads.set(s, observation2);
+    void this.recoveryHistory(false, async () => {
+      if (eligible()) await this.history(s, false, this.httpMs, signal, true);
+    }, signal).catch(() => {
+    }).finally(() => {
+      if (this.queueDrainReads.get(s) !== observation2) return;
+      this.queueDrainReads.delete(s);
+      if (eligible() && this.queueRemaining === 0 && this.queueDrainRevision !== observation2.revision)
+        this.readDrainedJob(s);
+    });
+  }
+  async history(s, enrich = false, timeoutMs = this.httpMs, signal, requireOwnership = false) {
     if (!s.job.promptId || done(s.job.status) && !enrich || s.server !== this.base)
       return done(s.job.status) ? "terminal" : "unverified";
     const pid = s.job.promptId;
@@ -51573,6 +51645,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
     if (!isObj(result3)) return "unverified";
     if (!Object.hasOwn(result3, pid)) return Object.keys(result3).length ? "unverified" : "absent";
     const entry = result3[pid];
+    if (requireOwnership && !this.ownsOutputHistory(s, pid, entry)) return "unverified";
     const previousText = enrich && s.textCaptureVersion === 1 && isObj(entry?.outputs) && this.ownsOutputHistory(s, pid, entry) ? s.localText ?? await this.store.readText(s.job.id) : void 0;
     if (signal?.aborted) return done(s.job.status) ? "terminal" : "unverified";
     return this.applyHistory(
@@ -52489,7 +52562,8 @@ function resolvedClaim(state, id2, disposition) {
   return { claims, delivered };
 }
 var safeURL = loopbackBase;
-function catalogNames(rows, offset, limit, byteLimit = 32 * 1024) {
+function catalogNames(rows, offset, limit) {
+  const byteLimit = 16 * 1024;
   const names = [];
   let at = offset, bytes = 0, omittedCount = 0;
   for (; at < rows.length && at - offset < limit; at++) {
@@ -52558,7 +52632,8 @@ var Runtime = class {
   serial = Promise.resolve();
   frames = /* @__PURE__ */ new Map();
   fallbackMedia;
-  uploads = /* @__PURE__ */ new Set();
+  calls = /* @__PURE__ */ new Set();
+  stopCalls = new AbortController();
   closing = false;
   shutdown;
   lastSidecar = 0;
@@ -53075,6 +53150,16 @@ var Runtime = class {
   }
   async dispatch(method, a, signal) {
     if (this.closing) fail("\u6B63\u5728\u9000\u51FA\u3002");
+    const shutdown = this.stopCalls.signal;
+    const call = this.dispatchActive(method, a, signal ? AbortSignal.any([signal, shutdown]) : shutdown);
+    this.calls.add(call);
+    try {
+      return await call;
+    } finally {
+      this.calls.delete(call);
+    }
+  }
+  async dispatchActive(method, a, signal) {
     if (method === "internal_take_notice") return this.notice(signal);
     if (method === "internal_run_guarded_dispatch") method = "run_workflow";
     if (method === "internal_retry_guarded_dispatch" || method === "internal_retry_exact_parent") method = "retry_job";
@@ -53186,7 +53271,7 @@ var Runtime = class {
         const n = await s.engine.listNodes(a.className, signal);
         if (a.className) return { nodes: n };
         const names = Object.keys(n || {}).filter((n2) => !a.query || n2.toLowerCase().includes(a.query.toLowerCase())).sort();
-        const { names: nodes, ...page2 } = catalogNames(names, a.offset || 0, a.limit || 100, 16 * 1024);
+        const { names: nodes, ...page2 } = catalogNames(names, a.offset || 0, a.limit || 100);
         return { nodes, ...page2 };
       }
       case "list_models": {
@@ -53303,6 +53388,7 @@ var Runtime = class {
             signal,
             a.jobId ? "job:" + a.jobId : "wake"
           );
+        signal?.throwIfAborted();
         const changed = () => a.after !== revision() || !!a.serverInstanceId && a.serverInstanceId !== this.instance;
         if (!a.jobId && a.internalRevisionOnly === true) return { ...this.snapshotRevision(s), changed: changed() };
         return {
@@ -53323,6 +53409,7 @@ var Runtime = class {
             signal,
             () => wseq(s.bus, Math.max(1, deadline - Date.now()), signal, "job:" + a.jobId)
           );
+          signal?.throwIfAborted();
           status2 = s.engine.status(s.key, a.jobId);
         }
         const job2 = s.engine.get(s.key, a.jobId);
@@ -53435,26 +53522,18 @@ var Runtime = class {
         }
         confirmUploadActive();
         const baseUrl = s.state.settings.baseUrl;
-        const sent = (async () => {
-          const uploaded = await s.engine.uploadMedia({ filename: a.filename, bytes: b, mime: a.mime }, signal);
-          try {
-            await this.persist(s, (current) => ({
-              uploaded: [
-                ...(current.uploaded || []).filter((x) => x.relativePath !== uploaded.relativePath),
-                { relativePath: uploaded.relativePath, mime: a.mime, baseUrl }
-              ].slice(-1e3)
-            }));
-          } catch {
-            fail("\u8BBE\u5907\u5DF2\u786E\u8BA4\u4E0A\u4F20\uFF0C\u4F46\u5DE5\u4F5C\u5BA4\u672A\u80FD\u4FDD\u5B58\u4E0A\u4F20\u8BB0\u5F55\u3002\u8BF7\u68C0\u67E5\u5199\u5165\u6743\u9650\uFF1B\u4E0D\u8981\u76F2\u76EE\u91CD\u590D\u4E0A\u4F20\u3002");
-          }
-          return uploaded;
-        })();
-        this.uploads.add(sent);
+        const uploaded = await s.engine.uploadMedia({ filename: a.filename, bytes: b, mime: a.mime }, signal);
         try {
-          return await sent;
-        } finally {
-          this.uploads.delete(sent);
+          await this.persist(s, (current) => ({
+            uploaded: [
+              ...(current.uploaded || []).filter((x) => x.relativePath !== uploaded.relativePath),
+              { relativePath: uploaded.relativePath, mime: a.mime, baseUrl }
+            ].slice(-1e3)
+          }));
+        } catch {
+          fail("\u8BBE\u5907\u5DF2\u786E\u8BA4\u4E0A\u4F20\uFF0C\u4F46\u5DE5\u4F5C\u5BA4\u672A\u80FD\u4FDD\u5B58\u4E0A\u4F20\u8BB0\u5F55\u3002\u8BF7\u68C0\u67E5\u5199\u5165\u6743\u9650\uFF1B\u4E0D\u8981\u76F2\u76EE\u91CD\u590D\u4E0A\u4F20\u3002");
         }
+        return uploaded;
       }
       case "forget_asset": {
         if (a.confirm !== true) fail("\u5FC5\u987B\u660E\u786E\u786E\u8BA4\u79FB\u9664\u6B64\u8BB0\u5F55\u3002");
@@ -53564,13 +53643,15 @@ var Runtime = class {
     }
   }
   close() {
-    this.closing = true;
-    return this.shutdown ??= this.closeSessions();
+    if (!this.shutdown) {
+      this.closing = true;
+      this.shutdown = Promise.resolve().then(() => this.closeSessions());
+      this.stopCalls.abort(new DOMException("\u5DE5\u4F5C\u5BA4\u6B63\u5728\u9000\u51FA\uFF1B\u8BF7\u6C42\u5DF2\u505C\u6B62\u3002", "AbortError"));
+    }
+    return this.shutdown;
   }
   async closeSessions() {
-    this.bus.emit("wake");
-    await this.serial;
-    await Promise.allSettled(this.uploads);
+    await Promise.allSettled(this.calls);
     for (const v of this.sessions.values()) {
       const s = await v.catch(() => null);
       if (s) {
@@ -55733,6 +55814,11 @@ import { randomUUID as randomUUID10 } from "node:crypto";
 var uuid5 = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 var result2 = (payload) => ({ content: [{ type: "text", text: JSON.stringify(payload, (k, v) => k === "dataUrl" || k === "base64" ? "[see structuredContent]" : v) }], structuredContent: payload });
 var imageOrMedia = /^(?:image\/(?:png|jpeg|webp|gif|avif)|video\/(?:mp4|webm|quicktime|ogg)|audio\/(?:mpeg|mp4|aac|wav|x-wav|flac|ogg|webm))$/i;
+function legacyBatchKeys(key2, count) {
+  if (!Number.isInteger(count) || count < 1 || count > 8) throw Error("\u6279\u6B21\u6570\u5E94\u4E3A 1\u20138\u3002");
+  if (count > 1 && key2.length > 126) throw Error("\u65E7\u5DE5\u4F5C\u6D41\u7684\u6279\u91CF\u5E42\u7B49\u952E\u6700\u591A 126 \u4E2A\u5B57\u7B26\uFF1B\u672A\u63D0\u4EA4\u3002");
+  return Array.from({ length: count }, (_, i) => i ? key2 + ":" + i : key2);
+}
 async function guardedUiAction(k, a, sessionKey, broker, extra) {
   const call = async (name, args) => broker.call(name, definitions[name][0].parse({ ...args, sessionKey }), extra.signal);
   const asset = parseAsset(a.assetId), jobId = asset?.jobId ?? a.jobId, wid = a.workflowId;
@@ -55801,9 +55887,7 @@ async function guardedUiAction(k, a, sessionKey, broker, extra) {
       return result2({ ok: true, validation: { ...v, issues: [...(v.errors || []).map((s) => ({ severity: "error", message: vmsg(s) })), ...(v.warnings || []).map((s) => ({ severity: "warning", message: vmsg(s) }))] } });
     }
     if (a.action === "run") {
-      const count = a.batchCount ?? 1, key2 = a.idempotencyKey || randomUUID10();
-      if (!Number.isInteger(count) || count < 1 || count > 8) throw Error("\u6279\u6B21\u6570\u5E94\u4E3A 1\u20138\u3002");
-      if (count > 1 && key2.length > 126) throw Error("\u65E7\u5DE5\u4F5C\u6D41\u7684\u6279\u91CF\u5E42\u7B49\u952E\u6700\u591A 126 \u4E2A\u5B57\u7B26\uFF1B\u672A\u63D0\u4EA4\u3002");
+      const keys = legacyBatchKeys(a.idempotencyKey || randomUUID10(), a.batchCount ?? 1), count = keys.length;
       const jobs = [];
       const entries = [];
       const stopped = (index, reason, detail) => ({
@@ -55825,7 +55909,7 @@ async function guardedUiAction(k, a, sessionKey, broker, extra) {
       });
       for (let i = 0; i < count; i++) {
         extra.signal.throwIfAborted();
-        const idempotencyKey = i ? key2 + ":" + i : key2;
+        const idempotencyKey = keys[i];
         try {
           const r = await call("run_workflow", { workflowId: wid, overrides: a.params || {}, mode: "async", idempotencyKey });
           extra.signal.throwIfAborted();
@@ -58982,13 +59066,6 @@ function reviewed(node2, def) {
   const trust = nodeTrustMetadata(def);
   return !trust.cloud && !trust.custom;
 }
-function inputDeclaration(def, inputName) {
-  const input2 = own5(def, "input");
-  for (const section of ["required", "optional"]) {
-    const group = own5(input2, section);
-    if (record5(group) && Object.hasOwn(group, inputName)) return { spec: group[inputName], required: section === "required" };
-  }
-}
 function currentInput(raw, node2, inputName, catalog) {
   if (!Object.hasOwn(node2.inputs, inputName)) return { state: "missing" };
   const value = node2.inputs[inputName];
@@ -59008,9 +59085,9 @@ function describePort(raw, node2, inputName, catalog) {
   const result3 = { inputName, current };
   const def = liveDef(catalog, node2);
   if (!def) return { ...result3, declaration: "unknown_catalog" };
-  const field2 = inputDeclaration(def, inputName);
-  if (!field2) return { ...result3, declaration: "not_declared" };
-  const { required: required2, spec } = field2;
+  const { spec, required: required2, dynamicPath, absentFromResolvedBranch } = resolveWorkflowInputSpec(def, inputName, (name) => own5(node2.inputs, name));
+  if (spec === void 0)
+    return { ...result3, declaration: dynamicPath && !absentFromResolvedBranch ? "unknown_socket" : "not_declared" };
   if (!reviewed(node2, def)) return { ...result3, required: required2, declaration: "unknown_node_policy" };
   if (pathSockets.has(inputName) || node2.classType === "LoadVideo" && (inputName === "file" || inputName === "video") || node2.classType === "LoadAudio" && inputName === "audio" || (node2.classType === "LoadImage" || node2.classType === "LoadImageMask") && inputName === "image")
     return { ...result3, required: required2, declaration: "literal_only" };
@@ -59040,31 +59117,29 @@ function connectionEvidence(apiPrompt, request, catalog) {
   let unclassifiedSources = 0, unclassifiedSlots = 0;
   if (node2 && kind === "inputs") {
     const names = /* @__PURE__ */ new Set();
-    const include = (input3) => {
-      if (!record5(input3)) return;
-      let scanned = 0;
-      for (const name in input3) {
-        if (!Object.hasOwn(input3, name)) continue;
-        if (++scanned > limits.portsPerNode) {
-          incomplete = true;
-          break;
-        }
-        if (!isConnectionInputName(name)) {
-          incomplete = true;
-          continue;
-        }
-        if (names.has(name)) continue;
-        if (names.size >= limits.portsPerNode) {
-          incomplete = true;
-          break;
-        }
-        names.add(name);
+    const include = (name) => {
+      if (!isConnectionInputName(name)) {
+        incomplete = true;
+        return;
       }
+      if (names.has(name)) return;
+      if (names.size >= limits.portsPerNode) {
+        incomplete = true;
+        return;
+      }
+      names.add(name);
     };
-    include(node2.inputs);
-    const input2 = own5(liveDef(catalog, node2), "input");
-    include(own5(input2, "required"));
-    include(own5(input2, "optional"));
+    let scanned = 0;
+    for (const name in node2.inputs) {
+      if (!Object.hasOwn(node2.inputs, name)) continue;
+      if (++scanned > limits.portsPerNode) {
+        incomplete = true;
+        break;
+      }
+      include(name);
+    }
+    if (visitActiveWorkflowInputs(liveDef(catalog, node2), (name) => own5(node2.inputs, name), limits.portsPerNode, include).incomplete)
+      incomplete = true;
     for (const name of names) items.push(describePort(apiPrompt, node2, name, catalog));
   } else if (node2 && isConnectionInputName(request.inputName)) {
     target = describePort(apiPrompt, node2, request.inputName, catalog);
@@ -63505,7 +63580,7 @@ function registerComfyTools(server, ctx) {
     "comfyui_run_workflow",
     {
       title: "Run ComfyUI Workflow",
-      description: "Execute a saved workflow (recommended) or raw workflow JSON on local ComfyUI. Pass the device URL and saved revision from validation as expectedComfyUrl and expectedWorkflowUpdatedAt. Use a stable idempotencyKey and comfyui_find_submission if a reply is lost. mode='async' returns a job ID for comfyui_wait_job; mode='sync' waits for it.",
+      description: "Execute a saved workflow (recommended) or raw workflow JSON on local ComfyUI. Pass the device URL and saved revision from validation as expectedComfyUrl and expectedWorkflowUpdatedAt. Use a stable idempotencyKey and comfyui_find_submission if a reply is lost. mode='async' returns a job ID for comfyui_wait_job; mode='sync' waits for it. An immediate batch stops on a rejected or unconfirmed prompt; inspect its original entry receipts before deciding what to run next.",
       inputSchema: external_exports.strictObject({
         workflowId: external_exports.string().optional().describe("ID or name of registered workflow to execute"),
         expectedWorkflowUpdatedAt: workflowRevisionSchema,
@@ -63696,14 +63771,15 @@ function registerComfyTools(server, ctx) {
           (/* @__PURE__ */ new Date()).toISOString(),
           context.contextId
         ) : void 0;
-        const interruptedBatch = (knownJobs, index, error62) => jsonTextResult({
+        const interruptedBatch = (knownJobs, index, stopReason, error62) => jsonTextResult({
           ...submissionState(knownJobs),
           ...revisionEvidence,
           code: "BATCH_DISPATCH_INTERRUPTED",
+          stopReason,
           batchCount: count,
           failedBatchIndex: index,
           remainingUnattempted: count - index - 1,
-          ...reservation ? { jobIds: reservation.jobIds } : {},
+          jobIds: reservation?.jobIds ?? knownJobs.map((job2) => job2.id),
           job: summarizeJobForModel(knownJobs[0]),
           jobs: knownJobs.map((job2) => summarizeJobForModel(job2)),
           error: error62,
@@ -63737,10 +63813,13 @@ function registerComfyTools(server, ctx) {
               if (!submittedJobs.length || extra.signal.aborted) throw error62;
               const interrupted = plan.reservedJobId ? ctx.store.getJob(plan.reservedJobId) : void 0;
               const knownJobs = interrupted ? [...submittedJobs, interrupted] : submittedJobs;
-              return interruptedBatch(knownJobs, i, variantIssue("BATCH_DISPATCH_INTERRUPTED", error62).message);
+              return interruptedBatch(knownJobs, i, "dispatch_interrupted", variantIssue("BATCH_DISPATCH_INTERRUPTED", error62).message);
             }
-            if (i + 1 < count && submittedJobs[i].pendingPromptAck)
-              return interruptedBatch(submittedJobs, i, "\u8BBE\u5907\u672A\u786E\u8BA4\u8FD9\u6761\u63D0\u4EA4\uFF0C\u5DF2\u4FDD\u7559\u539F\u4EFB\u52A1\u5E76\u505C\u6B62\u4F59\u4E0B\u6D3E\u53D1\u3002");
+            const current = submittedJobs[i];
+            if (i + 1 < count && current.submissionStatus === "rejected")
+              return interruptedBatch(submittedJobs, i, "prompt_rejected", "\u8BBE\u5907\u660E\u786E\u62D2\u7EDD\u4E86\u8FD9\u6761\u63D0\u4EA4\uFF1B\u672A\u6D3E\u53D1\u540E\u7EED\u6761\u76EE\u3002");
+            if (i + 1 < count && current.pendingPromptAck)
+              return interruptedBatch(submittedJobs, i, "prompt_unconfirmed", "\u8BBE\u5907\u672A\u786E\u8BA4\u8FD9\u6761\u63D0\u4EA4\uFF0C\u5DF2\u4FDD\u7559\u539F\u4EFB\u52A1\u5E76\u505C\u6B62\u4F59\u4E0B\u6D3E\u53D1\u3002");
             promptAttempted = true;
           }
         }
@@ -65508,13 +65587,26 @@ function combinedRegistry(server, broker, ctx) {
         }
         const submissionOp = k === "run_workflow" || k === "retry_job" || k === "ui_workflow_action" && raw.action === "run" || k === "ui_job_action" && raw.action === "retry" || k === "batch_control" && raw.action === "retry_failed";
         if (submissionOp && key2 && raw.idempotencyKey) {
-          const foreign = targetPrivate ? await findSubmission(ctx.store.paths.dataDir, scope.contextId, raw.idempotencyKey) : await broker.call("find_submission", { sessionKey: key2, idempotencyKey: raw.idempotencyKey }, e.signal).then((read2) => {
+          if (targetPrivate) {
+            const keys = k === "ui_workflow_action" && raw.action === "run" ? legacyBatchKeys(raw.idempotencyKey, raw.batchCount ?? 1) : [raw.idempotencyKey];
+            for (const [conflictingIndex, idempotencyKey] of keys.entries()) {
+              e.signal.throwIfAborted();
+              const foreign = await findSubmission(ctx.store.paths.dataDir, scope.contextId, idempotencyKey);
+              e.signal.throwIfAborted();
+              if (foreign) return text2({
+                code: "SUBMISSION_KEY_OTHER_SCOPE",
+                submitted: false,
+                conflictingIndex,
+                error: "\u6B64\u5E42\u7B49\u952E\u5728\u53E6\u4E00\u4EFD\u5DF2\u6388\u6743\u8BB0\u5F55\u4E2D\u5DF2\u4F7F\u7528\u3002\u8BF7\u7528 find_submission \u67E5\u770B\u539F\u4EFB\u52A1\uFF1B\u672A\u518D\u63D0\u4EA4\u3002"
+              }, true);
+            }
+          } else {
+            const read2 = await broker.call("find_submission", { sessionKey: key2, idempotencyKey: raw.idempotencyKey }, e.signal);
+            e.signal.throwIfAborted();
             if (typeof read2?.found !== "boolean" || read2.found && !legacyJob(read2.job?.id))
               throw Error("\u672A\u80FD\u6838\u5BF9\u65E7\u5DE5\u4F5C\u533A\u7684\u5E42\u7B49\u952E\uFF1B\u8BF7\u4FDD\u7559\u539F\u952E\uFF0C\u672A\u518D\u6B21\u63D0\u4EA4\u3002");
-            return read2.found;
-          });
-          e.signal.throwIfAborted();
-          if (foreign) throw Error("\u6B64\u5E42\u7B49\u952E\u5728\u53E6\u4E00\u4EFD\u5DF2\u6388\u6743\u8BB0\u5F55\u4E2D\u5DF2\u4F7F\u7528\u3002\u8BF7\u7528 find_submission \u67E5\u770B\u539F\u4EFB\u52A1\uFF1B\u672A\u518D\u63D0\u4EA4\u3002");
+            if (read2.found) throw Error("\u6B64\u5E42\u7B49\u952E\u5728\u53E6\u4E00\u4EFD\u5DF2\u6388\u6743\u8BB0\u5F55\u4E2D\u5DF2\u4F7F\u7528\u3002\u8BF7\u7528 find_submission \u67E5\u770B\u539F\u4EFB\u52A1\uFF1B\u672A\u518D\u63D0\u4EA4\u3002");
+          }
         }
         if (targetPrivate && ((k === "validate_workflow" || k === "ui_workflow_action" && raw.action === "validate") && (raw.batchCount ?? 1) > 1 || raw.loadArea !== void 0 || raw.outputNodes || raw.managedBatch || raw.startPaused || raw.seedStrategy || raw.seedKey || raw.front || raw.paramOverrides)) throw Error("\u5DF2\u6062\u590D\u7684\u65E7\u6D41\u7A0B\u8BF7\u5BFC\u5165\u5F53\u524D\u5DE5\u4F5C\u6D41\u5E93\u540E\u518D\u4F7F\u7528\u589E\u5F3A\u8FD0\u884C\u9009\u9879\u3002");
         if (targetPrivate && ["update_workflow", "delete_workflow"].includes(k)) throw Error("\u5DF2\u6062\u590D\u7684\u65E7\u6D41\u7A0B\u4E3A\u53EA\u8BFB\u8D44\u6599\uFF0C\u8BF7\u5148\u5BFC\u5165\u5F53\u524D\u5DE5\u4F5C\u6D41\u5E93\u540E\u518D\u4FEE\u6539\u6216\u5220\u9664\u3002");

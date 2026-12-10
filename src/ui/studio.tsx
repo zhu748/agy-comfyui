@@ -16,12 +16,13 @@ import type {
 } from "../shared/types.js";
 import { formatBytesGb, formatDuration, t } from "./i18n.js";
 import { callServerJson, connectStudioApp, createStudioApp, retireStudioApp, revealViewCode, resumeViewCode, ServerToolError } from "./rpc.js";
-import { classifySubmission, jobSubmissionState, legacyBatchStop, workflowIntentIdentity, type LegacyBatchStop, type SubmissionLookup } from "./submission-recovery.js";
+import { classifySubmission, jobSubmissionState, legacyBatchStop, nativeBatchStop, workflowIntentIdentity, type LegacyBatchStop, type SubmissionLookup } from "./submission-recovery.js";
 import { batchConfirmationTarget, batchReadback, type BatchConfirmationAction, type BatchView } from "./batch-readback.js";
 import { BatchPreview, draftReadback, type DraftReadback, type ValidationReply } from "./workflow-readback.js";
 import { controlReadback, controlReceipt, type OperatorAction } from "./operator-readback.js";
 import { workflowRevision, workflowRevisionRefusal } from "./workflow-revision.js";
 import { archivedValueFits, useWorkflowEditor, type EditorParameter } from "./workflow-editor.js";
+import { useWorkflowSkillEditor } from "./workflow-skill-editor.js";
 import { parseAsset } from "../merged/projection.js";
 import { decodeWorkflowHandle } from "../merged/workflow-identity.js";
 import { JobTextPreviews } from "./job-text-output.js";
@@ -238,7 +239,7 @@ function toFileUri(localPath: string): string | undefined {
 
 function bannerTone(msg: string): "success" | "warn" | "danger" | "info" {
   if (/失败|错误|拒绝|中断|无效|不存在|不能|未通过|无法|未能|error|failed/i.test(msg)) return "danger";
-  if (/发现问题|修改|暂停|未取得|没有找到|请先|请输入|不会|未自动|warning/i.test(msg)) return "warn";
+  if (/发现问题|修改|暂停|未取得|没有找到|请先|请输入|不会|未自动|dispatch stopped|warning/i.test(msg)) return "warn";
   if (/通过|已提交|已保存|已更新|已删除|已复制|已刷新|已同步|已移除|已解除|已关联|已恢复|已核对|refreshed|saved|synced/i.test(msg)) return "success";
   return "info";
 }
@@ -290,7 +291,6 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [wfCategory, setWfCategory] = useState("all");
   const [syncingComfy,setSyncingComfy] = useState(false), syncLock=useRef(false);
   const scopeEpoch=useRef(0);
-  const skillRead=useRef(0);
   const [flowDetail,setFlowDetail]=useState<UiWorkflowSummary|null>(null);
   const [legacyLargeEditor,setLegacyLargeEditor]=useState<{id:string;revision?:string}|null>(null);
   const [templateReview,setTemplateReview]=useState<ReadonlyMap<string,string>>(()=>new Map());
@@ -346,7 +346,6 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [assetParamEpoch,setAssetParamEpoch]=useState(0);
   const [importName, setImportName] = useState("");
   const [importJsonText, setImportJsonText] = useState("");
-  const [skillPath,setSkillPath]=useState("SKILL.md");
   const [working,setWorking]=useState(false), runLock=useRef(false);
   const [savingDefaults,setSavingDefaults]=useState(false), saveDefaultsLock=useRef(false);
   const [uploadBlocks,setUploadBlocks]=useState<Record<string,string>>({});
@@ -373,9 +372,6 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     invalidateAttempts(rev => rev + 1);
   };
   const retryIntent = useRef(new Map<string, WorkflowIntent>());
-  const [skillContent, setSkillContent] = useState("");
-  const [skillLoaded,setSkillLoaded]=useState(false);
-  const [skillOpen, setSkillOpen] = useState(false);
 
   // Assets gallery & lightbox
   const [assetFilter, setAssetFilter] = useState<"all" | "image" | "video" | "audio">("all");
@@ -597,7 +593,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     }
     if(telemetry.current?.linkedLegacy && !next.linkedLegacy){
       scopeEpoch.current++;lightboxVisit.current++;lightboxIdentity.current='';setConfirmDelete(null);rerunLedger.current.clear(); setDetailJob(null);setAssetAttach(false);setCopyFallback('');applyAssetParams.current=null;retryIntent.current.clear();setLightboxAsset(null);setLightboxDataUrl(null);setThumbUrls({});setFlowDetail(null);
-      setSkillContent('');setSkillOpen(false);setSelectedWfId(null);setParamDraft({});attempt.current.clear();setTemplateReview(new Map());
+      setSelectedWfId(null);setParamDraft({});attempt.current.clear();setTemplateReview(new Map());
       showImportDialog(false);setImportJsonText("");setImportName("");setImportCategory("");setImportTags("");setImportNotes("");
       setJobPage(firstPage);setAssetPage(firstPage);
     }
@@ -754,6 +750,13 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   // with an empty/default override set while archived values are hydrating.
   const detailsPending=(!!listedWf?.guarded || legacyLarge) && !detailMatches;
   const formIdentity=selectedWf && !detailsPending ? JSON.stringify([selectedWf.id,selectedWf.updatedAt,assetParamEpoch,pagedWorkflow]) : '';
+  const skillEditor = useWorkflowSkillEditor(tab === "workflows" && formIdentity
+    ? JSON.stringify([formIdentity, visibleTab.current.revision, scopeEpoch.current, !!selectedWf?.guarded])
+    : "", appRef, setStatusBanner, {
+      saved: path => lang === "en" ? "Workflow Skill updated: " + path : "工作流资料已更新：" + path,
+      missingReadback: lang === "en" ? "The service did not confirm the Skill file result." : "服务未确认 Skill 文件操作结果。",
+    });
+  const skillDraft = skillEditor.draft;
   const selectedWorkflowRef = useRef<string | undefined>();
   selectedWorkflowRef.current = selectedWf?.id;
   const workflowVisit = useRef<{ id?:string; revision?:string }>({});
@@ -804,7 +807,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   }, [tab, formIdentity, scopeEpoch.current]);
   useLayoutEffect(() => {
     if (!selectedWf || !formIdentity) {setDraftIdentity('');return;}
-    skillRead.current++;setSkillLoaded(false);uploadEpoch.current++;editEpoch.current++;setUploadBlocks({});setSkillOpen(false);setSkillPath("SKILL.md");setSkillContent('');
+    uploadEpoch.current++;editEpoch.current++;setUploadBlocks({});
     editedSpecs.current.clear();manuallyEdited.current.clear();setEditorValues(new Map());setArchiveGap(null);
     const draft: Record<string, unknown> = Object.create(null);
     for (const p of pagedWorkflow ? [] : selectedWf.params) {
@@ -1753,6 +1756,26 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       });
       if(attempt.current.get(w.id)!==inFlight)return;
       if(classifySubmission(r).state!=="recorded")throw Error('没有收到可确认的任务或批次 ID');
+      if (r.code === "BATCH_DISPATCH_INTERRUPTED") {
+        const stop = nativeBatchStop(r, intent.count);
+        if (!stop) throw Error("Invalid partial batch receipt.");
+        updateAttempt(w.id);
+        if (sameView()) {
+          const reason = stop.reason === "prompt_rejected"
+            ? (lang === "en" ? "ComfyUI rejected the entry." : "ComfyUI 拒绝了此条目。")
+            : stop.reason === "prompt_unconfirmed"
+              ? (lang === "en" ? "ComfyUI acceptance is unconfirmed." : "尚未确认 ComfyUI 接收此条目。") : "";
+          const later = lang === "en" && stop.remaining === 1
+            ? "1 later entry was not attempted." : `${stop.remaining} later entries were not attempted.`;
+          setTab("queue");
+          setStatusBanner(lang === "en"
+            ? [`Dispatch stopped at entry ${stop.entry} of ${intent.count}.`,reason,later,
+                `Do not rerun the batch. Check the original records with key ${key}.`].filter(Boolean).join(" ")
+            : `派发在第 ${stop.entry}/${intent.count} 条中断。${reason}后续 ${stop.remaining} 条未尝试。不要重跑整个批次，请用原提交键 ${key} 核对记录。`);
+        }
+        await loadSnapshot();
+        return;
+      }
       updateAttempt(w.id);
       if (sameView()) {
         setTab('queue');
@@ -1774,7 +1797,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         }
       }
       if(e instanceof ServerToolError && e.data && typeof e.data === "object" &&
-        "code" in e.data && e.data.code === "COMFY_ENDPOINT_MISMATCH" &&
+        "code" in e.data && (e.data.code === "COMFY_ENDPOINT_MISMATCH" ||
+          (!!inFlight?.legacyBatchCount && e.data.code === "SUBMISSION_KEY_OTHER_SCOPE")) &&
         "submitted" in e.data && e.data.submitted === false) {
         if(inFlight && attempt.current.get(w.id)===inFlight)
           updateAttempt(w.id,retry?{...inFlight,stage:"unknown"}:undefined);
@@ -1840,6 +1864,9 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
           setStatusBanner(stopped
             ? (lang==="en" ? "Recovered the stopped entry’s local job record. No new jobs were submitted; no other entries were checked."
               : "已找回停止条目的本地任务记录；未重新提交，也未核对其他条目。")
+            : !r.batch && Array.isArray(r.jobIds) && r.jobIds.length > 1
+              ? (lang === "en" ? "Found local records for the original key, not proof that the whole batch reached ComfyUI. No jobs were resubmitted."
+                : "已找到原键对应的本地记录，但未确认整批已被 ComfyUI 接收；未重新提交。")
             : outcome === "rejected" ? "已找回原记录；ComfyUI 拒绝提交："+(r.job?.error?.message||r.job?.id)
             : outcome === "unconfirmed" ? "已找回原记录；提交仍待确认，按原 ID 核对。"
             : "已找回原提交记录；没有重新生成。");
@@ -3623,35 +3650,15 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                       </div>
                     )}
 
-                    {skillOpen && (
+                    {skillDraft && (
                       <div class="panel-section">
                         <div class="row" style={{ marginBottom: "8px" }}>
                           <label class="inline-select-label">
                             按需读取 Skill 文件
                             <select
                               class="select"
-                              value={skillPath}
-                              onChange={async (e) => {
-                                const rel = e.currentTarget.value;
-                                const wid = selectedWf.id;
-                                const seq = ++skillRead.current;
-                                setSkillPath(rel);
-                                setSkillLoaded(false);
-                                setSkillContent("");
-                                try {
-                                  const r = await callServerJson<{ content: string }>(
-                                    appRef.current!,
-                                    "comfyui_ui_workflow_action",
-                                    { action: "read_skill", workflowId: wid, relPath: rel },
-                                  );
-                                  if (seq === skillRead.current) {
-                                    setSkillContent(r.content || "");
-                                    setSkillLoaded(true);
-                                  }
-                                } catch (err) {
-                                  setStatusBanner(String(err));
-                                }
-                              }}
+                              value={skillDraft.file.relPath}
+                              onChange={e=>void skillEditor.open(selectedWf.id,e.currentTarget.value,!!selectedWf.guarded)}
                             >
                               {[...new Set(["SKILL.md", ...selectedWf.skillFiles])].map((x) => (
                                 <option key={x} value={x}>
@@ -3662,27 +3669,18 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                           </label>
                           <button
                             class="btn primary sm"
-                            disabled={selectedWf.guarded || !skillLoaded}
-                            onClick={() =>
-                              void callServerJson(appRef.current!, "comfyui_ui_workflow_action", {
-                                action: "save_skill",
-                                relPath: skillPath,
-                                workflowId: selectedWf.id,
-                                content: skillContent,
-                              })
-                                .then(() => setStatusBanner("工作流资料已更新：" + skillPath))
-                                .catch((e) => setStatusBanner(String(e)))
-                            }
+                            disabled={skillDraft.file.readOnly || !skillDraft.loaded || skillDraft.saving}
+                            onClick={()=>void skillEditor.save()}
                           >
                             {t(lang, "saveSkill")}
                           </button>
                         </div>
                         <textarea
-                          readOnly={selectedWf.guarded || !skillLoaded}
+                          readOnly={skillDraft.file.readOnly || !skillDraft.loaded || skillDraft.saving}
                           class="textarea"
                           style={{ minHeight: "160px" }}
-                          value={skillContent}
-                          onInput={(e) => setSkillContent((e.target as HTMLTextAreaElement).value)}
+                          value={skillDraft.content}
+                          onInput={e=>skillEditor.edit(e.currentTarget.value)}
                         />
                       </div>
                     )}
@@ -3702,36 +3700,11 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                           {t(lang, "saveParams")}
                         </button>
                         <button
-                          class={`btn sm ${skillOpen ? "primary" : ""}`}
+                          class={`btn sm ${skillDraft ? "primary" : ""}`}
+                          disabled={!formIdentity}
                           onClick={() => {
-                            const seq = ++skillRead.current;
-                            if (skillOpen) {
-                              setSkillOpen(false);
-                              setSkillLoaded(false);
-                              return;
-                            }
-                            setSkillPath("SKILL.md");
-                            setSkillOpen(true);
-                            setSkillLoaded(false);
-                            setSkillContent("");
-                            void callServerJson<{ content: string }>(
-                              appRef.current!,
-                              "comfyui_ui_workflow_action",
-                              {
-                                action: "read_skill",
-                                workflowId: selectedWf.id,
-                                relPath: "SKILL.md",
-                              },
-                            )
-                              .then((r) => {
-                                if (seq === skillRead.current) {
-                                  setSkillContent(r.content || "");
-                                  setSkillLoaded(true);
-                                }
-                              })
-                              .catch((e) => {
-                                if (seq === skillRead.current) setStatusBanner(String(e));
-                              });
+                            if (skillDraft) skillEditor.close();
+                            else void skillEditor.open(selectedWf.id,"SKILL.md",!!selectedWf.guarded);
                           }}
                         >
                           {t(lang, "skillTitle")}

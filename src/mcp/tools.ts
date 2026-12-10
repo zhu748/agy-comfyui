@@ -2489,7 +2489,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Run ComfyUI Workflow",
       description:
-        "Execute a saved workflow (recommended) or raw workflow JSON on local ComfyUI. Pass the device URL and saved revision from validation as expectedComfyUrl and expectedWorkflowUpdatedAt. Use a stable idempotencyKey and comfyui_find_submission if a reply is lost. mode='async' returns a job ID for comfyui_wait_job; mode='sync' waits for it.",
+        "Execute a saved workflow (recommended) or raw workflow JSON on local ComfyUI. Pass the device URL and saved revision from validation as expectedComfyUrl and expectedWorkflowUpdatedAt. Use a stable idempotencyKey and comfyui_find_submission if a reply is lost. mode='async' returns a job ID for comfyui_wait_job; mode='sync' waits for it. An immediate batch stops on a rejected or unconfirmed prompt; inspect its original entry receipts before deciding what to run next.",
       inputSchema: z.strictObject({
         workflowId: z.string().optional().describe("ID or name of registered workflow to execute"),
         expectedWorkflowUpdatedAt:workflowRevisionSchema,
@@ -2677,11 +2677,12 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         const noticePlan = managed ? await captureNativeNoticePlan(ctx.store.getSettings().notifyMode,
           ctx.store.getNotificationEpoch(), conversationId, new Date().toISOString(), context.contextId) : undefined;
 
-        const interruptedBatch = (knownJobs: ComfyJob[], index: number, error: string) => jsonTextResult({
+        const interruptedBatch = (knownJobs: ComfyJob[], index: number,
+          stopReason: "dispatch_interrupted" | "prompt_rejected" | "prompt_unconfirmed", error: string) => jsonTextResult({
           ...submissionState(knownJobs), ...revisionEvidence,
-          code: "BATCH_DISPATCH_INTERRUPTED", batchCount: count,
+          code: "BATCH_DISPATCH_INTERRUPTED", stopReason, batchCount: count,
           failedBatchIndex: index, remainingUnattempted: count - index - 1,
-          ...(reservation ? { jobIds: reservation.jobIds } : {}),
+          jobIds: reservation?.jobIds ?? knownJobs.map(job => job.id),
           job: summarizeJobForModel(knownJobs[0]), jobs: knownJobs.map(job => summarizeJobForModel(job)),
           error,
           nextStep: "批次已停止派发。按已返回的任务 ID 或原幂等键核对，再决定是否单独提交剩余项。",
@@ -2710,10 +2711,13 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
               if (!submittedJobs.length || extra.signal.aborted) throw error;
               const interrupted = plan.reservedJobId ? ctx.store.getJob(plan.reservedJobId) : undefined;
               const knownJobs = interrupted ? [...submittedJobs, interrupted] : submittedJobs;
-              return interruptedBatch(knownJobs, i, variantIssue("BATCH_DISPATCH_INTERRUPTED", error).message);
+              return interruptedBatch(knownJobs, i, "dispatch_interrupted", variantIssue("BATCH_DISPATCH_INTERRUPTED", error).message);
             }
-            if (i + 1 < count && submittedJobs[i].pendingPromptAck)
-              return interruptedBatch(submittedJobs, i, "设备未确认这条提交，已保留原任务并停止余下派发。");
+            const current = submittedJobs[i];
+            if (i + 1 < count && current.submissionStatus === "rejected")
+              return interruptedBatch(submittedJobs, i, "prompt_rejected", "设备明确拒绝了这条提交；未派发后续条目。");
+            if (i + 1 < count && current.pendingPromptAck)
+              return interruptedBatch(submittedJobs, i, "prompt_unconfirmed", "设备未确认这条提交，已保留原任务并停止余下派发。");
             // An attempted first POST may already have reached the device. Finish
             // the admitted batch with the frozen graphs rather than switching to
             // the newer template or reporting the whole operation as unsent.

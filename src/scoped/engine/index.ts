@@ -195,6 +195,8 @@ export class JobEngine extends EventEmitter {
   private auto = false;
   private lastError?: string;
   private queueRemaining?: number;
+  private queueDrainRevision = 0;
+  private queueDrainReads = new WeakMap<IndexedStoredJob, { revision: number; signal: AbortSignal }>();
   private lastEventAt?: number;
   private nodeCache?: { base: string; at: number; value: Record<string, any> };
   private nodeFlight?: Promise<Record<string, any>>;
@@ -926,6 +928,7 @@ export class JobEngine extends EventEmitter {
     }
     this.index(s);
     this.pendingHttp.add(id);
+    let drainAtDispatch: number | undefined;
     try {
       // Reserve the request identity before POST. A crash or timeout never
       // replays it. Recheck admission after waiting for the operator lock.
@@ -934,6 +937,7 @@ export class JobEngine extends EventEmitter {
       const startPost = () => {
         if (post || this.closed || admission.aborted || this.base !== target) return;
         this.sendJob(s);
+        drainAtDispatch = this.queueDrainRevision;
         // Do not tie an already-dispatched POST to cancellation of its caller.
         post = json(s.server, '/prompt', body, this.httpMs, 1024 * 1024);
         // The policy lock may be releasing while the device replies.
@@ -986,6 +990,8 @@ export class JobEngine extends EventEmitter {
     } finally {
       this.pendingHttp.delete(id);
       if (s.job.status === 'unknown' && !this.closed) void this.recover({ target: s }).catch(() => {});
+      else if (drainAtDispatch !== undefined && drainAtDispatch !== this.queueDrainRevision && this.queueRemaining === 0)
+        this.readDrainedJob(s);
     }
   }
   private replay(pid: string) {
@@ -1058,7 +1064,14 @@ export class JobEngine extends EventEmitter {
         return;
       }
       const q = m.data.status?.exec_info?.queue_remaining ?? m.data.exec_info?.queue_remaining;
-      if (Number.isSafeInteger(q) && q >= 0) this.queueRemaining = q;
+      if (Number.isSafeInteger(q) && q >= 0) {
+        const drained = q === 0 && (this.queueRemaining ?? 0) > 0;
+        this.queueRemaining = q;
+        if (drained) {
+          this.queueDrainRevision++;
+          for (const s of this.jobs.values()) this.readDrainedJob(s);
+        }
+      }
       this.emit('connection', this.connection());
       return;
     }
@@ -1177,7 +1190,29 @@ export class JobEngine extends EventEmitter {
     }
     this.changed(s);
   }
-  private async history(s: IndexedStoredJob, enrich = false, timeoutMs = this.httpMs, signal?: AbortSignal): Promise<HistoryObservation> {
+  private readDrainedJob(s: IndexedStoredJob) {
+    const signal = this.reconnectRecoveryAbort.signal;
+    const eligible = () => !this.closed && !signal.aborted && s.server === this.base &&
+      s.acknowledged && !this.pendingHttp.has(s.job.id) &&
+      (s.job.status === 'queued' || s.job.status === 'running') &&
+      !this.terminalChecks.has(s.job.id);
+    if (!eligible() || this.queueDrainReads.get(s)?.signal === signal) return;
+    // The verified socket's busy→idle change is only a prompt to check.
+    // Do not infer completion from a global count, nor query history at idle.
+    const observation = { revision: this.queueDrainRevision, signal };
+    this.queueDrainReads.set(s, observation);
+    void this.recoveryHistory(false, async () => {
+      if (eligible()) await this.history(s, false, this.httpMs, signal, true);
+    }, signal).catch(() => {}).finally(() => {
+      if (this.queueDrainReads.get(s) !== observation) return;
+      this.queueDrainReads.delete(s);
+      // Coalesce bursts to the most recent actual transition, not a retry loop.
+      if (eligible() && this.queueRemaining === 0 && this.queueDrainRevision !== observation.revision)
+        this.readDrainedJob(s);
+    });
+  }
+  private async history(s: IndexedStoredJob, enrich = false, timeoutMs = this.httpMs, signal?: AbortSignal,
+    requireOwnership = false): Promise<HistoryObservation> {
     if (!s.job.promptId || (done(s.job.status) && !enrich) || s.server !== this.base)
       return done(s.job.status) ? 'terminal' : 'unverified';
     const pid = s.job.promptId;
@@ -1195,6 +1230,7 @@ export class JobEngine extends EventEmitter {
     // some other record, an array, or a present but nonterminal/mismatched row.
     if (!Object.hasOwn(result, pid)) return Object.keys(result).length ? 'unverified' : 'absent';
     const entry = result[pid];
+    if (requireOwnership && !this.ownsOutputHistory(s, pid, entry)) return 'unverified';
     // An explicit output refresh can run after a terminal save or restart,
     // when partial WS text is no longer in memory. Preserve those earlier
     // observations if the newly materialized history omits a text node.

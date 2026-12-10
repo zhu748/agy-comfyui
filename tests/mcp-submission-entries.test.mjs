@@ -49,16 +49,14 @@ test('MCP finds ordered local evidence for all entries of a partly dispatched re
   const { m, dataDir, call } = await setup(t, {
     async onSubmit(state, pid, _data, _req, res) {
       if (state.posts.length === 2) {
+        entered.resolve();
+        await blocked.promise;
         state.queue.delete(pid);
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
           error: { message: rejectionMarker },
           node_errors: { 2: { errors: [{ type: 'invalid_value', message: rejectionMarker }] } },
         }));
-      }
-      if (state.posts.length === 3) {
-        entered.resolve();
-        await blocked.promise;
       }
     },
   }, blocked.resolve);
@@ -78,14 +76,27 @@ test('MCP finds ordered local evidence for all entries of a partly dispatched re
   assert.equal(seen.job.id, ids[0], 'keeps the old first-known-job summary');
   assert.deepEqual(seen.entries, [
     { index: 0, jobId: ids[0], submissionStatus: 'accepted', lastRecordedStatus: 'queued', terminal: false },
-    { index: 1, jobId: ids[1], submissionStatus: 'rejected', lastRecordedStatus: 'failed', terminal: true, submissionIssueCount: 1 },
-    { index: 2, jobId: ids[2], submissionStatus: 'unconfirmed' },
+    { index: 1, jobId: ids[1], submissionStatus: 'unconfirmed' },
+    { index: 2, jobId: ids[2], submissionStatus: 'reservation_only' },
     { index: 3, jobId: ids[3], submissionStatus: 'reservation_only' },
   ]);
   assert.ok(!JSON.stringify(seen.entries).includes(valueMarker));
   assert.ok(!JSON.stringify(seen.entries).includes(rejectionMarker));
   assert.deepEqual(await call('find_submission', { idempotencyKey }, 'other-studio'), { found: false, jobIds: [] });
-  assert.equal(m.wirePrompts.length, 3, 'two lookup calls never dispatch anything');
+  assert.equal(m.wirePrompts.length, 2, 'two lookup calls never dispatch anything');
+  // Sample the same reservation again *after* the response. An explicit
+  // rejection ends immediate batch dispatch, so item three is never in flight.
+  blocked.resolve();
+  const stopped = await generation;
+  assert.equal(stopped.stopReason, 'prompt_rejected');
+  const after = await call('find_submission', { idempotencyKey });
+  assert.deepEqual(after.entries, [
+    seen.entries[0],
+    { index: 1, jobId: ids[1], submissionStatus: 'rejected', lastRecordedStatus: 'failed', terminal: true, submissionIssueCount: 1 },
+    ...seen.entries.slice(2),
+  ]);
+  assert.ok(!JSON.stringify(after.entries).includes(rejectionMarker));
+  assert.ok(!JSON.stringify(after.entries).includes(valueMarker));
 
   m.finish(m.posts[0].id, { outputs: { 2: { images: [descriptor('indexed-image.png')] } } });
   assert.equal((await call('wait_job', { jobId: ids[0], timeoutSec: 5 })).job.status, 'completed');
@@ -105,7 +116,7 @@ test('MCP finds ordered local evidence for all entries of a partly dispatched re
   assert.deepEqual(cached.entries[0], { index: 0, jobId: ids[0], submissionStatus: 'accepted', lastRecordedStatus: 'completed', terminal: true, archiveIndexOnly: true });
   assert.deepEqual(cached.entries[1], { index: 1, jobId: ids[1], submissionStatus: 'reservation_only' });
   assert.ok(!JSON.stringify(cached.entries).includes('indexed-image.png'));
-  assert.equal(m.wirePrompts.length, 3, 'inspection and pruning never dispatch the reserved fourth prompt');
+  assert.equal(m.wirePrompts.length, 2, 'inspection and pruning never dispatch either remaining reserved prompt');
 });
 
 test('MCP managed batch lookup keeps its batch envelope without duplicate reservation entries', { timeout: 15000 }, async t => {

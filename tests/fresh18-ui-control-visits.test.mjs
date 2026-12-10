@@ -394,3 +394,166 @@ test("a proven queue row cannot be attached from a closed drawer after a local R
     [{promptId:"fresh-row",attachReceipt:freshReceipt}]);
   assert.deepEqual(errors,[]);
 });
+
+const skillFlow={
+  id:"skill-flow", name:"Skill template", updatedAt:workflowStamp, category:"test",
+  params:[],tags:[],loadArea:[],skillFiles:["references/first.md","references/second.md"],
+  sourceFormat:"api",nodeCount:1,
+};
+const skillButton=f=>en(f,"Workflow Skill (SKILL.md)");
+const skillSave=f=>en(f,"Save Skill");
+const skillFile=f=>f.getByRole("combobox",{name:"按需读取 Skill 文件"});
+const skillText=f=>f.locator(".panel-section textarea");
+
+test("a queued Skill save cannot leave Studio after the workflow tab is retired",options,async t=>{
+  const held=latch(t);
+  let congested=false, heldWatch=false, maintenance=0;
+  const {f,calls,errors}=await scene(t,async(name,args)=>{
+    if(name==="comfyui_ui_state"){
+      if(congested && args.watchMs){heldWatch=true;await held.promise;}
+      return state(A,{revision:"skill-save",workflows:[skillFlow]});
+    }
+    if(name==="comfyui_ui_job_action"){
+      maintenance++;await held.promise;
+      return reply({});
+    }
+    assert.equal(name,"comfyui_ui_workflow_action");
+    if(args.action==="read_skill")return reply({ok:true,content:"Original text"});
+    assert.equal(args.action,"save_skill");
+    return reply({ok:true});
+  },{initialTab:"workflows",focusWorkflowId:skillFlow.id});
+  await skillButton(f).click();
+  await t.waitFor(async()=>assert.equal(await skillText(f).inputValue(),"Original text"));
+  await skillText(f).fill("Outdated draft");
+  congested=true;
+  await en(f,"GC Cache").click();
+  await en(f,"Free VRAM").click();
+  await t.waitFor(()=>assert.equal(maintenance,2));
+  await t.waitFor(()=>assert.ok(heldWatch));
+  await skillSave(f).click();
+  await en(f,"Settings").click();
+  await f.getByRole("button",{name:/^Workflows/}).click();
+  congested=false;held.resolve();
+  // A fresh read through the same queue proves the stale queued save had an
+  // opportunity to dispatch first. On baseline the editor is still open.
+  if(await skillText(f).count())await skillButton(f).click();
+  await skillButton(f).click();
+  await t.waitFor(async()=>assert.equal(await skillText(f).inputValue(),"Original text"));
+  assert.deepEqual(calls.filter(c=>c.args.action==="save_skill").map(c=>c.args.content),[]);
+  await skillText(f).fill("Fresh draft");
+  await skillSave(f).click();
+  await t.waitFor(()=>assert.deepEqual(calls.filter(c=>c.args.action==="save_skill").map(c=>c.args.content),["Fresh draft"]));
+  assert.deepEqual(errors,[]);
+});
+
+test("late Skill reads and save receipts do not overwrite another selected file or visit",options,async t=>{
+  const staleRead=latch(t), oldSave=latch(t);
+  const {f,calls,errors}=await scene(t,async(name,args)=>{
+    if(name==="comfyui_ui_state")return state(A,{workflows:[skillFlow]});
+    assert.equal(name,"comfyui_ui_workflow_action");
+    if(args.action==="save_skill"){await oldSave.promise;return reply({ok:true});}
+    assert.equal(args.action,"read_skill");
+    if(args.relPath==="references/first.md"){await staleRead.promise;return {isError:true,content:[{type:"text",text:"Retired file read failed"}]};}
+    return reply({ok:true,content:args.relPath});
+  },{initialTab:"workflows",focusWorkflowId:skillFlow.id});
+  await skillButton(f).click();
+  await skillFile(f).selectOption("references/first.md");
+  await t.waitFor(()=>assert.ok(calls.some(c=>c.args.relPath==="references/first.md")));
+  await skillFile(f).selectOption("references/second.md");
+  await t.waitFor(async()=>assert.equal(await skillText(f).inputValue(),"references/second.md"));
+  staleRead.resolve();
+  await skillText(f).fill("Valid edit");
+  await skillSave(f).click();
+  await t.waitFor(()=>assert.ok(calls.some(c=>c.args.action==="save_skill")));
+  await en(f,"Settings").click();
+  await f.getByRole("button",{name:/^Workflows/}).click();
+  if(await skillText(f).count())await skillButton(f).click();
+  await skillButton(f).click();
+  oldSave.resolve();
+  await t.waitFor(async()=>assert.equal(await skillText(f).inputValue(),"SKILL.md"));
+  await skillFile(f).selectOption("references/second.md");
+  await t.waitFor(async()=>assert.equal(await skillText(f).inputValue(),"references/second.md"));
+  assert.deepEqual(calls.filter(c=>c.args.action==="save_skill").map(c=>c.args),[
+    {action:"save_skill",workflowId:skillFlow.id,relPath:"references/second.md",content:"Valid edit"},
+  ]);
+  assert.equal(await f.getByText(/Retired file read failed|工作流资料已更新|Workflow Skill updated:/).count(),0);
+  assert.deepEqual(errors,[]);
+});
+
+test("Studio reports exact partial dispatch evidence instead of claiming a successful batch",options,async t=>{
+  const {f,calls,errors}=await scene(t,(name,args)=>{
+    if(name==="comfyui_ui_state")return state(A,{workflows:[skillFlow]});
+    assert.equal(name,"comfyui_ui_workflow_action");
+    if(args.action==="validate")return reply({validation:{valid:true,executionPlan:{
+      workflowUpdatedAt:skillFlow.updatedAt,comfyUrl:A,
+    }}});
+    assert.equal(args.action,"run");
+    assert.equal(args.batchCount,3);
+    assert.equal(args.managedBatch,true);
+    // A version-skewed host does not honor the managed flag and replies with
+    // the application's immediate-batch stop schema (not a batch object).
+    return reply({
+      ok:true,code:"BATCH_DISPATCH_INTERRUPTED",batchCount:3,failedBatchIndex:1,remainingUnattempted:1,
+      stopReason:"prompt_rejected",submitted:true,pendingConfirmation:false,
+      job:{id:"accepted-job",submissionStatus:"accepted"},
+      jobs:[{id:"accepted-job",submissionStatus:"accepted"},{id:"rejected-job",submissionStatus:"rejected"}],
+      jobIds:["accepted-job","rejected-job","reserved-job"],
+    });
+  },{initialTab:"workflows",focusWorkflowId:skillFlow.id});
+  await f.getByRole("combobox",{name:"Batch count"}).selectOption("3");
+  await en(f,"Run Workflow").click();
+  const warning=f.locator(".status-banner");
+  await warning.waitFor();
+  const [sent]=calls.filter(c=>c.args.action==="run");
+  const text=await warning.textContent();
+  assert.match(text,/Dispatch stopped at entry 2 of 3.*ComfyUI rejected the entry.*1 later entry was not attempted/);
+  assert.match(text,new RegExp(sent.args.idempotencyKey));
+  assert.equal(await f.getByText(/已提交任务：accepted-job/).count(),0);
+  assert.deepEqual(errors,[]);
+});
+
+test("Studio keeps the draft and does not confirm a malformed Skill write acknowledgement",options,async t=>{
+  const held=latch(t);
+  const {f,calls,errors}=await scene(t,async(name,args)=>{
+    if(name==="comfyui_ui_state")return state(A,{workflows:[skillFlow]});
+    assert.equal(name,"comfyui_ui_workflow_action");
+    if(args.action==="read_skill")return reply({ok:true,content:"original"});
+    assert.equal(args.action,"save_skill");
+    assert.equal(args.content,"unsaved");
+    await held.promise;
+    return reply({unexpected:true});
+  },{initialTab:"workflows",focusWorkflowId:skillFlow.id});
+  await skillButton(f).click();
+  await skillText(f).fill("unsaved");
+  await skillSave(f).evaluate(button=>{button.click();button.click();});
+  await t.waitFor(()=>assert.equal(calls.filter(c=>c.args.action==="save_skill").length,1));
+  held.resolve();
+  await f.getByText("The service did not confirm the Skill file result.",{exact:true}).waitFor();
+  assert.equal(await skillText(f).inputValue(),"unsaved");
+  assert.equal(await skillSave(f).isEnabled(),true);
+  assert.deepEqual(errors,[]);
+});
+
+test("Studio does not turn a linked batch's exact pre-dispatch key refusal into an uncertain submission",options,async t=>{
+  const legacyFlow={...skillFlow,id:"legacy:wf_11111111-2222-4333-8444-555555555555",guarded:true};
+  const {f,calls,errors}=await scene(t,(name,args)=>{
+    if(name==="comfyui_ui_state")return state(A,{linkedLegacy:true,workflows:[legacyFlow]});
+    if(name==="comfyui_get_workflow")return reply(legacyFlow);
+    assert.equal(name,"comfyui_ui_workflow_action");
+    if(args.action==="validate")return reply({validation:{valid:true}});
+    assert.equal(args.action,"run");
+    assert.equal(args.batchCount,3);
+    assert.equal(args.managedBatch,undefined);
+    return {isError:true,...reply({
+      code:"SUBMISSION_KEY_OTHER_SCOPE", submitted:false, conflictingIndex:1,
+      error:"The submission key belongs to another scope. Nothing was submitted.",
+    })};
+  },{initialTab:"workflows",focusWorkflowId:legacyFlow.id});
+  await f.getByRole("combobox",{name:"Batch count"}).selectOption("3");
+  await en(f,"Run Workflow").click();
+  await f.getByText("The submission key belongs to another scope. Nothing was submitted.",{exact:true}).waitFor();
+  assert.equal(await en(f,"Run Workflow").isEnabled(),true);
+  assert.equal(await f.getByText(/未确认旧版批次的停止位置/).count(),0);
+  assert.equal(calls.filter(c=>c.args.action==="run").length,1);
+  assert.deepEqual(errors,[]);
+});

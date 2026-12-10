@@ -7,6 +7,7 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {unzipSync} from 'fflate';
+import {verifyPayloadSnapshot} from './payload-snapshot.mjs';
 import {verifyRuntime} from '../windows/verify-runtime.mjs';
 import {releasePathRegistry} from '../windows/release-paths.mjs';
 const root=fileURLToPath(new URL('../../',import.meta.url));
@@ -32,6 +33,7 @@ async function checked(file){
   return entries;
 }
 const install=await checked(base+'.zip'),source=await checked(base+'-source.zip');
+await verifyPayloadSnapshot(root,install,source);
 for(const [name,bytes] of Object.entries(install)){
   if(name==='SHA256SUMS.txt')continue;
   assert.ok(Object.hasOwn(source,name),name);
@@ -51,4 +53,4 @@ for(const [kind,entries] of [['install',install],['source',source]]){
     console.log('Verified isolated extracted '+kind+' ZIP MCP handshake:',version);
   }finally{await fs.rm(dir,{recursive:true,force:true,maxRetries:3,retryDelay:80});}
 }
-console.log('Verified both ZIP checksums and shared runtime file parity:',version);
+console.log('Verified both ZIP layouts, current build inputs, checksums and shared runtime file parity:',version);

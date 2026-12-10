@@ -3,8 +3,14 @@ import type { WorkflowParamSpec } from "../shared/types.js";
 const own = (value: unknown, key: string): unknown =>
   value !== null && typeof value === "object" && !Array.isArray(value) && Object.hasOwn(value, key)
     ? (value as Record<string, unknown>)[key] : undefined;
-const field = (inputs: unknown, name: string) =>
-  own(own(inputs, "required"), name) ?? own(own(inputs, "optional"), name);
+const sections = ["required", "optional"] as const;
+function field(inputs: unknown, name: string): { spec?: unknown; required?: boolean } {
+  for (const section of sections) {
+    const spec = own(own(inputs, section), name);
+    if (spec != null) return { spec, required: section === "required" };
+  }
+  return {};
+}
 export const DYNAMIC_COMBO_V3 = "COMFY_DYNAMICCOMBO_V3";
 const MAX_BRANCHES = 2048;
 const MAX_DEPTH = 6;
@@ -63,21 +69,23 @@ export function selectedDynamicComboInputs(spec: unknown, value: unknown): Recor
  * selector is only advertised by the uniquely selected branch of this graph.
  * Do not substitute another branch's schema or a cached enum for a known
  * dynamic path when the live selector/definition cannot be resolved. */
-export function resolveWorkflowInputSpec(definition: unknown, inputName: string, readInput: (name: string) => unknown) {
+export function resolveWorkflowInputSpec(definition: unknown, inputName: string, readInput: (name: string) => unknown): {
+  spec?: unknown; required?: boolean; dynamicPath: boolean; absentFromResolvedBranch?: boolean;
+} {
   let schema = own(definition, "input");
   let remaining = inputName;
   let prefix = "";
   let dynamicPath = false;
   if (inputName.length > 256) return { dynamicPath };
   for (let depth = 0; depth <= MAX_DEPTH; depth++) {
-    const spec = field(schema, remaining);
-    if (spec !== undefined) return { spec, dynamicPath };
+    const declared = field(schema, remaining);
+    if (declared.spec !== undefined) return { ...declared, dynamicPath };
     const dot = remaining.indexOf(".");
     if (dot <= 0 || dot === remaining.length - 1) {
       return dynamicPath ? { dynamicPath, absentFromResolvedBranch: true } : { dynamicPath };
     }
     const name = remaining.slice(0, dot);
-    const selector = field(schema, name);
+    const { spec: selector } = field(schema, name);
     if (!Array.isArray(selector) || selector[0] !== DYNAMIC_COMBO_V3) {
       // An already resolved branch does not declare this descendant. Avoid
       // asserting absence when walking stopped on an invalid selector.
@@ -90,6 +98,37 @@ export function resolveWorkflowInputSpec(definition: unknown, inputName: string,
     remaining = remaining.slice(dot + 1);
   }
   return { dynamicPath };
+}
+
+/** List only live, active input names for bounded graph consumers. Selectors
+ * themselves are included, but inactive or unresolved branch fields are not. */
+export function visitActiveWorkflowInputs(
+  definition: unknown, readInput: (name: string) => unknown, limit: number, visit: (name: string) => void,
+) {
+  let seen = 0, incomplete = false;
+  const walk = (schema: unknown, prefix: string, depth: number) => {
+    for (const section of sections) {
+      const group = own(schema, section);
+      if (!record(group)) continue;
+      for (const key in group) {
+        if (!Object.hasOwn(group, key)) continue;
+        if (++seen > limit) { incomplete = true; return; }
+        const name = prefix + key;
+        if (!key || name.length > 256) { incomplete = true; continue; }
+        visit(name);
+        const spec = field(schema, key).spec;
+        if (!Array.isArray(spec) || spec[0] !== DYNAMIC_COMBO_V3) continue;
+        if (section === "optional" && field(schema, key).required) continue;
+        const branch = selectedDynamicComboInputs(spec, readInput(name));
+        if (!branch) continue;
+        if (depth >= MAX_DEPTH) incomplete = true;
+        else walk(branch, name + ".", depth + 1);
+        if (seen > limit) return;
+      }
+    }
+  };
+  walk(own(definition, "input"), "", 0);
+  return { incomplete };
 }
 
 /**

@@ -34,6 +34,7 @@ const MAX_STEP_PREVIEW_BYTES = 1024 * 1024;
 const MAX_ARCHIVE_JOB_BYTES = 768 * 1024 * 1024;
 const MAX_ARCHIVE_FILE_BYTES = 256 * 1024 * 1024;
 const MAX_TERMINAL_OUTPUT_REFERENCES = 256;
+const STANDARD_MEDIA_COLLECTIONS = ["images", "gifs", "videos", "audio", "audios"];
 
 function checkedArchiveDir(dir: string, root: string): fs.Stats {
   const st = fs.lstatSync(dir);
@@ -250,7 +251,11 @@ function terminalHistory(entry: any, promptId: string) {
   if (!evidence) return;
   const outputs = entry?.outputs;
   const outputMap = outputs && typeof outputs === "object" && !Array.isArray(outputs) &&
-    Object.values(outputs).every(value => value && typeof value === "object" && !Array.isArray(value))
+    // A standard collection that is present but not yet an array is not
+    // an empty result. Keep history recoverable instead of permanently
+    // publishing a partial archive (or sealing failed-job media readback).
+    Object.values(outputs).every(value => value && typeof value === "object" && !Array.isArray(value) &&
+      STANDARD_MEDIA_COLLECTIONS.every(field => !Object.hasOwn(value, field) || Array.isArray((value as Record<string, unknown>)[field])))
     ? outputs as Record<string, unknown> : undefined;
   const status = evidence.outcome ?? (!entry?.status && outputMap ? 'completed' as const : undefined);
   return { status, error: evidence.error, outputMap };
@@ -2602,7 +2607,7 @@ export function extractMediaRefsFromOutputMap(
     if (!nodeOut || typeof nodeOut !== "object") continue;
     // Keep the original stable order/IDs for standard outputs, then discover typed
     // media in extension-specific collections (e.g. "files"/"results").
-    const first = ["images", "gifs", "videos", "audio", "audios"];
+    const first = STANDARD_MEDIA_COLLECTIONS;
     for (const field of [
       ...first,
       ...Object.keys(nodeOut).filter((k) => k !== "text" && !first.includes(k)),
