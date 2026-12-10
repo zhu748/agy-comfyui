@@ -1,6 +1,7 @@
 import { projectAssets,projectJob } from '../../merged/projection.js';
 import { newestFirst } from '../../mcp/catalog-page.js';
 import { formatJobTextView, parseJobTextView } from '../../shared/job-text-view.js';
+import { studioMediaUploadLimit, studioMediaUploadIssue } from '../../shared/studio-media-upload.js';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { HttpError, loopbackBase } from '../engine/transport.js';
@@ -431,11 +432,17 @@ export class Runtime {
       .sort(newestFirst);
     const rows: Obj[] = [];
     let total = 0;
+    // The common output tool can pin membership without using the broad session
+    // revision, which also moves on unrelated queue/WS events.
+    const stamp = a.includeCatalogStamp === true && createHash('sha256').update('legacy-output-catalog/v1');
     for (const { job } of keys) {
       const fullParams = query ? this.params(s, job) : undefined;
       const matchedJob = query && JSON.stringify([job.label, fullParams]).toLowerCase().includes(query);
       const matches = job.outputs.filter(o => !hidden.has(hid(job.id, o.id)) && (!kind || o.kind === kind) &&
         (!query || matchedJob || String(o.filename).toLowerCase().includes(query)));
+      if (stamp && matches.length) stamp.update('\n').update(JSON.stringify([
+        job.id,job.finishedAt??job.createdAt,matches.map(o=>o.id).sort(),
+      ]));
       const startInJob = Math.max(0, offset - total);
       if (startInJob < matches.length && rows.length < limit) {
         const params = Object.fromEntries(Object.entries(fullParams ?? this.params(s, job)).slice(0, 12)
@@ -446,7 +453,7 @@ export class Runtime {
       }
       total += matches.length;
     }
-    return { total, rows, revision: s.rev };
+    return { total, rows, revision: s.rev, ...(stamp?{catalogStamp:stamp.digest('hex')}:{}) };
   }
   private async prepare(s: Session, workflowId: string, overrides: Obj, signal?: AbortSignal) {
     this.pinnedHttp(s);
@@ -1116,15 +1123,11 @@ export class Runtime {
         };
       }
       case 'upload_media': {
-        if (
-          typeof a.data !== 'string' ||
-          a.data.length > 12 * 1024 * 1024 ||
-          a.data.length % 4 !== 0 ||
-          !/^[A-Za-z0-9+/]*={0,2}$/.test(a.data)
-        )
-          fail('上传内容过大或并非有效 base64');
+        const {maxBytes,maxMiB}=studioMediaUploadLimit(true);
+        const issue = studioMediaUploadIssue(a.data,maxBytes);
+        if (issue === 'invalid_base64') fail('上传内容并非有效 base64');
+        if (issue) fail(`文件必须大于零且不超过 ${maxMiB} MiB`);
         const b = Buffer.from(a.data, 'base64');
-        if (!b.length || b.length > 8 * 1024 * 1024) fail('文件必须大于零且不超过 8 MiB');
         const confirmUploadActive = () => {
           if (this.closing || signal?.aborted) fail('上传在发送前已停止；未上传文件。');
         };

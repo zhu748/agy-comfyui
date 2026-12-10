@@ -5359,6 +5359,16 @@ import { EventEmitter } from "node:events";
 import fs4 from "node:fs";
 import path4 from "node:path";
 
+// src/comfyui/queue-evidence.ts
+function isCompleteQueueReply(response, allowNoContent = false) {
+  const mime = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+  return (response.status === 200 || allowNoContent && response.status === 204) && !response.headers.has("content-range") && mime !== "text/html" && mime !== "application/xhtml+xml";
+}
+function isLegacyQueueAck(bytes) {
+  const text = Buffer.from(bytes).toString("utf8").trim();
+  return !text || /^\{\s*\}$/.test(text);
+}
+
 // src/scoped/engine/transport.ts
 import { createHash } from "node:crypto";
 function loopbackBase(input) {
@@ -5463,7 +5473,7 @@ function promptErrorSummary(v) {
   const summary = safeError(v.error?.message || v.error?.type || "Invalid workflow");
   return issues.length ? summary.slice(0, 130) + " (nodes: " + issues.slice(0, 4).join("; ") + ")" : summary;
 }
-async function fetchBytes(base, path16, init, cap, timeoutMs, expectFullMedia = false) {
+async function fetchBytes(base, path16, init, cap, timeoutMs, expectFullMedia = false, checkResponse) {
   if (!path16.startsWith("/") || path16.startsWith("//")) throw Error("Invalid Comfy route.");
   const u = new URL(path16, base);
   if (u.origin !== base) throw Error("Nonlocal route.");
@@ -5483,6 +5493,11 @@ async function fetchBytes(base, path16, init, cap, timeoutMs, expectFullMedia = 
       });
     }
     throw new HttpError(res.status, path16.split("?")[0], msg);
+  }
+  if (checkResponse && !checkResponse(res)) {
+    await res.body?.cancel().catch(() => {
+    });
+    throw Error("ComfyUI did not return a complete response: " + path16.split("?")[0]);
   }
   if (expectFullMedia) {
     await rejectNonMediaResponse(res);
@@ -5532,8 +5547,8 @@ async function capped(res, cap) {
   }
   return Buffer.concat(chunks, n);
 }
-async function json(base, path16, init = {}, timeoutMs = 1e4, cap = 16 * 1024 * 1024) {
-  const { buffer } = await fetchBytes(base, path16, init, cap, timeoutMs);
+async function json(base, path16, init = {}, timeoutMs = 1e4, cap = 16 * 1024 * 1024, checkResponse) {
+  const { buffer } = await fetchBytes(base, path16, init, cap, timeoutMs, false, checkResponse);
   if (!buffer.length) return null;
   try {
     return JSON.parse(buffer.toString("utf8"));
@@ -5546,6 +5561,19 @@ var postJson = (body) => ({
   headers: { "content-type": "application/json" },
   body: JSON.stringify(body)
 });
+var queueJson = (base, path16, init, timeoutMs, cap) => json(base, path16, init, timeoutMs, cap, isCompleteQueueReply);
+async function deletePending(base, pid, timeoutMs) {
+  const { buffer } = await fetchBytes(
+    base,
+    "/queue",
+    postJson({ delete: [pid] }),
+    4096,
+    timeoutMs,
+    false,
+    (response) => isCompleteQueueReply(response, true)
+  );
+  if (!isLegacyQueueAck(buffer)) throw Error("Unexpected acknowledgment for the ComfyUI queue operation.");
+}
 function imageMime(bytes) {
   if (bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])))
     return "image/png";
@@ -7285,14 +7313,22 @@ var ComfyClient = class {
     const active2 = AbortSignal.any(signal ? [signal, endpoint, timeout] : [endpoint, timeout]);
     const rootUrl = this.baseUrl + route;
     const response = await this.requestRaw(route, { signal: active2 });
+    const read = async (res) => {
+      if (route === "/queue" && res.ok && !isCompleteQueueReply(res)) {
+        await res.body?.cancel().catch(() => {
+        });
+        return void 0;
+      }
+      return this.readJsonResponse(res, route);
+    };
     let current = response;
-    let value = await this.readJsonResponse(response, route);
+    let value = await read(response);
     active2.throwIfAborted();
     if (!validate(value) && !this.routeKnown && !this.baseUrl.endsWith("/api") && response.url === rootUrl) {
       const alternate = await this.requestRaw("/api" + route, { signal: active2 }, 15e3, false);
       if (alternate.ok) {
         current = alternate;
-        value = await this.readJsonResponse(alternate, route);
+        value = await read(alternate);
       } else {
         await alternate.body?.cancel().catch(() => {
         });
@@ -7388,12 +7424,13 @@ var ComfyClient = class {
     if (maxItems !== void 0 && (!Number.isSafeInteger(maxItems) || maxItems < 1))
       throw new Error("Invalid ComfyUI history limit.");
     const route = promptId ? `/history/${encodeURIComponent(promptId)}` : maxItems === void 0 ? "/history" : `/history?max_items=${maxItems}`;
-    const history = await this.readJsonResponse(
-      await this.requestRaw(route, { signal }),
-      route,
-      JSON.parse,
-      false
-    );
+    const response = await this.requestRaw(route, { signal });
+    if (response.ok && !isCompleteQueueReply(response)) {
+      await response.body?.cancel().catch(() => {
+      });
+      throw new ComfyClientError("ComfyUI did not return a complete history response.", response.status);
+    }
+    const history = await this.readJsonResponse(response, route, JSON.parse, false);
     if (!history || typeof history !== "object" || Array.isArray(history))
       throw new ComfyClientError("Endpoint did not return a valid ComfyUI history.");
     if (promptId) {
@@ -7518,15 +7555,14 @@ var ComfyClient = class {
         const rejected = [400, 401, 403, 404, 405, 409, 413, 415, 422, 501].includes(status);
         throw new ComfyQueueMutationError(rejected ? "rejected" : "unconfirmed", message, status, cause);
       }
+      if (!isCompleteQueueReply(response, !targeted)) {
+        await response.body?.cancel().catch(() => {
+        });
+        throw new ComfyQueueMutationError("unconfirmed", "Unexpected acknowledgment for the ComfyUI queue operation." + noGlobal, status);
+      }
       if (!targeted) {
-        if (isHtml(contentMime(response)) || ![200, 204].includes(status)) {
-          await response.body?.cancel().catch(() => {
-          });
-          throw new ComfyQueueMutationError("unconfirmed", "Unexpected acknowledgment for the ComfyUI queue operation.", status);
-        }
         try {
-          const body2 = (await readBounded(response, 4096)).toString("utf8").trim();
-          if (!body2 || /^\{\s*\}$/.test(body2)) return true;
+          if (isLegacyQueueAck(await readBounded(response, 4096))) return true;
         } catch (cause) {
           throw new ComfyQueueMutationError("unconfirmed", "Could not read the ComfyUI queue acknowledgment.", status, cause);
         }
@@ -9567,11 +9603,11 @@ var JobManager = class _JobManager extends EventEmitter2 {
         return;
       }
       const delays = [30, 100, 250, 600, 1200, 2e3, 4e3, 8e3];
-      const delay3 = Math.min(
+      const delay4 = Math.min(
         remaining,
         delays[Math.min(tracker.step++, delays.length - 1)]
       );
-      tracker.timer = setTimeout(run, delay3);
+      tracker.timer = setTimeout(run, delay4);
       tracker.timer.unref();
     };
     const run = () => {
@@ -9730,13 +9766,13 @@ var JobManager = class _JobManager extends EventEmitter2 {
       schedule(attempt + 1);
     };
     const schedule = (n) => {
-      const delay3 = [0, 150, 450, 1100, 2500, 5e3, 1e4][Math.min(n, 6)];
+      const delay4 = [0, 150, 450, 1100, 2500, 5e3, 1e4][Math.min(n, 6)];
       const t = setTimeout(() => {
         void tick(n).catch(() => {
         }).finally(() => {
           if (this.ackTimers.get(job.id) === t) this.ackTimers.delete(job.id);
         });
-      }, delay3);
+      }, delay4);
       t.unref();
       this.ackTimers.set(job.id, t);
     };
@@ -10885,8 +10921,8 @@ var JobManager = class _JobManager extends EventEmitter2 {
         }
       }
       const delays = result.action === "interrupted_running" ? [0, 30, 100, 250] : [0];
-      for (const delay3 of delays) {
-        if (delay3) await new Promise((r) => setTimeout(r, delay3));
+      for (const delay4 of delays) {
+        if (delay4) await new Promise((r) => setTimeout(r, delay4));
         assertSame();
         if (isTerminal(readLive().status)) return observe("confirmed", "target_terminal");
         await verifyHistory();
@@ -11834,6 +11870,7 @@ import http from "node:http";
 import { timingSafeEqual, randomBytes as randomBytes5 } from "node:crypto";
 import { promises as fs13 } from "node:fs";
 import path13 from "node:path";
+import { setTimeout as delay3 } from "node:timers/promises";
 
 // src/merged/projection.ts
 var date = (t) => typeof t === "number" && Number.isFinite(t) && t >= 0 && t <= 864e13 ? new Date(t).toISOString() : void 0;
@@ -12012,6 +12049,22 @@ function formatJobTextView(input, request) {
     ...evicted.length ? { knownEvictedNodeCount: evicted.length } : {},
     ...unknownEvictions ? { olderEvictions: true } : {}
   } } };
+}
+
+// src/shared/studio-media-upload.ts
+var STUDIO_REQUEST_PAYLOAD_BUDGET = 15 * 1024 * 1024;
+function studioMediaUploadLimit(restored) {
+  const maxMiB = restored ? 8 : Math.floor(STUDIO_REQUEST_PAYLOAD_BUDGET * 3 / 4 / (1024 * 1024));
+  return { maxMiB, maxBytes: maxMiB * 1024 * 1024 };
+}
+function studioMediaUploadIssue(encoded, maxBytes) {
+  if (encoded === void 0 || encoded === "") return "empty";
+  if (typeof encoded !== "string") return "invalid_base64";
+  if (encoded.length > Math.ceil(maxBytes / 3) * 4) return "too_large";
+  if (encoded.length % 4 !== 0) return "invalid_base64";
+  const padding = encoded.endsWith("==") ? 2 : encoded.endsWith("=") ? 1 : 0;
+  if (encoded.length / 4 * 3 - padding > maxBytes) return "too_large";
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) return "invalid_base64";
 }
 
 // src/scoped/service/runtime.ts
@@ -13357,7 +13410,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     if (!s.job.promptId || done(s.job.status) && !enrich || s.server !== this.base)
       return done(s.job.status) ? "terminal" : "unverified";
     const pid = s.job.promptId;
-    const result = await json(
+    const result = await queueJson(
       s.server,
       "/history/" + encodeURIComponent(pid),
       { signal },
@@ -13540,7 +13593,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     const promise = (async () => {
       let queue;
       try {
-        queue = await json(base, "/queue", { signal }, this.httpMs, 24 * 1024 * 1024);
+        queue = await queueJson(base, "/queue", { signal }, this.httpMs, 24 * 1024 * 1024);
       } catch {
       }
       if (!current()) return;
@@ -13600,7 +13653,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
             ids.slice(i, i + 2).map((pid) => this.recoveryHistory(false, async () => {
               if (!current() || !uncertain.size) return;
               try {
-                const response = await json(
+                const response = await queueJson(
                   base,
                   "/history/" + encodeURIComponent(pid),
                   { signal },
@@ -13773,7 +13826,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     const mine = (x) => mentions(x) && this.matchingMeta(s, x[3]) && (s.acknowledged ? x[3]?.client_id === this.store.clientId || x[3]?.agy_comfyui_job_id === s.job.id : this.provesSubmission(s, x[3]));
     const liveState = async () => {
       checkPreDispatch();
-      const queue = await json(s.server, "/queue", { signal: preflight }, this.httpMs, 24 * 1024 * 1024).catch((error) => {
+      const queue = await queueJson(s.server, "/queue", { signal: preflight }, this.httpMs, 24 * 1024 * 1024).catch((error) => {
         checkPreDispatch();
         throw error;
       });
@@ -13805,11 +13858,12 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     const possiblyDispatched = (e) => !(e instanceof HttpError) || e.httpStatus >= 500 || e.httpStatus === 408;
     let declined = false;
     try {
-      const res = await json(
+      const res = await queueJson(
         s.server,
         "/api/jobs/" + encodeURIComponent(pid) + "/cancel",
         postJson({}),
-        this.httpMs
+        this.httpMs,
+        64 * 1024
       );
       checkReadback();
       if (!isObj(res) || typeof res.cancelled !== "boolean")
@@ -13828,7 +13882,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
       checkPreDispatch();
       if (fallback === "queued" && !witnessedRunning(s)) {
         try {
-          await json(s.server, "/queue", postJson({ delete: [pid] }), this.httpMs);
+          await deletePending(s.server, pid, this.httpMs);
           checkReadback();
         } catch (e2) {
           if (possiblyDispatched(e2)) return unconfirmed();
@@ -14609,10 +14663,16 @@ var Runtime = class {
     const keys = jobs.filter((j) => j.outputs.length).map((j) => ({ id: "m_" + j.id, createdAt: projectedDate(j.finishedAt ?? j.createdAt), job: j })).sort(newestFirst);
     const rows = [];
     let total = 0;
+    const stamp = a.includeCatalogStamp === true && createHash10("sha256").update("legacy-output-catalog/v1");
     for (const { job } of keys) {
       const fullParams = query ? this.params(s, job) : void 0;
       const matchedJob = query && JSON.stringify([job.label, fullParams]).toLowerCase().includes(query);
       const matches = job.outputs.filter((o) => !hidden.has(hid(job.id, o.id)) && (!kind || o.kind === kind) && (!query || matchedJob || String(o.filename).toLowerCase().includes(query)));
+      if (stamp && matches.length) stamp.update("\n").update(JSON.stringify([
+        job.id,
+        job.finishedAt ?? job.createdAt,
+        matches.map((o) => o.id).sort()
+      ]));
       const startInJob = Math.max(0, offset - total);
       if (startInJob < matches.length && rows.length < limit) {
         const params = Object.fromEntries(Object.entries(fullParams ?? this.params(s, job)).slice(0, 12).map(([k, v]) => [k.slice(0, 128), typeof v === "string" ? v.slice(0, 240) : v]));
@@ -14621,7 +14681,7 @@ var Runtime = class {
       }
       total += matches.length;
     }
-    return { total, rows, revision: s.rev };
+    return { total, rows, revision: s.rev, ...stamp ? { catalogStamp: stamp.digest("hex") } : {} };
   }
   async prepare(s, workflowId, overrides, signal) {
     this.pinnedHttp(s);
@@ -15240,10 +15300,11 @@ var Runtime = class {
         };
       }
       case "upload_media": {
-        if (typeof a.data !== "string" || a.data.length > 12 * 1024 * 1024 || a.data.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(a.data))
-          fail("\u4E0A\u4F20\u5185\u5BB9\u8FC7\u5927\u6216\u5E76\u975E\u6709\u6548 base64");
+        const { maxBytes, maxMiB } = studioMediaUploadLimit(true);
+        const issue = studioMediaUploadIssue(a.data, maxBytes);
+        if (issue === "invalid_base64") fail("\u4E0A\u4F20\u5185\u5BB9\u5E76\u975E\u6709\u6548 base64");
+        if (issue) fail(`\u6587\u4EF6\u5FC5\u987B\u5927\u4E8E\u96F6\u4E14\u4E0D\u8D85\u8FC7 ${maxMiB} MiB`);
         const b = Buffer.from(a.data, "base64");
-        if (!b.length || b.length > 8 * 1024 * 1024) fail("\u6587\u4EF6\u5FC5\u987B\u5927\u4E8E\u96F6\u4E14\u4E0D\u8D85\u8FC7 8 MiB");
         const confirmUploadActive = () => {
           if (this.closing || signal?.aborted) fail("\u4E0A\u4F20\u5728\u53D1\u9001\u524D\u5DF2\u505C\u6B62\uFF1B\u672A\u4E0A\u4F20\u6587\u4EF6\u3002");
         };
@@ -15436,6 +15497,7 @@ var Broker = class {
   unlock;
   own;
   electing;
+  electionStop = new AbortController();
   stopping;
   closing;
   closed = false;
@@ -15450,22 +15512,39 @@ var Broker = class {
       throw e;
     }
   }
-  async endpoint() {
+  async endpoint(signal) {
     if (this.closed) fail("Broker closed");
+    signal?.throwIfAborted();
     if (this.own) return this.own;
     this.electing ??= this.elect().finally(() => {
       this.electing = void 0;
     });
-    return this.electing;
+    const flight = this.electing;
+    if (!signal) return flight;
+    return new Promise((resolve2, reject) => {
+      const abort = () => reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+      void flight.then(
+        (endpoint) => {
+          signal.removeEventListener("abort", abort);
+          resolve2(endpoint);
+        },
+        (error) => {
+          signal.removeEventListener("abort", abort);
+          reject(error);
+        }
+      );
+    });
   }
   async elect() {
     await fs13.mkdir(this.base, { recursive: true, mode: 448 });
     const end = Date.now() + 21e3;
     while (!this.closed && Date.now() < end) {
       const existing = await this.descriptor();
+      this.electionStop.signal.throwIfAborted();
       if (existing && Number.isInteger(existing.port) && existing.port > 0 && existing.port < 65536 && /^[0-9a-f]{64}$/.test(existing.token)) {
         try {
-          const hello = await this.remote(existing, "ping", {}, 1e3);
+          const hello = await this.remote(existing, "ping", {}, 1e3, this.electionStop.signal);
           if (hello.ok) {
             if (hello.wire !== WIRE || hello.version !== VERSION)
               throw new MixedVersion(
@@ -15477,6 +15556,7 @@ var Broker = class {
           if (e instanceof MixedVersion) throw e;
         }
       }
+      this.electionStop.signal.throwIfAborted();
       let unlock;
       try {
         unlock = await import_proper_lockfile7.default.lock(this.base, {
@@ -15491,7 +15571,7 @@ var Broker = class {
         });
       } catch (e) {
         if (e.code !== "ELOCKED") throw e;
-        await sleep(100);
+        await delay3(100, void 0, { signal: this.electionStop.signal });
         continue;
       }
       try {
@@ -15609,7 +15689,7 @@ var Broker = class {
         throw error;
       });
     };
-    const ep = await this.endpoint();
+    const ep = await this.endpoint(signal);
     if (this.closed || signal?.aborted) fail("\u534F\u8C03\u5668\u8BF7\u6C42\u5DF2\u505C\u6B62\u3002");
     if (this.own?.token === ep.token) return invoke(ep, args);
     try {
@@ -15618,7 +15698,7 @@ var Broker = class {
       if (signal?.aborted || this.closed || !gone(e)) throw e;
       if (!safeReplay.has(method))
         throw Error("\u672C\u5730\u534F\u8C03\u5668\u5728\u7B54\u590D\u524D\u65AD\u5F00\uFF1A\u64CD\u4F5C\u7ED3\u679C\u672A\u77E5\uFF0C\u63D2\u4EF6\u4E0D\u4F1A\u91CD\u53D1\u3002\u8BF7\u6062\u590D\u5DE5\u4F5C\u5BA4\u5E76\u67E5\u8BE2\u5DF2\u6709\u8BB0\u5F55\u3002");
-      const replacement = await this.endpoint();
+      const replacement = await this.endpoint(signal);
       if (this.closed || signal?.aborted) fail("\u534F\u8C03\u5668\u8BF7\u6C42\u5DF2\u505C\u6B62\u3002");
       const next = { ...args };
       if ((method === "watch_job" || method === "wait_job") && typeof args.timeoutMs === "number")
@@ -15655,6 +15735,7 @@ var Broker = class {
   }
   close() {
     this.closed = true;
+    this.electionStop.abort();
     return this.closing ??= (async () => {
       await this.electing?.catch(() => {
       });
@@ -16126,19 +16207,19 @@ var ComfyWsMonitor = class extends EventEmitter5 {
   scheduleReconnect() {
     if (this.closedExplicitly || this.reconnectTimer) return;
     this.reconnecting = true;
-    const delay3 = Math.min(
+    const delay4 = Math.min(
       500 * Math.pow(2, this.reconnectAttempt),
       this.maxReconnectDelayMs
     );
     this.reconnectAttempt += 1;
     logger.debug(
       "ws-monitor",
-      `Scheduling reconnect attempt ${this.reconnectAttempt} in ${delay3}ms`
+      `Scheduling reconnect attempt ${this.reconnectAttempt} in ${delay4}ms`
     );
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.openSocket();
-    }, delay3);
+    }, delay4);
   }
   handleTextMessage(raw) {
     let msg;

@@ -3,7 +3,8 @@ import { timingSafeEqual, randomBytes } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import locks from 'proper-lockfile';
-import { dataHome, atomic, json, sleep, fail, VERSION, type Obj } from './common.js';
+import { setTimeout as delay } from 'node:timers/promises';
+import { dataHome, atomic, json, fail, VERSION, type Obj } from './common.js';
 import { Runtime } from './runtime.js';
 const WIRE = '2';
 const safeReplay = new Set([
@@ -40,6 +41,7 @@ export class Broker {
   private unlock?: () => Promise<void>;
   private own?: Endpoint;
   private electing?: Promise<Endpoint>;
+  private readonly electionStop = new AbortController();
   private stopping?: Promise<void>;
   private closing?: Promise<void>;
   private closed = false;
@@ -57,19 +59,32 @@ export class Broker {
       throw e;
     }
   }
-  private async endpoint(): Promise<Endpoint> {
+  private async endpoint(signal?: AbortSignal): Promise<Endpoint> {
     if (this.closed) fail('Broker closed');
+    signal?.throwIfAborted();
     if (this.own) return this.own;
     this.electing ??= this.elect().finally(() => {
       this.electing = undefined;
     });
-    return this.electing;
+    const flight = this.electing;
+    if (!signal) return flight;
+    // Election is shared across requests. The departing caller must stop
+    // waiting promptly, without tearing down the election for other callers.
+    return new Promise<Endpoint>((resolve, reject) => {
+      const abort = () => reject(signal.reason);
+      signal.addEventListener('abort', abort, { once: true });
+      void flight.then(
+        endpoint => { signal.removeEventListener('abort', abort); resolve(endpoint); },
+        error => { signal.removeEventListener('abort', abort); reject(error); },
+      );
+    });
   }
   private async elect(): Promise<Endpoint> {
     await fs.mkdir(this.base, { recursive: true, mode: 0o700 });
     const end = Date.now() + 21_000;
     while (!this.closed && Date.now() < end) {
       const existing = await this.descriptor();
+      this.electionStop.signal.throwIfAborted();
       if (
         existing &&
         Number.isInteger(existing.port) &&
@@ -78,7 +93,7 @@ export class Broker {
         /^[0-9a-f]{64}$/.test(existing.token)
       ) {
         try {
-          const hello = await this.remote(existing, 'ping', {}, 1000);
+          const hello = await this.remote(existing, 'ping', {}, 1000, this.electionStop.signal);
           if (hello.ok) {
             if (hello.wire !== WIRE || hello.version !== VERSION)
               throw new MixedVersion(
@@ -91,6 +106,7 @@ export class Broker {
           /* never retry a possibly submitted job here: this is just a ping */
         }
       }
+      this.electionStop.signal.throwIfAborted();
       let unlock: () => Promise<void>;
       try {
         unlock = await locks.lock(this.base, {
@@ -104,7 +120,7 @@ export class Broker {
         });
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== 'ELOCKED') throw e;
-        await sleep(100);
+        await delay(100, undefined, { signal: this.electionStop.signal });
         continue;
       }
       try {
@@ -253,7 +269,7 @@ export class Broker {
         throw error;
       });
     };
-    const ep = await this.endpoint();
+    const ep = await this.endpoint(signal);
     if (this.closed || signal?.aborted) fail('协调器请求已停止。');
     // Only a failed broker wire hop can suggest coordinator replacement.
     // On the owner, an upstream ComfyUI socket failure must not be reclassified
@@ -266,7 +282,7 @@ export class Broker {
       if (!safeReplay.has(method))
         throw Error('本地协调器在答复前断开：操作结果未知，插件不会重发。请恢复工作室并查询已有记录。');
       // Only reissue side-effect-free reads. A failed run/upload/cancel is NEVER replayed.
-      const replacement = await this.endpoint();
+      const replacement = await this.endpoint(signal);
       if (this.closed || signal?.aborted) fail('协调器请求已停止。');
       const next = { ...args };
       if ((method === 'watch_job' || method === 'wait_job') && typeof args.timeoutMs === 'number')
@@ -302,6 +318,7 @@ export class Broker {
   }
   close() {
     this.closed = true;
+    this.electionStop.abort();
     return this.closing ??= (async () => {
       await this.electing?.catch(() => {});
       await this.stopOwner();

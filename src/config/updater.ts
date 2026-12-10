@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { unzipSync } from "fflate";
 import { releasePathRegistry } from "../../scripts/windows/release-paths.mjs";
 import locks from "proper-lockfile";
-import { assertCheckoutRoot, checkoutEnv } from "../../scripts/git-checkout-env.mjs";
+import { assertCheckoutRoot, checkoutEnv, limitedCheckoutIndex, limitedIndexAdvice } from "../../scripts/git-checkout-env.mjs";
 import { BUNDLE_TRANSACTION_DIR, recoverBundleSwap, swapBundleEntries } from "./bundle-update.js";
 import { BUNDLE_CHECKSUMS, prepareBundleLayout, sourceBundleRoots, stageBundleChecksums } from "./bundle-checksums.js";
 import { snapshotManagedInstall, managedHandoff } from "./managed-backup.js";
@@ -91,6 +91,7 @@ export interface LocalInstallInfo {
   localCommitSha?: string;
   localBranch?: string;
   dirty?: boolean;
+  gitIndexLimited?: true;
   receiptSidecar?: boolean;
   lastCheckedAt?: string;
   lastUpdatedAt?: string;
@@ -107,6 +108,7 @@ export interface UpdateCheckResult {
   localCommitSha?: string;
   localBranch?: string;
   dirty?: boolean;
+  gitIndexLimited?: true;
   remoteVersion: string;
   remoteIsTestBuild: boolean;
   localBuildKind: BuildKind;
@@ -407,11 +409,14 @@ function inspectPluginRoot(pluginRoot: string, dataDir?: string): LocalInstallIn
     let localBranch: string | undefined;
     let dirty: boolean | undefined;
     let top: string | undefined;
+    let limited = false;
     try {
       top = runGit(pluginRoot, ["rev-parse", "--show-toplevel"], 5000);
       localCommitSha = runGit(pluginRoot, ["rev-parse", "HEAD"], 5000);
       localBranch = runGit(pluginRoot, ["rev-parse", "--abbrev-ref", "HEAD"], 5000);
-      dirty = runGit(pluginRoot, ["status", "--porcelain", "--untracked-files=normal"], 5000).length > 0;
+      limited = limitedCheckoutIndex(pluginRoot);
+      const observedEdits = runGit(pluginRoot, ["status", "--porcelain", "--untracked-files=normal"], 5000).length > 0;
+      dirty = observedEdits || (limited ? undefined : false);
     } catch {
       // git unavailable on PATH despite .git dir
     }
@@ -421,7 +426,8 @@ function inspectPluginRoot(pluginRoot: string, dataDir?: string): LocalInstallIn
       installMode: "git",
       currentVersion,
       isTestBuild: isTestVersion(currentVersion),
-      buildKind: buildKind(localCommitSha,formal,dirty),
+      buildKind: dirty === undefined ? "unknown" : buildKind(localCommitSha,formal,dirty),
+      ...(limited ? {gitIndexLimited:true as const} : {}),
       officialCommitSha: formal,
       localCommitSha,
       localBranch,
@@ -557,6 +563,7 @@ function hasMixedInstall(root: string) {
 
 function buildManualCommands(info: LocalInstallInfo, branch: string, commit?: string): string[] {
   if (info.installMode === "host-profile") return [hostProfileAdvice];
+  if (info.gitIndexLimited) return [limitedIndexAdvice];
   if (hasMixedInstall(info.pluginRoot)) return [mixedInstallAdvice];
   if (info.installMode === "managed" && !isStandardManagedPath(info.pluginRoot))
     return ["当前目录不是本机配置中的标准受管安装；请从实际安装目录重新检测，不要在此副本执行受管卸载。"];
@@ -663,6 +670,10 @@ async function checkUpdateForInstall(options: UpdateOptions, info: LocalInstallI
     commitCheckNote ??= `清单版本一致，但提交无法核实。请重新检查 ${branch} 分支。`;
   }
 
+  if (info.gitIndexLimited) {
+    if (updateReason === "up_to_date") updateReason = "version_match_only";
+    commitCheckNote = [commitCheckNote,limitedIndexAdvice].filter(Boolean).join(" ");
+  }
   if (info.installMode === "host-profile") commitCheckNote = [commitCheckNote,hostProfileAdvice].filter(Boolean).join(" ");
   const checkedAt = new Date().toISOString();
   writeUpdateState(options.dataDir, { pluginRoot: info.pluginRoot, lastCheckedAt: checkedAt });
@@ -680,7 +691,8 @@ async function checkUpdateForInstall(options: UpdateOptions, info: LocalInstallI
     dirty: info.dirty,
     remoteVersion,
     remoteIsTestBuild: isTestVersion(remoteVersion),
-    localBuildKind: buildKind(info.localCommitSha,localFormal,info.dirty),
+    ...(info.gitIndexLimited ? {gitIndexLimited:true as const} : {}),
+    localBuildKind: info.installMode === "git" && info.dirty === undefined ? "unknown" : buildKind(info.localCommitSha,localFormal,info.dirty),
     remoteBuildKind: buildKind(remoteCommitSha,remoteFormal),
     officialCommitSha:localFormal,
     remoteOfficialCommitSha:remoteFormal,
@@ -858,11 +870,12 @@ export async function applyPluginUpdate(options: UpdateOptions = {}): Promise<Up
 }
 async function applyCheckedUpdate(options: UpdateOptions, root: string): Promise<UpdateApplyResult> {
   const before = inspectPluginRoot(root, options.dataDir);
+  if (before.gitIndexLimited) throw Error(limitedIndexAdvice);
   const check = await checkUpdateForInstall(options, before);
   const info = inspectPluginRoot(root, options.dataDir);
   if (info.currentVersion !== before.currentVersion || info.installMode !== before.installMode ||
       info.localCommitSha !== before.localCommitSha || info.localBranch !== before.localBranch ||
-      info.dirty !== before.dirty || info.receiptSidecar !== before.receiptSidecar)
+      info.dirty !== before.dirty || info.gitIndexLimited !== before.gitIndexLimited || info.receiptSidecar !== before.receiptSidecar)
     throw Error("检测后本地安装已变化，未更新。请重新检查。");
   if (info.installMode === "host-profile") throw Error(hostProfileAdvice);
   const { archiveUrl } = resolveUpdateEndpoints(options);
@@ -960,6 +973,7 @@ async function applyCheckedUpdate(options: UpdateOptions, root: string): Promise
     const branchHead = switching ? readBranchHead() : info.localCommitSha;
     if (branchHead && runGit(info.pluginRoot, ["merge-base", branchHead, fetched],5000) !== branchHead)
       throw Error(`本地 ${branch} 领先或与官方提交分叉，无法快进。`);
+    if (limitedCheckoutIndex(info.pluginRoot)) throw Error(limitedIndexAdvice);
     if (runGit(info.pluginRoot,["status","--porcelain","--untracked-files=normal"],5000) ||
         runGit(info.pluginRoot,["rev-parse","HEAD"],5000) !== info.localCommitSha ||
         runGit(info.pluginRoot,["rev-parse","--abbrev-ref","HEAD"],5000) !== info.localBranch ||

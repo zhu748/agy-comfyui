@@ -14,6 +14,7 @@ import type {
   WorkflowRecord,
   WsStatusSnapshot,
 } from "../shared/types.js";
+import { STUDIO_REQUEST_PAYLOAD_BUDGET, studioMediaUploadLimit } from "../shared/studio-media-upload.js";
 import { formatBytesGb, formatDuration, t } from "./i18n.js";
 import { callServerJson, connectStudioApp, createStudioApp, retireStudioApp, revealViewCode, resumeViewCode, ServerToolError } from "./rpc.js";
 import { classifySubmission, jobSubmissionState, legacyBatchStop, nativeBatchStop, workflowIntentIdentity, type LegacyBatchStop, type SubmissionLookup } from "./submission-recovery.js";
@@ -218,6 +219,8 @@ function archiveIdentity(asset: AssetRecord) {
     asset.filename, asset.kind, asset.type, asset.subfolder, asset.localPath, asset.createdAt]);
 }
 type ArchiveTarget = { id: string; identity: string; visit: number; scope: number };
+type JobDetailVisit = {id: string | null; navigation: number; scope: number; linked: boolean};
+type LightboxSource = {archive: ArchiveTarget} | {detail: JobDetailVisit | undefined};
 
 type PageTrail = { offset: number; previous: number[] };
 const firstPage: PageTrail = { offset: 0, previous: [] };
@@ -302,6 +305,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const lightboxIdentity=useRef(''),lightboxVisit=useRef(0),rerunLedger=useRef<RetryLedger>(new Map());
   const [attachJob,setAttachJob]=useState<QueueImageApproval|null>(null), sending=useRef(false);
   const queueAttachmentFlight=useRef<{approval:QueueImageApproval; abort:AbortController}>();
+  const previewAttachmentFlight=useRef<AbortController>();
   const [supportsCurrentChatMessage, setSupportsCurrentChatMessage] = useState<boolean>(true);
 
   // Queue filter
@@ -315,6 +319,15 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [wfCategory, setWfCategory] = useState("all");
   const [syncingComfy,setSyncingComfy] = useState(false), syncLock=useRef(false);
   const scopeEpoch=useRef(0);
+  const detailVisit = useRef<JobDetailVisit>();
+  const detailId = tab === "queue" ? detailJob : null;
+  if (detailVisit.current?.id !== detailId || detailVisit.current.navigation !== visibleTab.current.revision ||
+      detailVisit.current.scope !== scopeEpoch.current || detailVisit.current.linked !== !!state?.linkedLegacy)
+    detailVisit.current = {id:detailId, navigation:visibleTab.current.revision,
+      scope:scopeEpoch.current, linked:!!state?.linkedLegacy};
+  useLayoutEffect(() => {
+    if (tab !== "queue" && detailJob !== null) setDetailJob(null);
+  }, [tab, detailJob]);
   const [flowDetail,setFlowDetail]=useState<UiWorkflowSummary|null>(null);
   const [legacyLargeEditor,setLegacyLargeEditor]=useState<{id:string;revision?:string}|null>(null);
   const [templateReview,setTemplateReview]=useState<ReadonlyMap<string,string>>(()=>new Map());
@@ -405,7 +418,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [assetFilter, setAssetFilter] = useState<"all" | "image" | "video" | "audio">("all");
   const [assetSearch, setAssetSearch] = useState("");
   const [lightboxAsset, setLightboxAsset] = useState<AssetRecord | null>(null);
-  const lightboxArchive = useRef<ArchiveTarget | null>(null);
+  const lightboxSource = useRef<LightboxSource | null>(null);
   const [lightboxDataUrl, setLightboxDataUrl] = useState<string | null>(null);
   const [lightboxOversized, setLightboxOversized] = useState(false);
   type DeviceAction = 'clear_pending_queue' | 'interrupt_current' | 'clear_history';
@@ -619,7 +632,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       setAvailableOutputs([]);setLiveChoicesState(null);
     }
     if(telemetry.current?.linkedLegacy && !next.linkedLegacy){
-      scopeEpoch.current++;lightboxVisit.current++;lightboxIdentity.current='';setConfirmDelete(null);rerunLedger.current.clear(); setDetailJob(null);setAssetAttach(false);setCopyFallback('');applyAssetParams.current=null;retryIntent.current.clear();setLightboxAsset(null);setLightboxDataUrl(null);setFlowDetail(null);
+      scopeEpoch.current++;closeLightbox();setConfirmDelete(null);rerunLedger.current.clear();setDetailJob(null);applyAssetParams.current=null;retryIntent.current.clear();setFlowDetail(null);
       setSelectedWfId(null);setParamDraft({});attempt.current.clear();setTemplateReview(new Map());
       showImportDialog(false);setImportJsonText("");setImportName("");setImportCategory("");setImportTags("");setImportNotes("");
       setJobPage(firstPage);setAssetPage(firstPage);
@@ -1123,12 +1136,14 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       selected.blob.size>MAX_CHAT_IMAGE || !selected.blob.type.startsWith('image/'))) return;
     if(sending.current)return;sending.current=true;setAttachJob(null);
     const app=appRef.current;
-    const scope=scopeEpoch.current, visit=lightboxVisit.current, navigation=visibleTab.current.revision;
-    const controller = queue ? new AbortController() : undefined;
+    const scope=scopeEpoch.current, navigation=visibleTab.current.revision;
+    const previewCurrent = selectedOutput && lightboxAsset ? lightboxTargetCurrent(lightboxAsset) : undefined;
+    const controller = queue || selectedOutput ? new AbortController() : undefined;
     if (queue && controller) queueAttachmentFlight.current = {approval:queue, abort:controller};
+    if (selectedOutput) previewAttachmentFlight.current = controller;
     const permitted=()=>appRef.current===app && scopeEpoch.current===scope &&
-      navigation===visibleTab.current.revision && (!target || queueJobCurrent(target)) && (!queue || !controller?.signal.aborted && queueImageCurrent(queue)) &&
-      (!selectedOutput || lightboxIdentity.current===selectedOutput && lightboxVisit.current===visit && currentBlob.current===selected);
+      navigation===visibleTab.current.revision && !controller?.signal.aborted && (!target || queueJobCurrent(target)) && (!queue || queueImageCurrent(queue)) &&
+      (!selectedOutput || previewCurrent?.() === true && lightboxIdentity.current===selectedOutput && currentBlob.current===selected);
     const useNew = !supportsCurrentChatMessage;
     try {
       // An output can exist even when later workflow steps fail or are
@@ -1166,6 +1181,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       if(permitted())setStatusBanner(`无法发送消息：${err?.message || err}`);
     }finally{
       if (queueAttachmentFlight.current?.abort === controller) queueAttachmentFlight.current = undefined;
+      if (previewAttachmentFlight.current === controller) previewAttachmentFlight.current = undefined;
       sending.current=false;
     }
   };
@@ -1196,6 +1212,9 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   type ImportRequest =
     | { action:"import_json"; name:string; jsonText:string; category?:string; tags?:string[]; description?:string }
     | { action:"import_zip"; zipBase64:string };
+  const importLimit = () => new Error(lang === "en"
+    ? "This workflow is too large for a Studio request after encoding; nothing was imported."
+    : "编码后的工作流超出 Studio 请求大小；未导入。");
   const importWorkflow = async (prepare:()=>ImportRequest|Promise<ImportRequest>, fromDialog=false) => {
     const app=appRef.current, scope=scopeEpoch.current, navigation=visibleTab.current.revision;
     const editorVisit=workflowVisit.current, dialog=importDialogVisit.current;
@@ -1210,6 +1229,15 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     try {
       const args=await prepare();
       if (!current()) return;
+      // JSON text becomes a quoted string inside the request. A file fitting
+      // the raw selection limit can still double in size after escaping.
+      if (args.action === "import_json") {
+        if (args.jsonText.length > STUDIO_REQUEST_PAYLOAD_BUDGET) throw importLimit();
+        const payload = JSON.stringify({...args,overwrite:false});
+        if (payload.length > STUDIO_REQUEST_PAYLOAD_BUDGET ||
+          (payload.length > STUDIO_REQUEST_PAYLOAD_BUDGET / 3 &&
+           new TextEncoder().encode(payload).length > STUDIO_REQUEST_PAYLOAD_BUDGET)) throw importLimit();
+      }
       const res=await callServerJson<{ok?:boolean;workflow?:{id?:string}}>(
         app,"comfyui_ui_workflow_action",{...args,overwrite:false},undefined,()=>{
           if(!current())throw Error("Workflow import view retired.");
@@ -1294,9 +1322,11 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     if (!file) return;
     await importWorkflow(async()=>{
       if(!file.size || file.size>12*1024*1024)throw Error("文件为空或超过 12 MiB。");
-      if(file.name.toLowerCase().endsWith(".zip"))return {
-        action:"import_zip",zipBase64:toBase64(new Uint8Array(await file.arrayBuffer())),
-      };
+      if(file.name.toLowerCase().endsWith(".zip")) {
+        const overhead = JSON.stringify({action:"import_zip",zipBase64:"",overwrite:false}).length;
+        if (4 * Math.ceil(file.size / 3) + overhead > STUDIO_REQUEST_PAYLOAD_BUDGET) throw importLimit();
+        return { action:"import_zip",zipBase64:toBase64(new Uint8Array(await file.arrayBuffer())) };
+      }
       return {action:"import_json",name:file.name.replace(/\.json$/i,""),jsonText:await file.text()};
     });
   };
@@ -1359,7 +1389,10 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     setUploadBlocks(prev=>({...prev,[paramKey]:'正在上传…'}));editEpoch.current++;
     try {
       if (!selectedWf?.guarded && !endpoint) throw Error("未取得可核实的目标设备；未上传文件。");
-      if(!file.size||file.size>24*1024*1024)throw Error("文件为空或超过 24 MiB。");
+      const {maxBytes,maxMiB}=studioMediaUploadLimit(!!selectedWf?.guarded);
+      if(!file.size||file.size>maxBytes)throw Error(lang==="en"
+        ? `Choose a non-empty file of at most ${maxMiB} MiB. The file was not uploaded.`
+        : `请选择非空且不超过 ${maxMiB} MiB 的文件；未上传。`);
       const bytes = new Uint8Array(await file.arrayBuffer());
       if (!fresh()) return;
       checkUploadTarget();
@@ -1431,30 +1464,33 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     }
   };
 
-  const clearLightboxMedia=()=>{mediaRead.current?.abort();currentBlob.current=null;setLightboxDataUrl(null);setLightboxOversized(false);};
+  const clearLightboxMedia=()=>{previewAttachmentFlight.current?.abort();mediaRead.current?.abort();currentBlob.current=null;setLightboxDataUrl(null);setLightboxOversized(false);};
+  const lightboxSourceCurrent = (source: LightboxSource | null) => !!source &&
+    ("archive" in source ? archiveTargetCurrent(source.archive)
+      : !!source.detail?.id && detailVisit.current === source.detail &&
+        source.detail.scope === scopeEpoch.current && source.detail.linked === !!telemetry.current?.linkedLegacy);
   const handleOpenLightbox = (asset: AssetRecord, fromArchive = false) => {
+    const source = fromArchive
+      ? {archive: {id:asset.id, identity:archiveIdentity(asset), visit:pageVisit.current.stamp, scope:scopeEpoch.current}}
+      : {detail: detailVisit.current};
+    if (!lightboxSourceCurrent(source) || ("detail" in source && source.detail?.id !== asset.jobId)) return;
     if(lightboxIdentity.current!==asset.id)clearLightboxMedia();
-    lightboxArchive.current = fromArchive
-      ? {id:asset.id, identity:archiveIdentity(asset), visit:pageVisit.current.stamp, scope:scopeEpoch.current}
-      : null;
+    lightboxSource.current = source;
     lightboxVisit.current++;lightboxIdentity.current=asset.id;setLightboxAsset(asset);setCopyFallback('');setAssetAttach(false);setForgetId('');setForgetError('');
   };
-  const closeLightbox=()=>{lightboxVisit.current++;lightboxIdentity.current='';lightboxArchive.current=null;clearLightboxMedia();setLightboxAsset(null);setAssetAttach(false);setCopyFallback('');setForgetId('');setForgetError('');};
+  const closeLightbox=()=>{lightboxVisit.current++;lightboxIdentity.current='';lightboxSource.current=null;clearLightboxMedia();setLightboxAsset(null);setAssetAttach(false);setCopyFallback('');setForgetId('');setForgetError('');};
   useLayoutEffect(() => {
-    const target = lightboxArchive.current;
-    if (lightboxIdentity.current && target && !archiveTargetCurrent(target)) closeLightbox();
+    if (lightboxIdentity.current && !lightboxSourceCurrent(lightboxSource.current)) closeLightbox();
   });
   const lightboxTargetCurrent = (asset: AssetRecord) => {
-    const visit = lightboxVisit.current, target = lightboxArchive.current;
+    const visit = lightboxVisit.current, source = lightboxSource.current;
     const navigation=visibleTab.current.revision, scope=scopeEpoch.current;
-    return () => navigation===visibleTab.current.revision && scope===scopeEpoch.current && lightboxVisit.current===visit && lightboxIdentity.current===asset.id && (!target || archiveTargetCurrent(target));
+    return () => navigation===visibleTab.current.revision && scope===scopeEpoch.current && lightboxVisit.current===visit &&
+      lightboxIdentity.current===asset.id && lightboxSourceCurrent(source);
   };
   const forgetLightboxIndex = async (asset: AssetRecord) => {
-    const app = appRef.current, visit = lightboxVisit.current, scope = scopeEpoch.current;
-    const navigation = visibleTab.current.revision, target = lightboxArchive.current;
-    const current = () => appRef.current === app && lightboxVisit.current === visit &&
-      scopeEpoch.current === scope && visibleTab.current.revision === navigation &&
-      lightboxIdentity.current === asset.id && (!target || archiveTargetCurrent(target));
+    const app = appRef.current, scope = scopeEpoch.current, targetCurrent = lightboxTargetCurrent(asset);
+    const current = () => appRef.current === app && targetCurrent();
     if (!app || forgetting.current || forgetId !== asset.id || !current()) return;
     forgetting.current = true;
     setForgetPending(true);
@@ -1507,7 +1543,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     const app=appRef.current, asset=lightboxAsset;
     setLightboxDataUrl(null);setLightboxOversized(false);currentBlob.current=null;
     if(!app||!asset)return;
-    const ac=mediaRead.current=new AbortController();
+    const ac=mediaRead.current=new AbortController(), targetCurrent=lightboxTargetCurrent(asset);
+    const fresh=()=>appRef.current===app && !ac.signal.aborted && targetCurrent();
     // UI archive IDs are global. The chunk reader also checks the exact
     // parent job and its own output ID; no filenames or filesystem paths.
     const projected=asset as AssetRecord & {outputId?:string;guarded?:boolean};
@@ -1521,15 +1558,15 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       return readLinkedAsset(app,asset.jobId,asset.id,asset.kind,ac.signal);
     };
     void read().then(blob=>{
-      if(ac.signal.aborted||lightboxIdentity.current!==asset.id)return;
+      if(!fresh())return;
       if(!blob){setLightboxOversized(true);return;}
       currentBlob.current={assetId:asset.id,blob};setLightboxDataUrl(URL.createObjectURL(blob));
-    }).catch(e=>{if(!ac.signal.aborted&&lightboxIdentity.current===asset.id)setStatusBanner(e instanceof Error?e.message:String(e));});
+    }).catch(e=>{if(fresh())setStatusBanner(e instanceof Error?e.message:String(e));});
     return()=>ac.abort();
   },[lightboxAsset?.id]);
   const downloadAsset = async (asset: AssetRecord) => {
-    const app=appRef.current, selected=currentBlob.current;
-    const fresh=()=>appRef.current===app && lightboxIdentity.current===asset.id && currentBlob.current===selected;
+    const app=appRef.current, selected=currentBlob.current, targetCurrent=lightboxTargetCurrent(asset);
+    const fresh=()=>appRef.current===app && targetCurrent() && currentBlob.current===selected;
     if (!app || !selected || selected.assetId!==asset.id || !fresh()) return;
     if (selected.blob.size > 8 * 1024 * 1024) { setStatusBanner(t(lang,"largeDownload")); return; }
     try {
@@ -4620,14 +4657,14 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         </StudioModal>
       )}
 
-      {detailJob && appRef.current && (
+      {detailId && appRef.current && (
         <JobDetails
-          key={detailJob}
+          key={JSON.stringify([detailId,scopeEpoch.current,!!state?.linkedLegacy])}
           app={appRef.current}
-          id={detailJob}
+          id={detailId}
           lang={lang}
           deviceView={JSON.stringify([visibleTab.current.revision,deviceVisit.current,scopeEpoch.current,!!state?.linkedLegacy])}
-          summary={state?.jobs.find((j) => j.id === detailJob)}
+          summary={state?.jobs.find((j) => j.id === detailId)}
           onClose={() => setDetailJob(null)}
           onAsset={(a) => handleOpenLightbox(a)}
         />

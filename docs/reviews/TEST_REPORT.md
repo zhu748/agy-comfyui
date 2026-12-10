@@ -1,3 +1,29 @@
+# 第四十三轮：从跨页输出到端点确认
+
+系列第 29 轮从干净基线 `1e5363c9298353be7ecbf698164a1e4476587c58` 出发。Git 跟踪 501 项：`src/` 110、`tests/` 308（262 个自动测试文件、34 个实机程序或配套夹具）、`scripts/` 25、`dist/` 7、`docs/` 19、`examples/` 6、其他 26。按入口分区独立复审与合并；下列是实际走过的场景，不把盘点数或整套通过当作逐行覆盖率。
+
+| 路径与入口 | 基线问题、复核证据及范围 |
+| --- | --- |
+| **MCP / AI 控制**：`src/mcp/{server,tools,scoped-registry,scoped-calls,catalog-page,call-scope,submission-readback,retry-source,ui-bridge}`、工作流/设备目录、`src/merged/{context,projection,receipts,submissions,legacy-media}`、`scoped/service/runtime.ts` | 基线干净启动后按 offset 跨页，若首项被确认隐藏，下一页会跳过原第二项。新 `outputRevision` 核对同一已授权视图、筛选、已链接工作室及两端索引的可见成员/顺序；同筛选真续页可跨原生/旧记录，新插入、隐藏、换视图、换查询或新服务进程不能悄悄接续。过期不返回行或内联图片。直接指定旧会话键不冒充统一游标。无游标的旧调用仍可只读；该版本不是文件内容哈希或新的授权。 |
+| **工作流、参数和图**：`src/workflows/{graph,convert,analyze,conditioning,outputs,connection-view,edge-draft,node-dependencies,input-schema,parameter-page,params,saved-defaults,seed,skillpack,transfer,reference-name}`、`src/scoped/library/{graph,index}`，示例及配套 tests | 基线对通配 Reroute 只按物理线缓存，EmptyImage 宽错接另一条 STRING 线。现在透传消费插口的类型，以线和需求共同区分路由；检查真虚拟环、嵌套默认值、端口归属、分支条件、输出闭包、节点/范围、精确种子与 preset 引用。工作量有上界，越界拒绝，不臆造路径。真实设备执行的节点全为 stock；画布中的旁路节点为测试形状，不代表已逐个验证第三方节点包。 |
+| **原生传输、队列与后台任务**：`src/comfyui/{client,discovery,queue-readback,ws-monitor,system-stats}`、`src/jobs/*`、`src/{store,shared}`、`src/scoped/engine/{index,transport,store}` | 增加 17 个原生与 Broker HTTP 场景，基线 11 个失败。目标取消须完整最终 200 回复，兼容删除须 200/204 且为空或空对象；非最终、部分或 HTML 队列/历史不再证明消失。排队任务和已运行任务不相互代替。不加全局中断或轮询。另验 WS 所有者、异步队列清空后的精确历史、暂停/恢复的批次、归档中断与重连；协议夹具覆盖代理异常，不等于真实设备会正常返回这些异常。 |
+| **Sidecar、Hook 与旧工作室**：`src/{sidecar,hooks}/main.ts`、`src/scoped/{contracts,configure,hook,service/{broker,watcher,runtime,agent-api,gate,operator,classic-route,common}}`、两项启动清单 | 有另一进程保持写锁时，基线请求撤回超过 600ms 仍等待；改为撤回单个调用，保留共享选举，关闭 broker 则中止其探测。核对阻塞的 ping 正文、剩余调用方可继续、描述文件及其他进程锁不变。打包的 Sidecar 独立连上 stock CPU 的 WS，持锁期间 SIGTERM 正常退出，心跳标记停止、设备历史仍为空；不等于 AGY 打开了后台偏好或通知已送达。 |
+| **Studio 和任务卡**：`src/ui/{studio,studio-modal,inline-card,rpc,job-tools,job-readback,media,archive-thumbnails,workflow-editor,workflow-skill-editor,batch-readback,workflow-readback,file-picker,device-queue,submission-recovery}`，两项发布 HTML | 受控 Chromium 宿主在附件回执未返回前切到第二个作业：基线还会发送第一个作业的图像。修后预览、待取字节及待发动作绑定具体详情/归档视图，重新打开新图才可添加。另测导入、队列/批次操作确认、工作流版本、缩略图与资源预算。真实原生 CPU 的两个独立作业返回不同 PNG；经生产 stdio 读到 Studio，由测试宿主切换，新图只附加一次且与第二份落盘文件逐字节相符。 |
+| **配置、安装与发行**：`src/config/{updater,paths,bundle-update,bundle-checksums,managed-backup}`、PS/CMD 启动器、`scripts/windows/{manage,verify-runtime,host-proof,smoke,release-paths}`、`scripts/{git-checkout-env,build,test,package,package-snapshot,validate-plugin}`、`scripts/verify/*`、CI、README、Windows 指南、规则与技能 | 在独立普通仓库给 README 标记 assume-unchanged 并写入测试注记：基线真实打包把新字节纳入安装 ZIP，却仍写同一 SHA / dirty:false。修后两种索引标志均拒绝这种来源，不改索引、不替换上次两份 ZIP；取消标志后可正常检出实际改动。CLI 检查给出“工作区不可确证”，更新拒绝且零网络请求。另验外层 Git 环境、linked worktree、PowerShell/Node 管理入口、包清单和运行文件回读。Windows 文档给出的 PowerShell 5.1、NTFS 及 Desktop 图形流程仍需 Windows 复验。 |
+
+**Windows CI 回归。** [前次推送的 Windows 任务](https://github.com/zhu748/agy-comfyui/actions/runs/48565839954/job/149220218975) 的五个失败测试落在包内容、来源与 Git 升级预检，均报 `Cannot confirm Git checkout root`。日志没有那两条被比较的路径，不能断言 runner 上一定用了某个短名。独立本地对照保留同一真实目录的两种拼写，基线因只比路径字符串而拒绝；现在卷号和文件号均可用时以两者（BigInt）为准，不同物理目录仍拒绝。缺身份时退回操作系统原生解析出的完全相同路径，不自行忽略大小写。复跑五个受影响的测试文件及额外身份用例：两条 Linux Node 线均 14 通过；保留了真正的 Windows `cmd.exe` 短名入口测试，等待 Windows CI。两者不可混作 Windows 复跑已通过。
+
+**上传与导入的字节边界。** 原来 Studio 媒体选择器放行 24 MiB，原生工具先解码再判断 48 MiB，但 stdio 的整条 JSON 请求只有 16 MiB，兼容上传最多 8 MiB 原文件。现在先按实际目标判断：原生 11 MiB、旧工作室 8 MiB；跨越边界的最后一个字节即使带来相同 base64 长度，也会被准确拒绝。两条线通过浏览器 File 与 stdio 到本地设备替身验证：正好到边界各发一条 POST，大一字节均未发送。不是在正式 AGY 聊天内上传，也不限制另一个已授权本地文件路径入口。另测工作流导入：12 MiB ZIP 不读取文件就可判明编码后过大，8 MiB 的换行加有效 JSON 因外层 JSON 转义也超限；两者都不送入桥，随后选取正常 JSON 仍能保存。插件为宿主元数据保留余量；不能保证任意宿主有同样上限。
+
+**真实服务与安装分开取证。** 在隔离 HOME 从安装 ZIP 调正式 Linux AGY CLI 1.5.28 的 install/list/inspect/uninstall；确认唯一启用项、`comfyui` MCP、`comfyui-events` Hook、`AGENTS.md` 规则、`comfyui-studio` 技能，文件收据 verified，宿主登记 recognized。默认不带 Sidecar 定义，单独用 `--with-sidecar` 安装也核对定义；卸载后两次查列表均无插件。全程未登录或让 AGY 调用工具。设备半程从**实际安装目录**独立启动 stdio，对 stock ComfyUI 0.48.0 CPU（禁用自定义节点、API 节点）核对：
+
+- 单条 prompt → 三张 64×48 PNG。固定游标续页，隐藏第一项后旧游标无元数据/图片，重新列出两项；原设备的 PNG 未删除，历史只有一次提交，队列为空。
+- 共享通配旁路只提交一次，设备历史保留两条正确的类型化连线，48×20 PNG 与 `r29/typed` 文本均相符。独立运行五个示例：01、04、05 分别返回 PNG/WebM/FLAC；02、03 在设备缺 checkpoint 时于发送前拒绝，不能算推理成功。
+- 两次定向取消分别经 stock /api/jobs 与同一设备的旧 /queue，均只取消一项排队任务；旧模式只模拟了目标取消接口 404，未用全局中断，未在真机上中断一个运行中的重任务。另验原生异步任务一个 WS、一次提交、两次定向历史查找，归档 57×43 PNG。
+- 从已装插件继续验嵌套图、先产生 PNG 后失败、图库/设备目录读取、只读 preflight 与真正执行的区别。上述数据不证明 Windows Desktop、GPU/模型推理、正式聊天消息或通知投递。
+
+**支持环境和发行。** 两个隔离检出分别在 Node 22.15.0、24.22.3 上运行 `npm run verify`（真实回环 CPU、Chromium 158.0.8127.0、正式 Linux CLI）。每条线 1102 项，1093 通过、0 失败、0 取消、9 项按条件跳过（1 项仅在 Windows 上调用短名 API，其余 8 项缺少可核验的原版 0.1.0/0.1.1/0.2.0 发行包或对应旧协调器），没有拿同号的其他文件代替。通过类型、构建、双 ZIP 成员/校验和/来源、两个解压产品各自的 MCP 握手，以及从源码 ZIP 在两条 Node 线上重建、逐字节对比 7 个发布文件。工具清单仍为 45 项、2 项 UI 资源。仅本地提交，无推送、标签或 Release。
+
 # 第四十二轮：从最后一项的回执到独立设备的文本输出
 
 本系列第 28 轮，从干净检出 `0f0d4805e0de16a6d51b6a3f74add00361e2aafe` 开始。以 Git 跟踪清单划分 496 项：`src/` 110、`tests/` 305（260 个自动测试文件、33 个实机程序或配套夹具）、`scripts/` 23、生成的 `dist/` 7、`docs/` 19、`examples/` 6、其他 26。按以下入口划分独立工作区，拿基线与修复后的行为对照；清单不是行覆盖率，整套通过也不代替下面的场景证据。

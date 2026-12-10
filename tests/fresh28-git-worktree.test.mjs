@@ -47,3 +47,53 @@ test('a repository configured to use a different worktree is not the plugin chec
     await assert.rejects(run(process.execPath,[configure,...args],f.opts),e=>/Git checkout root/.test(e.stderr));
   assert.deepEqual(requests,[]);
 });
+
+for(const flag of ['assume-unchanged','skip-worktree']) test('a '+flag+' index cannot attest or silently update the release payload', async t=>{
+  const {f,root,head}=await repos(t);
+  await git(root,'update-index','--'+flag,'--','plugin-only');
+  await write(root,'plugin-only','local bytes intentionally hidden from status');
+  assert.equal(await git(root,'status','--porcelain'),'');
+  const requests=await serveArchive(t,Buffer.alloc(0),f.env,head);
+  const cmd=(...args)=>run(process.execPath,[configure,...args],f.opts);
+  const check=await jsonResult(cmd('--check-update'));
+  assert.equal(check.localCommitSha,head);assert.equal(check.gitIndexLimited,true);
+  assert.equal(check.dirty,undefined);assert.equal(check.localBuildKind,'unknown');
+  assert.equal(check.updateReason,'version_match_only');assert.match(check.commitCheckNote,/skip-worktree/);
+  requests.length=0;
+  await assert.rejects(cmd('--update','--expected-commit',head),e=>/skip-worktree/.test(e.stderr));
+  assert.deepEqual(requests,[]);assert.equal(await git(root,'rev-parse','HEAD'),head);
+  assert.equal(await fs.readFile(path.join(root,'plugin-only'),'utf8'),'local bytes intentionally hidden from status');
+  const {checkoutOrigin}=await import('../scripts/verify/build-origin.mjs');
+  await assert.rejects(checkoutOrigin(root,'0.0.1'),/skip-worktree/);
+  await git(root,'update-index','--no-'+flag,'--','plugin-only');
+  assert.equal((await checkoutOrigin(root,'0.0.1')).dirty,true);
+});
+
+test('physical checkout identity survives unexpanded path aliases but not a genuinely different directory',async t=>{
+  const {root,outer,f}=await repos(t);
+  const alias=path.join(f.root,'short alias');
+  await fs.symlink(root,alias,process.platform==='win32'?'junction':'dir');
+  // Some Windows path APIs preserve an 8.3 spelling which Git expands. Model
+  // this on every CI OS without faking stat, volume/file IDs or Git output.
+  const mod=new URL('../scripts/git-checkout-env.mjs',import.meta.url).href;
+  const script=`import fs from 'node:fs';import {syncBuiltinESMExports} from 'node:module';import assert from 'node:assert/strict';
+    const [alias,root,other]=process.argv.slice(1),original=fs.realpathSync;
+    const preserve=fn=>function(p,...rest){return p===alias?alias:fn.call(fs,p,...rest)};
+    fs.realpathSync=Object.assign(preserve(original),{native:preserve(original.native)});syncBuiltinESMExports();
+    const {assertCheckoutRoot}=await import(${JSON.stringify(mod)});
+    assertCheckoutRoot(alias,root);assert.throws(()=>assertCheckoutRoot(alias,other),/Git checkout root/);`;
+  await run(process.execPath,['--input-type=module','-e',script,alias,root,outer],f.opts);
+});
+
+test('Git for Windows and Node recognize the same temporary checkout when given its short path', {
+  skip:process.platform!=='win32'&&'Windows 8.3 path API only',
+}, async t=>{
+  const {root}=await repos(t);
+  const {stdout}=await run(process.env.ComSpec||'cmd.exe',['/d','/c','for %I in (.) do @echo %~fsI'],{cwd:root,windowsVerbatimArguments:true});
+  const short=stdout.trim();assert.ok(path.isAbsolute(short));
+  const top=await git(short,'rev-parse','--show-toplevel');
+  const {assertCheckoutRoot}=await import('../scripts/git-checkout-env.mjs');
+  assertCheckoutRoot(short,top);
+  const {checkoutOrigin}=await import('../scripts/verify/build-origin.mjs');
+  assert.equal((await checkoutOrigin(short,'0.0.1')).commit,await git(root,'rev-parse','HEAD'));
+});

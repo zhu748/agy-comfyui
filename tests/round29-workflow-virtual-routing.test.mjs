@@ -40,7 +40,7 @@ test('virtual resolution handles the accepted canvas depth and shares a long pat
   assert.throws(() => convertWorkflowToApi(canvas), /contains a virtual cycle/);
 });
 
-test('a bypass producer slot may share cables with distinct target types without a virtual cycle', () => {
+test('a downstream demand can expose a virtual cycle hidden by an intermediate wildcard', () => {
   const canvas = {
     nodes: [
       { id: 1, type: 'PrimitiveNode', widgets_values: [42] },
@@ -54,12 +54,14 @@ test('a bypass producer slot may share cables with distinct target types without
     links: [[1, 1, 0, 2, 0, 'INT'], [2, 2, 0, 3, 0, '*'], [3, 3, 0, 2, 1, 'FLOAT'],
       [4, 2, 0, 4, 0, 'FLOAT'], [5, 2, 0, 5, 0, 'INT']],
   };
-  const { apiPrompt } = convertWorkflowToApi(canvas);
-  assert.equal(apiPrompt['4'].inputs.value, 42);
-  assert.equal(apiPrompt['5'].inputs.value, 42);
-  // If the return cable instead demands FLOAT, it really does select itself.
-  canvas.nodes[2].inputs[0].type = 'FLOAT';
+  // The INT consumer selects the independent first input. The FLOAT
+  // consumer selects the return cable and still requires FLOAT through the
+  // reroute. Resolving the INT route cannot mask the FLOAT cycle.
   assert.throws(() => convertWorkflowToApi(canvas), /contains a virtual cycle/);
+  canvas.nodes.splice(3, 1);
+  canvas.nodes[1].outputs[0].links = [2, 5];
+  canvas.links.splice(3, 1);
+  assert.equal(convertWorkflowToApi(canvas).apiPrompt['5'].inputs.value, 42);
 });
 
 const zeroedGraph = {

@@ -29,7 +29,7 @@ const choose = (f, name = "new.png") => f.locator('input[type=file][accept="imag
   .setInputFiles({ name, mimeType: "image/png", buffer: Buffer.from("fixture input bytes") });
 const field = (f) => f.getByRole("textbox", { name: "Image input" });
 
-async function fixture(t, upload) {
+async function fixture(t, upload, workflow = flow) {
   let currentEndpoint = endpoint;
   const html = await readFile(join(root, "dist/ui/studio.html"), "utf8");
   const bridge = await readFile(new URL("./ui/pipeline-host.mjs", import.meta.url), "utf8");
@@ -46,18 +46,19 @@ async function fixture(t, upload) {
   page.setDefaultTimeout(6000);
   const calls = [], errors = [];
   page.on("pageerror", e => errors.push(e.message));
-  await page.exposeFunction("initialScene", () => reply({ initialTab: "workflows", focusWorkflowId: flow.id }));
+  await page.exposeFunction("initialScene", () => reply({ initialTab: "workflows", focusWorkflowId: workflow.id }));
   await page.exposeFunction("abortRelay", () => {});
   await page.exposeFunction("proxyTool", async (_id, { name, arguments: args }) => {
     if (name === "comfyui_ui_state") return reply({
       ws: { connected: true }, settings: { language: "en", comfyUrl: currentEndpoint, notifyMode: "none" },
-      jobs: [], assets: [], workflows: [flow], logs: [],
+      jobs: [], assets: [], workflows: [workflow], logs: [],
     });
+    if (name === "comfyui_get_workflow" && workflow.guarded) return reply(workflow);
     assert.equal(name, "comfyui_ui_workflow_action");
-    assert.equal(args.workflowId, flow.id);
-    assert.equal(args.expectedComfyUrl, currentEndpoint);
+    assert.equal(args.workflowId, workflow.id);
+    assert.equal(args.expectedComfyUrl, workflow.guarded ? undefined : currentEndpoint);
     calls.push(args);
-    if (args.action !== "upload_media") return reply({validation:{valid:false,issues:[],executionPlan:{workflowUpdatedAt:flow.updatedAt}}});
+    if (args.action !== "upload_media") return reply({validation:{valid:false,issues:[],executionPlan:{workflowUpdatedAt:workflow.updatedAt}}});
     const receipt = await upload(args);
     return reply(typeof receipt === "string" ? {ok:true,comfyRef:receipt,comfyUrl:args.expectedComfyUrl} : receipt);
   });
@@ -177,3 +178,31 @@ test("an uploaded native media draft cannot be validated, saved or run after a d
   assert.equal(calls[2].expectedComfyUrl,other);
   assert.deepEqual(errors,[]);
 });
+
+for (const guarded of [false,true]) {
+  test(`Studio rejects a file above the media limit before reading it (${guarded?'restored':'native'})`, options, async t => {
+    const workflow = guarded ? {...flow,id:'wf_11111111-2222-4333-8444-555555555555',guarded:true} : flow;
+    const {f,calls,errors} = await fixture(t, ({filename}) => 'accepted-' + filename, workflow);
+    const maxMiB=guarded?8:11;
+    const max=maxMiB*1024*1024;
+    await f.locator('body').evaluate(() => {
+      const original=File.prototype.arrayBuffer;
+      File.prototype.arrayBuffer=async function () {
+        if(this.name!=='too-large.png')return original.call(this);
+        document.body.dataset.readTooLarge='true';
+        return Uint8Array.of(1).buffer;
+      };
+    });
+    const input=f.locator('input[type=file][accept="image/*"]');
+    await input.setInputFiles({name:'too-large.png',mimeType:'image/png',buffer:Buffer.alloc(max+1)});
+    const warning=f.getByText(`Choose a non-empty file of at most ${maxMiB} MiB. The file was not uploaded.`,{exact:true});
+    await warning.waitFor({timeout:3000});
+    assert.equal(await f.locator('body').getAttribute('data-read-too-large'),null);
+    assert.equal(calls.length,0);
+    assert.equal(await field(f).inputValue(),'original.png');
+    await choose(f,'small.png');
+    await t.waitFor(async()=>assert.equal(await field(f).inputValue(),'accepted-small.png'));
+    assert.deepEqual(calls.map(call=>call.filename),['small.png']);
+    assert.deepEqual(errors,[]);
+  });
+}

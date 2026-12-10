@@ -3224,7 +3224,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Get Generated Assets & Previews",
       description:
-        "Retrieve archived images, videos and audio by jobId or filter. Each compact output gives the exact jobId and outputId for comfyui_get_media. Use includeImageBlocks:false for metadata only, and nextOffset to continue a page.",
+        "Retrieve archived images, videos and audio by jobId or filter. Each compact output gives the exact jobId and outputId for comfyui_get_media. Use includeImageBlocks:false for metadata only. Continue with nextOffset and copy outputRevision as expectedOutputRevision with the same jobId, kind and search. This pins archived membership/order, not media bytes; use get_media for that.",
       inputSchema: z.strictObject({
         jobId: z.string().optional(),
         kind: z.enum(["image", "video", "audio"]).optional(),
@@ -3232,6 +3232,8 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         limit: z.number().int().min(1).max(50).optional().default(12),
         offset:z.number().int().min(0).max(1000000).optional(),
         includeImageBlocks: z.boolean().optional().default(true),
+        expectedOutputRevision: z.string().regex(/^[a-f0-9]{64}$/).optional()
+          .describe("Archived output catalog revision from the previous page in the same view and with the same filters."),
       }),
     },
     async ({ jobId, kind, search, limit, includeImageBlocks }) => {
@@ -3790,7 +3792,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         description: z.string().optional(),
         jsonText: z.string().optional(),
         zipBase64: z.string().optional(),
-        mediaBase64: z.string().optional(),
+        mediaBase64: z.string().optional().describe("Studio media upload: standard padded base64; decoded limit is 11 MiB for native workflows and 8 MiB for restored workflows."),
         filename: z.string().optional(),
         format: z.enum(["original", "api"]).optional(),
         batchCount: z.number().int().min(1).max(8).optional().default(1),
@@ -3865,9 +3867,6 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           return jsonTextResult({ error: "Missing mediaBase64 or filename" }, [], true);
         }
         const buf = Buffer.from(args.mediaBase64, "base64");
-        if (buf.length > 48 * 1024 * 1024) {
-          return jsonTextResult({ error: "File too large for inline UI upload (max 48 MiB)." }, [], true);
-        }
         route.check(extra.signal);
         const uploaded = await ctx.client.uploadMedia(buf, path.basename(args.filename), {
           studioScope:callScope()?.contextId,

@@ -13,6 +13,8 @@ import {
   fetchBytes,
   coherentMediaFields,
   json,
+  queueJson,
+  deletePending,
   postJson,
   HttpError,
   plausibleMedia,
@@ -1250,7 +1252,7 @@ export class JobEngine extends EventEmitter {
     if (!s.job.promptId || (done(s.job.status) && !enrich) || s.server !== this.base)
       return done(s.job.status) ? 'terminal' : 'unverified';
     const pid = s.job.promptId;
-    const result = await json(
+    const result = await queueJson(
       s.server,
       '/history/' + encodeURIComponent(pid),
       { signal },
@@ -1468,7 +1470,7 @@ export class JobEngine extends EventEmitter {
     const promise = (async () => {
       let queue: any;
       try {
-        queue = await json(base, '/queue', { signal }, this.httpMs, 24 * 1024 * 1024);
+        queue = await queueJson(base, '/queue', { signal }, this.httpMs, 24 * 1024 * 1024);
       } catch {
         /* history can still reconcile terminal jobs */
       }
@@ -1552,7 +1554,7 @@ export class JobEngine extends EventEmitter {
             ids.slice(i, i + 2).map((pid) => this.recoveryHistory(false, async () => {
               if (!current() || !uncertain.size) return;
               try {
-                const response = await json(
+                const response = await queueJson(
                   base,
                   '/history/' + encodeURIComponent(pid),
                   { signal },
@@ -1769,7 +1771,7 @@ export class JobEngine extends EventEmitter {
       // A durable local record is not enough to authorize a current ComfyUI
       // queue mutation. Recheck ownership on both the initial and fallback path.
       checkPreDispatch();
-      const queue = await json(s.server, '/queue', { signal: preflight }, this.httpMs, 24 * 1024 * 1024)
+      const queue = await queueJson(s.server, '/queue', { signal: preflight }, this.httpMs, 24 * 1024 * 1024)
         .catch(error => { checkPreDispatch(); throw error; });
       if (done(s.job.status)) return 'terminal';
       checkPreDispatch();
@@ -1803,11 +1805,12 @@ export class JobEngine extends EventEmitter {
     try {
       // Do not pass the caller's signal to a dispatched mutation. The
       // coordinator must still reconcile what the server actually accepted.
-      const res = await json(
+      const res = await queueJson(
         s.server,
         '/api/jobs/' + encodeURIComponent(pid) + '/cancel',
         postJson({}),
         this.httpMs,
+        64 * 1024,
       );
       checkReadback();
       if (!isObj(res) || typeof res.cancelled !== 'boolean')
@@ -1826,7 +1829,7 @@ export class JobEngine extends EventEmitter {
       checkPreDispatch();
       if (fallback === 'queued' && !witnessedRunning(s)) {
         try {
-          await json(s.server, '/queue', postJson({ delete: [pid] }), this.httpMs);
+          await deletePending(s.server, pid, this.httpMs);
           checkReadback();
         } catch (e) {
           if (possiblyDispatched(e)) return unconfirmed();

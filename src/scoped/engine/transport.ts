@@ -1,3 +1,4 @@
+import { isCompleteQueueReply, isLegacyQueueAck } from '../../comfyui/queue-evidence.js';
 import { createHash } from 'node:crypto';
 import type { OutputRef, BytesMedia, MediaKind } from './types.js';
 
@@ -148,6 +149,7 @@ export async function fetchBytes(
   cap: number,
   timeoutMs: number,
   expectFullMedia = false,
+  checkResponse?: (res: Response) => boolean,
 ): Promise<{ buffer: Buffer; type: string }> {
   // path is internal; every public method builds it from fixed routes and encoded, validated scalars.
   if (!path.startsWith('/') || path.startsWith('//')) throw Error('Invalid Comfy route.');
@@ -168,6 +170,10 @@ export async function fetchBytes(
       await res.body?.cancel().catch(() => {});
     }
     throw new HttpError(res.status, path.split('?')[0], msg);
+  }
+  if (checkResponse && !checkResponse(res)) {
+    await res.body?.cancel().catch(() => {});
+    throw Error('ComfyUI did not return a complete response: ' + path.split('?')[0]);
   }
   if (expectFullMedia) {
     await rejectNonMediaResponse(res);
@@ -224,8 +230,9 @@ export async function json(
   init: RequestInit = {},
   timeoutMs = 10000,
   cap = 16 * 1024 * 1024,
+  checkResponse?: (res: Response) => boolean,
 ): Promise<any> {
-  const { buffer } = await fetchBytes(base, path, init, cap, timeoutMs);
+  const { buffer } = await fetchBytes(base, path, init, cap, timeoutMs, false, checkResponse);
   if (!buffer.length) return null;
   try {
     return JSON.parse(buffer.toString('utf8'));
@@ -238,6 +245,15 @@ export const postJson = (body: unknown): RequestInit => ({
   headers: { 'content-type': 'application/json' },
   body: JSON.stringify(body),
 });
+export const queueJson = (base: string, path: string, init: RequestInit, timeoutMs: number, cap: number) =>
+  json(base, path, init, timeoutMs, cap, isCompleteQueueReply);
+
+export async function deletePending(base: string, pid: string, timeoutMs: number) {
+  const { buffer } = await fetchBytes(base, '/queue', postJson({ delete: [pid] }), 4096, timeoutMs, false,
+    response => isCompleteQueueReply(response, true));
+  if (!isLegacyQueueAck(buffer)) throw Error('Unexpected acknowledgment for the ComfyUI queue operation.');
+}
+
 export function imageMime(bytes: Buffer): string | undefined {
   if (bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])))
     return 'image/png';

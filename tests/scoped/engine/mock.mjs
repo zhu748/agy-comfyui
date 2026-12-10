@@ -122,7 +122,8 @@ export async function mock(opts = {}) {
             [],
           ]);
         }
-        if (opts.onQueueSnapshot) await opts.onQueueSnapshot(q);
+        if (opts.onQueueSnapshot) await opts.onQueueSnapshot(q, req, res);
+        if (res.writableEnded) return;
         return send(res, q);
       }
       if (route === '/queue' && req.method === 'POST') {
@@ -130,6 +131,8 @@ export async function mock(opts = {}) {
         state.cancelRoutes.push({ route, body: b });
         for (const pid of b.delete ?? [])
           if (state.queue.get(pid)?.state === 'queued') state.queue.delete(pid);
+        if (opts.onCancelReply) await opts.onCancelReply(route, req, res);
+        if (res.writableEnded) return;
         // ComfyUI's legacy /queue mutation acknowledges with an empty HTTP 200.
         res.writeHead(200);
         return res.end();
@@ -142,13 +145,15 @@ export async function mock(opts = {}) {
         const slot = state.queue.get(id);
         if (slot?.state === 'queued') state.queue.delete(id);
         if (slot?.state === 'running') state.event(id, 'execution_interrupted', {});
+        if (opts.onCancelReply) await opts.onCancelReply(route, req, res);
+        if (res.writableEnded) return;
         return send(res, { cancelled: !!slot });
       }
       if (route.startsWith('/history/')) {
         const pid = decodeURIComponent(route.slice(9));
         if (opts.onHistory) await opts.onHistory(pid, req, res);
         if (opts.holdHistoryMs) await snooze(opts.holdHistoryMs);
-        if (res.destroyed) return;
+        if (res.destroyed || res.writableEnded) return;
         const h = state.history.get(pid);
         return send(res, h ? { [pid]: h } : {});
       }

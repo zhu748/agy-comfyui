@@ -308,8 +308,8 @@ function virtualVariableName(node: UiNode): string {
   return Array.isArray(node.widgets_values) ? String(node.widgets_values[0] || "") : String(node.title || "");
 }
 
-/** Resolve one canvas version's virtual paths iteratively. Cache by exact
- * cable, not by producer slot: bypass routing also uses the target type. */
+/** Resolve one canvas version's virtual paths iteratively. Cache by exact cable
+ * and effective demand: multiple typed consumers can share a virtual cable. */
 export function createUiInputResolver(
   nodeMap: Map<string, UiNode>,
   linkMap: Map<number, UiGraphLink>,
@@ -344,21 +344,37 @@ export function createUiInputResolver(
       if (match) return match;
     }
   };
-  const resolved = new Map<number, ResolvedOrigin | null>();
+  type Route = { result?: ResolvedOrigin | null };
+  const routes = new Map<number, Map<SocketType, Route>>();
+  // A normal canvas uses about one route per physical cable. Reject pathological
+  // products of long virtual paths and many different demands rather than
+  // dropping a route or allowing unbounded work on a single import.
+  const maxRoutes = 250_000;
+  let routeCount = 0;
   return (node: UiNode, inputSlot: number): ResolvedOrigin | null => {
     let link = canvasLinkForInput(node, inputSlot, linkMap);
-    const visited = new Set<number>();
+    const visited = new Set<Route>();
+    let demand: SocketType;
     let result: ResolvedOrigin | null = null;
     while (link) {
       const { id: linkId, originNodeId, originSlot, targetNodeId, targetSlot, type } = link;
-      const cached = resolved.get(linkId);
-      if (cached !== undefined) {
-        result = cached;
+      const targetType = demand ?? nodeMap.get(targetNodeId)?.inputs?.[targetSlot]?.type ?? type;
+      const byDemand = routes.get(linkId) ?? new Map<SocketType, Route>();
+      let route = byDemand.get(targetType);
+      if (!route) {
+        if (++routeCount > maxRoutes)
+          throw Error("Canvas virtual routing exceeds its resolution limit. Export Workflow (API) from ComfyUI instead.");
+        route = {};
+        byDemand.set(targetType, route);
+        routes.set(linkId, byDemand);
+      }
+      if (route.result !== undefined) {
+        result = route.result;
         break;
       }
-      if (visited.has(linkId))
+      if (visited.has(route))
         throw Error(`Canvas link ${linkId} contains a virtual cycle. Correct the connections and export the workflow again.`);
-      visited.add(linkId);
+      visited.add(route);
 
       const originNode = nodeMap.get(originNodeId);
       if (!originNode)
@@ -369,7 +385,6 @@ export function createUiInputResolver(
       // type, then a compatible socket. An unplugged match supplies no value.
       if (originNode.mode === 4) {
         const outputType = originNode.outputs?.[originSlot]?.type;
-        const targetType = nodeMap.get(targetNodeId)?.inputs?.[targetSlot]?.type ?? type;
         const inputs = originNode.inputs || [];
         const opposite = inputs[originSlot];
         const compatible = (input: (typeof inputs)[number]) =>
@@ -380,6 +395,9 @@ export function createUiInputResolver(
             ? opposite
             : inputs.find(i => i.type === targetType) ?? inputs.find(compatible);
         link = passIn ? canvasLinkForInput(originNode, inputs.indexOf(passIn), linkMap) : undefined;
+        // Bypass selects a real input; the next hop starts with that input's
+        // type. Transparent virtual hops, by contrast, forward our demand.
+        demand = undefined;
         continue;
       }
 
@@ -399,6 +417,7 @@ export function createUiInputResolver(
 
       if (originNode.type === "Reroute" || originNode.type === "Reroute (rgthree)") {
         link = canvasLinkForInput(originNode, 0, linkMap);
+        demand = targetType;
         continue;
       }
 
@@ -411,6 +430,7 @@ export function createUiInputResolver(
         if (setters?.active !== 1 || !setters.firstActive)
           throw Error(`Workflow node ${originNode.id} (${originNode.type}): "${varName}" has ${setters?.active ?? 0} active setters in the nearest visible scope. Export Workflow (API) from ComfyUI to resolve virtual links.`);
         const setter = setters.firstActive;
+        demand = targetType;
         link = canvasLinkForInput(setter, 0, linkMap);
         if (!link)
           throw Error(`Workflow node ${originNode.id} (${originNode.type}): setter "${varName}" has no linked value. Check the source in ComfyUI and export Workflow (API).`);
@@ -421,7 +441,7 @@ export function createUiInputResolver(
       break;
     }
 
-    for (const linkId of visited) resolved.set(linkId, result);
+    for (const route of visited) route.result = result;
     return result;
   };
 }

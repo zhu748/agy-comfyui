@@ -192,3 +192,55 @@ test('Studio Queue, Job Details, and inline card distinguish device history from
     await fixtureResult.page.close();
   }
 });
+
+test('host retarget retires the previous job preview and a pending attachment',opts,async t=>{
+  const next= {...recovered,id:'next-job',workflowName:'Next job',
+    outputs:[{...output,id:'next-output',filename:'next.png'}]};
+  const wanted=Promise.withResolvers(), release=Promise.withResolvers(), returned=Promise.withResolvers();
+  t.after(()=>release.resolve());
+  const {page,f,calls,errors,notify}=await fixture(t,{
+    initial:{focusJobId:recovered.id},
+    async handler(name,args){
+      if(name==='comfyui_ui_state')return state({},[recovered,next]);
+      if(name==='comfyui_get_job')return reply({job:args.jobId===recovered.id?recovered:next});
+      if(name==='comfyui_get_outputs')return reply({jobId:args.jobId,assets:[]});
+      if(name==='comfyui_get_media'){
+        assert.deepEqual([args.jobId,args.outputId],args.jobId===recovered.id
+          ?[recovered.id,output.id]:[next.id,'next-output']);
+        return reply({total:Buffer.from(image,'base64').length,offset:0,mime:'image/png',data:image});
+      }
+      if(name==='comfyui_create_receipt'){
+        if(args.jobId===recovered.id){wanted.resolve();await release.promise;returned.resolve();}
+        else assert.equal(args.jobId,next.id);
+        return reply({receipt:'2'.repeat(48)});
+      }
+      throw Error('Unexpected tool '+name);
+    },
+  });
+  const send=async filename=>{
+    await f.getByRole('button',{name:'查看 '+filename,exact:true}).click();
+    await f.getByRole('dialog',{name:filename}).locator('img').evaluate(img=>img.decode());
+    await f.getByRole('button',{name:'将所选图片附到当前对话…'}).click();
+    await f.getByRole('button',{name:'确认发送所选图片'}).click();
+  };
+  await send('partial.png');
+  await wanted.promise;
+  await notify('ui/notifications/tool-result',reply({focusJobId:next.id}));
+  await f.getByRole('button',{name:'查看 next.png',exact:true}).waitFor();
+  assert.equal(await f.locator('dialog[aria-label="partial.png"]').count(),0,
+    'retargeting must dismiss the old job preview, not leave it behind the new dialog');
+  await send('next.png');
+  await t.waitFor(async()=>assert.equal(await page.evaluate(()=>window.records.messages.length),1));
+  const [message]=await page.evaluate(()=>window.records.messages);
+  assert.match(message.content[0].text,new RegExp(next.id));
+  assert.deepEqual(message.content[1],{type:'image',mimeType:'image/png',data:image});
+  assert.deepEqual(calls.filter(c=>c.name==='comfyui_create_receipt').map(c=>c.args.jobId),[recovered.id,next.id]);
+  release.resolve();
+  await returned.promise;
+  await notify('ui/notifications/tool-result',reply({initialTab:'assets'}));
+  await f.locator('.tab-btn.active').filter({hasText:'生成资产'}).waitFor();
+  await f.locator('dialog[aria-label="next.png"]').waitFor({state:'detached'});
+  await f.locator('dialog[aria-label="任务详情"]').waitFor({state:'detached'});
+  assert.equal(await page.evaluate(()=>window.records.messages.length),1);
+  assert.deepEqual(errors,[]);
+});

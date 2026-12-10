@@ -7,6 +7,7 @@ import locks from "proper-lockfile";
 import type { ComfyMediaRef, ComfySystemStats } from "../shared/types.js";
 import { atomicWriteJson, guessMimeType } from "../config/paths.js";
 import { assertAllowedComfyUrl, isComfyQueueRows } from "./discovery.js";
+import { isCompleteQueueReply, isLegacyQueueAck } from "./queue-evidence.js";
 import { hasComfySystemStats, projectComfySystemStats } from "./system-stats.js";
 
 export interface ComfyQueueResponse {
@@ -389,8 +390,15 @@ export class ComfyClient {
     const active = AbortSignal.any(signal ? [signal, endpoint, timeout] : [endpoint, timeout]);
     const rootUrl = this.baseUrl + route;
     const response = await this.requestRaw(route, { signal: active });
+    const read = async (res: Response) => {
+      if (route === "/queue" && res.ok && !isCompleteQueueReply(res)) {
+        await res.body?.cancel().catch(() => {});
+        return undefined;
+      }
+      return this.readJsonResponse(res, route);
+    };
     let current = response;
-    let value: unknown = await this.readJsonResponse(response, route);
+    let value: unknown = await read(response);
     active.throwIfAborted();
     // SPA proxies can return their 200 landing page for arbitrary root paths.
     // requestRaw has already handled a root HTTP 404; only try the alternate
@@ -399,7 +407,7 @@ export class ComfyClient {
       const alternate = await this.requestRaw("/api" + route, { signal: active }, 15000, false);
       if (alternate.ok) {
         current = alternate;
-        value = await this.readJsonResponse(alternate, route);
+        value = await read(alternate);
       } else {
         await alternate.body?.cancel().catch(() => {});
       }
@@ -503,11 +511,13 @@ export class ComfyClient {
     const route = promptId
       ? `/history/${encodeURIComponent(promptId)}`
       : maxItems === undefined ? "/history" : `/history?max_items=${maxItems}`;
-    // Only a JSON dictionary can prove absence. A proxy's empty 200 or
-    // bodyless 204 must not confirm cancellation after queue deletion.
-    const history = await this.readJsonResponse<Record<string, any>>(
-      await this.requestRaw(route, { signal }), route, JSON.parse, false,
-    );
+    // An empty dictionary can prove absence only in a complete, final reply.
+    const response = await this.requestRaw(route, { signal });
+    if (response.ok && !isCompleteQueueReply(response)) {
+      await response.body?.cancel().catch(() => {});
+      throw new ComfyClientError("ComfyUI did not return a complete history response.", response.status);
+    }
+    const history = await this.readJsonResponse<Record<string, any>>(response, route, JSON.parse, false);
     if (!history || typeof history !== "object" || Array.isArray(history))
       throw new ComfyClientError("Endpoint did not return a valid ComfyUI history.");
     if (promptId) {
@@ -658,18 +668,16 @@ export class ComfyClient {
         const rejected = [400, 401, 403, 404, 405, 409, 413, 415, 422, 501].includes(status);
         throw new ComfyQueueMutationError(rejected ? "rejected" : "unconfirmed", message, status, cause);
       }
+      if (!isCompleteQueueReply(response, !targeted)) {
+        await response.body?.cancel().catch(() => {});
+        throw new ComfyQueueMutationError("unconfirmed", "Unexpected acknowledgment for the ComfyUI queue operation." + noGlobal, status);
+      }
       if (!targeted) {
         // The official legacy delete/clear/interrupt routes send an empty
         // 200. A mislabeled proxy error, accepted-for-later 202, or arbitrary
         // JSON must not promote a later absent row to a canceled job.
-        if (isHtml(contentMime(response)) || ![200, 204].includes(status)) {
-          await response.body?.cancel().catch(() => {});
-          throw new ComfyQueueMutationError("unconfirmed", "Unexpected acknowledgment for the ComfyUI queue operation.", status);
-        }
         try {
-          const body = (await readBounded(response, 4096)).toString("utf8").trim();
-          // Some wrappers acknowledge with an empty object.
-          if (!body || /^\{\s*\}$/.test(body)) return true;
+          if (isLegacyQueueAck(await readBounded(response, 4096))) return true;
         } catch (cause) {
           throw new ComfyQueueMutationError("unconfirmed", "Could not read the ComfyUI queue acknowledgment.", status, cause);
         }

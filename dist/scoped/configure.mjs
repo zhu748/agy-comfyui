@@ -2368,7 +2368,7 @@ async function createNativeBindTicket() {
 }
 
 // src/config/updater.ts
-import { execFileSync } from "node:child_process";
+import { execFileSync as execFileSync2 } from "node:child_process";
 import fs12 from "node:fs";
 import { createHash as createHash4 } from "node:crypto";
 import os3 from "node:os";
@@ -2757,8 +2757,8 @@ function parseReleaseChecksums(text) {
 var import_proper_lockfile5 = __toESM(require_proper_lockfile(), 1);
 
 // scripts/git-checkout-env.mjs
-import { realpathSync } from "node:fs";
-import { relative } from "node:path";
+import { execFileSync } from "node:child_process";
+import { realpathSync, statSync } from "node:fs";
 var selectors = /* @__PURE__ */ new Set([
   "GIT_DIR",
   "GIT_WORK_TREE",
@@ -2777,8 +2777,25 @@ function checkoutEnv() {
   return Object.fromEntries(Object.entries(process.env).filter(([key]) => !selectors.has(key.toUpperCase())));
 }
 function assertCheckoutRoot(root, reported) {
-  if (!reported || relative(realpathSync(root), realpathSync(reported)) !== "")
-    throw Error("Cannot confirm Git checkout root; plugin and Git worktree are different directories.");
+  if (reported) {
+    let a = statSync(root, { bigint: !0 }), b = statSync(reported, { bigint: !0 });
+    if (a.isDirectory() && b.isDirectory()) {
+      if (a.dev !== 0n && a.ino !== 0n && b.dev !== 0n && b.ino !== 0n) {
+        if (a.dev === b.dev && a.ino === b.ino) return;
+      } else if (realpathSync.native(root) === realpathSync.native(reported))
+        return;
+    }
+  }
+  throw Error("Cannot confirm Git checkout root; plugin and Git worktree are different directories.");
+}
+var limitedIndexAdvice = "Git \u7D22\u5F15\u542B assume-unchanged \u6216 skip-worktree \u9879\uFF08\u53EF\u80FD\u662F\u7A00\u758F\u68C0\u51FA\uFF09\uFF0C\u65E0\u6CD5\u786E\u8BA4\u6240\u6709\u672C\u5730\u6587\u4EF6\u3002\u8BF7\u4FDD\u7559\u6B64\u76EE\u5F55\uFF0C\u4F7F\u7528\u5B8C\u6574\u7684\u666E\u901A\u68C0\u51FA\u66F4\u65B0\u6216\u6253\u5305\u3002";
+function limitedCheckoutIndex(root) {
+  return execFileSync("git", ["-C", root, "ls-files", "-v", "-z"], {
+    env: checkoutEnv(),
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 5e3
+  }).split("\0").some((row) => /^[a-zS] /.test(row));
 }
 
 // src/config/bundle-update.ts
@@ -3270,7 +3287,7 @@ function writeUpdateState(dataDir, patch) {
     }
 }
 function runGit(pluginRoot, args, timeoutMs = 25e3) {
-  return execFileSync("git", ["-C", pluginRoot, ...args], {
+  return execFileSync2("git", ["-C", pluginRoot, ...args], {
     env: checkoutEnv(),
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
@@ -3312,9 +3329,9 @@ function inspectPluginRoot(pluginRoot, dataDir) {
     };
   }
   if (!fs12.existsSync(receiptFile) && fs12.existsSync(gitDir)) {
-    let localCommitSha, localBranch, dirty, top;
+    let localCommitSha, localBranch, dirty, top, limited = !1;
     try {
-      top = runGit(pluginRoot, ["rev-parse", "--show-toplevel"], 5e3), localCommitSha = runGit(pluginRoot, ["rev-parse", "HEAD"], 5e3), localBranch = runGit(pluginRoot, ["rev-parse", "--abbrev-ref", "HEAD"], 5e3), dirty = runGit(pluginRoot, ["status", "--porcelain", "--untracked-files=normal"], 5e3).length > 0;
+      top = runGit(pluginRoot, ["rev-parse", "--show-toplevel"], 5e3), localCommitSha = runGit(pluginRoot, ["rev-parse", "HEAD"], 5e3), localBranch = runGit(pluginRoot, ["rev-parse", "--abbrev-ref", "HEAD"], 5e3), limited = limitedCheckoutIndex(pluginRoot), dirty = runGit(pluginRoot, ["status", "--porcelain", "--untracked-files=normal"], 5e3).length > 0 || (limited ? void 0 : !1);
     } catch {
     }
     return top !== void 0 && assertCheckoutRoot(pluginRoot, top), {
@@ -3322,7 +3339,8 @@ function inspectPluginRoot(pluginRoot, dataDir) {
       installMode: "git",
       currentVersion,
       isTestBuild: isTestVersion(currentVersion),
-      buildKind: buildKind(localCommitSha, formal, dirty),
+      buildKind: dirty === void 0 ? "unknown" : buildKind(localCommitSha, formal, dirty),
+      ...limited ? { gitIndexLimited: !0 } : {},
       officialCommitSha: formal,
       localCommitSha,
       localBranch,
@@ -3425,6 +3443,7 @@ function hasMixedInstall(root) {
 }
 function buildManualCommands(info, branch, commit) {
   if (info.installMode === "host-profile") return [hostProfileAdvice];
+  if (info.gitIndexLimited) return [limitedIndexAdvice];
   if (hasMixedInstall(info.pluginRoot)) return [mixedInstallAdvice];
   if (info.installMode === "managed" && !isStandardManagedPath(info.pluginRoot))
     return ["\u5F53\u524D\u76EE\u5F55\u4E0D\u662F\u672C\u673A\u914D\u7F6E\u4E2D\u7684\u6807\u51C6\u53D7\u7BA1\u5B89\u88C5\uFF1B\u8BF7\u4ECE\u5B9E\u9645\u5B89\u88C5\u76EE\u5F55\u91CD\u65B0\u68C0\u6D4B\uFF0C\u4E0D\u8981\u5728\u6B64\u526F\u672C\u6267\u884C\u53D7\u7BA1\u5378\u8F7D\u3002"];
@@ -3475,7 +3494,7 @@ async function checkUpdateForInstall(options, info) {
       } catch {
       }
   } else info.dirty && remoteCommitSha && info.installMode !== "git" ? (updateAvailable = !0, updateReason = "commit_ahead", commitCheckNote ??= "\u5F53\u524D\u5B89\u88C5\u5305\u7531\u542B\u672C\u5730\u4FEE\u6539\u7684\u6E90\u7801\u6784\u5EFA\u3002\u786E\u8BA4\u66F4\u65B0\u53EF\u5B89\u88C5\u5DF2\u6838\u5BF9\u7684\u5206\u652F\u5185\u5BB9\u3002") : (!info.localCommitSha || !remoteCommitSha) && (updateReason = "version_match_only", commitCheckNote ??= `\u6E05\u5355\u7248\u672C\u4E00\u81F4\uFF0C\u4F46\u63D0\u4EA4\u65E0\u6CD5\u6838\u5B9E\u3002\u8BF7\u91CD\u65B0\u68C0\u67E5 ${branch} \u5206\u652F\u3002`);
-  info.installMode === "host-profile" && (commitCheckNote = [commitCheckNote, hostProfileAdvice].filter(Boolean).join(" "));
+  info.gitIndexLimited && (updateReason === "up_to_date" && (updateReason = "version_match_only"), commitCheckNote = [commitCheckNote, limitedIndexAdvice].filter(Boolean).join(" ")), info.installMode === "host-profile" && (commitCheckNote = [commitCheckNote, hostProfileAdvice].filter(Boolean).join(" "));
   let checkedAt = (/* @__PURE__ */ new Date()).toISOString();
   return writeUpdateState(options.dataDir, { pluginRoot: info.pluginRoot, lastCheckedAt: checkedAt }), {
     ok: !0,
@@ -3490,7 +3509,8 @@ async function checkUpdateForInstall(options, info) {
     dirty: info.dirty,
     remoteVersion,
     remoteIsTestBuild: isTestVersion(remoteVersion),
-    localBuildKind: buildKind(info.localCommitSha, localFormal, info.dirty),
+    ...info.gitIndexLimited ? { gitIndexLimited: !0 } : {},
+    localBuildKind: info.installMode === "git" && info.dirty === void 0 ? "unknown" : buildKind(info.localCommitSha, localFormal, info.dirty),
     remoteBuildKind: buildKind(remoteCommitSha, remoteFormal),
     officialCommitSha: localFormal,
     remoteOfficialCommitSha: remoteFormal,
@@ -3614,8 +3634,10 @@ async function applyPluginUpdate(options = {}) {
   }
 }
 async function applyCheckedUpdate(options, root) {
-  let before = inspectPluginRoot(root, options.dataDir), check = await checkUpdateForInstall(options, before), info = inspectPluginRoot(root, options.dataDir);
-  if (info.currentVersion !== before.currentVersion || info.installMode !== before.installMode || info.localCommitSha !== before.localCommitSha || info.localBranch !== before.localBranch || info.dirty !== before.dirty || info.receiptSidecar !== before.receiptSidecar)
+  let before = inspectPluginRoot(root, options.dataDir);
+  if (before.gitIndexLimited) throw Error(limitedIndexAdvice);
+  let check = await checkUpdateForInstall(options, before), info = inspectPluginRoot(root, options.dataDir);
+  if (info.currentVersion !== before.currentVersion || info.installMode !== before.installMode || info.localCommitSha !== before.localCommitSha || info.localBranch !== before.localBranch || info.dirty !== before.dirty || info.gitIndexLimited !== before.gitIndexLimited || info.receiptSidecar !== before.receiptSidecar)
     throw Error("\u68C0\u6D4B\u540E\u672C\u5730\u5B89\u88C5\u5DF2\u53D8\u5316\uFF0C\u672A\u66F4\u65B0\u3002\u8BF7\u91CD\u65B0\u68C0\u67E5\u3002");
   if (info.installMode === "host-profile") throw Error(hostProfileAdvice);
   let { archiveUrl } = resolveUpdateEndpoints(options), branch = check.branch;
@@ -3692,6 +3714,7 @@ async function applyCheckedUpdate(options, root) {
     }, branchHead = switching ? readBranchHead() : info.localCommitSha;
     if (branchHead && runGit(info.pluginRoot, ["merge-base", branchHead, fetched], 5e3) !== branchHead)
       throw Error(`\u672C\u5730 ${branch} \u9886\u5148\u6216\u4E0E\u5B98\u65B9\u63D0\u4EA4\u5206\u53C9\uFF0C\u65E0\u6CD5\u5FEB\u8FDB\u3002`);
+    if (limitedCheckoutIndex(info.pluginRoot)) throw Error(limitedIndexAdvice);
     if (runGit(info.pluginRoot, ["status", "--porcelain", "--untracked-files=normal"], 5e3) || runGit(info.pluginRoot, ["rev-parse", "HEAD"], 5e3) !== info.localCommitSha || runGit(info.pluginRoot, ["rev-parse", "--abbrev-ref", "HEAD"], 5e3) !== info.localBranch || switching && readBranchHead() !== branchHead)
       throw Error("\u68C0\u6D4B\u540E\u672C\u5730\u5DE5\u4F5C\u533A\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u68C0\u67E5\u3002");
     switching ? branchHead === fetched ? runGit(info.pluginRoot, ["switch", "--no-guess", "--no-overwrite-ignore", "--", branch], 25e3) : branchHead ? runGit(info.pluginRoot, ["switch", "--no-overwrite-ignore", "--force-create", branch, fetched], 25e3) : runGit(info.pluginRoot, ["switch", "--no-overwrite-ignore", "--create", branch, fetched], 25e3) : branchHead && branchHead !== fetched && runGit(info.pluginRoot, ["merge", "--ff-only", "--no-overwrite-ignore", fetched], 25e3);
@@ -3775,7 +3798,7 @@ async function applyCheckedUpdate(options, root) {
         if (path12.relative(agyCli, path12.join(path12.dirname(agyCli), leaf)) !== "") {
           let supportsPinnedCli = (manager) => {
             try {
-              let reported = JSON.parse(execFileSync(process.execPath, [manager, "cli-path"], {
+              let reported = JSON.parse(execFileSync2(process.execPath, [manager, "cli-path"], {
                 cwd: stageDir,
                 env: extraEnv,
                 encoding: "utf8",
@@ -3791,14 +3814,14 @@ async function applyCheckedUpdate(options, root) {
           if (!supportsPinnedCli(oldManage) || !supportsPinnedCli(newManage))
             return stageManualResult("\u5F53\u524D\u6216\u76EE\u6807\u7248\u672C\u7684\u7BA1\u7406\u811A\u672C\u4E0D\u80FD\u786E\u8BA4 AGY_CLI \u6307\u5B9A\u7684\u975E\u6807\u51C6\u540D\u79F0\uFF1B\u672A\u5378\u8F7D\u3002\u8BF7\u5148\u786E\u4FDD\u7EC8\u7AEF PATH \u9009\u62E9\u7684\u662F\u540C\u4E00\u5B98\u65B9 CLI\uFF08agy \u6216 agy.exe\uFF09\uFF0C\u518D\u624B\u52A8\u5347\u7EA7\u3002");
         }
-        execFileSync(process.execPath, [newManage, "validate", ...sidecarFlag], {
+        execFileSync2(process.execPath, [newManage, "validate", ...sidecarFlag], {
           cwd: stageDir,
           env: extraEnv,
           encoding: "utf8",
           timeout: 45e3,
           windowsHide: !0
         });
-        let checked = JSON.parse(execFileSync(process.execPath, [oldManage, "inspect"], {
+        let checked = JSON.parse(execFileSync2(process.execPath, [oldManage, "inspect"], {
           cwd: stageDir,
           env: extraEnv,
           encoding: "utf8",
@@ -3821,20 +3844,20 @@ async function applyCheckedUpdate(options, root) {
           "rules/AGENTS.md",
           "scripts/windows/manage.mjs",
           ...info.receiptSidecar ? ["sidecars/comfyui-watcher/sidecar.json"] : []
-        ].map((rel) => [rel, fingerprint(stageDir, rel)]), backup = snapshotManagedInstall(info.pluginRoot, updatesRoot), backupInspect = () => JSON.parse(execFileSync(
+        ].map((rel) => [rel, fingerprint(stageDir, rel)]), backup = snapshotManagedInstall(info.pluginRoot, updatesRoot), backupInspect = () => JSON.parse(execFileSync2(
           process.execPath,
           [path12.join(backup, "scripts", "windows", "manage.mjs"), "inspect"],
           { ...common, cwd: stageDir }
         )), cleanupWarning = managedHandoff(backup, () => {
-          execFileSync(process.execPath, [oldManage, "uninstall", "--require-enabled"], { ...common, cwd: stageDir }), execFileSync(process.execPath, [newManage, "install", ...sidecarFlag], { ...common, cwd: stageDir });
+          execFileSync2(process.execPath, [oldManage, "uninstall", "--require-enabled"], { ...common, cwd: stageDir }), execFileSync2(process.execPath, [newManage, "install", ...sidecarFlag], { ...common, cwd: stageDir });
           let actual = backupInspect();
           if (actual.installed !== !0 || actual.integrity !== "verified" || actual.version !== stagedVersion || actual.hostRegistration !== "recognized" || actual.pluginEnabled !== !0 || actual.sidecarDefinition !== info.receiptSidecar || expectedRuntime.some(([rel, hash]) => fingerprint(info.pluginRoot, rel) !== hash))
             throw Error("\u53D7\u7BA1\u5B89\u88C5\u7684\u5BBF\u4E3B\u767B\u8BB0\u3001\u542F\u7528\u72B6\u6001\u6216\u8FD0\u884C\u6587\u4EF6\u4E0E\u76EE\u6807\u63D0\u4EA4\u4E0D\u4E00\u81F4\u3002");
         }, () => {
-          let rows = JSON.parse(execFileSync(agyCli, ["plugin", "list", "--json"], { ...common, cwd: stageDir }));
+          let rows = JSON.parse(execFileSync2(agyCli, ["plugin", "list", "--json"], { ...common, cwd: stageDir }));
           return Array.isArray(rows) && !rows.some((row) => String(row?.name).toLowerCase() === UPDATE_REPO_NAME) && !fs12.lstatSync(info.pluginRoot, { throwIfNoEntry: !1 });
         }, () => {
-          execFileSync(agyCli, ["plugin", "install", backup], { ...common, cwd: stageDir });
+          execFileSync2(agyCli, ["plugin", "install", backup], { ...common, cwd: stageDir });
           let restored = backupInspect(), receipt = "agy-comfyui.install-receipt.json";
           if (restored.version !== info.currentVersion || restored.installed !== !0 || restored.integrity !== "verified" || restored.pluginEnabled !== !0 || restored.sidecarDefinition !== info.receiptSidecar || fingerprint(info.pluginRoot, receipt) !== fingerprint(backup, receipt))
             throw Error("\u6CA1\u6709\u539F\u7248\u6062\u590D\u6210\u529F\u7684\u6536\u636E\u3002");

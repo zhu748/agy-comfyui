@@ -1,7 +1,7 @@
 // Merge independently sorted, authorized catalogs without loading either archive over IPC.
 // Binary-search the partition at the requested offset; transfer only O(log N + page-size) rows.
 export type CatalogRow = Record<string,any>;
-export type CatalogPage = { rows:CatalogRow[];total:number;revision?:number };
+export type CatalogPage = { rows:CatalogRow[];total:number;revision?:number;catalogStamp?:string };
 export const newestFirst=(a:CatalogRow,b:CatalogRow)=>{
   const at=String(a.createdAt??''),bt=String(b.createdAt??'');
   return at>bt?-1:at<bt?1:String(a.id).localeCompare(String(b.id),'en');
@@ -15,13 +15,13 @@ export async function mergeCatalogPage(native:CatalogRow[], reader:((offset:numb
   for (let attempt=0;attempt<2;attempt++){
     let stale=false;
     const first=await reader(0,start?1:size),total=first.total+native.length;
-    if(!start)return {rows:[...native.slice(0,size),...first.rows].sort(newestFirst).slice(0,size),total};
+    if(!start)return {rows:[...native.slice(0,size),...first.rows].sort(newestFirst).slice(0,size),total,catalogStamp:first.catalogStamp};
     const load=async(o:number,n:number)=>{
       const p=o===0&&n<=first.rows.length?{...first,rows:first.rows.slice(0,n)}:await reader(o,n);
-      if(p.revision!==first.revision||p.total!==first.total)stale=true;
+      if(p.revision!==first.revision||p.total!==first.total||p.catalogStamp!==first.catalogStamp)stale=true;
       return p.rows;
     };
-    if(start>=total)return {total,rows:[]};
+    if(start>=total)return {total,rows:[],catalogStamp:first.catalogStamp};
     let lo=Math.max(0,start-first.total),hi=Math.min(start,native.length),at=lo;
     while(lo<=hi){
       at=Math.floor((lo+hi)/2);const other=start-at;
@@ -36,7 +36,7 @@ export async function mergeCatalogPage(native:CatalogRow[], reader:((offset:numb
     }
     if(stale)continue;
     const page=(await load(start-at,size)).concat(native.slice(at,at+size)).sort(newestFirst).slice(0,size);
-    if(!stale)return {rows:page,total};
+    if(!stale)return {rows:page,total,catalogStamp:first.catalogStamp};
   }
   throw Error('资料库在分页时持续改变，请重新读取该页；未修改任何任务。');
 }

@@ -62,6 +62,26 @@ test('Studio drops local JSON and ZIP imports after an A→B→A editor visit, b
       };
     }
   });
+  // A 12 MiB ZIP cannot fit a 16 MiB stdio frame after base64 + JSON.
+  // A much smaller valid JSON file can also grow past the frame via escaping.
+  const checkLocalLimit = async (kind) => {
+    await file.evaluate((input, ext) => {
+      const dt = new DataTransfer();
+      const f = ext === 'zip' ? new File(['fixture'], 'limit.zip')
+        : new File(['\n'.repeat(8 * 1024 * 1024) + '{}'], 'limit.json');
+      if (ext === 'zip') {
+        Object.defineProperty(f, 'size', {value: 12 * 1024 * 1024});
+        f.arrayBuffer = async () => { document.body.dataset.oversizeRead = 'yes'; return new ArrayBuffer(4); };
+      }
+      dt.items.add(f);input.files=dt.files;input.dispatchEvent(new Event('change',{bubbles:true}));
+    }, kind);
+    await f.getByText(/workflow is too large for a Studio request|工作流超出 Studio 请求大小/).first().waitFor();
+    await file.and(f.locator('input:enabled')).waitFor({state:'attached'});
+    assert.deepEqual(writes,[]);
+    assert.notEqual(await f.locator('body').getAttribute('data-oversize-read'),'yes');
+  };
+  await checkLocalLimit('zip');
+  await checkLocalLimit('json');
   const choose = async id => {
     const name = new RegExp('^Workflow ' + id + '\\b');
     await f.getByRole('button', { name }).click();

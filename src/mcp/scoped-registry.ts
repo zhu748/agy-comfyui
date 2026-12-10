@@ -1,7 +1,7 @@
 import { decodeWorkflowHandle,historicId,intersectWorkflowIds,qualifyWorkflowReply,replyWorkflowReferences } from '../merged/workflow-identity.js';
 // One upstream MCP catalog. Previous data stays in its original directories, and
 // is projected in-place only after possession of a valid capability is proven.
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
@@ -18,7 +18,7 @@ import { projectJob,projectJobStatus,projectFlow,parseAsset } from '../merged/pr
 import { studioTextPreview } from './job-text-preview.js';
 import { boundWorkflowPage, guardedWorkflowIndex, nativeWorkflowCatalogStamp, savedWorkflowCatalogChanged,
   savedWorkflowCatalogRevision, workflowCatalogRow } from './workflow-catalog.js';
-import { mergeCatalogPage, type CatalogPage } from './catalog-page.js';
+import { mergeCatalogPage, newestFirst, type CatalogPage } from './catalog-page.js';
 import { assertNativeNodePolicy } from '../merged/node-policy.js';
 import { findSubmission,replaySubmission,reserveSubmission,withLinkedSubmissionKeys } from '../merged/submissions.js';
 import { waitForStudioChange } from '../merged/ui-events.js';
@@ -29,6 +29,7 @@ import { summarizeJobForModel,boundedNativeJobReply,compactDetailParams,submissi
 import { hasRetrySource, retrySourceFingerprint, retrySourceRevisionPattern } from './retry-source.js';
 import { localReservationEntries } from './submission-readback.js';
 import type { ComfyJob } from '../shared/types.js';
+import { studioMediaUploadLimit, studioMediaUploadIssue } from '../shared/studio-media-upload.js';
 import { extractWorkflowTopology } from '../workflows/params.js';
 
 type Shape=z.ZodObject;
@@ -68,6 +69,10 @@ function boundedStudio(snapshot:Obj){
 const unpack=(r:CallToolResult):Obj=>r.structuredContent??JSON.parse((r.content.find(b=>b.type==='text') as {text:string}).text);
 const keep=(o:Obj)=>Object.fromEntries(Object.entries(o).filter(([,v])=>v!==undefined));
 const requiredKey=(k?:string)=>{if(!k)throw Error('请先在同一 Studio 的设置中恢复此旧工作区；不会查找或猜测其他工作区。');return k;};
+const outputCatalogChanged=()=>text({code:'OUTPUT_CATALOG_CHANGED',
+  error:'输出索引、当前视图或筛选已变化。未返回资产元数据或图像；请从 offset:0 重新读取。'},true);
+const outputCatalogUnavailable=()=>text({code:'OUTPUT_CATALOG_REVISION_UNAVAILABLE',
+  error:'无法复核统一输出索引的版本。未返回续页；请从 offset:0 重新读取。'},true);
 const unsupportedLegacyPlan=()=>text({code:'WORKFLOW_OPTION_UNSUPPORTED',submitted:false,
   error:'旧工作区不提供执行计划；未提交。可导入当前工作流库后用 includePlan:true 核对。'},true);
 const edgeVariantRefusal=(code:string,error:string)=>text({
@@ -113,7 +118,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
   const handlers=new Map<string,{schema:Shape;cb:Handler}>();
   const advertised:Tool[]=[];
   const instance=randomUUID();
-  const workflowCatalogKey=randomBytes(32);
+  const workflowCatalogKey=randomBytes(32),outputCatalogKey=randomBytes(32);
   const visibleNativeJob=(id:string)=>{const j=ctx.store.getJob(id);if(!visibleJob(j)) throw Error('当前上下文没有此任务');return j!;};
   const callback=async(k:string,a:Obj,e:Extra)=>{const t=handlers.get(k);if(!t)throw Error('操作不可用：'+k);return t.cb(t.schema.parse(a),e);};
   function legacyWorkflowIntersection(ids:string[],key:string,signal:AbortSignal){
@@ -190,6 +195,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     if(k==='upload_media' && explicit && raw.expectedComfyUrl!==undefined)
       return text({code:'MEDIA_UPLOAD_PIN_UNSUPPORTED',submitted:false,error:'旧工作区使用独立设备设置；原生设备锁不适用。未上传。'},true);
     if(explicit && has(k)){
+      if(k==='get_outputs'&&raw.expectedOutputRevision!==undefined)return outputCatalogUnavailable();
       if(k==='list_workflows'&&raw.expectedWorkflowRevision!==undefined)
         return text({code:'WORKFLOW_CATALOG_REVISION_UNAVAILABLE',
           error:'The direct legacy endpoint cannot continue a combined saved workflow catalog. Read through the linked Studio view.'},true);
@@ -394,6 +400,15 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       }
       const isPrivateFlow=h?h.origin==='legacy':legacyFlow(fid) && !ctx.store.hasExactWorkflowId(fid);
       const targetPrivate=isPrivateFlow||legacyJob(raw.jobId)||!!parseAsset(raw.assetId);
+      if(k==='ui_workflow_action'&&raw.action==='upload_media'){
+        const {maxBytes,maxMiB}=studioMediaUploadLimit(targetPrivate);
+        const issue=studioMediaUploadIssue(raw.mediaBase64,maxBytes);
+        if(issue||!raw.filename?.trim())return text({ok:false,uploaded:false,
+          code:issue==='too_large'?'STUDIO_MEDIA_UPLOAD_TOO_LARGE':'STUDIO_MEDIA_UPLOAD_INVALID',
+          maxBytes,
+          error:issue==='too_large'?`Studio 媒体上传不超过 ${maxMiB} MiB；未上传。`:
+            '请选择非空文件及有效的 Base64 媒体内容；未上传。'},true);
+      }
       const submissionOp=k==='run_workflow'||k==='retry_job'||k==='ui_workflow_action'&&raw.action==='run'||k==='ui_job_action'&&raw.action==='retry'||k==='batch_control'&&raw.action==='retry_failed';
       const sharedDispatchKeys=submissionOp&&key&&raw.idempotencyKey
         ? targetPrivate&&k==='ui_workflow_action'&&raw.action==='run'
@@ -430,7 +445,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       }
       if(targetPrivate && ((k==='validate_workflow'||k==='ui_workflow_action'&&raw.action==='validate') && (raw.batchCount??1)>1 || raw.loadArea!==undefined || raw.outputNodes || raw.managedBatch || raw.startPaused || raw.seedStrategy || raw.seedKey || raw.front || raw.paramOverrides))throw Error('已恢复的旧流程请导入当前工作流库后再使用增强运行选项。');
       if(targetPrivate && ['update_workflow','delete_workflow'].includes(k))throw Error('已恢复的旧流程为只读资料，请先导入当前工作流库后再修改或删除。');
-      if(k==='get_outputs' && legacyJob(raw.jobId)){
+      if(k==='get_outputs' && legacyJob(raw.jobId) && raw.expectedOutputRevision===undefined){
         // Check ownership and let the scoped engine enrich missing history first.
         // Only the filtered/page-limited catalog below controls what gets returned.
         // Explicit sessionKey callers still use the original compatibility tool.
@@ -862,16 +877,58 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     }
     if(app||isOutputs){
       const kind=app?a.assetKind:a.kind,search=app?a.assetSearch:a.search,offset=app?a.assetOffset??0:a.offset??0,limit=app?a.assetLimit??60:a.limit??12;
-      const loadAssetPage=()=>{
+      const nativeAssets=()=>{
         ctx.store.syncIfModifiedExternally();
-        const candidates=ctx.store.listAssets({kind,search}).filter(asset=>visibleAsset(asset,ctx.store.getJob(asset.jobId)))
+        return ctx.store.listAssets({kind,search}).filter(asset=>visibleAsset(asset,ctx.store.getJob(asset.jobId)))
           .filter(row=>!a.jobId||a.jobId===row.jobId);
-        return mergeCatalogPage(candidates,!a.jobId||legacyJob(a.jobId)?read('assets',{kind,search,jobId:a.jobId}):undefined,offset,limit);
       };
-      const p=await loadAssetPage();
+      const nativeOutputStamp=(rows:ReturnType<typeof nativeAssets>)=>{
+        const h=createHash('sha256').update('native-output-catalog/v1');
+        // The index promises stable exact row keys and ordering, not immutable
+        // descriptor fields, device history, or file contents.
+        for(const row of rows){
+          h.update('\n').update(JSON.stringify([row.id,row.jobId,row.createdAt]));
+        }
+        return h.digest('hex');
+      };
+      const reader=!a.jobId||legacyJob(a.jobId)?read('assets',keep({kind,search,jobId:a.jobId,
+        ...(isOutputs?{includeCatalogStamp:true}:{})})):undefined;
+      const loadAssetPage=async()=>{
+        const candidates=nativeAssets();
+        const p=await mergeCatalogPage(candidates,reader,offset,limit);
+        if(!isOutputs)return {p,changed:false};
+        // mergeCatalogPage sorts the in-memory native candidates in place. Use
+        // that same order for the digest (including ties) everywhere below.
+        const nativeStamp=nativeOutputStamp(candidates);
+        const outputRevision=(!reader||p.catalogStamp&&/^[a-f0-9]{64}$/.test(p.catalogStamp))
+          ? createHmac('sha256',outputCatalogKey).update(JSON.stringify(['output-catalog/v1',
+            scopeId.startsWith('u:')?'anonymous-native':scopeId,reader?key:null,
+            a.jobId??null,kind??null,search?.trim().toLowerCase()??'',nativeStamp,p.catalogStamp??null])).digest('hex')
+          : undefined;
+        // A linked read awaits IPC after capturing the native rows, so both the
+        // linked selection and native membership can have advanced.
+        const changed=!!reader&&((await contexts.resolve(e)).sessionKey!==key ||
+          nativeOutputStamp(nativeAssets().sort(newestFirst))!==nativeStamp);
+        e.signal.throwIfAborted();
+        return {p,changed,outputRevision};
+      };
+      let page:Awaited<ReturnType<typeof loadAssetPage>>;
+      try{page=await loadAssetPage();}
+      catch(error){
+        e.signal.throwIfAborted();
+        if(isOutputs&&a.expectedOutputRevision!==undefined)return outputCatalogUnavailable();
+        throw error;
+      }
+      const {p,changed,outputRevision}=page;
+      if(changed)return outputCatalogChanged();
+      if(isOutputs&&a.expectedOutputRevision!==undefined){
+        if(outputRevision===undefined)return outputCatalogUnavailable();
+        if(outputRevision!==a.expectedOutputRevision)return outputCatalogChanged();
+      }
       s.assets=p.rows;s.assetTotal=p.total;s.assetOffset=offset;
       if(isOutputs){
         s.total=p.total;s.offset=offset;
+        if(outputRevision!==undefined)s.outputRevision=outputRevision;
         const compactAssets=(rows:Obj[])=>{
           let metadataBytes=0;
           const light:Obj[]=[];
@@ -920,16 +977,14 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
           }catch{/* The final page check below handles a concurrent hide. */e.signal.throwIfAborted();}
         }
         if(attemptedInline){
-          const changed=()=>text({code:'OUTPUT_CATALOG_CHANGED',
-            error:'输出索引在读取媒体时已变化或无法复核。未返回资产元数据或图像；请从 offset:0 重新读取。'},true);
           try{
             // Inline I/O may take long enough for a confirmed hide (or a
             // workspace relink) to finish. Never return the original page or
             // any bytes selected by it without checking its current visibility.
             const fresh=await loadAssetPage();
             e.signal.throwIfAborted();
-            if((key && (await contexts.resolve(e)).sessionKey!==key) ||
-              p.total!==fresh.total || JSON.stringify(light)!==JSON.stringify(compactAssets(fresh.rows)))return changed();
+            if(fresh.changed||outputRevision!==fresh.outputRevision||p.total!==fresh.p.total ||
+              JSON.stringify(light)!==JSON.stringify(compactAssets(fresh.p.rows)))return outputCatalogChanged();
             e.signal.throwIfAborted();
             // Merging can await the legacy coordinator after sampling native
             // rows. Check those exact records again synchronously so a native
@@ -939,9 +994,9 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
               if(row.guarded)continue;
               const current=ctx.store.getAsset(row.id);
               if(!visibleAsset(current,ctx.store.getJob(row.jobId)) ||
-                JSON.stringify(row)!==JSON.stringify(compactAssets([current!])[0]))return changed();
+                JSON.stringify(row)!==JSON.stringify(compactAssets([current!])[0]))return outputCatalogChanged();
             }
-          }catch{e.signal.throwIfAborted();return changed();}
+          }catch{e.signal.throwIfAborted();return outputCatalogChanged();}
         }
         return result;
       }
