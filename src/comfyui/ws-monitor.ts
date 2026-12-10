@@ -126,6 +126,10 @@ export class ComfyWsMonitor extends EventEmitter {
       ? this.runningIds.values().next().value
       : undefined;
   }
+  private observeRunningPrompt(id: string) {
+    this.runningRevision++;
+    this.runningIds.add(id);
+  }
   private finishPrompt(id: string) {
     if (!id) return;
     this.runningRevision++;
@@ -559,14 +563,17 @@ export class ComfyWsMonitor extends EventEmitter {
         const remaining = data.status?.exec_info?.queue_remaining ?? data.exec_info?.queue_remaining;
         if (!Number.isSafeInteger(remaining) || remaining < 0) break;
         this.queueRemaining = remaining;
+        // ComfyUI counts pending AND running prompts here. An empty queue
+        // ends legacy attribution even if an individual terminal frame was
+        // missed; it must also invalidate a queue snapshot still in flight.
+        if (remaining === 0) this.syncRunningIds([]);
         this.emit("status", { queueRemaining: remaining, sid });
         break;
       }
 
       case "execution_start":
         if (exactPrompt) {
-          this.runningRevision++;
-          this.runningIds.add(exactPrompt);
+          this.observeRunningPrompt(exactPrompt);
           this.emit("execution_start", { promptId: exactPrompt, timestamp });
         }
         break;
@@ -581,18 +588,20 @@ export class ComfyWsMonitor extends EventEmitter {
         const id = data.node === null ? null : nodeId(data.node);
         if (!promptId || id === undefined) break;
         if (id === null) this.finishPrompt(promptId);
-        else {
-          this.runningRevision++;
-          this.runningIds.add(promptId);
-        }
+        else this.observeRunningPrompt(promptId);
         this.emit("executing", { promptId, nodeId: id, displayNodeId: nodeId(data.display_node) });
         break;
       }
 
       case "progress": {
         const { value, max } = data;
-        if (promptId && Number.isFinite(value) && Number.isFinite(max) && value >= 0 && max >= value)
+        if (promptId && Number.isFinite(value) && Number.isFinite(max) && value >= 0 && max >= value) {
+          // Progress may be the first frame after reconnect. A second exact
+          // prompt makes older anonymous frames ambiguous, not owned by the
+          // first prompt to send execution_start.
+          if (exactPrompt && max > 0) this.observeRunningPrompt(exactPrompt);
           this.emit("progress", { promptId, nodeId: nodeId(data.node), value, max });
+        }
         break;
       }
 
@@ -600,17 +609,21 @@ export class ComfyWsMonitor extends EventEmitter {
         if (!promptId || !data.nodes || typeof data.nodes !== "object" || Array.isArray(data.nodes)) break;
         const nodes: ComfyWsEventMap["progress_state"][0]["nodes"] = Object.create(null);
         let count = 0;
+        let active = false;
         for (const id in data.nodes) {
           if (!Object.hasOwn(data.nodes, id)) continue;
           if (++count > 2500) break;
           const entry = data.nodes[id];
           if (!nodeId(id) || !entry || typeof entry !== "object" || Array.isArray(entry) ||
             (entry.prompt_id !== undefined && entry.prompt_id !== promptId) ||
+            (entry.node_id !== undefined && nodeId(entry.node_id) !== id) ||
             !validNodeStates.has(entry.state) || !Number.isFinite(entry.value) ||
             !Number.isFinite(entry.max) || entry.value < 0 || entry.max < entry.value) continue;
+          if (entry.state === "running") active = true;
           nodes[id] = { value: entry.value, max: entry.max, state: entry.state,
             display_node_id: nodeId(entry.display_node_id), real_node_id: nodeId(entry.real_node_id) };
         }
+        if (exactPrompt && active) this.observeRunningPrompt(exactPrompt);
         if (Object.keys(nodes).length) this.emit("progress_state", { promptId, nodes });
         break;
       }

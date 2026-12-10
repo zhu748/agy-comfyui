@@ -42,6 +42,17 @@ const clone = <T>(x: T): T => structuredClone(x);
 const done = (s: Job['status']) => ['succeeded', 'failed', 'cancelled'].includes(s);
 const active = (s: IndexedStoredJob) => !done(s.job.status);
 const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+/** Cancel only this caller's wait for a coalesced operation. */
+function waitForCaller<T>(operation: Promise<T>, stop?: AbortSignal): Promise<T> {
+  if (!stop) return operation;
+  let abort: () => void;
+  return new Promise<T>((resolve, reject) => {
+    abort = () => reject(stop.reason);
+    stop.addEventListener('abort', abort, { once: true });
+    if (stop.aborted) abort();
+    operation.then(resolve, reject);
+  }).finally(() => stop.removeEventListener('abort', abort));
+}
 const RECOVERY_HISTORY_LIMIT = 4;
 const ARCHIVE_HISTORY_LIMIT = 2;
 const ARCHIVE_BATCH = 16;
@@ -437,18 +448,24 @@ export class JobEngine extends EventEmitter {
       clearTimeout(this.reconnect);
       this.reconnect = undefined;
     }
-    const u = new URL('/ws', this.base);
+    return this.attachWs(this.createWs(this.base));
+  }
+  private createWs(base: string) {
+    const u = new URL('/ws', base);
     u.protocol = 'ws:';
     u.searchParams.set('clientId', this.store.clientId);
-    const sock = new WebSocket(u, {
+    return new WebSocket(u, {
       followRedirects: false,
       perMessageDeflate: false,
       maxPayload: Math.max(2 * 1024 * 1024, this.maxPreview + 65544),
       handshakeTimeout: this.wsMs,
     });
+  }
+  private attachWs(sock: WebSocket, opened = false): Promise<void> {
+    this.auto = true;
     this.socket = sock;
     const p = new Promise<void>((resolve, reject) => {
-      sock.once('open', () => {
+      const start = () => {
         if (this.socket !== sock || this.closed) {
           sock.terminate();
           reject(Error('Connection superseded.'));
@@ -470,7 +487,7 @@ export class JobEngine extends EventEmitter {
         this.emit('connection', this.connection());
         void this.recover().catch(() => {});
         resolve();
-      });
+      };
       sock.on('pong', () => {
         if (this.socket === sock) this.alive = true;
       });
@@ -499,6 +516,8 @@ export class JobEngine extends EventEmitter {
           }
         }
       });
+      if (opened) start();
+      else sock.once('open', start);
     });
     this.opening = p;
     p.finally(() => {
@@ -506,8 +525,76 @@ export class JobEngine extends EventEmitter {
     }).catch(() => {});
     return p;
   }
-  async connect(baseUrl?: string): Promise<Connection> {
+  private switchBase(target: string) {
+    const old = this.socket;
+    this.socket = undefined;
+    this.opening = undefined;
+    old?.terminate();
+    clearInterval(this.pulse);
+    this.pulse = undefined;
+    clearTimeout(this.reconnect);
+    this.reconnect = undefined;
+    this.recoveryAbort.abort();
+    this.recoveryAbort = new AbortController();
+    this.resetReconnectRecovery();
+    this.early.clear();
+    this.base = target;
+    this.nodeCache = undefined;
+    this.nodeFlight = undefined;
+    this.queueRemaining = undefined;
+    this.lastEventAt = undefined;
+    this.lastError = undefined;
+  }
+  /** The caller's durable settings are authoritative even when that device has gone offline. */
+  restoreEndpoint(baseUrl: string) {
+    const target = loopbackBase(baseUrl);
+    if (target === this.base) return;
+    this.switchBase(target);
+    this.emit('connection', this.connection());
+    if (!this.shutdownAdmission.signal.aborted) this.schedule(0);
+  }
+  private stageEndpoint(target: string, verify: () => void, signal: AbortSignal) {
+    signal.throwIfAborted();
+    const candidate = this.createWs(target);
+    return new Promise<void>((resolve, reject) => {
+      const clear = () => {
+        signal.removeEventListener('abort', abort);
+        candidate.off('error', error);
+        candidate.off('close', close);
+        candidate.off('open', adopt);
+      };
+      const fail = (cause: unknown) => {
+        clear();
+        // Terminating an in-progress handshake emits an asynchronous ws error.
+        candidate.on('error', () => {});
+        candidate.terminate();
+        reject(cause);
+      };
+      const abort = () => fail(signal.reason);
+      const error = (cause: Error) => fail(Error('WebSocket unavailable: ' + safeError(cause.message)));
+      const close = () => fail(Error('Comfy WebSocket closed.'));
+      const adopt = () => {
+        try {
+          verify();
+        } catch (e) {
+          fail(e);
+          return;
+        }
+        clear();
+        this.switchBase(target);
+        // Register handlers in the open callback itself so an initial status
+        // in the upgrade packet isn't dropped before this socket is adopted.
+        this.attachWs(candidate, true).then(resolve, reject);
+      };
+      signal.addEventListener('abort', abort, { once: true });
+      candidate.once('error', error);
+      candidate.once('close', close);
+      candidate.once('open', adopt);
+    });
+  }
+  async connect(baseUrl?: string, signal?: AbortSignal): Promise<Connection> {
     this.enforceOpen();
+    signal?.throwIfAborted();
     const before = this.base;
     const selection = this.recoveryAbort.signal;
     const target = baseUrl ? loopbackBase(baseUrl) : before;
@@ -520,39 +607,40 @@ export class JobEngine extends EventEmitter {
         throw Error('An unfinished job is bound to the current ComfyUI server.');
     };
     if (target !== before) permitSwitch();
-    // Validate HTTP on the proposed device before breaking the current WS.
+    const stop = AbortSignal.any(signal
+      ? [selection, this.shutdownAdmission.signal, signal] : [selection, this.shutdownAdmission.signal]);
+    // Validate HTTP and WebSocket on the proposed device before replacing the current WS.
     // A generic JSON page is not device evidence, even if /ws is present.
-    await this.systemInfoAt(target, selection);
-    this.enforceOpen();
-    if (selection.aborted || before !== this.base) throw Error('ComfyUI connection changed during verification.');
+    await this.systemInfoAt(target, stop);
+    const verify = () => {
+      this.enforceOpen();
+      if (selection.aborted || before !== this.base) throw Error('ComfyUI connection changed during verification.');
+      stop.throwIfAborted();
+    };
+    verify();
     if (target !== before) {
       permitSwitch();
-      const old = this.socket;
-      this.socket = undefined;
-      this.opening = undefined;
-      old?.terminate();
-      clearInterval(this.pulse);
-      if (this.reconnect) clearTimeout(this.reconnect);
-      this.reconnect = undefined;
-      this.recoveryAbort.abort();
-      this.recoveryAbort = new AbortController();
-      this.resetReconnectRecovery();
-      this.early.clear();
-      this.base = target;
-      this.nodeCache = undefined;
-      this.nodeFlight = undefined;
-      this.queueRemaining = undefined;
+      await this.stageEndpoint(target, () => {
+        verify();
+        permitSwitch();
+      }, stop);
+      return this.connection();
     }
     const alreadyConnected = this.socket?.readyState === WebSocket.OPEN;
-    await this.ensureWs();
-    if (alreadyConnected) await this.recover();
+    // Existing endpoint reconnect/recovery may be shared by other readers;
+    // abandon this request without cancelling the shared socket or recovery.
+    await waitForCaller(this.ensureWs(), stop);
+    if (alreadyConnected) await waitForCaller(this.recover(), stop);
+    verify();
     return this.connection();
   }
-  async detect(ports?: number[]): Promise<Connection> {
+  async detect(ports?: number[], signal?: AbortSignal): Promise<Connection> {
     // Shared Desktop discovery, but never inherit a shared remote endpoint or use the lock as proof of service.
     // Keep four slots for common ports. Explicit port selection remains an exclusive allow-list.
     ports ??= [...new Set([...readPortLocks().map(x => x.port).filter(p => ![8188,8000,8189,8190].includes(p))])].slice(0,4).concat([8188,8000,8189,8190]);
     this.enforceOpen();
+    const stop = signal ? AbortSignal.any([signal, this.shutdownAdmission.signal]) : this.shutdownAdmission.signal;
+    stop.throwIfAborted();
     if (
       !Array.isArray(ports) ||
       !ports.length ||
@@ -563,9 +651,12 @@ export class JobEngine extends EventEmitter {
     for (const p of new Set(ports)) {
       const b = 'http://127.0.0.1:' + p;
       try {
-        const x = await json(b, '/system_stats', {}, Math.min(1200, this.httpMs), 1024 * 1024);
-        if (hasComfySystemStats(x)) return await this.connect(b);
-      } catch {}
+        const x = await json(b, '/system_stats', { signal: stop }, Math.min(1200, this.httpMs), 1024 * 1024);
+        stop.throwIfAborted();
+        if (hasComfySystemStats(x)) return await this.connect(b, stop);
+      } catch {
+        stop.throwIfAborted();
+      }
     }
     throw Error('No local ComfyUI HTTP + WebSocket service found on the selected ports.');
   }
@@ -606,24 +697,12 @@ export class JobEngine extends EventEmitter {
         if (this.nodeFlight === p) this.nodeFlight = undefined;
       }).catch(() => {});
     }
-    const flight = this.nodeFlight;
-    if (!signal) return clone(await flight);
     // A caller that drops its read must release the endpoint gate even if a
     // different caller still needs the coalesced catalog. Tie the actual HTTP
     // fetch to the endpoint lifetime, not to its first requesting caller.
-    let onAbort: () => void = () => {};
-    try {
-      const catalog = await new Promise<Record<string, any>>((resolve, reject) => {
-        onAbort = () => reject(signal.reason);
-        signal.addEventListener('abort', onAbort, { once: true });
-        if (signal.aborted) onAbort();
-        flight.then(resolve, reject);
-      });
-      signal.throwIfAborted();
-      return clone(catalog);
-    } finally {
-      signal.removeEventListener('abort', onAbort);
-    }
+    const catalog = await waitForCaller(this.nodeFlight, signal);
+    signal?.throwIfAborted();
+    return clone(catalog);
   }
   async listModels(folder?: string, signal?: AbortSignal): Promise<string[]> {
     if (folder !== undefined && !safePart(folder)) throw Error('Invalid model folder.');

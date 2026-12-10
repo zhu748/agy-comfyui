@@ -822,9 +822,15 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       throw error;
     }
   };
-  // Process-local, opaque catalogue epochs; the client cannot derive or reuse
-  // them as identifiers for a device, workflow value or another server run.
+  // Process-local opaque catalogue revisions. Live evidence is also bound
+  // to the exact selection lifetime, not merely an endpoint URL that can recur.
   const editorRevisionKey=randomBytes(32);
+  const catalogueKeys=new WeakMap<AbortSignal,Buffer>();
+  function catalogueKey(selection: AbortSignal): Buffer {
+    let key=catalogueKeys.get(selection);
+    if (!key) { key=randomBytes(32);catalogueKeys.set(selection,key); }
+    return key;
+  }
   const checkCurrent = (serial: number) => {
     if (serial !== epoch.value) throw Error('连接选择已被较新的操作取代；未改动端点。');
   };
@@ -987,7 +993,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       // selected immutable snapshot without cloning the whole graph every page.
       const wf=pinnedWorkflow(ctx.store,expected,workflowId,false,false);
       const identity={ok:true,id:wf.id,updatedAt:wf.updatedAt};
-      const catalogueToken=(scope:unknown[],evidence:unknown) => createHmac('sha256',editorRevisionKey)
+      const catalogueToken=(key:Buffer,scope:unknown[],evidence:unknown) => createHmac('sha256',key)
         .update(JSON.stringify([wf.id,wf.updatedAt,scope,evidence])).digest('hex');
       if(view.kind==='parameters') {
         const parameterPage=workflowEditorParameterPage(wf.params,{...view,kind:view.parameterKind},undefined,wf.apiPrompt);
@@ -1006,7 +1012,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         assertWorkflowRevision(ctx.store,expected,wf.id);
         return jsonTextResult({...identity,value,parameter});
       }
-      const serial=epoch.value;
+      const target=readbackSelection();
       if(view.kind==='choices') {
         const param=wf.params.find(p=>p.key===view.key);
         if(!param)return fail('WORKFLOW_EDITOR_PARAMETER_UNAVAILABLE','工作流中没有此精确可编辑参数。请重新读取参数页。');
@@ -1014,29 +1020,30 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         // entire live node catalogue just to open a single picker.
         const exact=view.live && param.kind!=='positive_prompt' && param.kind!=='negative_prompt' &&
           typeof param.nodeType==='string' && param.nodeType.length<=160
-          ? await ctx.client.getObjectInfo(param.nodeType).catch(()=>undefined):undefined;
+          ? await ctx.client.getObjectInfo(param.nodeType,target.signal(signal)).catch(()=>undefined):undefined;
         signal.throwIfAborted();
-        checkCurrent(serial);
+        if(view.live && target.changed())return target.staleReply();
         assertWorkflowRevision(ctx.store,expected,wf.id);
         const choicePage=workflowEditorChoices(wf.params,view.key,view,exact,wf.apiPrompt);
         if (!choicePage)return fail('WORKFLOW_EDITOR_PARAMETER_UNAVAILABLE','工作流中没有此精确可编辑参数。请重新读取参数页。');
         const info=choicePage.source==='live'&&exact&&Object.hasOwn(exact,param.nodeType)?exact[param.nodeType]:undefined;
-        const revision=catalogueToken(['choices',view.key,choicePage.source,view.live===true,view.live?serial:0],info??null);
+        const revision=catalogueToken(view.live?catalogueKey(target.selection):editorRevisionKey,
+          ['choices',view.key,choicePage.source,view.live===true,view.live?target.serial:0],info??null);
         if(view.revision && view.revision!==revision)return fail('WORKFLOW_EDITOR_CATALOG_CHANGED','此参数的选项已变化，未合并旧页。请从第一页重新读取。');
-        return jsonTextResult({...identity,choicePage:{...choicePage,revision}});
+        return jsonTextResult({...identity,...(view.live?{comfyUrl:target.endpoint}:{}),choicePage:{...choicePage,revision}});
       }
-      const info=await ctx.client.getObjectInfo().catch(()=>undefined);
+      const info=await ctx.client.getObjectInfo(undefined,target.signal(signal)).catch(()=>undefined);
       signal.throwIfAborted();
-      checkCurrent(serial);
+      if(target.changed())return target.staleReply();
       assertWorkflowRevision(ctx.store,expected,wf.id);
       const available=!!info && typeof info==='object' && !Array.isArray(info) && Object.keys(info).length>0;
       const outputNodes=available?listOutputNodes(wf.apiPrompt,info):[];
       const offset=view.offset??0,limit=view.limit??24;
       const window=outputNodes.slice(offset,offset+limit);
       const items=window.filter(({id})=>safePlanNodeId.test(id)).map(({id,title})=>({id,title:String(title).slice(0,160)}));
-      const revision=catalogueToken(['outputs',serial,available],outputNodes);
+      const revision=catalogueToken(catalogueKey(target.selection),['outputs',target.serial,available],outputNodes);
       if(view.revision && view.revision!==revision)return fail('WORKFLOW_EDITOR_CATALOG_CHANGED','此设备的输出节点目录已变化。请从第一页重新读取。');
-      return jsonTextResult({...identity,outputPage:{total:outputNodes.length,offset,limit,items,revision,omittedCount:window.length-items.length,
+      return jsonTextResult({...identity,comfyUrl:target.endpoint,outputPage:{total:outputNodes.length,offset,limit,items,revision,omittedCount:window.length-items.length,
         catalogState:available?'available':'unavailable',
         ...(offset+window.length<outputNodes.length?{nextOffset:offset+window.length}:{}),
       }});
@@ -1045,12 +1052,12 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       throw error;
     }
   }
-  type LiveNote = { info: AnalyzeContext; url: string; serial: number; mediaInputs?: LocalMedia[] };
+  type LiveNote = { info: AnalyzeContext; target: ReturnType<typeof readbackSelection>; mediaInputs?: LocalMedia[] };
   const verifiedGraph = async (graph:Record<string,any>, notice:LiveNote) => {
-    const {url, serial, info} = notice;
+    const {target,info}=notice;
     const inspected=validateWorkflow(graph,info);
-    const policy=await checkNativeNodePolicy(inspected.apiPrompt,info.objectInfo,url,{mediaInputs:[...ctx.client.recentInputMedia(callScope()?.contextId),...(notice.mediaInputs??[])]});
-    if (serial!==epoch.value || url!==ctx.client.getBaseUrl()) throw Error("核对工作流期间连接已切换；未提交。");
+    const policy=await checkNativeNodePolicy(inspected.apiPrompt,info.objectInfo,target.endpoint,{mediaInputs:[...ctx.client.recentInputMedia(callScope()?.contextId),...(notice.mediaInputs??[])]});
+    if(target.changed())throw Error("核对工作流期间连接已切换；未提交。");
     return {
       ...inspected,
       valid:inspected.valid&&!inspected.missingModels.length&&policy.valid&&policy.liveValidated,
@@ -1059,9 +1066,9 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       issues:[...inspected.issues.map(i=>i.code==='MISSING_MODEL'?{...i,severity:'error' as const}:i),...policy.errors.map(message=>({severity:'error' as const,code:'LOCAL_POLICY',message})),...policy.warnings.map(message=>({severity:'warning' as const,code:'LOCAL_POLICY',message}))],
     };
   };
-  const revisionScopeForConnections=(id:string,updatedAt:string,serial:number,endpoint:string,wantCatalog:boolean)=>
-    createHmac('sha256',editorRevisionKey)
-      .update(JSON.stringify(['workflow-connections',id,updatedAt,serial,endpoint,wantCatalog])).digest('hex');
+  const revisionScopeForConnections=(id:string,updatedAt:string,target:ReturnType<typeof readbackSelection>,wantCatalog:boolean)=>
+    createHmac('sha256',wantCatalog?catalogueKey(target.selection):editorRevisionKey)
+      .update(JSON.stringify(['workflow-connections',id,updatedAt,target.serial,target.endpoint,wantCatalog])).digest('hex');
 
   // Durable variants may not rely on scoped upload/selected-file receipts.
   // Recheck the exact cleaned copy; checking a source graph with current media
@@ -1089,28 +1096,28 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     const scope=callScope();
     if(!scope||scope.ownerAvailable===false)
       return failEdgeSave('WORKFLOW_EDGE_VARIANT_OWNER_REQUIRED','此上下文没有已授权的工作流保存身份。');
-    const serial=epoch.value, endpoint=ctx.client.getBaseUrl();
+    const target=readbackSelection(), {serial,endpoint}=target;
     // The first signature check occurs before loading the source or touching
     // the device, including for copied proofs, exact-tuple changes, and expiry.
-    const intent={...args,contextId:scope.contextId,endpoint,epoch:serial};
+    const intent={...args,contextId:scope.contextId,endpoint,epoch:serial,lifetime:target.selection};
     const receipt=edgeReceipts.authenticate(args.proof,intent);
     if(!receipt)return failEdgeSave('WORKFLOW_EDGE_VARIANT_PROOF_INVALID','预演凭据已过期、不属于当前上下文或与此请求不符；请重新预演该连线。');
     let deviceChanged=false,expired=false,commitStarted=false;
     const fence=()=>{
       signal.throwIfAborted();
-      if(serial!==epoch.value||endpoint!==ctx.client.getBaseUrl()){deviceChanged=true;throw Error('edge save device changed');}
+      if(target.changed()){deviceChanged=true;throw Error('edge save device changed');}
       if(receipt.expires<=Date.now()){expired=true;throw Error('edge save proof expired');}
     };
     try {
       fence();
       const saved=pinnedWorkflow(ctx.store,args.expectedSourceUpdatedAt,args.sourceWorkflowId,false,false);
-      const catalogue=catalogFrom({objectInfo:await ctx.client.getObjectInfo().catch(()=>undefined)});
+      const catalogue=catalogFrom({objectInfo:await ctx.client.getObjectInfo(undefined,target.signal(signal)).catch(()=>undefined)});
       fence();
       assertWorkflowRevision(ctx.store,saved.updatedAt,saved.id);
       if(!catalogue)return failEdgeSave('WORKFLOW_EDGE_VARIANT_CATALOG_UNAVAILABLE','当前设备目录不可核对；未保存新副本。');
       const proposal=prepareWorkflowEdgeVariant(saved.apiPrompt,catalogue,{
         targetNodeId:args.targetNodeId,inputName:args.inputName,sourceNodeId:args.sourceNodeId,sourceSlot:args.sourceSlot,
-        expectedRevision:args.expectedConnectionRevision,revisionScope:revisionScopeForConnections(saved.id,saved.updatedAt,serial,endpoint,true),
+        expectedRevision:args.expectedConnectionRevision,revisionScope:revisionScopeForConnections(saved.id,saved.updatedAt,target,true),
       });
       if(!proposal.ok)return failEdgeSave('WORKFLOW_EDGE_VARIANT_EVIDENCE_CHANGED','无法重新核对已预演的连线；请重新读取候选并预演。');
       const checked=await durableEdgeDraft(proposal.proposedGraph,catalogue,endpoint,args.destinationWorkflowId,args.destinationName);
@@ -1155,7 +1162,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     const checked: Array<PreparedVariant & {validation?: Awaited<ReturnType<typeof verifiedGraph>>}> = [];
     for (const entry of rows) {
       signal?.throwIfAborted();
-      checkCurrent(note.serial);
+      if(live&&note.target.changed())throw Error("核对工作流期间连接已切换；未提交。");
       checked.push({...entry,...(live && entry.effective ? {validation:await verifiedGraph(entry.effective,note)} : {})});
       signal?.throwIfAborted();
     }
@@ -1163,7 +1170,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
   }
   async function validateNativeWorkflow(args: VariantInput & {workflowId?:string;workflowJson?:string|Record<string,unknown>;loadArea?:Record<string,string>;checkRemoteServer?:boolean;includePlan?:boolean;expectedWorkflowUpdatedAt?:string;expectedComfyUrl?:string;includeNodeCandidates?:boolean}, signal:AbortSignal) {
     const {workflowId,workflowJson,outputNodes,checkRemoteServer=true,includePlan,expectedWorkflowUpdatedAt,includeNodeCandidates}=args;
-    const endpoint = ctx.client.getBaseUrl();
+    const target=readbackSelection(),{endpoint}=target;
     const mismatch = endpointMismatch(args.expectedComfyUrl, endpoint);
     if (mismatch) return {
       ...mismatch, valid: false, staticValid: false, liveValidated: false,
@@ -1187,10 +1194,20 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     try { mediaPlan = planLoadArea(ctx,args.loadArea); }
     catch(error) { return{valid:false,staticValid:false,liveValidated:false,issues:[variantIssue('INVALID_LOAD_AREA',error)]}; }
     const mediaInputs=mediaPlan.flatMap(item=>item.media?[item.media]:[]);
-    const note:LiveNote={url:endpoint,serial:epoch.value,info:{},mediaInputs};
-    if(checkRemoteServer)note.info=await gatherAnalyzeContextForWorkflow(ctx.client, raw, signal);
+    const stale=()=>({
+      code:'COMFY_READBACK_CHANGED',error:'校验期间设备选择已变化；请核对设备后重新校验。',
+      expectedComfyUrl:endpoint,currentComfyUrl:ctx.client.getBaseUrl(),valid:false,staticValid:false,liveValidated:false,
+      issues:[variantIssue('COMFY_READBACK_CHANGED','校验期间设备选择已变化。')],
+    });
+    const readSignal=target.signal(signal);
+    const info=checkRemoteServer?await gatherAnalyzeContextForWorkflow(ctx.client,raw,readSignal).catch(error=>{
+      signal.throwIfAborted();
+      if(!target.changed())throw error;
+      return {};
+    }):{};
+    const note:LiveNote={target,info,mediaInputs};
     signal.throwIfAborted();
-    if (note.serial !== epoch.value || note.url !== ctx.client.getBaseUrl())throw Error("核对工作流期间连接已切换；请重新校验当前设备。");
+    if(checkRemoteServer&&target.changed())return stale();
     const catalog=catalogFrom(note.info);
     let base:Record<string,any>,format:WorkflowRecord['sourceFormat'];
     try {
@@ -1199,7 +1216,12 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     } catch(error) { return{valid:false,staticValid:false,liveValidated:false,issues:[variantIssue('INVALID_WORKFLOW',error)]}; }
     const specs=saved?.params??extractWorkflowParams(base,catalog).params;
     const prepared=prepareWorkflowVariants(base,specs,args,catalog,Object.fromEntries(mediaPlan.map(item=>[item.slot,item.value])));
-    const rows=await checkVariants(prepared.rows,note,checkRemoteServer,signal);
+    const rows=await checkVariants(prepared.rows,note,checkRemoteServer,signal).catch(error=>{
+      signal.throwIfAborted();
+      if(!checkRemoteServer||!target.changed())throw error;
+      return undefined;
+    });
+    if(!rows||checkRemoteServer&&target.changed())return stale();
     let nodeCandidates:unknown;
     if(includeNodeCandidates){
       const inspected=rows.filter(row=>row.validation?.liveValidated===true);
@@ -1207,11 +1229,15 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       const missing=catalog?checkedMissing.filter(type=>!Object.hasOwn(catalog,type)):[];
       if(!catalog)nodeCandidates={state:'not_checked',reason:'live_catalog_required'};
       else if(!inspected.length)nodeCandidates={state:'not_checked',reason:'workflow_not_checked'};
-      else if(missing.length)nodeCandidates=await readLocalNodeCandidates(note.url,missing,signal);
+      else if(missing.length)nodeCandidates=await readLocalNodeCandidates(endpoint,missing,readSignal).catch(error=>{
+        signal.throwIfAborted();
+        if(!target.changed())throw error;
+        return undefined;
+      });
       else if(!checkedMissing.length&&inspected.length===rows.length)nodeCandidates={state:'not_needed',reason:'no_missing_nodes_in_checked_graph'};
       else nodeCandidates={state:'not_checked',reason:'workflow_not_checked'};
       signal.throwIfAborted();
-      checkCurrent(note.serial);
+      if(checkRemoteServer&&target.changed())return stale();
     }
     if(expectedWorkflowUpdatedAt!==undefined){
       try { assertWorkflowRevision(ctx.store,expectedWorkflowUpdatedAt,saved!.id); }
@@ -1242,7 +1268,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     const revision=saved?.updatedAt;
     const plan=includePlan?{executionPlan:{
       validationOnly:true,revalidationRequired:true,
-      ...(catalog ? { comfyUrl: note.url } : {}),
+      ...(catalog ? { comfyUrl: endpoint } : {}),
       ...(args.loadArea!==undefined?{loadArea:{overrideCount:mediaPlan.length,uploadsRequired:mediaInputs.length}}:{}),
       ...(revision && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(revision)?{workflowUpdatedAt:revision}:{}),
       catalogState:catalog?'available':checkRemoteServer?'unavailable':'not_requested',
@@ -1668,22 +1694,21 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         ctx.store.syncIfModifiedExternally();
         return jsonTextResult(listDirectoryModels(ctx.store,type,search,offset,limit));
       }
-      const serial=epoch.value,endpoint=ctx.client.getBaseUrl(),selection=ctx.client.getEndpointSignal();
+      const target=readbackSelection(),{serial,endpoint,selection}=target;
       const mismatch=endpointMismatch(expectedComfyUrl,endpoint);
       if(mismatch)return jsonTextResult(mismatch,[],true);
-      const changed=()=>selection.aborted || serial!==epoch.value || endpoint!==ctx.client.getBaseUrl();
-      const signal=AbortSignal.any([selection,extra.signal]);
+      const signal=target.signal(extra.signal);
       let items:string[];
       try{
         items=type?await ctx.client.getModels(type,signal):await ctx.client.getModelTypes(signal);
       }catch(error){
         extra.signal.throwIfAborted();
-        if(changed())return jsonTextResult(modelCatalogChanged(),[],true);
+        if(target.changed())return jsonTextResult(modelCatalogChanged(),[],true);
         throw error;
       }
       extra.signal.throwIfAborted();
-      if(changed())return jsonTextResult(modelCatalogChanged(),[],true);
-      const page=modelCatalogPage(items,{type,search,offset,limit,expectedRevision},{key:editorRevisionKey,endpoint,epoch:serial});
+      if(target.changed())return jsonTextResult(modelCatalogChanged(),[],true);
+      const page=modelCatalogPage(items,{type,search,offset,limit,expectedRevision},{key:catalogueKey(selection),endpoint,epoch:serial});
       return jsonTextResult(page,[],'error' in page);
     },
   );
@@ -1715,21 +1740,20 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       if (choicePage && !nodeType) return jsonTextResult({code:"NODE_TYPE_REQUIRED", error:"choicePage needs an exact nodeType."}, [], true);
       if (expectedRevision!==undefined && nodeType)
         return jsonTextResult({code:"NODE_CATALOG_OPTION_CONFLICT",error:"The full-catalog revision can only continue a node listing. Use expectedComfyUrl for an exact schema, or choicePage.expectedRevision for a choice page."},[],true);
-      const serial = epoch.value, endpoint = ctx.client.getBaseUrl(), selection = ctx.client.getEndpointSignal();
+      const target=readbackSelection(),{serial,endpoint,selection}=target;
       const mismatch=endpointMismatch(expectedComfyUrl,endpoint);
       if(mismatch)return jsonTextResult(mismatch,[],true);
-      const changed=()=>selection.aborted || endpoint!==ctx.client.getBaseUrl() || serial!==epoch.value;
-      const signal=AbortSignal.any([selection,extra.signal]);
+      const signal=target.signal(extra.signal);
       let info: Record<string,unknown>;
       try {
         info=await ctx.client.getObjectInfo(nodeType,signal);
       } catch(error) {
         extra.signal.throwIfAborted();
-        if(changed())return jsonTextResult(nodeCatalogChanged(!!choicePage),[],true);
+        if(target.changed())return jsonTextResult(nodeCatalogChanged(!!choicePage),[],true);
         throw error;
       }
       extra.signal.throwIfAborted();
-      if(changed())return jsonTextResult(nodeCatalogChanged(!!choicePage),[],true);
+      if(target.changed())return jsonTextResult(nodeCatalogChanged(!!choicePage),[],true);
       if (nodeType) {
         if (!Object.hasOwn(info, nodeType)) return jsonTextResult({
           code: choicePage?.expectedRevision ? "NODE_CHOICES_CHANGED" : "NODE_NOT_FOUND", nodeType,
@@ -1738,14 +1762,14 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         }, [], true);
         const rawDef = info[nodeType];
         if (choicePage) {
-          const page = nodeChoicePage(rawDef, choicePage,{key:editorRevisionKey,endpoint,epoch:serial,nodeType});
+          const page = nodeChoicePage(rawDef, choicePage,{key:catalogueKey(selection),endpoint,epoch:serial,nodeType});
           return jsonTextResult({...page, nodeType, comfyUrl:endpoint}, [], !!page.code);
         }
         const result = projectNodeSchema(rawDef, maxChoices ?? 50);
         if (result.code) return jsonTextResult({code:result.code, error:result.error, nodeType}, [], true);
         return jsonTextResult({[nodeType]:result.schema, ...result.metadata});
       }
-      const page=liveNodeCatalog(info,{search,category,offset,limit,expectedRevision},{key:editorRevisionKey,endpoint,epoch:serial});
+      const page=liveNodeCatalog(info,{search,category,offset,limit,expectedRevision},{key:catalogueKey(selection),endpoint,epoch:serial});
       return jsonTextResult(page,[],'code' in page);
 
     },
@@ -1915,7 +1939,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           const catalogScope=catalogue?targetOnly?'target_class':'device_catalog':'none';
           // A continuation is specific to one saved revision and device lifetime,
           // but the cursor does not reveal internal endpoint addresses or paths.
-          const revisionScope=revisionScopeForConnections(saved.id,saved.updatedAt,serial,endpoint,wantCatalog);
+          const revisionScope=revisionScopeForConnections(saved.id,saved.updatedAt,target,wantCatalog);
           if(proposedSource){
             const inputName=connectionView.inputName!,expectedRevision=connectionView.expectedRevision!;
             const details={id:saved.id,updatedAt:saved.updatedAt,catalogState,catalogScope};
@@ -1969,7 +1993,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
                 targetNodeId:connectionView.targetNodeId,inputName,sourceNodeId:proposedSource.nodeId,sourceSlot:proposedSource.slot,
                 expectedConnectionRevision:expectedRevision};
               saveAsNew=checked.status==='eligible'
-                ? {status:'eligible',...edgeReceipts.issue({...intent,contextId:scope.contextId,endpoint,epoch:serial},checked.hash)}
+                ? {status:'eligible',...edgeReceipts.issue({...intent,contextId:scope.contextId,endpoint,epoch:serial,lifetime:target.selection},checked.hash)}
                 : {status:checked.status};
             }
             return jsonTextResult({...details,edgePreview:{
@@ -2023,7 +2047,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           throw error;
         }
         const available = !!info && typeof info === "object" && !Array.isArray(info) && Object.keys(info).length > 0;
-        const revision=workflowParameterRevision(editorRevisionKey,wf,parameterView,
+        const revision=workflowParameterRevision(wantCatalog?catalogueKey(target.selection):editorRevisionKey,wf,parameterView,
           wantCatalog?{endpoint:target.endpoint,epoch:target.serial}:undefined,
           available ? info : undefined);
         if(parameterView.expectedRevision!==undefined&&revision!==parameterView.expectedRevision)
@@ -2304,7 +2328,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         });
       extra.signal.throwIfAborted();
       if (!analyzeCtx || target.changed()) return target.staleReply();
-      const validation = autoValidate ? await verifiedGraph(raw,{serial,url,info:analyzeCtx}).catch(error => {
+      const validation = autoValidate ? await verifiedGraph(raw,{target,info:analyzeCtx}).catch(error => {
         extra.signal.throwIfAborted();
         if (!target.changed()) throw error;
         return undefined;
@@ -2474,12 +2498,12 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       },
     },
     async ({ workflowId, workflowJson, workflowName, params, loadArea, batchCount, paramOverrides, front, mode, waitTimeoutSec, idempotencyKey, outputNodes, managedBatch, startPaused, seedStrategy, seedKey, expectedWorkflowUpdatedAt, expectedComfyUrl }, extra) => {
-      let reservedJobIds:string[]|undefined,mediaUploadAttempted=false;
+      const target=readbackSelection(), pinnedUrl=target.endpoint;
+      let reservedJobIds:string[]|undefined,mediaUploadAttempted=false,preflightComplete=false;
       try {
         extra.signal.throwIfAborted();
         ctx.store.syncIfModifiedExternally();
         const conversationId = getRootConversationId(extra);
-        const pinnedUrl=ctx.client.getBaseUrl(), requestEpoch=epoch.value;
         const input={params,paramOverrides,batchCount,outputNodes,seedStrategy,seedKey};
         const count=variantCount(input);
         const context = callScope();
@@ -2535,14 +2559,18 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         }
 
         let promptAttempted=false;
-        const checkBeforeWrite = () => { extra.signal.throwIfAborted(); checkCurrent(requestEpoch); };
+        const checkBeforeWrite = () => {
+          extra.signal.throwIfAborted();
+          if(target.changed())throw Error("派发前设备选择已变化；不会向替换的设备提交。");
+        };
         const checkBeforeFirstPrompt = () => {
           checkBeforeWrite();
           if(expectedWorkflowUpdatedAt!==undefined&&!promptAttempted)assertWorkflowRevision(ctx.store,expectedWorkflowUpdatedAt,wf!.id);
         };
         const uploadPlan=planLoadArea(ctx,loadArea);
         const simulateLoad=Object.fromEntries(uploadPlan.map(p=>[p.slot,p.value]));
-        const info=await gatherAnalyzeContextForWorkflow(ctx.client, wf?.apiPrompt ?? raw, extra.signal);
+        checkBeforeFirstPrompt();
+        const info=await gatherAnalyzeContextForWorkflow(ctx.client, wf?.apiPrompt ?? raw, target.signal(extra.signal));
         checkBeforeFirstPrompt();
         // Convert raw UI graphs and validate the effective graph against one device
         // catalog, instead of downloading /object_info twice for an ad-hoc run.
@@ -2559,7 +2587,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         }
         const prepared=prepareWorkflowVariants(basePrompt,paramSpecs,input,catalog,simulateLoad);
         const ensureAdmitted = async (rows:PreparedVariant[],mediaInputs?:LocalMedia[]) => {
-          const checked=await checkVariants(rows,{url:pinnedUrl,serial:requestEpoch,info,mediaInputs},true,extra.signal);
+          const checked=await checkVariants(rows,{target,info,mediaInputs},true,extra.signal);
           checkBeforeFirstPrompt();
           const failed=checked.find(row=>row.issue || row.validation?.valid!==true);
           if (failed) {
@@ -2600,6 +2628,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         }
         await ensureAdmitted(prepared.rows,uploadPlan.flatMap(p=>p.media?[p.media]:[]));
         checkBeforeFirstPrompt();
+        preflightComplete=true;
         if (managed && !ctx.batches) throw Error("本机批次管理器不可用。");
         const reservation = key ? await reserveSubmission(reservationRoot,context.contextId,key,request,count) : null;
         const batchId = managed && reservation ? "batch_" + reservation.jobIds[0].slice(4) : undefined;
@@ -2720,6 +2749,10 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         }
         return foregroundJobReply(ctx.store,finished,{mode:"sync",timedOut:false,...revisionEvidence},extra.signal);
       } catch(error) {
+        if(!preflightComplete&&!extra.signal.aborted&&target.changed())
+          return jsonTextResult({code:'COMFY_READBACK_CHANGED',submitted:false,pendingConfirmation:false,
+            expectedComfyUrl:pinnedUrl,currentComfyUrl:ctx.client.getBaseUrl(),
+            error:'派发前设备选择已变化；本次未提交。',nextStep:'请在当前设备重新校验工作流。'},[],true);
         if (error instanceof WorkflowPreflightError) {
           return jsonTextResult({
             ...error.detail,

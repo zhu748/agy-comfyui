@@ -469,14 +469,16 @@ export class Runtime {
     try {
       return await fn();
     } catch (e) {
-      if (s.engine.connection().baseUrl !== old) await s.engine.connect(old).catch(() => {});
+      if (s.engine.connection().baseUrl !== old) s.engine.restoreEndpoint(old);
       throw e;
     }
   }
-  private async live(s: Session) {
+  private async live(s: Session, signal?: AbortSignal) {
+    signal?.throwIfAborted();
     const c = s.engine.connection();
     if (!c.connected || c.baseUrl !== s.state.settings.baseUrl)
-      await s.engine.connect(s.state.settings.baseUrl);
+      await s.engine.connect(s.state.settings.baseUrl, signal);
+    signal?.throwIfAborted();
   }
   private pinnedHttp(s: Session) {
     // Read-only metadata uses only the already authorized HTTP address.
@@ -796,9 +798,13 @@ export class Runtime {
           hasJobs = s.engine.hasJobs(s.key);
         if (hasJobs && target !== old) fail('工作室已有任务，不能改绑端点；请创建新工作室。');
         const con = await this.changeEndpoint(s, async () => {
-          const connected = await (a.detect && !hasJobs ? s.engine.detect() : s.engine.connect(target));
+          const connected = await (a.detect && !hasJobs ? s.engine.detect(undefined, signal) : s.engine.connect(target, signal));
+          signal?.throwIfAborted();
           if (connected.baseUrl !== old)
-            await this.persist(s, { settings: { ...s.state.settings, baseUrl: connected.baseUrl }, uploaded: [] });
+            await this.persist(s, current => {
+              signal?.throwIfAborted();
+              return { settings: { ...current.settings, baseUrl: connected.baseUrl }, uploaded: [] };
+            });
           return connected;
         });
         this.bump(s);
@@ -867,7 +873,7 @@ export class Runtime {
         if (method === 'run_workflow') {
           const prior = this.replay(s, a.idempotencyKey, a.workflowId, overrides);
           if (prior) return { job: this.job(s, prior) };
-          await this.live(s);
+          await this.live(s, signal);
         }
         const { w, p, graph, v, effective } = await this.prepare(s, a.workflowId, overrides, signal);
         if (method === 'validate_workflow') return s.engine.connection().connected ? { ...v } : {
@@ -983,7 +989,7 @@ export class Runtime {
           fail('仅对已失败或取消的工作流重试；成功任务请明确发起一次新的 run。');
         const prior = this.replay(s, a.idempotencyKey, old.workflowId, old.params ?? {}, old.id);
         if (prior) return { job: this.job(s, prior) };
-        await this.live(s);
+        await this.live(s, signal);
         const { p, v, graph, effective } = await this.prepare(s, old.workflowId, old.params || {}, signal);
         if (!v.valid || !v.liveValidated)
           fail('当前本机策略或节点目录未通过重新验证：' + v.errors.slice(0, 5).join('；'));
@@ -1079,8 +1085,16 @@ export class Runtime {
           fail('上传内容过大或并非有效 base64');
         const b = Buffer.from(a.data, 'base64');
         if (!b.length || b.length > 8 * 1024 * 1024) fail('文件必须大于零且不超过 8 MiB');
-        await this.live(s);
-        if (this.closing || signal?.aborted) fail('上传在发送前已停止；未上传文件。');
+        const confirmUploadActive = () => {
+          if (this.closing || signal?.aborted) fail('上传在发送前已停止；未上传文件。');
+        };
+        try {
+          await this.live(s, signal);
+        } catch (e) {
+          confirmUploadActive();
+          throw e;
+        }
+        confirmUploadActive();
         const baseUrl = s.state.settings.baseUrl; // endpoint read gate remains held through persistence
         const sent = (async () => {
           const uploaded = await s.engine.uploadMedia({ filename: a.filename, bytes: b, mime: a.mime }, signal);
@@ -1207,8 +1221,11 @@ export class Runtime {
           if (stagedVote.clearLegacy) patch.armed = {};
         }
         await this.changeEndpoint(s, async () => {
-          if (cfg.baseUrl !== before) await s.engine.connect(cfg.baseUrl);
-          await this.persist(s, patch);
+          if (cfg.baseUrl !== before) await s.engine.connect(cfg.baseUrl, signal);
+          await this.persist(s, () => {
+            signal?.throwIfAborted();
+            return patch;
+          });
         });
         this.bump(s, true);
         return { settings: await this.settings(s), requestTimeoutApplies: 'next coordinator start' };

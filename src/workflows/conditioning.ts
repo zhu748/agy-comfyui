@@ -6,7 +6,9 @@ type PromptRole = "positive" | "negative";
 // Indexed by actual output slot. These transforms preserve the input text;
 // qualifying inputs by slot prevents even a crossed pair from looking like a
 // second independent prompt consumer. Names follow the ComfyUI node contracts.
+const ZERO_CONDITIONING = 'ConditioningZeroOut';
 const conditioningRoutes = new Map<string, readonly (readonly string[])[]>([
+    [ZERO_CONDITIONING, [['conditioning']]],
     ['ConditioningCombine', [['conditioning_1', 'conditioning_2']]],
     ['ConditioningConcat', [['conditioning_to', 'conditioning_from']]],
     ['ConditioningAverage', [['conditioning_to', 'conditioning_from']]],
@@ -41,7 +43,7 @@ const coreOutputRoots = new Set([
     'PreviewAudio', 'SaveLatent',
 ]);
 const coreNonOutput = new Set([...textNodes, ...primitiveTextNodes, ...conditioningRoutes.keys(),
-    'ConditioningZeroOut', 'KSampler', 'KSamplerAdvanced', 'SamplerCustom', 'SamplerCustomAdvanced',
+    'KSampler', 'KSamplerAdvanced', 'SamplerCustom', 'SamplerCustomAdvanced',
     'BasicGuider', 'CFGGuider', 'DualCFGGuider', 'PerpNegGuider', 'VAEDecode', 'VAEDecodeTiled']);
 function outputAncestors(g: WorkflowInputs, info?: Record<string, unknown>): Set<string> | undefined {
     const pending: string[] = [], unknown: string[] = [];
@@ -68,16 +70,16 @@ function outputAncestors(g: WorkflowInputs, info?: Record<string, unknown>): Set
     }
     return live;
 }
-/** Trace text that actually contributes to each conditioning role; a zeroed branch
- * deliberately stops the trace because changes to its upstream text have no effect. */
+/** Trace text that contributes to each conditioning role. Recognize upstream
+ * text on a zeroed path separately so it cannot be promoted by title fallback. */
 export function promptRoleEvidence(g: WorkflowInputs, info?: Record<string, unknown>) {
     const reachable = outputAncestors(g, info);
     const consumers = Object.entries(g).flatMap(([id, n]) => !reachable || reachable.has(id) ? [n] : []);
-    const found = new Map<string, Set<PromptRole>>(), used = new Set<string>();
+    const found = new Map<string, Set<PromptRole>>(), used = new Set<string>(), suppressed = new Set<string>();
     const stack: Array<[
         string,
         number,
-        PromptRole
+        PromptRole | 'zeroed'
     ]> = [];
     for (const n of consumers)
         for (const k of ['positive', 'negative'] as const) {
@@ -103,6 +105,10 @@ export function promptRoleEvidence(g: WorkflowInputs, info?: Record<string, unkn
         if (!n?.inputs)
             continue;
         const addRole = (nodeId: string) => {
+            if (role === 'zeroed') {
+                suppressed.add(nodeId);
+                return;
+            }
             const roles = found.get(nodeId) ?? new Set<PromptRole>();
             roles.add(role);
             found.set(nodeId, roles);
@@ -121,11 +127,11 @@ export function promptRoleEvidence(g: WorkflowInputs, info?: Record<string, unkn
         } else {
             for (const field of conditioningRoutes.get(n.class_type)?.[slot] ?? []) {
                 const link = n.inputs[field];
-                if (isApiLink(link)) stack.push([link[0], link[1], role]);
+                if (isApiLink(link)) stack.push([link[0], link[1], n.class_type === ZERO_CONDITIONING ? 'zeroed' : role]);
             }
         }
     }
-    return { roles: found, outputReachable: reachable };
+    return { roles: found, outputReachable: reachable, suppressed };
 }
 
 export function promptRoles(g: WorkflowInputs, info?: Record<string, unknown>): Map<string, Set<PromptRole>> {

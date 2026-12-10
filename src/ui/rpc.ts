@@ -265,12 +265,14 @@ export async function callServerJson<T = any>(
   name: string,
   args: Record<string, unknown> = {},
   signal?: AbortSignal,
+  beforeDispatch?: () => void,
 ): Promise<T> {
   const scope=viewCapability, frame=frameInstance, viewSignal=viewAbort.signal;
   const lifetime = appLifetimes.get(app)?.signal;
   const signals = [viewSignal, lifetime, signal].filter((candidate): candidate is AbortSignal => !!candidate);
   const active = signals.length === 1 ? viewSignal : AbortSignal.any(signals);
   return rpcQueue.run(async () => {
+    beforeDispatch?.();
     const res = await app.callServerTool({ name, arguments: args, _meta: { "agy-comfyui/view-capability":scope,"agy-comfyui/frame-instance":frame } }, {signal:active});
     active.throwIfAborted();
     if(scope!==viewCapability)throw Error('视图已恢复；旧请求结果已忽略。');

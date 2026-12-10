@@ -6,7 +6,7 @@ export const isEdgeSaveProof=(value:unknown):value is string=>
   typeof value==='string'&&value.length===143&&proofPattern.test(value);
 
 type ProofIntent={
-  contextId:string; endpoint:string; epoch:number;
+  contextId:string; endpoint:string; epoch:number; lifetime:AbortSignal;
   sourceWorkflowId:string; expectedSourceUpdatedAt:string;
   targetNodeId:string; inputName:string; sourceNodeId:string; sourceSlot:number;
   expectedConnectionRevision:string;
@@ -18,8 +18,14 @@ const sameDigest=(a:string,b:string)=>timingSafeEqual(Buffer.from(a,'hex'),Buffe
 
 export function edgeSaveProofs() {
   const key=randomBytes(32);
-  const signature=(intent:ProofIntent,expires:number,evidence:string)=>createHmac('sha256',key)
-    .update(JSON.stringify(['reviewed-edge-save/v1',intent.contextId,intent.endpoint,intent.epoch,
+  const selections=new WeakMap<AbortSignal,Buffer>();
+  function selectionKey(lifetime:AbortSignal) {
+    let secret=selections.get(lifetime);
+    if(!secret){secret=randomBytes(32);selections.set(lifetime,secret);}
+    return secret;
+  }
+  const signature=(intent:ProofIntent,expires:number,evidence:string)=>createHmac('sha256',selectionKey(intent.lifetime))
+    .update(JSON.stringify(['reviewed-edge-save/v2',intent.contextId,intent.endpoint,intent.epoch,
       intent.sourceWorkflowId,intent.expectedSourceUpdatedAt,intent.targetNodeId,intent.inputName,
       intent.sourceNodeId,intent.sourceSlot,intent.expectedConnectionRevision,expires,evidence]))
     .digest('hex');
@@ -39,7 +45,7 @@ export function edgeSaveProofs() {
     return {proof:`${expires}.${evidence}.${signature(intent,expires,evidence)}`,expiresAt:new Date(expires).toISOString()};
   }
   function authenticate(token:string,intent:ProofIntent,now=Date.now()):AuthenticatedProof|undefined {
-    if(!isEdgeSaveProof(token))return;
+    if(intent.lifetime.aborted||!isEdgeSaveProof(token))return;
     const [,stamp,evidence,mac]=proofPattern.exec(token)!;
     const expires=Number(stamp);
     if(expires<=now||expires>now+ttlMs||!sameDigest(mac,signature(intent,expires,evidence)))return;

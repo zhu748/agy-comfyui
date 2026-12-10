@@ -44773,6 +44773,10 @@ var ComfyWsMonitor = class extends EventEmitter2 {
   unambiguous() {
     return this.runningIds.size === 1 ? this.runningIds.values().next().value : void 0;
   }
+  observeRunningPrompt(id2) {
+    this.runningRevision++;
+    this.runningIds.add(id2);
+  }
   finishPrompt(id2) {
     if (!id2) return;
     this.runningRevision++;
@@ -45140,13 +45144,13 @@ var ComfyWsMonitor = class extends EventEmitter2 {
         const remaining = data.status?.exec_info?.queue_remaining ?? data.exec_info?.queue_remaining;
         if (!Number.isSafeInteger(remaining) || remaining < 0) break;
         this.queueRemaining = remaining;
+        if (remaining === 0) this.syncRunningIds([]);
         this.emit("status", { queueRemaining: remaining, sid });
         break;
       }
       case "execution_start":
         if (exactPrompt) {
-          this.runningRevision++;
-          this.runningIds.add(exactPrompt);
+          this.observeRunningPrompt(exactPrompt);
           this.emit("execution_start", { promptId: exactPrompt, timestamp });
         }
         break;
@@ -45157,28 +45161,29 @@ var ComfyWsMonitor = class extends EventEmitter2 {
         const id2 = data.node === null ? null : nodeId(data.node);
         if (!promptId || id2 === void 0) break;
         if (id2 === null) this.finishPrompt(promptId);
-        else {
-          this.runningRevision++;
-          this.runningIds.add(promptId);
-        }
+        else this.observeRunningPrompt(promptId);
         this.emit("executing", { promptId, nodeId: id2, displayNodeId: nodeId(data.display_node) });
         break;
       }
       case "progress": {
         const { value, max: max2 } = data;
-        if (promptId && Number.isFinite(value) && Number.isFinite(max2) && value >= 0 && max2 >= value)
+        if (promptId && Number.isFinite(value) && Number.isFinite(max2) && value >= 0 && max2 >= value) {
+          if (exactPrompt && max2 > 0) this.observeRunningPrompt(exactPrompt);
           this.emit("progress", { promptId, nodeId: nodeId(data.node), value, max: max2 });
+        }
         break;
       }
       case "progress_state": {
         if (!promptId || !data.nodes || typeof data.nodes !== "object" || Array.isArray(data.nodes)) break;
         const nodes = /* @__PURE__ */ Object.create(null);
         let count = 0;
+        let active2 = false;
         for (const id2 in data.nodes) {
           if (!Object.hasOwn(data.nodes, id2)) continue;
           if (++count > 2500) break;
           const entry = data.nodes[id2];
-          if (!nodeId(id2) || !entry || typeof entry !== "object" || Array.isArray(entry) || entry.prompt_id !== void 0 && entry.prompt_id !== promptId || !validNodeStates.has(entry.state) || !Number.isFinite(entry.value) || !Number.isFinite(entry.max) || entry.value < 0 || entry.max < entry.value) continue;
+          if (!nodeId(id2) || !entry || typeof entry !== "object" || Array.isArray(entry) || entry.prompt_id !== void 0 && entry.prompt_id !== promptId || entry.node_id !== void 0 && nodeId(entry.node_id) !== id2 || !validNodeStates.has(entry.state) || !Number.isFinite(entry.value) || !Number.isFinite(entry.max) || entry.value < 0 || entry.max < entry.value) continue;
+          if (entry.state === "running") active2 = true;
           nodes[id2] = {
             value: entry.value,
             max: entry.max,
@@ -45187,6 +45192,7 @@ var ComfyWsMonitor = class extends EventEmitter2 {
             real_node_id: nodeId(entry.real_node_id)
           };
         }
+        if (exactPrompt && active2) this.observeRunningPrompt(exactPrompt);
         if (Object.keys(nodes).length) this.emit("progress_state", { promptId, nodes });
         break;
       }
@@ -45567,56 +45573,68 @@ function checkSubgraphPortLinks(def, links) {
     }
   }
 }
-function resolveUiInputOrigin(node2, inputSlot, nodeMap, linkMap, setNodeMap, visited = /* @__PURE__ */ new Set()) {
-  const link2 = canvasLinkForInput(node2, inputSlot, linkMap);
-  if (!link2) return null;
-  const linkId = link2.id;
-  const visitKey = `${link2.originNodeId}:${link2.originSlot}`;
-  if (visited.has(visitKey))
-    throw Error(`Canvas link ${linkId} contains a virtual cycle. Correct the connections and export the workflow again.`);
-  visited.add(visitKey);
-  const originNode = nodeMap.get(link2.originNodeId);
-  if (!originNode)
-    throw Error(`Canvas link ${linkId} refers to missing node ${link2.originNodeId}. Export Workflow (API) from ComfyUI to resolve the graph.`);
-  if (originNode.mode === 2) return null;
-  if (originNode.mode === 4) {
-    const outSlot = link2.originSlot;
-    const outputType = originNode.outputs?.[outSlot]?.type;
-    const targetType = nodeMap.get(link2.targetNodeId)?.inputs?.[link2.targetSlot]?.type ?? link2.type;
-    const inputs = originNode.inputs || [];
-    const opposite = inputs[outSlot];
-    const compatible2 = (input2) => socketTypesMatch(input2.type, outputType) && socketTypesMatch(input2.type, targetType);
-    const passIn = targetType === "*" || targetType === "" ? opposite ?? inputs[0] : opposite && compatible2(opposite) ? opposite : inputs.find((i) => i.type === targetType) ?? inputs.find(compatible2);
-    return passIn ? resolveUiInputOrigin(originNode, inputs.indexOf(passIn), nodeMap, linkMap, setNodeMap, visited) : null;
-  }
-  if (originNode.type === "PrimitiveNode") {
-    const widgets = originNode.widgets_values;
-    if (Array.isArray(widgets) && widgets.length)
-      return { kind: "literal", literalValue: widgets[0] };
-    if (workflowObject(widgets)) {
-      if (Object.hasOwn(widgets, "value")) return { kind: "literal", literalValue: widgets.value };
-      const values = Object.values(widgets);
-      if (values.length === 1) return { kind: "literal", literalValue: values[0] };
+function createUiInputResolver(nodeMap, linkMap, setNodeMap) {
+  const resolved = /* @__PURE__ */ new Map();
+  return (node2, inputSlot) => {
+    let link2 = canvasLinkForInput(node2, inputSlot, linkMap);
+    const visited = /* @__PURE__ */ new Set();
+    let result3 = null;
+    while (link2) {
+      const { id: linkId, originNodeId, originSlot, targetNodeId, targetSlot, type } = link2;
+      const cached2 = resolved.get(linkId);
+      if (cached2 !== void 0) {
+        result3 = cached2;
+        break;
+      }
+      if (visited.has(linkId))
+        throw Error(`Canvas link ${linkId} contains a virtual cycle. Correct the connections and export the workflow again.`);
+      visited.add(linkId);
+      const originNode = nodeMap.get(originNodeId);
+      if (!originNode)
+        throw Error(`Canvas link ${linkId} refers to missing node ${originNodeId}. Export Workflow (API) from ComfyUI to resolve the graph.`);
+      if (originNode.mode === 2) break;
+      if (originNode.mode === 4) {
+        const outputType = originNode.outputs?.[originSlot]?.type;
+        const targetType = nodeMap.get(targetNodeId)?.inputs?.[targetSlot]?.type ?? type;
+        const inputs = originNode.inputs || [];
+        const opposite = inputs[originSlot];
+        const compatible2 = (input2) => socketTypesMatch(input2.type, outputType) && socketTypesMatch(input2.type, targetType);
+        const passIn = targetType === "*" || targetType === "" ? opposite ?? inputs[0] : opposite && compatible2(opposite) ? opposite : inputs.find((i) => i.type === targetType) ?? inputs.find(compatible2);
+        link2 = passIn ? canvasLinkForInput(originNode, inputs.indexOf(passIn), linkMap) : void 0;
+        continue;
+      }
+      if (originNode.type === "PrimitiveNode") {
+        const widgets = originNode.widgets_values;
+        if (Array.isArray(widgets) && widgets.length) {
+          result3 = { kind: "literal", literalValue: widgets[0] };
+        } else if (workflowObject(widgets) && Object.hasOwn(widgets, "value")) {
+          result3 = { kind: "literal", literalValue: widgets.value };
+        } else if (workflowObject(widgets) && Object.keys(widgets).length === 1) {
+          result3 = { kind: "literal", literalValue: Object.values(widgets)[0] };
+        } else {
+          throw Error(`Cannot resolve PrimitiveNode ${originNode.id}. Export Workflow (API) from ComfyUI to resolve the widget.`);
+        }
+        break;
+      }
+      if (originNode.type === "Reroute" || originNode.type === "Reroute (rgthree)") {
+        link2 = canvasLinkForInput(originNode, 0, linkMap);
+        continue;
+      }
+      if (originNode.type === "GetNode" || originNode.type === "easy getNode") {
+        const varName = Array.isArray(originNode.widgets_values) ? String(originNode.widgets_values[0] || "") : String(originNode.title || "");
+        const setters = setNodeMap.get(varName) ?? [];
+        if (setters.length !== 1)
+          throw Error(`Workflow node ${originNode.id} (${originNode.type}): "${varName}" has ${setters.length} active setters. Export Workflow (API) from ComfyUI to resolve virtual links.`);
+        link2 = canvasLinkForInput(setters[0], 0, linkMap);
+        if (!link2)
+          throw Error(`Workflow node ${originNode.id} (${originNode.type}): setter "${varName}" has no linked value. Check the source in ComfyUI and export Workflow (API).`);
+        continue;
+      }
+      result3 = { kind: "link", nodeId: originNodeId, slotIndex: originSlot };
+      break;
     }
-    throw Error(`Cannot resolve PrimitiveNode ${originNode.id}. Export Workflow (API) from ComfyUI to resolve the widget.`);
-  }
-  if (originNode.type === "Reroute" || originNode.type === "Reroute (rgthree)") {
-    return resolveUiInputOrigin(originNode, 0, nodeMap, linkMap, setNodeMap, visited);
-  }
-  if (originNode.type === "GetNode" || originNode.type === "easy getNode") {
-    const varName = Array.isArray(originNode.widgets_values) ? String(originNode.widgets_values[0] || "") : String(originNode.title || "");
-    const setters = setNodeMap.get(varName) ?? [];
-    if (setters.length !== 1)
-      throw Error(`Workflow node ${originNode.id} (${originNode.type}): "${varName}" has ${setters.length} active setters. Export Workflow (API) from ComfyUI to resolve virtual links.`);
-    const setterLink = setters[0].inputs?.[0]?.link;
-    if (setterLink == null)
-      throw Error(`Workflow node ${originNode.id} (${originNode.type}): setter "${varName}" has no linked value. Check the source in ComfyUI and export Workflow (API).`);
-    return resolveUiInputOrigin(setters[0], 0, nodeMap, linkMap, setNodeMap, visited);
-  }
-  return {
-    kind: "link",
-    nodeId: String(originNode.id),
-    slotIndex: link2.originSlot
+    for (const linkId of visited) resolved.set(linkId, result3);
+    return result3;
   };
 }
 function isNonExecutableUiNodeType(nodeType) {
@@ -45666,7 +45684,9 @@ function findApiConnectedComponents(apiPrompt) {
 }
 
 // src/workflows/conditioning.ts
+var ZERO_CONDITIONING = "ConditioningZeroOut";
 var conditioningRoutes = new Map([
+  [ZERO_CONDITIONING, [["conditioning"]]],
   ["ConditioningCombine", [["conditioning_1", "conditioning_2"]]],
   ["ConditioningConcat", [["conditioning_to", "conditioning_from"]]],
   ["ConditioningAverage", [["conditioning_to", "conditioning_from"]]],
@@ -45729,7 +45749,6 @@ var coreNonOutput = /* @__PURE__ */ new Set([
   ...textNodes,
   ...primitiveTextNodes,
   ...conditioningRoutes.keys(),
-  "ConditioningZeroOut",
   "KSampler",
   "KSamplerAdvanced",
   "SamplerCustom",
@@ -45766,7 +45785,7 @@ function outputAncestors(g, info) {
 function promptRoleEvidence(g, info) {
   const reachable = outputAncestors(g, info);
   const consumers = Object.entries(g).flatMap(([id2, n]) => !reachable || reachable.has(id2) ? [n] : []);
-  const found = /* @__PURE__ */ new Map(), used = /* @__PURE__ */ new Set();
+  const found = /* @__PURE__ */ new Map(), used = /* @__PURE__ */ new Set(), suppressed = /* @__PURE__ */ new Set();
   const stack = [];
   for (const n of consumers)
     for (const k of ["positive", "negative"]) {
@@ -45791,6 +45810,10 @@ function promptRoleEvidence(g, info) {
     if (!n?.inputs)
       continue;
     const addRole = (nodeId) => {
+      if (role === "zeroed") {
+        suppressed.add(nodeId);
+        return;
+      }
       const roles = found.get(nodeId) ?? /* @__PURE__ */ new Set();
       roles.add(role);
       found.set(nodeId, roles);
@@ -45807,11 +45830,11 @@ function promptRoleEvidence(g, info) {
     } else {
       for (const field2 of conditioningRoutes.get(n.class_type)?.[slot] ?? []) {
         const link2 = n.inputs[field2];
-        if (isApiLink(link2)) stack.push([link2[0], link2[1], role]);
+        if (isApiLink(link2)) stack.push([link2[0], link2[1], n.class_type === ZERO_CONDITIONING ? "zeroed" : role]);
       }
     }
   }
-  return { roles: found, outputReachable: reachable };
+  return { roles: found, outputReachable: reachable, suppressed };
 }
 function promptRoles(g, info) {
   return promptRoleEvidence(g, info).roles;
@@ -50317,6 +50340,16 @@ var clone2 = (x) => structuredClone(x);
 var done = (s) => ["succeeded", "failed", "cancelled"].includes(s);
 var active = (s) => !done(s.job.status);
 var delay2 = (ms) => new Promise((r) => setTimeout(r, ms));
+function waitForCaller(operation, stop) {
+  if (!stop) return operation;
+  let abort;
+  return new Promise((resolve2, reject) => {
+    abort = () => reject(stop.reason);
+    stop.addEventListener("abort", abort, { once: true });
+    if (stop.aborted) abort();
+    operation.then(resolve2, reject);
+  }).finally(() => stop.removeEventListener("abort", abort));
+}
 var RECOVERY_HISTORY_LIMIT = 4;
 var ARCHIVE_HISTORY_LIMIT = 2;
 var ARCHIVE_BATCH = 16;
@@ -50641,18 +50674,24 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
       clearTimeout(this.reconnect);
       this.reconnect = void 0;
     }
-    const u = new URL("/ws", this.base);
+    return this.attachWs(this.createWs(this.base));
+  }
+  createWs(base) {
+    const u = new URL("/ws", base);
     u.protocol = "ws:";
     u.searchParams.set("clientId", this.store.clientId);
-    const sock = new wrapper_default(u, {
+    return new wrapper_default(u, {
       followRedirects: false,
       perMessageDeflate: false,
       maxPayload: Math.max(2 * 1024 * 1024, this.maxPreview + 65544),
       handshakeTimeout: this.wsMs
     });
+  }
+  attachWs(sock, opened = false) {
+    this.auto = true;
     this.socket = sock;
     const p = new Promise((resolve2, reject) => {
-      sock.once("open", () => {
+      const start = () => {
         if (this.socket !== sock || this.closed) {
           sock.terminate();
           reject(Error("Connection superseded."));
@@ -50673,7 +50712,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
         void this.recover().catch(() => {
         });
         resolve2();
-      });
+      };
       sock.on("pong", () => {
         if (this.socket === sock) this.alive = true;
       });
@@ -50702,6 +50741,8 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
           }
         }
       });
+      if (opened) start();
+      else sock.once("open", start);
     });
     this.opening = p;
     p.finally(() => {
@@ -50710,8 +50751,74 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
     });
     return p;
   }
-  async connect(baseUrl) {
+  switchBase(target) {
+    const old2 = this.socket;
+    this.socket = void 0;
+    this.opening = void 0;
+    old2?.terminate();
+    clearInterval(this.pulse);
+    this.pulse = void 0;
+    clearTimeout(this.reconnect);
+    this.reconnect = void 0;
+    this.recoveryAbort.abort();
+    this.recoveryAbort = new AbortController();
+    this.resetReconnectRecovery();
+    this.early.clear();
+    this.base = target;
+    this.nodeCache = void 0;
+    this.nodeFlight = void 0;
+    this.queueRemaining = void 0;
+    this.lastEventAt = void 0;
+    this.lastError = void 0;
+  }
+  /** The caller's durable settings are authoritative even when that device has gone offline. */
+  restoreEndpoint(baseUrl) {
+    const target = loopbackBase(baseUrl);
+    if (target === this.base) return;
+    this.switchBase(target);
+    this.emit("connection", this.connection());
+    if (!this.shutdownAdmission.signal.aborted) this.schedule(0);
+  }
+  stageEndpoint(target, verify, signal) {
+    signal.throwIfAborted();
+    const candidate = this.createWs(target);
+    return new Promise((resolve2, reject) => {
+      const clear = () => {
+        signal.removeEventListener("abort", abort);
+        candidate.off("error", error62);
+        candidate.off("close", close);
+        candidate.off("open", adopt);
+      };
+      const fail2 = (cause) => {
+        clear();
+        candidate.on("error", () => {
+        });
+        candidate.terminate();
+        reject(cause);
+      };
+      const abort = () => fail2(signal.reason);
+      const error62 = (cause) => fail2(Error("WebSocket unavailable: " + safeError(cause.message)));
+      const close = () => fail2(Error("Comfy WebSocket closed."));
+      const adopt = () => {
+        try {
+          verify();
+        } catch (e) {
+          fail2(e);
+          return;
+        }
+        clear();
+        this.switchBase(target);
+        this.attachWs(candidate, true).then(resolve2, reject);
+      };
+      signal.addEventListener("abort", abort, { once: true });
+      candidate.once("error", error62);
+      candidate.once("close", close);
+      candidate.once("open", adopt);
+    });
+  }
+  async connect(baseUrl, signal) {
     this.enforceOpen();
+    signal?.throwIfAborted();
     const before = this.base;
     const selection = this.recoveryAbort.signal;
     const target = baseUrl ? loopbackBase(baseUrl) : before;
@@ -50722,43 +50829,43 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
         throw Error("An unfinished job is bound to the current ComfyUI server.");
     };
     if (target !== before) permitSwitch();
-    await this.systemInfoAt(target, selection);
-    this.enforceOpen();
-    if (selection.aborted || before !== this.base) throw Error("ComfyUI connection changed during verification.");
+    const stop = AbortSignal.any(signal ? [selection, this.shutdownAdmission.signal, signal] : [selection, this.shutdownAdmission.signal]);
+    await this.systemInfoAt(target, stop);
+    const verify = () => {
+      this.enforceOpen();
+      if (selection.aborted || before !== this.base) throw Error("ComfyUI connection changed during verification.");
+      stop.throwIfAborted();
+    };
+    verify();
     if (target !== before) {
       permitSwitch();
-      const old2 = this.socket;
-      this.socket = void 0;
-      this.opening = void 0;
-      old2?.terminate();
-      clearInterval(this.pulse);
-      if (this.reconnect) clearTimeout(this.reconnect);
-      this.reconnect = void 0;
-      this.recoveryAbort.abort();
-      this.recoveryAbort = new AbortController();
-      this.resetReconnectRecovery();
-      this.early.clear();
-      this.base = target;
-      this.nodeCache = void 0;
-      this.nodeFlight = void 0;
-      this.queueRemaining = void 0;
+      await this.stageEndpoint(target, () => {
+        verify();
+        permitSwitch();
+      }, stop);
+      return this.connection();
     }
     const alreadyConnected = this.socket?.readyState === wrapper_default.OPEN;
-    await this.ensureWs();
-    if (alreadyConnected) await this.recover();
+    await waitForCaller(this.ensureWs(), stop);
+    if (alreadyConnected) await waitForCaller(this.recover(), stop);
+    verify();
     return this.connection();
   }
-  async detect(ports) {
+  async detect(ports, signal) {
     ports ??= [.../* @__PURE__ */ new Set([...readPortLocks().map((x) => x.port).filter((p) => ![8188, 8e3, 8189, 8190].includes(p))])].slice(0, 4).concat([8188, 8e3, 8189, 8190]);
     this.enforceOpen();
+    const stop = signal ? AbortSignal.any([signal, this.shutdownAdmission.signal]) : this.shutdownAdmission.signal;
+    stop.throwIfAborted();
     if (!Array.isArray(ports) || !ports.length || ports.length > 8 || ports.some((p) => !Number.isInteger(p) || p < 1 || p > 65535))
       throw Error("Specify up to 8 local TCP ports.");
     for (const p of new Set(ports)) {
       const b = "http://127.0.0.1:" + p;
       try {
-        const x = await json(b, "/system_stats", {}, Math.min(1200, this.httpMs), 1024 * 1024);
-        if (hasComfySystemStats(x)) return await this.connect(b);
+        const x = await json(b, "/system_stats", { signal: stop }, Math.min(1200, this.httpMs), 1024 * 1024);
+        stop.throwIfAborted();
+        if (hasComfySystemStats(x)) return await this.connect(b, stop);
       } catch {
+        stop.throwIfAborted();
       }
     }
     throw Error("No local ComfyUI HTTP + WebSocket service found on the selected ports.");
@@ -50801,22 +50908,9 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
       }).catch(() => {
       });
     }
-    const flight = this.nodeFlight;
-    if (!signal) return clone2(await flight);
-    let onAbort = () => {
-    };
-    try {
-      const catalog = await new Promise((resolve2, reject) => {
-        onAbort = () => reject(signal.reason);
-        signal.addEventListener("abort", onAbort, { once: true });
-        if (signal.aborted) onAbort();
-        flight.then(resolve2, reject);
-      });
-      signal.throwIfAborted();
-      return clone2(catalog);
-    } finally {
-      signal.removeEventListener("abort", onAbort);
-    }
+    const catalog = await waitForCaller(this.nodeFlight, signal);
+    signal?.throwIfAborted();
+    return clone2(catalog);
   }
   async listModels(folder, signal) {
     if (folder !== void 0 && !safePart(folder)) throw Error("Invalid model folder.");
@@ -52399,15 +52493,16 @@ var Runtime = class {
     try {
       return await fn();
     } catch (e) {
-      if (s.engine.connection().baseUrl !== old2) await s.engine.connect(old2).catch(() => {
-      });
+      if (s.engine.connection().baseUrl !== old2) s.engine.restoreEndpoint(old2);
       throw e;
     }
   }
-  async live(s) {
+  async live(s, signal) {
+    signal?.throwIfAborted();
     const c = s.engine.connection();
     if (!c.connected || c.baseUrl !== s.state.settings.baseUrl)
-      await s.engine.connect(s.state.settings.baseUrl);
+      await s.engine.connect(s.state.settings.baseUrl, signal);
+    signal?.throwIfAborted();
   }
   pinnedHttp(s) {
     if (s.engine.connection().baseUrl !== safeURL(s.state.settings.baseUrl))
@@ -52690,9 +52785,13 @@ var Runtime = class {
         const old2 = s.state.settings.baseUrl, target = a.url ? safeURL(a.url) : old2, hasJobs = s.engine.hasJobs(s.key);
         if (hasJobs && target !== old2) fail("\u5DE5\u4F5C\u5BA4\u5DF2\u6709\u4EFB\u52A1\uFF0C\u4E0D\u80FD\u6539\u7ED1\u7AEF\u70B9\uFF1B\u8BF7\u521B\u5EFA\u65B0\u5DE5\u4F5C\u5BA4\u3002");
         const con = await this.changeEndpoint(s, async () => {
-          const connected = await (a.detect && !hasJobs ? s.engine.detect() : s.engine.connect(target));
+          const connected = await (a.detect && !hasJobs ? s.engine.detect(void 0, signal) : s.engine.connect(target, signal));
+          signal?.throwIfAborted();
           if (connected.baseUrl !== old2)
-            await this.persist(s, { settings: { ...s.state.settings, baseUrl: connected.baseUrl }, uploaded: [] });
+            await this.persist(s, (current) => {
+              signal?.throwIfAborted();
+              return { settings: { ...current.settings, baseUrl: connected.baseUrl }, uploaded: [] };
+            });
           return connected;
         });
         this.bump(s);
@@ -52764,7 +52863,7 @@ var Runtime = class {
         if (method === "run_workflow") {
           const prior = this.replay(s, a.idempotencyKey, a.workflowId, overrides2);
           if (prior) return { job: this.job(s, prior) };
-          await this.live(s);
+          await this.live(s, signal);
         }
         const { w, p, graph: graph2, v, effective } = await this.prepare(s, a.workflowId, overrides2, signal);
         if (method === "validate_workflow") return s.engine.connection().connected ? { ...v } : {
@@ -52877,7 +52976,7 @@ var Runtime = class {
           fail("\u4EC5\u5BF9\u5DF2\u5931\u8D25\u6216\u53D6\u6D88\u7684\u5DE5\u4F5C\u6D41\u91CD\u8BD5\uFF1B\u6210\u529F\u4EFB\u52A1\u8BF7\u660E\u786E\u53D1\u8D77\u4E00\u6B21\u65B0\u7684 run\u3002");
         const prior = this.replay(s, a.idempotencyKey, old2.workflowId, old2.params ?? {}, old2.id);
         if (prior) return { job: this.job(s, prior) };
-        await this.live(s);
+        await this.live(s, signal);
         const { p, v, graph: graph2, effective } = await this.prepare(s, old2.workflowId, old2.params || {}, signal);
         if (!v.valid || !v.liveValidated)
           fail("\u5F53\u524D\u672C\u673A\u7B56\u7565\u6216\u8282\u70B9\u76EE\u5F55\u672A\u901A\u8FC7\u91CD\u65B0\u9A8C\u8BC1\uFF1A" + v.errors.slice(0, 5).join("\uFF1B"));
@@ -52965,8 +53064,16 @@ var Runtime = class {
           fail("\u4E0A\u4F20\u5185\u5BB9\u8FC7\u5927\u6216\u5E76\u975E\u6709\u6548 base64");
         const b = Buffer.from(a.data, "base64");
         if (!b.length || b.length > 8 * 1024 * 1024) fail("\u6587\u4EF6\u5FC5\u987B\u5927\u4E8E\u96F6\u4E14\u4E0D\u8D85\u8FC7 8 MiB");
-        await this.live(s);
-        if (this.closing || signal?.aborted) fail("\u4E0A\u4F20\u5728\u53D1\u9001\u524D\u5DF2\u505C\u6B62\uFF1B\u672A\u4E0A\u4F20\u6587\u4EF6\u3002");
+        const confirmUploadActive = () => {
+          if (this.closing || signal?.aborted) fail("\u4E0A\u4F20\u5728\u53D1\u9001\u524D\u5DF2\u505C\u6B62\uFF1B\u672A\u4E0A\u4F20\u6587\u4EF6\u3002");
+        };
+        try {
+          await this.live(s, signal);
+        } catch (e) {
+          confirmUploadActive();
+          throw e;
+        }
+        confirmUploadActive();
         const baseUrl = s.state.settings.baseUrl;
         const sent = (async () => {
           const uploaded = await s.engine.uploadMedia({ filename: a.filename, bytes: b, mime: a.mime }, signal);
@@ -53083,8 +53190,11 @@ var Runtime = class {
           if (stagedVote.clearLegacy) patch.armed = {};
         }
         await this.changeEndpoint(s, async () => {
-          if (cfg.baseUrl !== before) await s.engine.connect(cfg.baseUrl);
-          await this.persist(s, patch);
+          if (cfg.baseUrl !== before) await s.engine.connect(cfg.baseUrl, signal);
+          await this.persist(s, () => {
+            signal?.throwIfAborted();
+            return patch;
+          });
         });
         this.bump(s, true);
         return { settings: await this.settings(s), requestTimeoutApplies: "next coordinator start" };
@@ -55990,8 +56100,17 @@ var isEdgeSaveProof = (value) => typeof value === "string" && value.length === 1
 var sameDigest = (a, b) => timingSafeEqual4(Buffer.from(a, "hex"), Buffer.from(b, "hex"));
 function edgeSaveProofs() {
   const key2 = randomBytes9(32);
-  const signature = (intent, expires, evidence2) => createHmac5("sha256", key2).update(JSON.stringify([
-    "reviewed-edge-save/v1",
+  const selections = /* @__PURE__ */ new WeakMap();
+  function selectionKey(lifetime) {
+    let secret = selections.get(lifetime);
+    if (!secret) {
+      secret = randomBytes9(32);
+      selections.set(lifetime, secret);
+    }
+    return secret;
+  }
+  const signature = (intent, expires, evidence2) => createHmac5("sha256", selectionKey(intent.lifetime)).update(JSON.stringify([
+    "reviewed-edge-save/v2",
     intent.contextId,
     intent.endpoint,
     intent.epoch,
@@ -56016,7 +56135,7 @@ function edgeSaveProofs() {
     return { proof: `${expires}.${evidence2}.${signature(intent, expires, evidence2)}`, expiresAt: new Date(expires).toISOString() };
   }
   function authenticate(token, intent, now = Date.now()) {
-    if (!isEdgeSaveProof(token)) return;
+    if (intent.lifetime.aborted || !isEdgeSaveProof(token)) return;
     const [, stamp, evidence2, mac4] = proofPattern.exec(token);
     const expires = Number(stamp);
     if (expires <= now || expires > now + ttlMs || !sameDigest(mac4, signature(intent, expires, evidence2))) return;
@@ -56920,6 +57039,7 @@ function convertWorkflowToApi(rawWorkflow, objectInfo) {
     }
   }
   const linkMap = indexUiLinks(graph2);
+  const resolveUiInputOrigin = createUiInputResolver(nodeMap, linkMap, setNodeMap);
   const apiPrompt = {};
   for (const node2 of graph2.nodes || []) {
     if (node2.mode === 2 || node2.mode === 4) continue;
@@ -56962,7 +57082,7 @@ function convertWorkflowToApi(rawWorkflow, objectInfo) {
       if (typeof inp.name !== "string" || !inp.name || linkedNames.has(inp.name))
         throw apiExportRequired(node2, "linked sockets do not identify distinct executable input names");
       linkedNames.add(inp.name);
-      const origin = resolveUiInputOrigin(node2, slot, nodeMap, linkMap, setNodeMap);
+      const origin = resolveUiInputOrigin(node2, slot);
       if (!origin) continue;
       if (origin.kind === "literal") {
         inputs[inp.name] = origin.literalValue;
@@ -57062,7 +57182,7 @@ function activePromptBindings(graph2, roles) {
 function resolvePromptAliases(graph2, specs2, overrides2, objectInfo) {
   const requested = Object.keys(overrides2).filter(isWorkflowPromptAlias);
   if (!requested.length) return overrides2;
-  const { roles, outputReachable } = promptRoleEvidence(graph2, objectInfo);
+  const { roles, outputReachable, suppressed } = promptRoleEvidence(graph2, objectInfo);
   const bindings = activePromptBindings(graph2, roles);
   const values = { ...overrides2 };
   for (const key2 of requested) {
@@ -57072,7 +57192,7 @@ function resolvePromptAliases(graph2, specs2, overrides2, objectInfo) {
       const fallback = storedAlias ?? (key2 === "prompt" ? specs2.find((spec) => spec.kind === "positive_prompt") : void 0);
       const expectedRole = key2.startsWith("negative_") ? "negative" : "positive";
       const traced = fallback && roles.get(fallback.nodeId);
-      if (fallback && (outputReachable && !outputReachable.has(fallback.nodeId) || traced?.size && !traced.has(expectedRole)))
+      if (fallback && (outputReachable && !outputReachable.has(fallback.nodeId) || suppressed.has(fallback.nodeId) && !traced?.size || traced?.size && !traced.has(expectedRole)))
         throw Error("\u63D0\u793A\u8BCD\u522B\u540D\u672A\u6307\u5411\u4F5C\u7528\u4E8E\u8F93\u51FA\u7684\u5BF9\u5E94\u63D0\u793A\u8BCD\u8F93\u5165\u3002\u8BF7\u6838\u5BF9\u8FDE\u7EBF\uFF0C\u6216\u4F7F\u7528\u786E\u5207\u7684\u8282\u70B9 ID.\u8F93\u5165\u540D\u3002");
       continue;
     }
@@ -57096,7 +57216,7 @@ function resolvePromptAliases(graph2, specs2, overrides2, objectInfo) {
 function extractWorkflowParams(apiPrompt, objectInfo) {
   const params = [];
   const loadArea = [];
-  const { roles, outputReachable } = promptRoleEvidence(apiPrompt, objectInfo);
+  const { roles, outputReachable, suppressed } = promptRoleEvidence(apiPrompt, objectInfo);
   const promptBindings = activePromptBindings(apiPrompt, roles);
   let imgIdx = 0;
   let vidIdx = 0;
@@ -57163,7 +57283,7 @@ function extractWorkflowParams(apiPrompt, objectInfo) {
         if (typeof inputs[field2] !== "string") continue;
         const preferred = promptKey(isNegative, linkedPrompt ? "text" : field2);
         params.push({
-          key: claimKey(preferred, nodeId, field2, outputReachable !== void 0 && !outputReachable.has(nodeId) || (promptBindings.get(preferred)?.length ?? 0) > (role ? 1 : 0)),
+          key: claimKey(preferred, nodeId, field2, outputReachable !== void 0 && !outputReachable.has(nodeId) || suppressed.has(nodeId) && !role || (promptBindings.get(preferred)?.length ?? 0) > (role ? 1 : 0)),
           label: `${role?.size === 2 ? "Shared Positive/Negative" : isNegative ? "Negative" : "Positive"} Prompt (${field2})`,
           labelZh: role?.size === 2 ? "\u6B63\u53CD\u5171\u7528\u63D0\u793A\u8BCD" : isNegative ? "\u53CD\u5411\u63D0\u793A\u8BCD" : "\u6B63\u5411\u63D0\u793A\u8BCD",
           kind,
@@ -61108,6 +61228,15 @@ function registerComfyTools(server, ctx) {
     }
   };
   const editorRevisionKey = randomBytes10(32);
+  const catalogueKeys = /* @__PURE__ */ new WeakMap();
+  function catalogueKey(selection) {
+    let key2 = catalogueKeys.get(selection);
+    if (!key2) {
+      key2 = randomBytes10(32);
+      catalogueKeys.set(selection, key2);
+    }
+    return key2;
+  }
   const checkCurrent = (serial) => {
     if (serial !== epoch.value) throw Error("\u8FDE\u63A5\u9009\u62E9\u5DF2\u88AB\u8F83\u65B0\u7684\u64CD\u4F5C\u53D6\u4EE3\uFF1B\u672A\u6539\u52A8\u7AEF\u70B9\u3002");
   };
@@ -61274,7 +61403,7 @@ function registerComfyTools(server, ctx) {
       signal.throwIfAborted();
       const wf = pinnedWorkflow(ctx.store, expected, workflowId, false, false);
       const identity2 = { ok: true, id: wf.id, updatedAt: wf.updatedAt };
-      const catalogueToken = (scope, evidence) => createHmac9("sha256", editorRevisionKey).update(JSON.stringify([wf.id, wf.updatedAt, scope, evidence])).digest("hex");
+      const catalogueToken = (key2, scope, evidence) => createHmac9("sha256", key2).update(JSON.stringify([wf.id, wf.updatedAt, scope, evidence])).digest("hex");
       if (view.kind === "parameters") {
         const parameterPage = workflowEditorParameterPage(wf.params, { ...view, kind: view.parameterKind }, void 0, wf.apiPrompt);
         const loadArea = wf.loadArea.slice(0, 32).flatMap(({ slotId, mediaType, label, nodeId, nodeType, inputName }) => [slotId, nodeId, nodeType, inputName].every((s) => typeof s === "string" && s.length <= 160 && s.length > 0) ? [{ slotId, mediaType, label: String(label ?? "").slice(0, 100), nodeId, nodeType, inputName }] : []);
@@ -61290,33 +61419,37 @@ function registerComfyTools(server, ctx) {
         assertWorkflowRevision(ctx.store, expected, wf.id);
         return jsonTextResult({ ...identity2, value, parameter });
       }
-      const serial = epoch.value;
+      const target = readbackSelection();
       if (view.kind === "choices") {
         const param = wf.params.find((p) => p.key === view.key);
         if (!param) return fail2("WORKFLOW_EDITOR_PARAMETER_UNAVAILABLE", "\u5DE5\u4F5C\u6D41\u4E2D\u6CA1\u6709\u6B64\u7CBE\u786E\u53EF\u7F16\u8F91\u53C2\u6570\u3002\u8BF7\u91CD\u65B0\u8BFB\u53D6\u53C2\u6570\u9875\u3002");
-        const exact = view.live && param.kind !== "positive_prompt" && param.kind !== "negative_prompt" && typeof param.nodeType === "string" && param.nodeType.length <= 160 ? await ctx.client.getObjectInfo(param.nodeType).catch(() => void 0) : void 0;
+        const exact = view.live && param.kind !== "positive_prompt" && param.kind !== "negative_prompt" && typeof param.nodeType === "string" && param.nodeType.length <= 160 ? await ctx.client.getObjectInfo(param.nodeType, target.signal(signal)).catch(() => void 0) : void 0;
         signal.throwIfAborted();
-        checkCurrent(serial);
+        if (view.live && target.changed()) return target.staleReply();
         assertWorkflowRevision(ctx.store, expected, wf.id);
         const choicePage = workflowEditorChoices(wf.params, view.key, view, exact, wf.apiPrompt);
         if (!choicePage) return fail2("WORKFLOW_EDITOR_PARAMETER_UNAVAILABLE", "\u5DE5\u4F5C\u6D41\u4E2D\u6CA1\u6709\u6B64\u7CBE\u786E\u53EF\u7F16\u8F91\u53C2\u6570\u3002\u8BF7\u91CD\u65B0\u8BFB\u53D6\u53C2\u6570\u9875\u3002");
         const info2 = choicePage.source === "live" && exact && Object.hasOwn(exact, param.nodeType) ? exact[param.nodeType] : void 0;
-        const revision2 = catalogueToken(["choices", view.key, choicePage.source, view.live === true, view.live ? serial : 0], info2 ?? null);
+        const revision2 = catalogueToken(
+          view.live ? catalogueKey(target.selection) : editorRevisionKey,
+          ["choices", view.key, choicePage.source, view.live === true, view.live ? target.serial : 0],
+          info2 ?? null
+        );
         if (view.revision && view.revision !== revision2) return fail2("WORKFLOW_EDITOR_CATALOG_CHANGED", "\u6B64\u53C2\u6570\u7684\u9009\u9879\u5DF2\u53D8\u5316\uFF0C\u672A\u5408\u5E76\u65E7\u9875\u3002\u8BF7\u4ECE\u7B2C\u4E00\u9875\u91CD\u65B0\u8BFB\u53D6\u3002");
-        return jsonTextResult({ ...identity2, choicePage: { ...choicePage, revision: revision2 } });
+        return jsonTextResult({ ...identity2, ...view.live ? { comfyUrl: target.endpoint } : {}, choicePage: { ...choicePage, revision: revision2 } });
       }
-      const info = await ctx.client.getObjectInfo().catch(() => void 0);
+      const info = await ctx.client.getObjectInfo(void 0, target.signal(signal)).catch(() => void 0);
       signal.throwIfAborted();
-      checkCurrent(serial);
+      if (target.changed()) return target.staleReply();
       assertWorkflowRevision(ctx.store, expected, wf.id);
       const available = !!info && typeof info === "object" && !Array.isArray(info) && Object.keys(info).length > 0;
       const outputNodes = available ? listOutputNodes(wf.apiPrompt, info) : [];
       const offset = view.offset ?? 0, limit = view.limit ?? 24;
       const window = outputNodes.slice(offset, offset + limit);
       const items = window.filter(({ id: id2 }) => safePlanNodeId.test(id2)).map(({ id: id2, title }) => ({ id: id2, title: String(title).slice(0, 160) }));
-      const revision = catalogueToken(["outputs", serial, available], outputNodes);
+      const revision = catalogueToken(catalogueKey(target.selection), ["outputs", target.serial, available], outputNodes);
       if (view.revision && view.revision !== revision) return fail2("WORKFLOW_EDITOR_CATALOG_CHANGED", "\u6B64\u8BBE\u5907\u7684\u8F93\u51FA\u8282\u70B9\u76EE\u5F55\u5DF2\u53D8\u5316\u3002\u8BF7\u4ECE\u7B2C\u4E00\u9875\u91CD\u65B0\u8BFB\u53D6\u3002");
-      return jsonTextResult({ ...identity2, outputPage: {
+      return jsonTextResult({ ...identity2, comfyUrl: target.endpoint, outputPage: {
         total: outputNodes.length,
         offset,
         limit,
@@ -61332,10 +61465,10 @@ function registerComfyTools(server, ctx) {
     }
   }
   const verifiedGraph = async (graph2, notice) => {
-    const { url: url2, serial, info } = notice;
+    const { target, info } = notice;
     const inspected = validateWorkflow2(graph2, info);
-    const policy = await checkNativeNodePolicy(inspected.apiPrompt, info.objectInfo, url2, { mediaInputs: [...ctx.client.recentInputMedia(callScope()?.contextId), ...notice.mediaInputs ?? []] });
-    if (serial !== epoch.value || url2 !== ctx.client.getBaseUrl()) throw Error("\u6838\u5BF9\u5DE5\u4F5C\u6D41\u671F\u95F4\u8FDE\u63A5\u5DF2\u5207\u6362\uFF1B\u672A\u63D0\u4EA4\u3002");
+    const policy = await checkNativeNodePolicy(inspected.apiPrompt, info.objectInfo, target.endpoint, { mediaInputs: [...ctx.client.recentInputMedia(callScope()?.contextId), ...notice.mediaInputs ?? []] });
+    if (target.changed()) throw Error("\u6838\u5BF9\u5DE5\u4F5C\u6D41\u671F\u95F4\u8FDE\u63A5\u5DF2\u5207\u6362\uFF1B\u672A\u63D0\u4EA4\u3002");
     return {
       ...inspected,
       valid: inspected.valid && !inspected.missingModels.length && policy.valid && policy.liveValidated,
@@ -61344,7 +61477,7 @@ function registerComfyTools(server, ctx) {
       issues: [...inspected.issues.map((i) => i.code === "MISSING_MODEL" ? { ...i, severity: "error" } : i), ...policy.errors.map((message) => ({ severity: "error", code: "LOCAL_POLICY", message })), ...policy.warnings.map((message) => ({ severity: "warning", code: "LOCAL_POLICY", message }))]
     };
   };
-  const revisionScopeForConnections = (id2, updatedAt, serial, endpoint, wantCatalog) => createHmac9("sha256", editorRevisionKey).update(JSON.stringify(["workflow-connections", id2, updatedAt, serial, endpoint, wantCatalog])).digest("hex");
+  const revisionScopeForConnections = (id2, updatedAt, target, wantCatalog) => createHmac9("sha256", wantCatalog ? catalogueKey(target.selection) : editorRevisionKey).update(JSON.stringify(["workflow-connections", id2, updatedAt, target.serial, target.endpoint, wantCatalog])).digest("hex");
   async function durableEdgeDraft(proposedGraph, catalog, endpoint, id2, name) {
     let draft;
     try {
@@ -61372,14 +61505,14 @@ function registerComfyTools(server, ctx) {
     const scope = callScope();
     if (!scope || scope.ownerAvailable === false)
       return failEdgeSave("WORKFLOW_EDGE_VARIANT_OWNER_REQUIRED", "\u6B64\u4E0A\u4E0B\u6587\u6CA1\u6709\u5DF2\u6388\u6743\u7684\u5DE5\u4F5C\u6D41\u4FDD\u5B58\u8EAB\u4EFD\u3002");
-    const serial = epoch.value, endpoint = ctx.client.getBaseUrl();
-    const intent = { ...args, contextId: scope.contextId, endpoint, epoch: serial };
+    const target = readbackSelection(), { serial, endpoint } = target;
+    const intent = { ...args, contextId: scope.contextId, endpoint, epoch: serial, lifetime: target.selection };
     const receipt = edgeReceipts.authenticate(args.proof, intent);
     if (!receipt) return failEdgeSave("WORKFLOW_EDGE_VARIANT_PROOF_INVALID", "\u9884\u6F14\u51ED\u636E\u5DF2\u8FC7\u671F\u3001\u4E0D\u5C5E\u4E8E\u5F53\u524D\u4E0A\u4E0B\u6587\u6216\u4E0E\u6B64\u8BF7\u6C42\u4E0D\u7B26\uFF1B\u8BF7\u91CD\u65B0\u9884\u6F14\u8BE5\u8FDE\u7EBF\u3002");
     let deviceChanged = false, expired = false, commitStarted = false;
     const fence = () => {
       signal.throwIfAborted();
-      if (serial !== epoch.value || endpoint !== ctx.client.getBaseUrl()) {
+      if (target.changed()) {
         deviceChanged = true;
         throw Error("edge save device changed");
       }
@@ -61391,7 +61524,7 @@ function registerComfyTools(server, ctx) {
     try {
       fence();
       const saved = pinnedWorkflow(ctx.store, args.expectedSourceUpdatedAt, args.sourceWorkflowId, false, false);
-      const catalogue = catalogFrom({ objectInfo: await ctx.client.getObjectInfo().catch(() => void 0) });
+      const catalogue = catalogFrom({ objectInfo: await ctx.client.getObjectInfo(void 0, target.signal(signal)).catch(() => void 0) });
       fence();
       assertWorkflowRevision(ctx.store, saved.updatedAt, saved.id);
       if (!catalogue) return failEdgeSave("WORKFLOW_EDGE_VARIANT_CATALOG_UNAVAILABLE", "\u5F53\u524D\u8BBE\u5907\u76EE\u5F55\u4E0D\u53EF\u6838\u5BF9\uFF1B\u672A\u4FDD\u5B58\u65B0\u526F\u672C\u3002");
@@ -61401,7 +61534,7 @@ function registerComfyTools(server, ctx) {
         sourceNodeId: args.sourceNodeId,
         sourceSlot: args.sourceSlot,
         expectedRevision: args.expectedConnectionRevision,
-        revisionScope: revisionScopeForConnections(saved.id, saved.updatedAt, serial, endpoint, true)
+        revisionScope: revisionScopeForConnections(saved.id, saved.updatedAt, target, true)
       });
       if (!proposal.ok) return failEdgeSave("WORKFLOW_EDGE_VARIANT_EVIDENCE_CHANGED", "\u65E0\u6CD5\u91CD\u65B0\u6838\u5BF9\u5DF2\u9884\u6F14\u7684\u8FDE\u7EBF\uFF1B\u8BF7\u91CD\u65B0\u8BFB\u53D6\u5019\u9009\u5E76\u9884\u6F14\u3002");
       const checked = await durableEdgeDraft(proposal.proposedGraph, catalogue, endpoint, args.destinationWorkflowId, args.destinationName);
@@ -61457,7 +61590,7 @@ function registerComfyTools(server, ctx) {
     const checked = [];
     for (const entry of rows) {
       signal?.throwIfAborted();
-      checkCurrent(note.serial);
+      if (live && note.target.changed()) throw Error("\u6838\u5BF9\u5DE5\u4F5C\u6D41\u671F\u95F4\u8FDE\u63A5\u5DF2\u5207\u6362\uFF1B\u672A\u63D0\u4EA4\u3002");
       checked.push({ ...entry, ...live && entry.effective ? { validation: await verifiedGraph(entry.effective, note) } : {} });
       signal?.throwIfAborted();
     }
@@ -61465,7 +61598,7 @@ function registerComfyTools(server, ctx) {
   }
   async function validateNativeWorkflow(args, signal) {
     const { workflowId, workflowJson, outputNodes, checkRemoteServer = true, includePlan, expectedWorkflowUpdatedAt, includeNodeCandidates } = args;
-    const endpoint = ctx.client.getBaseUrl();
+    const target = readbackSelection(), { endpoint } = target;
     const mismatch = endpointMismatch(args.expectedComfyUrl, endpoint);
     if (mismatch) return {
       ...mismatch,
@@ -61501,10 +61634,25 @@ function registerComfyTools(server, ctx) {
       return { valid: false, staticValid: false, liveValidated: false, issues: [variantIssue("INVALID_LOAD_AREA", error62)] };
     }
     const mediaInputs = mediaPlan.flatMap((item) => item.media ? [item.media] : []);
-    const note = { url: endpoint, serial: epoch.value, info: {}, mediaInputs };
-    if (checkRemoteServer) note.info = await gatherAnalyzeContextForWorkflow(ctx.client, raw, signal);
+    const stale = () => ({
+      code: "COMFY_READBACK_CHANGED",
+      error: "\u6821\u9A8C\u671F\u95F4\u8BBE\u5907\u9009\u62E9\u5DF2\u53D8\u5316\uFF1B\u8BF7\u6838\u5BF9\u8BBE\u5907\u540E\u91CD\u65B0\u6821\u9A8C\u3002",
+      expectedComfyUrl: endpoint,
+      currentComfyUrl: ctx.client.getBaseUrl(),
+      valid: false,
+      staticValid: false,
+      liveValidated: false,
+      issues: [variantIssue("COMFY_READBACK_CHANGED", "\u6821\u9A8C\u671F\u95F4\u8BBE\u5907\u9009\u62E9\u5DF2\u53D8\u5316\u3002")]
+    });
+    const readSignal = target.signal(signal);
+    const info = checkRemoteServer ? await gatherAnalyzeContextForWorkflow(ctx.client, raw, readSignal).catch((error62) => {
+      signal.throwIfAborted();
+      if (!target.changed()) throw error62;
+      return {};
+    }) : {};
+    const note = { target, info, mediaInputs };
     signal.throwIfAborted();
-    if (note.serial !== epoch.value || note.url !== ctx.client.getBaseUrl()) throw Error("\u6838\u5BF9\u5DE5\u4F5C\u6D41\u671F\u95F4\u8FDE\u63A5\u5DF2\u5207\u6362\uFF1B\u8BF7\u91CD\u65B0\u6821\u9A8C\u5F53\u524D\u8BBE\u5907\u3002");
+    if (checkRemoteServer && target.changed()) return stale();
     const catalog = catalogFrom(note.info);
     let base, format;
     try {
@@ -61521,7 +61669,12 @@ function registerComfyTools(server, ctx) {
     }
     const specs2 = saved?.params ?? extractWorkflowParams(base, catalog).params;
     const prepared = prepareWorkflowVariants(base, specs2, args, catalog, Object.fromEntries(mediaPlan.map((item) => [item.slot, item.value])));
-    const rows = await checkVariants(prepared.rows, note, checkRemoteServer, signal);
+    const rows = await checkVariants(prepared.rows, note, checkRemoteServer, signal).catch((error62) => {
+      signal.throwIfAborted();
+      if (!checkRemoteServer || !target.changed()) throw error62;
+      return void 0;
+    });
+    if (!rows || checkRemoteServer && target.changed()) return stale();
     let nodeCandidates;
     if (includeNodeCandidates) {
       const inspected = rows.filter((row) => row.validation?.liveValidated === true);
@@ -61529,11 +61682,15 @@ function registerComfyTools(server, ctx) {
       const missing = catalog ? checkedMissing.filter((type) => !Object.hasOwn(catalog, type)) : [];
       if (!catalog) nodeCandidates = { state: "not_checked", reason: "live_catalog_required" };
       else if (!inspected.length) nodeCandidates = { state: "not_checked", reason: "workflow_not_checked" };
-      else if (missing.length) nodeCandidates = await readLocalNodeCandidates(note.url, missing, signal);
+      else if (missing.length) nodeCandidates = await readLocalNodeCandidates(endpoint, missing, readSignal).catch((error62) => {
+        signal.throwIfAborted();
+        if (!target.changed()) throw error62;
+        return void 0;
+      });
       else if (!checkedMissing.length && inspected.length === rows.length) nodeCandidates = { state: "not_needed", reason: "no_missing_nodes_in_checked_graph" };
       else nodeCandidates = { state: "not_checked", reason: "workflow_not_checked" };
       signal.throwIfAborted();
-      checkCurrent(note.serial);
+      if (checkRemoteServer && target.changed()) return stale();
     }
     if (expectedWorkflowUpdatedAt !== void 0) {
       try {
@@ -61564,7 +61721,7 @@ function registerComfyTools(server, ctx) {
     const plan = includePlan ? { executionPlan: {
       validationOnly: true,
       revalidationRequired: true,
-      ...catalog ? { comfyUrl: note.url } : {},
+      ...catalog ? { comfyUrl: endpoint } : {},
       ...args.loadArea !== void 0 ? { loadArea: { overrideCount: mediaPlan.length, uploadsRequired: mediaInputs.length } } : {},
       ...revision && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(revision) ? { workflowUpdatedAt: revision } : {},
       catalogState: catalog ? "available" : checkRemoteServer ? "unavailable" : "not_requested",
@@ -61977,22 +62134,21 @@ function registerComfyTools(server, ctx) {
         ctx.store.syncIfModifiedExternally();
         return jsonTextResult(listDirectoryModels(ctx.store, type, search, offset, limit));
       }
-      const serial = epoch.value, endpoint = ctx.client.getBaseUrl(), selection = ctx.client.getEndpointSignal();
+      const target = readbackSelection(), { serial, endpoint, selection } = target;
       const mismatch = endpointMismatch(expectedComfyUrl, endpoint);
       if (mismatch) return jsonTextResult(mismatch, [], true);
-      const changed = () => selection.aborted || serial !== epoch.value || endpoint !== ctx.client.getBaseUrl();
-      const signal = AbortSignal.any([selection, extra.signal]);
+      const signal = target.signal(extra.signal);
       let items;
       try {
         items = type ? await ctx.client.getModels(type, signal) : await ctx.client.getModelTypes(signal);
       } catch (error62) {
         extra.signal.throwIfAborted();
-        if (changed()) return jsonTextResult(modelCatalogChanged(), [], true);
+        if (target.changed()) return jsonTextResult(modelCatalogChanged(), [], true);
         throw error62;
       }
       extra.signal.throwIfAborted();
-      if (changed()) return jsonTextResult(modelCatalogChanged(), [], true);
-      const page2 = modelCatalogPage(items, { type, search, offset, limit, expectedRevision }, { key: editorRevisionKey, endpoint, epoch: serial });
+      if (target.changed()) return jsonTextResult(modelCatalogChanged(), [], true);
+      const page2 = modelCatalogPage(items, { type, search, offset, limit, expectedRevision }, { key: catalogueKey(selection), endpoint, epoch: serial });
       return jsonTextResult(page2, [], "error" in page2);
     }
   );
@@ -62023,21 +62179,20 @@ function registerComfyTools(server, ctx) {
       if (choicePage && !nodeType) return jsonTextResult({ code: "NODE_TYPE_REQUIRED", error: "choicePage needs an exact nodeType." }, [], true);
       if (expectedRevision !== void 0 && nodeType)
         return jsonTextResult({ code: "NODE_CATALOG_OPTION_CONFLICT", error: "The full-catalog revision can only continue a node listing. Use expectedComfyUrl for an exact schema, or choicePage.expectedRevision for a choice page." }, [], true);
-      const serial = epoch.value, endpoint = ctx.client.getBaseUrl(), selection = ctx.client.getEndpointSignal();
+      const target = readbackSelection(), { serial, endpoint, selection } = target;
       const mismatch = endpointMismatch(expectedComfyUrl, endpoint);
       if (mismatch) return jsonTextResult(mismatch, [], true);
-      const changed = () => selection.aborted || endpoint !== ctx.client.getBaseUrl() || serial !== epoch.value;
-      const signal = AbortSignal.any([selection, extra.signal]);
+      const signal = target.signal(extra.signal);
       let info;
       try {
         info = await ctx.client.getObjectInfo(nodeType, signal);
       } catch (error62) {
         extra.signal.throwIfAborted();
-        if (changed()) return jsonTextResult(nodeCatalogChanged(!!choicePage), [], true);
+        if (target.changed()) return jsonTextResult(nodeCatalogChanged(!!choicePage), [], true);
         throw error62;
       }
       extra.signal.throwIfAborted();
-      if (changed()) return jsonTextResult(nodeCatalogChanged(!!choicePage), [], true);
+      if (target.changed()) return jsonTextResult(nodeCatalogChanged(!!choicePage), [], true);
       if (nodeType) {
         if (!Object.hasOwn(info, nodeType)) return jsonTextResult({
           code: choicePage?.expectedRevision ? "NODE_CHOICES_CHANGED" : "NODE_NOT_FOUND",
@@ -62046,14 +62201,14 @@ function registerComfyTools(server, ctx) {
         }, [], true);
         const rawDef = info[nodeType];
         if (choicePage) {
-          const page3 = nodeChoicePage(rawDef, choicePage, { key: editorRevisionKey, endpoint, epoch: serial, nodeType });
+          const page3 = nodeChoicePage(rawDef, choicePage, { key: catalogueKey(selection), endpoint, epoch: serial, nodeType });
           return jsonTextResult({ ...page3, nodeType, comfyUrl: endpoint }, [], !!page3.code);
         }
         const result3 = projectNodeSchema(rawDef, maxChoices ?? 50);
         if (result3.code) return jsonTextResult({ code: result3.code, error: result3.error, nodeType }, [], true);
         return jsonTextResult({ [nodeType]: result3.schema, ...result3.metadata });
       }
-      const page2 = liveNodeCatalog(info, { search, category, offset, limit, expectedRevision }, { key: editorRevisionKey, endpoint, epoch: serial });
+      const page2 = liveNodeCatalog(info, { search, category, offset, limit, expectedRevision }, { key: catalogueKey(selection), endpoint, epoch: serial });
       return jsonTextResult(page2, [], "code" in page2);
     }
   );
@@ -62202,7 +62357,7 @@ function registerComfyTools(server, ctx) {
           const catalogue = targetOnly ? exact && exactDefinition && typeof exactDefinition === "object" && !Array.isArray(exactDefinition) ? Object.fromEntries([[exact, exactDefinition]]) : void 0 : catalogFrom({ objectInfo: rawInfo });
           const catalogState = !wantCatalog || !targetExists ? "not_requested" : catalogue ? "available" : "unavailable";
           const catalogScope = catalogue ? targetOnly ? "target_class" : "device_catalog" : "none";
-          const revisionScope = revisionScopeForConnections(saved.id, saved.updatedAt, serial, endpoint, wantCatalog);
+          const revisionScope = revisionScopeForConnections(saved.id, saved.updatedAt, target, wantCatalog);
           if (proposedSource) {
             const inputName = connectionView.inputName, expectedRevision = connectionView.expectedRevision;
             const details = { id: saved.id, updatedAt: saved.updatedAt, catalogState, catalogScope };
@@ -62270,7 +62425,7 @@ function registerComfyTools(server, ctx) {
                 sourceSlot: proposedSource.slot,
                 expectedConnectionRevision: expectedRevision
               };
-              saveAsNew = checked.status === "eligible" ? { status: "eligible", ...edgeReceipts.issue({ ...intent, contextId: scope.contextId, endpoint, epoch: serial }, checked.hash) } : { status: checked.status };
+              saveAsNew = checked.status === "eligible" ? { status: "eligible", ...edgeReceipts.issue({ ...intent, contextId: scope.contextId, endpoint, epoch: serial, lifetime: target.selection }, checked.hash) } : { status: checked.status };
             }
             return jsonTextResult({ ...details, edgePreview: {
               ...proposal.edge,
@@ -62340,7 +62495,7 @@ function registerComfyTools(server, ctx) {
         }
         const available = !!info && typeof info === "object" && !Array.isArray(info) && Object.keys(info).length > 0;
         const revision = workflowParameterRevision(
-          editorRevisionKey,
+          wantCatalog ? catalogueKey(target.selection) : editorRevisionKey,
           wf,
           parameterView,
           wantCatalog ? { endpoint: target.endpoint, epoch: target.serial } : void 0,
@@ -62605,7 +62760,7 @@ function registerComfyTools(server, ctx) {
       });
       extra.signal.throwIfAborted();
       if (!analyzeCtx || target.changed()) return target.staleReply();
-      const validation = autoValidate ? await verifiedGraph(raw, { serial, url: url2, info: analyzeCtx }).catch((error62) => {
+      const validation = autoValidate ? await verifiedGraph(raw, { target, info: analyzeCtx }).catch((error62) => {
         extra.signal.throwIfAborted();
         if (!target.changed()) throw error62;
         return void 0;
@@ -62762,12 +62917,12 @@ function registerComfyTools(server, ctx) {
       }
     },
     async ({ workflowId, workflowJson, workflowName, params, loadArea, batchCount, paramOverrides, front, mode, waitTimeoutSec, idempotencyKey, outputNodes, managedBatch, startPaused, seedStrategy, seedKey, expectedWorkflowUpdatedAt, expectedComfyUrl }, extra) => {
-      let reservedJobIds, mediaUploadAttempted = false;
+      const target = readbackSelection(), pinnedUrl = target.endpoint;
+      let reservedJobIds, mediaUploadAttempted = false, preflightComplete = false;
       try {
         extra.signal.throwIfAborted();
         ctx.store.syncIfModifiedExternally();
         const conversationId = getRootConversationId(extra);
-        const pinnedUrl = ctx.client.getBaseUrl(), requestEpoch = epoch.value;
         const input2 = { params, paramOverrides, batchCount, outputNodes, seedStrategy, seedKey };
         const count = variantCount(input2);
         const context = callScope();
@@ -62839,7 +62994,7 @@ function registerComfyTools(server, ctx) {
         let promptAttempted = false;
         const checkBeforeWrite = () => {
           extra.signal.throwIfAborted();
-          checkCurrent(requestEpoch);
+          if (target.changed()) throw Error("\u6D3E\u53D1\u524D\u8BBE\u5907\u9009\u62E9\u5DF2\u53D8\u5316\uFF1B\u4E0D\u4F1A\u5411\u66FF\u6362\u7684\u8BBE\u5907\u63D0\u4EA4\u3002");
         };
         const checkBeforeFirstPrompt = () => {
           checkBeforeWrite();
@@ -62847,7 +63002,8 @@ function registerComfyTools(server, ctx) {
         };
         const uploadPlan = planLoadArea(ctx, loadArea);
         const simulateLoad = Object.fromEntries(uploadPlan.map((p) => [p.slot, p.value]));
-        const info = await gatherAnalyzeContextForWorkflow(ctx.client, wf?.apiPrompt ?? raw, extra.signal);
+        checkBeforeFirstPrompt();
+        const info = await gatherAnalyzeContextForWorkflow(ctx.client, wf?.apiPrompt ?? raw, target.signal(extra.signal));
         checkBeforeFirstPrompt();
         const basePrompt = wf?.apiPrompt ?? validateWorkflow2(raw, info).apiPrompt;
         const catalog = catalogFrom(info);
@@ -62862,7 +63018,7 @@ function registerComfyTools(server, ctx) {
         }
         const prepared = prepareWorkflowVariants(basePrompt, paramSpecs, input2, catalog, simulateLoad);
         const ensureAdmitted = async (rows, mediaInputs) => {
-          const checked = await checkVariants(rows, { url: pinnedUrl, serial: requestEpoch, info, mediaInputs }, true, extra.signal);
+          const checked = await checkVariants(rows, { target, info, mediaInputs }, true, extra.signal);
           checkBeforeFirstPrompt();
           const failed = checked.find((row) => row.issue || row.validation?.valid !== true);
           if (failed) {
@@ -62897,6 +63053,7 @@ function registerComfyTools(server, ctx) {
         }
         await ensureAdmitted(prepared.rows, uploadPlan.flatMap((p) => p.media ? [p.media] : []));
         checkBeforeFirstPrompt();
+        preflightComplete = true;
         if (managed && !ctx.batches) throw Error("\u672C\u673A\u6279\u6B21\u7BA1\u7406\u5668\u4E0D\u53EF\u7528\u3002");
         const reservation = key2 ? await reserveSubmission(reservationRoot, context.contextId, key2, request, count) : null;
         const batchId = managed && reservation ? "batch_" + reservation.jobIds[0].slice(4) : void 0;
@@ -63030,6 +63187,16 @@ function registerComfyTools(server, ctx) {
         }
         return foregroundJobReply(ctx.store, finished, { mode: "sync", timedOut: false, ...revisionEvidence }, extra.signal);
       } catch (error62) {
+        if (!preflightComplete && !extra.signal.aborted && target.changed())
+          return jsonTextResult({
+            code: "COMFY_READBACK_CHANGED",
+            submitted: false,
+            pendingConfirmation: false,
+            expectedComfyUrl: pinnedUrl,
+            currentComfyUrl: ctx.client.getBaseUrl(),
+            error: "\u6D3E\u53D1\u524D\u8BBE\u5907\u9009\u62E9\u5DF2\u53D8\u5316\uFF1B\u672C\u6B21\u672A\u63D0\u4EA4\u3002",
+            nextStep: "\u8BF7\u5728\u5F53\u524D\u8BBE\u5907\u91CD\u65B0\u6821\u9A8C\u5DE5\u4F5C\u6D41\u3002"
+          }, [], true);
         if (error62 instanceof WorkflowPreflightError) {
           return jsonTextResult({
             ...error62.detail,

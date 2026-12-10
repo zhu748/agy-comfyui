@@ -130,3 +130,40 @@ test("official host evidence distinguishes the exact policy rule from just verif
   assert.equal(good.integrity, "verified");
   await manage("uninstall");
 });
+
+test("managed preflight checks actual notification binding, not only the hook group name", async t => {
+  const { repoCopy, home, put, manage } = await fixture(t);
+  const hooks = JSON.parse(await fs.readFile(path.join(repoCopy, "hooks.json"), "utf8"));
+  hooks["comfyui-events"].PostToolUse[0].matcher = "^another_tool$";
+  await put("hooks.json", JSON.stringify(hooks));
+  await assert.rejects(manage("validate"), e => e.code === 1 &&
+    /PostToolUse must match .*bind_chat.*Nothing installed/.test(e.stderr));
+  assert.deepEqual(await fs.readdir(home), []);
+});
+
+test("CLI listing a hook name is insufficient evidence of its notification binding", {
+  skip: !official && "set AGY_TEST_CLI to the absolute official binary path",
+  timeout: 60000,
+}, async t => {
+  const { manage, agy } = await fixture(t, official);
+  await manage("install");
+  const [row] = JSON.parse((await agy("list", "--json")).stdout);
+  assert.deepEqual(row.hooks, ["comfyui-events"]);
+  const file = path.join(row.path, "hooks.json");
+  const hooks = JSON.parse(await fs.readFile(file, "utf8"));
+  hooks["comfyui-events"].PostToolUse[0].matcher = "^another_tool$";
+  const bytes = JSON.stringify(hooks);
+  // Emulate a checksum-consistent older managed installation. This deliberately
+  // tests recognition and clean removal, not permission to repair user edits.
+  const receiptFile = path.join(row.path, receipt);
+  const saved = JSON.parse(await fs.readFile(receiptFile, "utf8"));
+  saved.files["hooks.json"] = sha(bytes);
+  await fs.writeFile(file, bytes);
+  await fs.writeFile(receiptFile, JSON.stringify(saved));
+  const state = JSON.parse((await manage("inspect")).stdout);
+  assert.equal(state.integrity, "verified");
+  assert.equal(state.hostRegistration, "unconfirmed");
+  assert.equal(await fs.readFile(file, "utf8"), bytes);
+  await manage("uninstall");
+  assert.deepEqual(JSON.parse((await agy("list", "--json")).stdout), []);
+});

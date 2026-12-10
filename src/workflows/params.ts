@@ -98,7 +98,7 @@ function resolvePromptAliases(
 ): Record<string, unknown> {
   const requested = Object.keys(overrides).filter(isWorkflowPromptAlias);
   if (!requested.length) return overrides;
-  const { roles, outputReachable } = promptRoleEvidence(graph, objectInfo);
+  const { roles, outputReachable, suppressed } = promptRoleEvidence(graph, objectInfo);
   const bindings = activePromptBindings(graph, roles);
   const values = { ...overrides };
   for (const key of requested) {
@@ -112,6 +112,7 @@ function resolvePromptAliases(
       const expectedRole = key.startsWith("negative_") ? "negative" : "positive";
       const traced = fallback && roles.get(fallback.nodeId);
       if (fallback && ((outputReachable && !outputReachable.has(fallback.nodeId)) ||
+          (suppressed.has(fallback.nodeId) && !traced?.size) ||
           (traced?.size && !traced.has(expectedRole))))
         throw Error("提示词别名未指向作用于输出的对应提示词输入。请核对连线，或使用确切的节点 ID.输入名。");
       continue;
@@ -144,7 +145,7 @@ export function extractWorkflowParams(apiPrompt: Record<string, any>, objectInfo
 
   // Follow executable conditioning through common wrappers instead of guessing from
   // encoder order or titles. This is shared with the guarded API workflow library.
-  const { roles, outputReachable } = promptRoleEvidence(apiPrompt, objectInfo);
+  const { roles, outputReachable, suppressed } = promptRoleEvidence(apiPrompt, objectInfo);
   const promptBindings = activePromptBindings(apiPrompt, roles);
 
   let imgIdx = 0;
@@ -219,6 +220,7 @@ export function extractWorkflowParams(apiPrompt: Record<string, any>, objectInfo
         const preferred = promptKey(isNegative, linkedPrompt ? "text" : field);
         params.push({
           key: claimKey(preferred, nodeId, field, (outputReachable !== undefined && !outputReachable.has(nodeId)) ||
+            (suppressed.has(nodeId) && !role) ||
             (promptBindings.get(preferred)?.length ?? 0) > (role ? 1 : 0)),
           label: `${role?.size === 2 ? "Shared Positive/Negative" : isNegative ? "Negative" : "Positive"} Prompt (${field})`,
           labelZh: role?.size === 2 ? "正反共用提示词" : isNegative ? "反向提示词" : "正向提示词",

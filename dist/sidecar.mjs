@@ -7996,7 +7996,9 @@ function isApiLink(value) {
 }
 
 // src/workflows/conditioning.ts
+var ZERO_CONDITIONING = "ConditioningZeroOut";
 var conditioningRoutes = new Map([
+  [ZERO_CONDITIONING, [["conditioning"]]],
   ["ConditioningCombine", [["conditioning_1", "conditioning_2"]]],
   ["ConditioningConcat", [["conditioning_to", "conditioning_from"]]],
   ["ConditioningAverage", [["conditioning_to", "conditioning_from"]]],
@@ -8059,7 +8061,6 @@ var coreNonOutput = /* @__PURE__ */ new Set([
   ...textNodes,
   ...primitiveTextNodes,
   ...conditioningRoutes.keys(),
-  "ConditioningZeroOut",
   "KSampler",
   "KSamplerAdvanced",
   "SamplerCustom",
@@ -8096,7 +8097,7 @@ function outputAncestors(g, info) {
 function promptRoleEvidence(g, info) {
   const reachable = outputAncestors(g, info);
   const consumers = Object.entries(g).flatMap(([id, n]) => !reachable || reachable.has(id) ? [n] : []);
-  const found = /* @__PURE__ */ new Map(), used = /* @__PURE__ */ new Set();
+  const found = /* @__PURE__ */ new Map(), used = /* @__PURE__ */ new Set(), suppressed = /* @__PURE__ */ new Set();
   const stack = [];
   for (const n of consumers)
     for (const k of ["positive", "negative"]) {
@@ -8121,6 +8122,10 @@ function promptRoleEvidence(g, info) {
     if (!n?.inputs)
       continue;
     const addRole = (nodeId) => {
+      if (role === "zeroed") {
+        suppressed.add(nodeId);
+        return;
+      }
       const roles = found.get(nodeId) ?? /* @__PURE__ */ new Set();
       roles.add(role);
       found.set(nodeId, roles);
@@ -8137,11 +8142,11 @@ function promptRoleEvidence(g, info) {
     } else {
       for (const field2 of conditioningRoutes.get(n.class_type)?.[slot] ?? []) {
         const link = n.inputs[field2];
-        if (isApiLink(link)) stack.push([link[0], link[1], role]);
+        if (isApiLink(link)) stack.push([link[0], link[1], n.class_type === ZERO_CONDITIONING ? "zeroed" : role]);
       }
     }
   }
-  return { roles: found, outputReachable: reachable };
+  return { roles: found, outputReachable: reachable, suppressed };
 }
 function promptRoles(g, info) {
   return promptRoleEvidence(g, info).roles;
@@ -11858,6 +11863,16 @@ var clone = (x) => structuredClone(x);
 var done = (s) => ["succeeded", "failed", "cancelled"].includes(s);
 var active = (s) => !done(s.job.status);
 var delay2 = (ms) => new Promise((r) => setTimeout(r, ms));
+function waitForCaller(operation, stop) {
+  if (!stop) return operation;
+  let abort;
+  return new Promise((resolve2, reject) => {
+    abort = () => reject(stop.reason);
+    stop.addEventListener("abort", abort, { once: true });
+    if (stop.aborted) abort();
+    operation.then(resolve2, reject);
+  }).finally(() => stop.removeEventListener("abort", abort));
+}
 var RECOVERY_HISTORY_LIMIT = 4;
 var ARCHIVE_HISTORY_LIMIT = 2;
 var ARCHIVE_BATCH = 16;
@@ -12182,18 +12197,24 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
       clearTimeout(this.reconnect);
       this.reconnect = void 0;
     }
-    const u = new URL("/ws", this.base);
+    return this.attachWs(this.createWs(this.base));
+  }
+  createWs(base) {
+    const u = new URL("/ws", base);
     u.protocol = "ws:";
     u.searchParams.set("clientId", this.store.clientId);
-    const sock = new wrapper_default(u, {
+    return new wrapper_default(u, {
       followRedirects: false,
       perMessageDeflate: false,
       maxPayload: Math.max(2 * 1024 * 1024, this.maxPreview + 65544),
       handshakeTimeout: this.wsMs
     });
+  }
+  attachWs(sock, opened = false) {
+    this.auto = true;
     this.socket = sock;
     const p = new Promise((resolve2, reject) => {
-      sock.once("open", () => {
+      const start = () => {
         if (this.socket !== sock || this.closed) {
           sock.terminate();
           reject(Error("Connection superseded."));
@@ -12214,7 +12235,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
         void this.recover().catch(() => {
         });
         resolve2();
-      });
+      };
       sock.on("pong", () => {
         if (this.socket === sock) this.alive = true;
       });
@@ -12243,6 +12264,8 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
           }
         }
       });
+      if (opened) start();
+      else sock.once("open", start);
     });
     this.opening = p;
     p.finally(() => {
@@ -12251,8 +12274,74 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     });
     return p;
   }
-  async connect(baseUrl) {
+  switchBase(target) {
+    const old = this.socket;
+    this.socket = void 0;
+    this.opening = void 0;
+    old?.terminate();
+    clearInterval(this.pulse);
+    this.pulse = void 0;
+    clearTimeout(this.reconnect);
+    this.reconnect = void 0;
+    this.recoveryAbort.abort();
+    this.recoveryAbort = new AbortController();
+    this.resetReconnectRecovery();
+    this.early.clear();
+    this.base = target;
+    this.nodeCache = void 0;
+    this.nodeFlight = void 0;
+    this.queueRemaining = void 0;
+    this.lastEventAt = void 0;
+    this.lastError = void 0;
+  }
+  /** The caller's durable settings are authoritative even when that device has gone offline. */
+  restoreEndpoint(baseUrl) {
+    const target = loopbackBase(baseUrl);
+    if (target === this.base) return;
+    this.switchBase(target);
+    this.emit("connection", this.connection());
+    if (!this.shutdownAdmission.signal.aborted) this.schedule(0);
+  }
+  stageEndpoint(target, verify, signal) {
+    signal.throwIfAborted();
+    const candidate = this.createWs(target);
+    return new Promise((resolve2, reject) => {
+      const clear = () => {
+        signal.removeEventListener("abort", abort);
+        candidate.off("error", error);
+        candidate.off("close", close);
+        candidate.off("open", adopt);
+      };
+      const fail2 = (cause) => {
+        clear();
+        candidate.on("error", () => {
+        });
+        candidate.terminate();
+        reject(cause);
+      };
+      const abort = () => fail2(signal.reason);
+      const error = (cause) => fail2(Error("WebSocket unavailable: " + safeError(cause.message)));
+      const close = () => fail2(Error("Comfy WebSocket closed."));
+      const adopt = () => {
+        try {
+          verify();
+        } catch (e) {
+          fail2(e);
+          return;
+        }
+        clear();
+        this.switchBase(target);
+        this.attachWs(candidate, true).then(resolve2, reject);
+      };
+      signal.addEventListener("abort", abort, { once: true });
+      candidate.once("error", error);
+      candidate.once("close", close);
+      candidate.once("open", adopt);
+    });
+  }
+  async connect(baseUrl, signal) {
     this.enforceOpen();
+    signal?.throwIfAborted();
     const before = this.base;
     const selection = this.recoveryAbort.signal;
     const target = baseUrl ? loopbackBase(baseUrl) : before;
@@ -12263,43 +12352,43 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
         throw Error("An unfinished job is bound to the current ComfyUI server.");
     };
     if (target !== before) permitSwitch();
-    await this.systemInfoAt(target, selection);
-    this.enforceOpen();
-    if (selection.aborted || before !== this.base) throw Error("ComfyUI connection changed during verification.");
+    const stop = AbortSignal.any(signal ? [selection, this.shutdownAdmission.signal, signal] : [selection, this.shutdownAdmission.signal]);
+    await this.systemInfoAt(target, stop);
+    const verify = () => {
+      this.enforceOpen();
+      if (selection.aborted || before !== this.base) throw Error("ComfyUI connection changed during verification.");
+      stop.throwIfAborted();
+    };
+    verify();
     if (target !== before) {
       permitSwitch();
-      const old = this.socket;
-      this.socket = void 0;
-      this.opening = void 0;
-      old?.terminate();
-      clearInterval(this.pulse);
-      if (this.reconnect) clearTimeout(this.reconnect);
-      this.reconnect = void 0;
-      this.recoveryAbort.abort();
-      this.recoveryAbort = new AbortController();
-      this.resetReconnectRecovery();
-      this.early.clear();
-      this.base = target;
-      this.nodeCache = void 0;
-      this.nodeFlight = void 0;
-      this.queueRemaining = void 0;
+      await this.stageEndpoint(target, () => {
+        verify();
+        permitSwitch();
+      }, stop);
+      return this.connection();
     }
     const alreadyConnected = this.socket?.readyState === wrapper_default.OPEN;
-    await this.ensureWs();
-    if (alreadyConnected) await this.recover();
+    await waitForCaller(this.ensureWs(), stop);
+    if (alreadyConnected) await waitForCaller(this.recover(), stop);
+    verify();
     return this.connection();
   }
-  async detect(ports) {
+  async detect(ports, signal) {
     ports ??= [.../* @__PURE__ */ new Set([...readPortLocks().map((x) => x.port).filter((p) => ![8188, 8e3, 8189, 8190].includes(p))])].slice(0, 4).concat([8188, 8e3, 8189, 8190]);
     this.enforceOpen();
+    const stop = signal ? AbortSignal.any([signal, this.shutdownAdmission.signal]) : this.shutdownAdmission.signal;
+    stop.throwIfAborted();
     if (!Array.isArray(ports) || !ports.length || ports.length > 8 || ports.some((p) => !Number.isInteger(p) || p < 1 || p > 65535))
       throw Error("Specify up to 8 local TCP ports.");
     for (const p of new Set(ports)) {
       const b = "http://127.0.0.1:" + p;
       try {
-        const x = await json(b, "/system_stats", {}, Math.min(1200, this.httpMs), 1024 * 1024);
-        if (hasComfySystemStats(x)) return await this.connect(b);
+        const x = await json(b, "/system_stats", { signal: stop }, Math.min(1200, this.httpMs), 1024 * 1024);
+        stop.throwIfAborted();
+        if (hasComfySystemStats(x)) return await this.connect(b, stop);
       } catch {
+        stop.throwIfAborted();
       }
     }
     throw Error("No local ComfyUI HTTP + WebSocket service found on the selected ports.");
@@ -12342,22 +12431,9 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
       }).catch(() => {
       });
     }
-    const flight = this.nodeFlight;
-    if (!signal) return clone(await flight);
-    let onAbort = () => {
-    };
-    try {
-      const catalog = await new Promise((resolve2, reject) => {
-        onAbort = () => reject(signal.reason);
-        signal.addEventListener("abort", onAbort, { once: true });
-        if (signal.aborted) onAbort();
-        flight.then(resolve2, reject);
-      });
-      signal.throwIfAborted();
-      return clone(catalog);
-    } finally {
-      signal.removeEventListener("abort", onAbort);
-    }
+    const catalog = await waitForCaller(this.nodeFlight, signal);
+    signal?.throwIfAborted();
+    return clone(catalog);
   }
   async listModels(folder, signal) {
     if (folder !== void 0 && !safePart(folder)) throw Error("Invalid model folder.");
@@ -13940,15 +14016,16 @@ var Runtime = class {
     try {
       return await fn();
     } catch (e) {
-      if (s.engine.connection().baseUrl !== old) await s.engine.connect(old).catch(() => {
-      });
+      if (s.engine.connection().baseUrl !== old) s.engine.restoreEndpoint(old);
       throw e;
     }
   }
-  async live(s) {
+  async live(s, signal) {
+    signal?.throwIfAborted();
     const c = s.engine.connection();
     if (!c.connected || c.baseUrl !== s.state.settings.baseUrl)
-      await s.engine.connect(s.state.settings.baseUrl);
+      await s.engine.connect(s.state.settings.baseUrl, signal);
+    signal?.throwIfAborted();
   }
   pinnedHttp(s) {
     if (s.engine.connection().baseUrl !== safeURL(s.state.settings.baseUrl))
@@ -14231,9 +14308,13 @@ var Runtime = class {
         const old = s.state.settings.baseUrl, target = a.url ? safeURL(a.url) : old, hasJobs = s.engine.hasJobs(s.key);
         if (hasJobs && target !== old) fail("\u5DE5\u4F5C\u5BA4\u5DF2\u6709\u4EFB\u52A1\uFF0C\u4E0D\u80FD\u6539\u7ED1\u7AEF\u70B9\uFF1B\u8BF7\u521B\u5EFA\u65B0\u5DE5\u4F5C\u5BA4\u3002");
         const con = await this.changeEndpoint(s, async () => {
-          const connected = await (a.detect && !hasJobs ? s.engine.detect() : s.engine.connect(target));
+          const connected = await (a.detect && !hasJobs ? s.engine.detect(void 0, signal) : s.engine.connect(target, signal));
+          signal?.throwIfAborted();
           if (connected.baseUrl !== old)
-            await this.persist(s, { settings: { ...s.state.settings, baseUrl: connected.baseUrl }, uploaded: [] });
+            await this.persist(s, (current) => {
+              signal?.throwIfAborted();
+              return { settings: { ...current.settings, baseUrl: connected.baseUrl }, uploaded: [] };
+            });
           return connected;
         });
         this.bump(s);
@@ -14305,7 +14386,7 @@ var Runtime = class {
         if (method === "run_workflow") {
           const prior = this.replay(s, a.idempotencyKey, a.workflowId, overrides);
           if (prior) return { job: this.job(s, prior) };
-          await this.live(s);
+          await this.live(s, signal);
         }
         const { w, p, graph, v, effective } = await this.prepare(s, a.workflowId, overrides, signal);
         if (method === "validate_workflow") return s.engine.connection().connected ? { ...v } : {
@@ -14418,7 +14499,7 @@ var Runtime = class {
           fail("\u4EC5\u5BF9\u5DF2\u5931\u8D25\u6216\u53D6\u6D88\u7684\u5DE5\u4F5C\u6D41\u91CD\u8BD5\uFF1B\u6210\u529F\u4EFB\u52A1\u8BF7\u660E\u786E\u53D1\u8D77\u4E00\u6B21\u65B0\u7684 run\u3002");
         const prior = this.replay(s, a.idempotencyKey, old.workflowId, old.params ?? {}, old.id);
         if (prior) return { job: this.job(s, prior) };
-        await this.live(s);
+        await this.live(s, signal);
         const { p, v, graph, effective } = await this.prepare(s, old.workflowId, old.params || {}, signal);
         if (!v.valid || !v.liveValidated)
           fail("\u5F53\u524D\u672C\u673A\u7B56\u7565\u6216\u8282\u70B9\u76EE\u5F55\u672A\u901A\u8FC7\u91CD\u65B0\u9A8C\u8BC1\uFF1A" + v.errors.slice(0, 5).join("\uFF1B"));
@@ -14506,8 +14587,16 @@ var Runtime = class {
           fail("\u4E0A\u4F20\u5185\u5BB9\u8FC7\u5927\u6216\u5E76\u975E\u6709\u6548 base64");
         const b = Buffer.from(a.data, "base64");
         if (!b.length || b.length > 8 * 1024 * 1024) fail("\u6587\u4EF6\u5FC5\u987B\u5927\u4E8E\u96F6\u4E14\u4E0D\u8D85\u8FC7 8 MiB");
-        await this.live(s);
-        if (this.closing || signal?.aborted) fail("\u4E0A\u4F20\u5728\u53D1\u9001\u524D\u5DF2\u505C\u6B62\uFF1B\u672A\u4E0A\u4F20\u6587\u4EF6\u3002");
+        const confirmUploadActive = () => {
+          if (this.closing || signal?.aborted) fail("\u4E0A\u4F20\u5728\u53D1\u9001\u524D\u5DF2\u505C\u6B62\uFF1B\u672A\u4E0A\u4F20\u6587\u4EF6\u3002");
+        };
+        try {
+          await this.live(s, signal);
+        } catch (e) {
+          confirmUploadActive();
+          throw e;
+        }
+        confirmUploadActive();
         const baseUrl = s.state.settings.baseUrl;
         const sent = (async () => {
           const uploaded = await s.engine.uploadMedia({ filename: a.filename, bytes: b, mime: a.mime }, signal);
@@ -14624,8 +14713,11 @@ var Runtime = class {
           if (stagedVote.clearLegacy) patch.armed = {};
         }
         await this.changeEndpoint(s, async () => {
-          if (cfg.baseUrl !== before) await s.engine.connect(cfg.baseUrl);
-          await this.persist(s, patch);
+          if (cfg.baseUrl !== before) await s.engine.connect(cfg.baseUrl, signal);
+          await this.persist(s, () => {
+            signal?.throwIfAborted();
+            return patch;
+          });
         });
         this.bump(s, true);
         return { settings: await this.settings(s), requestTimeoutApplies: "next coordinator start" };
@@ -15066,6 +15158,10 @@ var ComfyWsMonitor = class extends EventEmitter5 {
   unambiguous() {
     return this.runningIds.size === 1 ? this.runningIds.values().next().value : void 0;
   }
+  observeRunningPrompt(id) {
+    this.runningRevision++;
+    this.runningIds.add(id);
+  }
   finishPrompt(id) {
     if (!id) return;
     this.runningRevision++;
@@ -15433,13 +15529,13 @@ var ComfyWsMonitor = class extends EventEmitter5 {
         const remaining = data.status?.exec_info?.queue_remaining ?? data.exec_info?.queue_remaining;
         if (!Number.isSafeInteger(remaining) || remaining < 0) break;
         this.queueRemaining = remaining;
+        if (remaining === 0) this.syncRunningIds([]);
         this.emit("status", { queueRemaining: remaining, sid });
         break;
       }
       case "execution_start":
         if (exactPrompt) {
-          this.runningRevision++;
-          this.runningIds.add(exactPrompt);
+          this.observeRunningPrompt(exactPrompt);
           this.emit("execution_start", { promptId: exactPrompt, timestamp });
         }
         break;
@@ -15450,28 +15546,29 @@ var ComfyWsMonitor = class extends EventEmitter5 {
         const id = data.node === null ? null : nodeId(data.node);
         if (!promptId || id === void 0) break;
         if (id === null) this.finishPrompt(promptId);
-        else {
-          this.runningRevision++;
-          this.runningIds.add(promptId);
-        }
+        else this.observeRunningPrompt(promptId);
         this.emit("executing", { promptId, nodeId: id, displayNodeId: nodeId(data.display_node) });
         break;
       }
       case "progress": {
         const { value, max } = data;
-        if (promptId && Number.isFinite(value) && Number.isFinite(max) && value >= 0 && max >= value)
+        if (promptId && Number.isFinite(value) && Number.isFinite(max) && value >= 0 && max >= value) {
+          if (exactPrompt && max > 0) this.observeRunningPrompt(exactPrompt);
           this.emit("progress", { promptId, nodeId: nodeId(data.node), value, max });
+        }
         break;
       }
       case "progress_state": {
         if (!promptId || !data.nodes || typeof data.nodes !== "object" || Array.isArray(data.nodes)) break;
         const nodes = /* @__PURE__ */ Object.create(null);
         let count = 0;
+        let active2 = false;
         for (const id in data.nodes) {
           if (!Object.hasOwn(data.nodes, id)) continue;
           if (++count > 2500) break;
           const entry = data.nodes[id];
-          if (!nodeId(id) || !entry || typeof entry !== "object" || Array.isArray(entry) || entry.prompt_id !== void 0 && entry.prompt_id !== promptId || !validNodeStates.has(entry.state) || !Number.isFinite(entry.value) || !Number.isFinite(entry.max) || entry.value < 0 || entry.max < entry.value) continue;
+          if (!nodeId(id) || !entry || typeof entry !== "object" || Array.isArray(entry) || entry.prompt_id !== void 0 && entry.prompt_id !== promptId || entry.node_id !== void 0 && nodeId(entry.node_id) !== id || !validNodeStates.has(entry.state) || !Number.isFinite(entry.value) || !Number.isFinite(entry.max) || entry.value < 0 || entry.max < entry.value) continue;
+          if (entry.state === "running") active2 = true;
           nodes[id] = {
             value: entry.value,
             max: entry.max,
@@ -15480,6 +15577,7 @@ var ComfyWsMonitor = class extends EventEmitter5 {
             real_node_id: nodeId(entry.real_node_id)
           };
         }
+        if (exactPrompt && active2) this.observeRunningPrompt(exactPrompt);
         if (Object.keys(nodes).length) this.emit("progress_state", { promptId, nodes });
         break;
       }

@@ -296,82 +296,90 @@ export function checkSubgraphPortLinks(def: UiSubgraphDefinition, links: Map<num
   }
 }
 
-export function resolveUiInputOrigin(
-  node: UiNode,
-  inputSlot: number,
+/** Resolve one canvas version's virtual paths iteratively. Cache by exact
+ * cable, not by producer slot: bypass routing also uses the target type. */
+export function createUiInputResolver(
   nodeMap: Map<string, UiNode>,
   linkMap: Map<number, UiGraphLink>,
   setNodeMap: Map<string, UiNode[]>,
-  visited = new Set<string>(),
-): ResolvedOrigin | null {
-  const link = canvasLinkForInput(node, inputSlot, linkMap);
-  if (!link) return null;
-  const linkId = link.id;
+) {
+  const resolved = new Map<number, ResolvedOrigin | null>();
+  return (node: UiNode, inputSlot: number): ResolvedOrigin | null => {
+    let link = canvasLinkForInput(node, inputSlot, linkMap);
+    const visited = new Set<number>();
+    let result: ResolvedOrigin | null = null;
+    while (link) {
+      const { id: linkId, originNodeId, originSlot, targetNodeId, targetSlot, type } = link;
+      const cached = resolved.get(linkId);
+      if (cached !== undefined) {
+        result = cached;
+        break;
+      }
+      if (visited.has(linkId))
+        throw Error(`Canvas link ${linkId} contains a virtual cycle. Correct the connections and export the workflow again.`);
+      visited.add(linkId);
 
-  const visitKey = `${link.originNodeId}:${link.originSlot}`;
-  if (visited.has(visitKey))
-    throw Error(`Canvas link ${linkId} contains a virtual cycle. Correct the connections and export the workflow again.`);
-  visited.add(visitKey);
+      const originNode = nodeMap.get(originNodeId);
+      if (!originNode)
+        throw Error(`Canvas link ${linkId} refers to missing node ${originNodeId}. Export Workflow (API) from ComfyUI to resolve the graph.`);
+      if (originNode.mode === 2) break;
 
-  const originNode = nodeMap.get(link.originNodeId);
-  if (!originNode)
-    throw Error(`Canvas link ${linkId} refers to missing node ${link.originNodeId}. Export Workflow (API) from ComfyUI to resolve the graph.`);
+      // Match the frontend's bypass preference: same index, then exact target
+      // type, then a compatible socket. An unplugged match supplies no value.
+      if (originNode.mode === 4) {
+        const outputType = originNode.outputs?.[originSlot]?.type;
+        const targetType = nodeMap.get(targetNodeId)?.inputs?.[targetSlot]?.type ?? type;
+        const inputs = originNode.inputs || [];
+        const opposite = inputs[originSlot];
+        const compatible = (input: (typeof inputs)[number]) =>
+          socketTypesMatch(input.type, outputType) && socketTypesMatch(input.type, targetType);
+        const passIn = targetType === "*" || targetType === ""
+          ? opposite ?? inputs[0]
+          : opposite && compatible(opposite)
+            ? opposite
+            : inputs.find(i => i.type === targetType) ?? inputs.find(compatible);
+        link = passIn ? canvasLinkForInput(originNode, inputs.indexOf(passIn), linkMap) : undefined;
+        continue;
+      }
 
-  // Skip disabled/muted nodes
-  if (originNode.mode === 2) return null;
+      if (originNode.type === "PrimitiveNode") {
+        const widgets = originNode.widgets_values;
+        if (Array.isArray(widgets) && widgets.length) {
+          result = { kind: "literal", literalValue: widgets[0] };
+        } else if (workflowObject(widgets) && Object.hasOwn(widgets, "value")) {
+          result = { kind: "literal", literalValue: widgets.value };
+        } else if (workflowObject(widgets) && Object.keys(widgets).length === 1) {
+          result = { kind: "literal", literalValue: Object.values(widgets)[0] };
+        } else {
+          throw Error(`Cannot resolve PrimitiveNode ${originNode.id}. Export Workflow (API) from ComfyUI to resolve the widget.`);
+        }
+        break;
+      }
 
-  // Match the frontend's bypass preference: socket at the same index, then exact
-  // target type, then a compatible socket. An unplugged matching socket has no
-  // upstream value; never substitute another connected input just to fill it.
-  if (originNode.mode === 4) {
-    const outSlot = link.originSlot;
-    const outputType = originNode.outputs?.[outSlot]?.type;
-    const targetType = nodeMap.get(link.targetNodeId)?.inputs?.[link.targetSlot]?.type ?? link.type;
-    const inputs = originNode.inputs || [];
-    const opposite = inputs[outSlot];
-    const compatible = (input: (typeof inputs)[number]) =>
-      socketTypesMatch(input.type, outputType) && socketTypesMatch(input.type, targetType);
-    const passIn = targetType === "*" || targetType === ""
-      ? opposite ?? inputs[0]
-      : opposite && compatible(opposite)
-        ? opposite
-        : inputs.find(i => i.type === targetType) ?? inputs.find(compatible);
-    return passIn ? resolveUiInputOrigin(originNode, inputs.indexOf(passIn), nodeMap, linkMap, setNodeMap, visited) : null;
-  }
+      if (originNode.type === "Reroute" || originNode.type === "Reroute (rgthree)") {
+        link = canvasLinkForInput(originNode, 0, linkMap);
+        continue;
+      }
 
-  if (originNode.type === "PrimitiveNode") {
-    const widgets = originNode.widgets_values;
-    if (Array.isArray(widgets) && widgets.length)
-      return { kind: "literal", literalValue: widgets[0] };
-    if (workflowObject(widgets)) {
-      if (Object.hasOwn(widgets, "value")) return { kind: "literal", literalValue: widgets.value };
-      const values = Object.values(widgets);
-      if (values.length === 1) return { kind: "literal", literalValue: values[0] };
+      if (originNode.type === "GetNode" || originNode.type === "easy getNode") {
+        const varName = Array.isArray(originNode.widgets_values)
+          ? String(originNode.widgets_values[0] || "")
+          : String(originNode.title || "");
+        const setters = setNodeMap.get(varName) ?? [];
+        if (setters.length !== 1)
+          throw Error(`Workflow node ${originNode.id} (${originNode.type}): "${varName}" has ${setters.length} active setters. Export Workflow (API) from ComfyUI to resolve virtual links.`);
+        link = canvasLinkForInput(setters[0], 0, linkMap);
+        if (!link)
+          throw Error(`Workflow node ${originNode.id} (${originNode.type}): setter "${varName}" has no linked value. Check the source in ComfyUI and export Workflow (API).`);
+        continue;
+      }
+
+      result = { kind: "link", nodeId: originNodeId, slotIndex: originSlot };
+      break;
     }
-    throw Error(`Cannot resolve PrimitiveNode ${originNode.id}. Export Workflow (API) from ComfyUI to resolve the widget.`);
-  }
 
-  if (originNode.type === "Reroute" || originNode.type === "Reroute (rgthree)") {
-    return resolveUiInputOrigin(originNode, 0, nodeMap, linkMap, setNodeMap, visited);
-  }
-
-  if (originNode.type === "GetNode" || originNode.type === "easy getNode") {
-    const varName = Array.isArray(originNode.widgets_values)
-      ? String(originNode.widgets_values[0] || "")
-      : String(originNode.title || "");
-    const setters = setNodeMap.get(varName) ?? [];
-    if (setters.length !== 1)
-      throw Error(`Workflow node ${originNode.id} (${originNode.type}): "${varName}" has ${setters.length} active setters. Export Workflow (API) from ComfyUI to resolve virtual links.`);
-    const setterLink = setters[0].inputs?.[0]?.link;
-    if (setterLink == null)
-      throw Error(`Workflow node ${originNode.id} (${originNode.type}): setter "${varName}" has no linked value. Check the source in ComfyUI and export Workflow (API).`);
-    return resolveUiInputOrigin(setters[0], 0, nodeMap, linkMap, setNodeMap, visited);
-  }
-
-  return {
-    kind: "link",
-    nodeId: String(originNode.id),
-    slotIndex: link.originSlot,
+    for (const linkId of visited) resolved.set(linkId, result);
+    return result;
   };
 }
 

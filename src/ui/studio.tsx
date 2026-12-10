@@ -17,7 +17,7 @@ import type {
 import { formatBytesGb, formatDuration, t } from "./i18n.js";
 import { callServerJson, connectStudioApp, createStudioApp, retireStudioApp, revealViewCode, resumeViewCode, ServerToolError } from "./rpc.js";
 import { classifySubmission, jobSubmissionState, legacyBatchStop, workflowIntentIdentity, type LegacyBatchStop, type SubmissionLookup } from "./submission-recovery.js";
-import { batchReadback, type BatchView } from "./batch-readback.js";
+import { batchConfirmationTarget, batchReadback, type BatchConfirmationAction, type BatchView } from "./batch-readback.js";
 import { BatchPreview, draftReadback, type DraftReadback, type ValidationReply } from "./workflow-readback.js";
 import { controlReadback, controlReceipt, type OperatorAction } from "./operator-readback.js";
 import { workflowRevision, workflowRevisionRefusal } from "./workflow-revision.js";
@@ -293,8 +293,12 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [externalId,setExternalId] = useState("");
   const [attachBusy,setAttachBusy]=useState(false),attachLock=useRef(false);
   const [externalCancel,setExternalCancel] = useState("");
-  const [batchConfirm,setBatchConfirm] = useState("");
+  const [batchConfirm,setBatchConfirm] = useState<{
+    id:string; action:BatchConfirmationAction; target:string; navigation:number; device:number; scope:number; linked:boolean;
+  } | null>(null);
   const batchKeys = useRef(new Map<string,string>());
+  const batchFlights = useRef(new Set<string>());
+  const [,refreshBatchControls] = useState(0);
   const [importModalOpen, setImportModalOpen] = useState(false);
   const importLock = useRef(false);
   const [importing, setImporting] = useState(false);
@@ -1705,36 +1709,90 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       setStatusBanner(lang==="en"?"Refreshed live model & sampler choices.":"已从当前 ComfyUI 刷新模型与采样器选项。");
     }catch(e){if(current())setStatusBanner(e instanceof Error?e.message:String(e));}
   };
-  const manageBatch = async (action: "pause" | "resume" | "cancel" | "retry_failed", batchId: string) => {
-    const app = appRef.current;
-    if (!app) return;
-    const confirm = action === "cancel" || action === "retry_failed";
-    const key = confirm ? action + ":" + batchId : "";
-    if (confirm && batchConfirm !== key) { setBatchConfirm(key); return; }
-    const retryKey = action === "retry_failed" ? batchKeys.current.get(batchId) || crypto.randomUUID() : undefined;
-    if (retryKey) batchKeys.current.set(batchId, retryKey);
-    try {
-      const result = await callServerJson<{unfinishedCount?:number;batch?:{id?:string}}>(app, "comfyui_batch_control", {action,batchId,...(confirm?{confirm:true}:{}),...(retryKey?{idempotencyKey:retryKey}:{})});
-      if (action === "retry_failed" && !result.batch?.id) {
-        setStatusBanner(lang === "en" ? "The retry batch is still unconfirmed. The original submission key was kept."
-          : "重跑批次仍待核对，已保留原提交键。");
+  const currentBatch = (id:string) => {
+    const matches=telemetry.current?.batches?.filter(batch=>batch.id===id);
+    return matches?.length===1 ? matches[0] : undefined;
+  };
+  const batchApprovalCurrent = (approval:NonNullable<typeof batchConfirm>) => {
+    if(visibleTab.current.tab!=="queue" || approval.navigation!==visibleTab.current.revision ||
+      approval.device!==deviceVisit.current || approval.scope!==scopeEpoch.current ||
+      approval.linked!==!!telemetry.current?.linkedLegacy)return false;
+    const batch = currentBatch(approval.id);
+    return !!batch && batchConfirmationTarget(batch,approval.action)===approval.target;
+  };
+  useLayoutEffect(()=>{
+    if(batchConfirm && !batchApprovalCurrent(batchConfirm))setBatchConfirm(null);
+  });
+  const manageBatch = async (action: "pause" | "resume" | BatchConfirmationAction | "skip_entry" | "find_retry", batchId: string, jobId?:string) => {
+    const app=appRef.current, batch=currentBatch(batchId);
+    if(!app || !batch || visibleTab.current.tab!=="queue" || batchFlights.current.has(batchId))return;
+    const navigation=visibleTab.current.revision, device=deviceVisit.current, scope=scopeEpoch.current;
+    const linked=!!telemetry.current?.linkedLegacy;
+    const sameView=()=>appRef.current===app && navigation===visibleTab.current.revision &&
+      device===deviceVisit.current && scope===scopeEpoch.current && linked===!!telemetry.current?.linkedLegacy;
+    const confirm=action==="cancel" || action==="retry_failed";
+    const approved=confirm ? batchConfirm : null;
+    if(confirm){
+      const target=batchConfirmationTarget(batch,action);
+      if(!target)return;
+      if(!batchConfirm || batchConfirm.id!==batchId || batchConfirm.action!==action || !batchApprovalCurrent(batchConfirm)){
+        setBatchConfirm({id:batchId,action,target,navigation,device,scope,linked});
         return;
       }
-      if(action === "cancel" && result.unfinishedCount && result.unfinishedCount > 0)
-        setStatusBanner(lang === "en"
-          ? `Batch submissions stopped. ${result.unfinishedCount} existing jobs still need readback.`
-          : `批次已停止提交。${result.unfinishedCount} 个原任务仍待核对。`);
-      setBatchConfirm(""); batchKeys.current.delete(batchId);
-      await loadSnapshot();
-    } catch(error) { setStatusBanner(String(error)); }
-  };
-  const skipBatchEntry = async (batchId: string, jobId: string) => {
-    const app = appRef.current;
-    if (!app) return;
+    } else if(action==="skip_entry"){
+      if(!jobId || batch.canceled || !batch.entries.some(entry=>entry.jobId===jobId && entry.status==="staged"))return;
+    } else if(action!=="find_retry"){
+      if(batch.canceled || batch.paused!==(action==="resume") || !batch.entries.some(entry=>entry.status==="staged") ||
+        action==="resume" && batchReadback(batch,lang).hasUnconfirmed)return;
+    }
+    const prior=batchKeys.current.get(batchId);
+    const retryKey=action==="retry_failed" ? prior ?? crypto.randomUUID() : prior;
+    if(action==="find_retry" && !retryKey)return;
+    if(action!=="retry_failed")setBatchConfirm(previous=>previous?.id===batchId ? null : previous);
+    batchFlights.current.add(batchId);refreshBatchControls(n=>n+1);
+    const beforeDispatch=()=>{
+      // The iframe's concurrency limit can queue a confirmed click. Recheck
+      // navigation and the target at the actual host dispatch boundary.
+      if(!sameView() || approved && !batchApprovalCurrent(approved))
+        throw Error(lang==="en" ? "The batch target or view changed. No request was sent." : "批次目标或视图已切换；未发送请求。");
+      if(action==="retry_failed" && retryKey)batchKeys.current.set(batchId,retryKey);
+    };
     try {
-      await callServerJson(app, "comfyui_batch_control", { action: "skip_entry", batchId, jobId });
-      await loadSnapshot();
-    } catch (error) { setStatusBanner(String(error)); }
+      if(action==="find_retry" || action==="retry_failed"){
+        const r=await callServerJson<SubmissionLookup>(app,action==="find_retry" ? "comfyui_find_submission" : "comfyui_batch_control",
+          action==="find_retry" ? {idempotencyKey:retryKey} : {action,batchId,confirm:true,idempotencyKey:retryKey},
+          undefined,beforeDispatch);
+        const found=classifySubmission(r);
+        if(found.state==="recorded" && "batchId" in found && found.batchId!==batchId && r.pendingConfirmation!==true){
+          batchKeys.current.delete(batchId);
+          setBatchConfirm(previous=>previous?.id===batchId ? null : previous);
+          if(sameView())setStatusBanner(lang==="en" ? "Found the retry batch: "+found.batchId : "已核实重跑批次："+found.batchId);
+          if(appRef.current===app && scope===scopeEpoch.current)await loadSnapshot();
+        } else if(sameView()){
+          setStatusBanner(found.state==="unrecorded" && action==="find_retry"
+            ? (lang==="en" ? "No local retry record was found. Keep the original key; this is not a device queue check."
+              : "未找到本地重跑记录。请保留原键；本次没有核对设备队列。")
+            : (lang==="en" ? "The retry batch is still unconfirmed. The original submission key was kept."
+              : "重跑批次仍待核对，已保留原提交键。"));
+        }
+        return;
+      }
+      const result=await callServerJson<{unfinishedCount?:number;batch?:{id?:string;canceled?:boolean}}>(app,"comfyui_batch_control",
+        {action,batchId,...(jobId ? {jobId} : {}),...(confirm ? {confirm:true} : {})},undefined,beforeDispatch);
+      if(action==="cancel"){
+        if(result.batch?.id!==batchId || result.batch.canceled!==true)
+          throw Error(lang==="en" ? "Could not confirm this batch stopped. Check the original batch." : "未核实此批次已停止，请查看原批次。");
+        if(sameView() && typeof result.unfinishedCount==="number" && result.unfinishedCount>0)
+          setStatusBanner(lang === "en"
+            ? `Batch submissions stopped. ${result.unfinishedCount} existing jobs still need readback.`
+            : `批次已停止提交。${result.unfinishedCount} 个原任务仍待核对。`);
+      }
+      if(appRef.current===app && scope===scopeEpoch.current)await loadSnapshot();
+    } catch(error) {
+      if(sameView())setStatusBanner(String(error));
+    } finally {
+      batchFlights.current.delete(batchId);refreshBatchControls(n=>n+1);
+    }
   };
   const attachPromptId = async (source: {mode:"manual";promptId:string} | ({mode:"snapshot"} & QueueAttachSelection)) => {
     const {promptId}=source;
@@ -2169,6 +2227,9 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
               const runningCount = batch.entries.filter(e=>e.status==="queued" || e.status==="running").length;
               const uncertainCount = batch.entries.filter(e=>e.status==="unresolved" || e.status==="unconfirmed").length;
               const active = runningCount > 0 || uncertainCount > 0;
+              const batchBusy=batchFlights.current.has(batch.id);
+              const originalRetryKey=batchKeys.current.get(batch.id);
+              const approved=batchConfirm?.id===batch.id && batchApprovalCurrent(batchConfirm) ? batchConfirm.action : undefined;
               return (
                 <div class="card batch-card" key={batch.id}>
                   <div class="row">
@@ -2187,6 +2248,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                       {!batch.canceled && remaining > 0 && (!batch.paused || !readback.hasUnconfirmed) && (
                         <button
                           class="btn sm"
+                          disabled={batchBusy}
                           onClick={() => void manageBatch(batch.paused ? "resume" : "pause", batch.id)}
                         >
                           {batch.paused ? "恢复提交" : "暂停提交"}
@@ -2195,21 +2257,31 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                       {!batch.canceled && (remaining > 0 || active) && (
                         <button
                           class="btn danger sm"
+                          disabled={batchBusy || !batchConfirmationTarget(batch,"cancel")}
                           onClick={() => void manageBatch("cancel", batch.id)}
                         >
-                          {batchConfirm === "cancel:" + batch.id ? "确认取消批次" : "取消批次"}
+                          {approved==="cancel" ? "确认取消批次" : "取消批次"}
                         </button>
                       )}
-                      {failures > 0 && !readback.hasUnconfirmed && (
+                      {batchConfirmationTarget(batch,"retry_failed") && (
                         <button
                           class="btn sm"
+                          disabled={batchBusy}
                           onClick={() => void manageBatch("retry_failed", batch.id)}
                         >
-                          {batchConfirm === "retry_failed:" + batch.id ? "确认重跑失败项" : "重跑失败项"}
+                          {approved==="retry_failed" ? "确认重跑失败项" : "重跑失败项"}
                         </button>
                       )}
                     </div>
                   </div>
+                  {originalRetryKey && (
+                    <div class="batch-guidance">
+                      <p>{lang==="en" ? "Retry submission key: " : "重跑提交键："}<code>{originalRetryKey}</code></p>
+                      <button class="btn sm" disabled={batchBusy} onClick={()=>void manageBatch("find_retry",batch.id)}>
+                        {lang==="en" ? "Find original retry batch" : "找回原重跑批次"}
+                      </button>
+                    </div>
+                  )}
                   {(readback.guidance || readback.blockingJobId) && (
                     <div class="batch-guidance">
                       {readback.guidance && <p>{readback.guidance}</p>}
@@ -2289,7 +2361,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                             {entry.jobId && entry.status === "staged" && !batch.canceled && (
                               <button
                                 class="btn sm"
-                                onClick={() => void skipBatchEntry(batch.id, entry.jobId)}
+                                disabled={batchBusy}
+                                onClick={() => void manageBatch("skip_entry", batch.id, entry.jobId)}
                               >
                                 {lang === "en" ? "Skip" : "跳过"}
                               </button>

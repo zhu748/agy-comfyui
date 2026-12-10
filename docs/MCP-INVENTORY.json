@@ -55,14 +55,14 @@
     {
       "uri": "ui://agy-comfyui/studio.html",
       "mime": "text/html;profile=mcp-app",
-      "bytes": 827312,
-      "sha256": "023c50976ae2c7a7c7f44261011dc7187977d78047c4741189640672378c46dc"
+      "bytes": 830567,
+      "sha256": "1f6fe480523ecb2f7cff07a571360893a657189377532b420e80cb628a095bec"
     },
     {
       "uri": "ui://agy-comfyui/inline-card.html",
       "mime": "text/html;profile=mcp-app",
-      "bytes": 666681,
-      "sha256": "6db3585086bba4195b24c1bd550b475ed108d557183d254a31daad244e1f4dde"
+      "bytes": 666689,
+      "sha256": "a48b3be49c5f4e2ad28f3331506cfd6bc24e0838d3de637492206c490d800b7b"
     }
   ],
   "entrypoints": [

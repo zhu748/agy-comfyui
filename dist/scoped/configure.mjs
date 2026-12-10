@@ -1989,7 +1989,8 @@ import { promises as fs6 } from "node:fs";
 import path6 from "node:path";
 
 // src/workflows/conditioning.ts
-var conditioningRoutes = new Map([
+var ZERO_CONDITIONING = "ConditioningZeroOut", conditioningRoutes = new Map([
+  [ZERO_CONDITIONING, [["conditioning"]]],
   ["ConditioningCombine", [["conditioning_1", "conditioning_2"]]],
   ["ConditioningConcat", [["conditioning_to", "conditioning_from"]]],
   ["ConditioningAverage", [["conditioning_to", "conditioning_from"]]],
@@ -2031,7 +2032,6 @@ var coreNonOutput = /* @__PURE__ */ new Set([
   ...textNodes,
   ...primitiveTextNodes,
   ...conditioningRoutes.keys(),
-  "ConditioningZeroOut",
   "KSampler",
   "KSamplerAdvanced",
   "SamplerCustom",

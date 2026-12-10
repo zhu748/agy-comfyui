@@ -12,6 +12,7 @@ type BatchDiagnostic = {
 
 export type BatchView = {
   id: string; name: string; paused: boolean; canceled: boolean; waitingForDevice: boolean;
+  createdAt?: string;
   entries: { index?: number; jobId: string; status: string; skipped?: boolean; problem?: string; params?: Record<string, unknown> }[];
   diagnostics?: BatchDiagnostic;
 };
@@ -29,6 +30,20 @@ const messages = {
 } as const satisfies Record<BatchDiagnostic["reason"], readonly [string, string, string, string, string]>;
 
 const idOk = (id?: string): id is string => typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(id);
+
+export type BatchConfirmationAction = "cancel" | "retry_failed";
+
+/** Tie UI approval to the currently displayed targets, not just a count.
+ * This is a local visit fence, not a server-side revision token. */
+export function batchConfirmationTarget(batch: BatchView, action: BatchConfirmationAction): string | undefined {
+  const target = action==="retry_failed"
+    ? !batch.waitingForDevice && !batchReadback(batch,"en").hasUnconfirmed && batch.entries.filter(e=>e.status==="failed")
+    : !batch.canceled && batch.entries.some(e=>["staged","queued","running","unresolved","unconfirmed"].includes(e.status)) && batch.entries;
+  if(!target || !target.length || !idOk(batch.id))return;
+  const ids=target.map(entry=>entry.jobId);
+  if(ids.some(id=>!idOk(id)) || new Set(ids).size!==ids.length)return;
+  return JSON.stringify([batch.id,batch.createdAt,action,ids.sort()]);
+}
 
 export function batchReadback(batch: BatchView, lang: UiLanguage) {
   const en = lang==="en";

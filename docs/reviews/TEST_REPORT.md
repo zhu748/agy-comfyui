@@ -1,3 +1,26 @@
+# 第二十九轮：从设备选择到实际输出
+
+基线 `3299bf9726c410dcceae31d3a1fb691053f913c6`。重新盘点 Git 中 372 项：100 个 `src/`、20 个 `scripts/`、194 个 `tests/`、7 个已构建文件、19 个 `docs/` 和 32 项其余材料。独立分工修改，各自以旧版反例检查；整合侧验证共同的发布入口。矩阵区分代码审阅、本机协议夹具、Linux 正式 CLI、真实后端，以及并未测试的平台。
+
+| 范围 | 查证场景、结果与边界 |
+| --- | --- |
+| `src/mcp/` 全部 18 项：server、tools、原生与兼容注册/分派、关联上下文、UI bridge、目录/节点选项/模型/版本/接线/任务及文字回执 | 注册、资源可见性、原工作室权限、取消、切机、签名、页令牌与重试。8 项反例在基线全失败。两个只读面板读取可在撤回后退出；A→B→A 不能复用旧实时页或存变体凭据；校验/运行不再把过期检查带到留号和派发。专项及相邻 MCP 用例 46/46。模型工具和资源没有扩容。 |
+| `src/workflows/` 全部（graph、convert、conditioning、params、analyze、outputs、input-schema、parameter-page、seed、connection-view、edge-draft、node-dependencies、reference-name、skillpack、transfer）、`src/comfyui/discovery`、`src/scoped/library` 与五份示例 | API 输入优先、画布和子图边/插口、动态分支、提示词来源、准确大 Seed、选定输出、编辑/另存、技能包媒体名、端口发现与挂载探测。4 项基线反例：4,990 节点的合法画布溢出，重复源槽误报环，仅通过清零节点的文本被错误承认为通用提示词，工具也接受该错误覆盖。修后真环仍被拒，60 个输出共享链可还原，明确文本插口仍可预检；邻近工作流 31/31。关于清零只依据[官方节点实现](https://github.com/Comfy-Org/ComfyUI/blob/96489a738aa2b10cf8505d63348543d5d9e0595a/nodes.py)，不假设任何自定义节点行为。 |
+| `src/comfyui/{client,queue-readback,system-stats,ws-monitor}`、`src/jobs/`、`src/store/store`、`src/sidecar/main`、`src/shared/` | HTTP 写前检查、精确队列/历史、WS 身份、裁切/离线归档、跨进程记录、批次与 Sidecar 通知。3 个真实回环 WS 反例在基线全失败，修后 3/3；相邻协议、持久化、侧车和设备证据组共 73 项通过。依据官方[队列计数](https://github.com/Comfy-Org/ComfyUI/blob/96489a738aa2b10cf8505d63348543d5d9e0595a/execution.py)与[节点进度状态](https://github.com/Comfy-Org/ComfyUI/blob/96489a738aa2b10cf8505d63348543d5d9e0595a/comfy_execution/progress.py)。不从队列空推导终态，旧协议匿名帧仍只在归属唯一时尽力展示。 |
+| `src/merged/` 全部（工作室上下文、目录/节点策略、媒体投影、收据、提交、UI 事件和身份）；`src/scoped/{configure,contracts,hook,engine,service,library}` | 检查旧协议设备所有权、排队/取消/恢复、读写锁、缓存目录、授予路径、资产隐藏和持久化。隔离 Broker 在真 HTTP/WS 夹具上复现 4 项：直接连接和设置修改的 HTTP 等待、候选 WS 握手及定向发现中止；握手前弃用候选不拆原连接，回退使用已记录的地址而非要求旧设备在线，不把取消上传误报成功。兼容子树 145 项，139 通过、6 项条件跳过。明确 sessionKey 的旧接口仍不能证明两次分段取文件读的是同一版本。 |
+| 全部 `src/ui/`（Studio/内联卡、RPC、队列/作业/工作流/媒体、界面与翻译）、`src/hooks/main`、`hooks.json` | Chromium 的受控宿主验证：离开再回、失败条目同数量换 ID、切页前已点击但桥接槽位排满、丢回信后暂停再查原键。在发出请求前重核所见对象，查回路径只读，后台不会因此另发一批。UI 约束不等于服务端原子比对。另有已知缺口：原生整机清队列和中断保留端点检查，但底层方法未接入每次 MCP 请求的取消信号，不能把调用方退出当作「设备一定没收到」。 |
+| `src/config/{paths,updater,bundle-checksums,bundle-update,managed-backup}`，PS/CMD 启动，`scripts/{build,test,package*,validate-plugin,verify/*,windows/*}`，CI、包与锁清单、宿主清单、样例、规则/技能、README/架构/版本/宿主与历史说明、许可证 | 核对目录范围、Git/ZIP 更新与回滚、原生注册名称/收据、可选 Sidecar、公开工具/资源、包内容和两条 CI 平台入口。实测旧版能用官方 CLI 安装一套名为 comfyui-events、实际不匹配 bind_chat 的配置，而且 inspect 报 recognized。现版在安装前拒绝；模拟既有一致收据则为 verified + unconfirmed，仍可无改动卸载。安装专项及相邻用例 9/9。没有改变操作系统配置或安装依赖。 |
+
+**发行文件与实机。** 正式 Linux AGY CLI 1.5.28 在新 profile 从安装 ZIP 安装、列举、核验并卸载。列表恰有一个启用的 agy-comfyui、一个 comfyui 服务、AGENTS.md、comfyui-events 和 comfyui-studio；收据与安装字节一致，未安装可选 Sidecar。不登录、不发起 AGY 回合，也不通过 AGY 调用工具或发送通知。
+
+独立 MCP SDK 启动上述安装的 stdio，接入隔离的[官方 ComfyUI 0.48.0 CPU](https://github.com/Comfy-Org/ComfyUI/tree/96489a738aa2b10cf8505d63348543d5d9e0595a)。先读取官方 `ConditioningZeroOut` 输入、输出类型；只通过它传递的文本未获通用别名，明确插口仍可预演，设备历史为空。另把 4,929 个 Reroute 连接在 EmptyImage 和 SaveImage 之间：回读只含两个可执行节点，实际历史精确增加一项，PNG 解码后的 32×32 共 1,024 个 RGB 像素全为预期的 `#28476a`。这项运行不加载权重。还对照了嵌套反相图的 4,096 个白色像素、部分失败前的 PNG、两次同名上传、指定历史删除、离线 PNG/FLAC、五段还原 2,123 B 的三帧 H.264、兼容小图整件读回与大图不交付不可靠片段。复跑入口为 `node tests/real/selected-outputs.mjs COMFY_DIR PYTHON`，`AGY_BUNDLE_DIR` 可指向隔离安装目录。
+
+**平台边界。** [2026-12-10 GitHub CI：上一轮远端 1e21b18](https://github.com/zhu748/agy-comfyui/actions/runs/48528660939) 的 Linux Node 24、精确 Node 22.15.0 和 [Windows 安装/打包作业](https://github.com/zhu748/agy-comfyui/actions/runs/48528660939/job/149090007790) 全部通过。这是上一版在 Windows 托管运行器上的证据，不是本轮尚待同步的远端结果，也不是 Windows 原生 AGY 界面、实际通知、GPU 或第三方节点测试。
+
+**全量回归和包验证。** Linux 上分别使用最低支持的 **Node 22.15.0** 和 **Node 24.22.3** 运行 `npm run verify`；两条都完成类型检查、重建、**830 项：822 通过，0 失败，8 条件跳过**、正式 CLI 严格验证、逐文件 SHA 比对及两份 ZIP 分别解压后的 MCP 握手。保留真实 Chromium 158.0.8127.0、官方 CLI、旧上游源码样本和独立 CPU 节点目录。8 项缺本机没有的历史原版 ZIP（旧预设、作业、协调器以及升级/回滚），未以重建包充数。另从全新解出的源码 ZIP 外接同一份锁定依赖，包内本轮 23 个专项加 5 个安装用例 **28/28**；安装 ZIP 另经上述真实 CLI 和 CPU 检查。公开目录仍为 45 个工具、2 个 UI 资源。
+
+早先把两条完整环境、浏览器和 CPU 验收一起跑时，Node 24 有 14 条、Node 22 有 9 条浏览器用例报 `Page crashed` 或 `Target crashed`，不记作通过。保留当次结果，最终两条分别运行，每条将测试并发数设为 2，全套复验通过；没有禁用浏览器、缩减断言或把失败改为跳过。
+
 # 第二十八轮：从编辑目标到设备和宿主的回读
 
 基线 `0d7d8ec8e3d192de89c4120f8fe974238efb9e78`。按 Git 索引重新盘点 367 项：100 个 `src/`、20 个 `scripts/`、189 个 `tests/`、7 个 `dist/`、19 个 `docs/` 及 32 项其他材料。五条独立分区各自检查并修复，由集成侧复查安装、CI 和发行。下表区分读过的文件、可重复的场景和仍缺的实机证据；并非把第三方实现或所有平台都列作已验证。

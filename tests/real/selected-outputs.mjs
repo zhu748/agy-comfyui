@@ -131,6 +131,25 @@ try {
     }
     assert.deepEqual(await (await read('/api/history')).json(),{});
     console.log('PASS two active stock output branches: semantic override rejected, each exact node edit affects only that encoder; planning only.');
+    // R29: a syntactically reachable conditioning input is not necessarily
+    // evidence that changing its text will steer the selected output.
+    const zero=await exact('ConditioningZeroOut');
+    assert.equal(zero.input.required.conditioning[0],'CONDITIONING');
+    assert.deepEqual(zero.output,['CONDITIONING']);
+    const muted=(await call('import_workflow',{name:'Zeroed stock conditioning',autoValidate:false,
+      workflowJson:{
+        1:n('CLIPTextEncode',{text:'spare'}), 2:n('ConditioningZeroOut',{conditioning:['1',0]}),
+        3:n('KSampler',{positive:['2',0]}), 4:n('VAEDecode',{samples:['3',0]}),
+        5:n('SaveImage',{images:['4',0],filename_prefix:'unsubmitted'}),
+      }})).workflow;
+    const mutePlan={workflowId:muted.id,checkRemoteServer:false,includePlan:true};
+    const mutedAlias=await call('validate_workflow',{...mutePlan,params:{positive_prompt:'replace'}});
+    assert.equal(mutedAlias.valid,false);
+    assert.ok(mutedAlias.issues.some(x=>x.code==='INVALID_OVERRIDE'));
+    const direct=await call('validate_workflow',{...mutePlan,params:{'1.text':'intentional edit'}});
+    assert.deepEqual(direct.executionPlan.parameterEffects.changedNodeIds,['1']);
+    assert.deepEqual(await (await read('/api/history')).json(),{});
+    console.log('PASS stock ConditioningZeroOut declaration: no friendly alias on the muted-only route; exact edit changes only node 1, without loading a model or sending a prompt.');
     // R28: the only real SaveImage has no dependency on this spare text node.
     // The model must neither promise to change the image nor delete a newer template.
     const spare=(await call('import_workflow',{name:'Detached stock caption',autoValidate:false,workflowJson:{
@@ -513,6 +532,34 @@ try {
     const pixels=imageScript("from PIL import Image; import io,sys; im=Image.open(io.BytesIO(sys.stdin.buffer.read())); assert im.size==(64,64) and im.mode=='RGB'; sys.stdout.buffer.write(im.tobytes())",png);
     assert.deepEqual(pixels,Buffer.alloc(64*64*3,255));
     console.log('PASS real nested canvas: mismatched inner pointer rejected; one pinned EmptyImage→ImageInvert→SaveImage job returned all 4,096 expected white pixels.');
+  }
+  // A deep legal canvas must resolve without recursive call-stack failure;
+  // compare the advertised link with the actual device history and PNG.
+  {
+    const last=4930, end=String(last+1), color=0x28476a;
+    const nodes=[{id:1,type:'EmptyImage',widgets_values:{width:32,height:32,batch_size:1,color}}], links=[];
+    for(let id=2;id<=last+1;id++){
+      const sink=id===last+1;
+      nodes.push({id,type:sink?'SaveImage':'Reroute',inputs:[{name:sink?'images':'in',link:id-1}],
+        ...(sink?{widgets_values:{filename_prefix:'selected/deep-route'}}:{})});
+      links.push([id-1,id-1,0,id,0,'IMAGE']);
+    }
+    const before=Object.keys(await (await read('/api/history')).json()).sort();
+    const {workflow:saved}=await call('import_workflow',{workflowJson:{nodes,links},name:'Deep stock color proof'});
+    const pin={workflowId:saved.id,expectedWorkflowUpdatedAt:saved.updatedAt,expectedComfyUrl:endpoint};
+    const {apiPrompt}=await call('get_workflow',{...pin,includePromptGraph:true});
+    assert.deepEqual(Object.keys(apiPrompt),['1',end]);assert.deepEqual(apiPrompt[end].inputs.images,['1',0]);
+    assert.deepEqual(Object.keys(await (await read('/api/history')).json()).sort(),before);
+    const {job:deep}=await call('run_workflow',{...pin,mode:'async',idempotencyKey:'deep-color'});
+    assert.equal((await call('wait_job',{jobId:deep.id,timeoutSec:30})).job.status,'completed');
+    const hist=await (await read('/api/history')).json(),row=hist[deep.promptId];
+    assert.deepEqual(Object.keys(hist).sort(),[...before,deep.promptId].sort());
+    assert.equal(row.prompt[3].agy_job_id,deep.id);assert.deepEqual(row.prompt[2][end].inputs.images,['1',0]);
+    assert.deepEqual(Object.keys(row.prompt[2]),['1',end]);
+    const f=row.outputs[end].images[0],png=Buffer.from(await (await read('/api/view?'+new URLSearchParams(f))).arrayBuffer());
+    const pixels=imageScript("from PIL import Image; import io,sys; im=Image.open(io.BytesIO(sys.stdin.buffer.read())); assert im.size==(32,32) and im.mode=='RGB'; sys.stdout.buffer.write(im.tobytes())",png);
+    assert.deepEqual(pixels,Buffer.alloc(32*32*3,Buffer.from([0x28,0x47,0x6a])));
+    console.log('PASS deep canvas: 4,929 reroutes, exactly two executed stock nodes, one history entry, all 1,024 RGB pixels match.');
   }
   // Exercise the installed compatibility adapter against real stored output
   // representations, not synthetic chunks. Use a separate disposable scope.

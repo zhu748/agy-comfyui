@@ -20,6 +20,42 @@ const modelTools = `
   open_panel output_path read_completion restore_legacy retry_job run_workflow snapshot system_info
   update_plugin update_settings update_workflow upload_media validate_workflow wait_job watch_job workflow_skill
 `.trim().split(/\s+/).map(name => "comfyui_" + name);
+const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const hasCommand = (handlers, command) => Array.isArray(handlers) &&
+  handlers.some(h => h?.type === "command" && h.command === command && Number.isFinite(h.timeout) && h.timeout > 0);
+const matchesTool = (matcher, tool) => {
+  if (typeof matcher !== "string") return false;
+  if (matcher === "" || matcher === "*") return true;
+  try { return new RegExp(matcher).test(tool); } catch { return false; }
+};
+
+export function comfyHookBindingErrors(hooks) {
+  const errors = [];
+  // This is a release invariant, not a substitute for agy plugin validate's
+  // general host schema. A syntactically valid but missing/disabled group can
+  // render the workflow safety hook or notification binding inoperative.
+  const group = isObject(hooks) && hooks["comfyui-events"];
+  if (!isObject(group) || (group.enabled !== undefined && group.enabled !== true)) {
+    errors.push('hooks.json must define the enabled "comfyui-events" group.');
+    return errors;
+  }
+  const command = "node ./dist/hook.mjs";
+  for (const event of ["SessionStart", "PreInvocation"]) {
+    if (!hasCommand(group[event], command))
+      errors.push(`hooks.json.comfyui-events.${event} must directly include ${command}.`);
+  }
+  for (const [event, tool, expected] of [
+    ["PreToolUse", "run_command", command],
+    ["PostToolUse", "mcp_agy-comfyui_comfyui_comfyui_bind_chat", "node ./dist/scoped/hook.mjs"],
+  ]) {
+    if (!Array.isArray(group[event]) || !group[event].some(
+      row => matchesTool(row?.matcher, tool) && hasCommand(row?.hooks, expected),
+    ))
+      errors.push(`hooks.json.comfyui-events.${event} must match ${tool} and include ${expected}.`);
+  }
+  return errors;
+}
+
 export async function verifyRuntime(stage, expectedVersion) {
   const spec = JSON.parse(await readFile(path.join(stage, "mcp_config.json"), "utf8"))?.mcpServers;
   const cfg = spec?.comfyui;

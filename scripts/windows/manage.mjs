@@ -10,7 +10,7 @@ import { homedir, tmpdir } from "node:os";
 import { join, dirname, resolve, relative, isAbsolute, delimiter } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
-import { verifyRuntime } from "./verify-runtime.mjs";
+import { comfyHookBindingErrors, verifyRuntime } from "./verify-runtime.mjs";
 import { parseReleaseChecksums, releasePathRegistry } from "./release-paths.mjs";
 
 const id = "agy-comfyui";
@@ -175,6 +175,13 @@ async function missingGuidance(dir, files) {
       return rel;
   }
 }
+async function hookBindingErrors(dir) {
+  try {
+    return comfyHookBindingErrors(JSON.parse(await readFile(join(dir, "hooks.json"), "utf8")));
+  } catch {
+    return ["Cannot read valid hooks.json."];
+  }
+}
 async function manifest(dir) {
   const m = JSON.parse(await readFile(join(dir, "plugin.json"), "utf8"));
   if (
@@ -253,7 +260,8 @@ async function readInstalled() {
     listsOnly(registration.hooks, "comfyui-events") &&
     listsOnly(registration.rules, "AGENTS.md") &&
     listsOnly(registration.skills, "comfyui-studio") &&
-    !(await missingGuidance(target, got));
+    !(await missingGuidance(target, got)) &&
+    !(await hookBindingErrors(target)).length;
   return {
     version: installed.version,
     sidecarDefinition,
@@ -383,6 +391,8 @@ async function install({ sidecar, checkOnly, validateOnly }) {
     const missing = await missingGuidance(stage, files);
     if (missing)
       fail("Missing or empty ComfyUI guidance file " + missing + ". Nothing installed.");
+    const hookErrors = await hookBindingErrors(stage);
+    if (hookErrors.length) fail(hookErrors.join(" ") + " Nothing installed.");
     const report = JSON.parse(await agy(["plugin", "validate", stage, "--strict", "--json"]));
     if (
       report?.name !== id ||
@@ -426,7 +436,7 @@ async function install({ sidecar, checkOnly, validateOnly }) {
     )
       fail("Installed inventory differs. Nothing automatically deleted: inspect " + target);
     if (!got.hostRegistration)
-      fail("Files are installed, but the official CLI did not confirm the exact ComfyUI MCP server, hook group, AGENTS.md rule and skill. Nothing automatically deleted: inspect " + target);
+      fail("Files are installed, but the official registration or local ComfyUI hook/rule/skill bindings could not be confirmed. Nothing automatically deleted: inspect " + target);
     console.log(
       "Installed " +
         id +

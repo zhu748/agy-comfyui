@@ -5,7 +5,7 @@ import {
   indexUiLinks,
   indexUiNodes,
   isNonExecutableUiNodeType,
-  resolveUiInputOrigin,
+  createUiInputResolver,
   normalizeUiLink,
   type UiLinkTuple,
   type UiNode,
@@ -574,6 +574,7 @@ export function convertWorkflowToApi(
   }
 
   const linkMap = indexUiLinks(graph);
+  const resolveUiInputOrigin = createUiInputResolver(nodeMap, linkMap, setNodeMap);
   const apiPrompt: Record<string, any> = {};
 
   for (const node of graph.nodes || []) {
@@ -635,7 +636,7 @@ export function convertWorkflowToApi(
       if (typeof inp.name !== "string" || !inp.name || linkedNames.has(inp.name))
         throw apiExportRequired(node, "linked sockets do not identify distinct executable input names");
       linkedNames.add(inp.name);
-      const origin = resolveUiInputOrigin(node, slot, nodeMap, linkMap, setNodeMap);
+      const origin = resolveUiInputOrigin(node, slot);
       if (!origin) continue;
       if (origin.kind === "literal") {
         inputs[inp.name] = origin.literalValue;
