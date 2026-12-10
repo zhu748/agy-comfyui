@@ -635,12 +635,21 @@ export class ComfyClient {
         throw new ComfyQueueMutationError(rejected ? "rejected" : "unconfirmed", message, status, cause);
       }
       if (!targeted) {
-        // The official legacy delete/clear routes acknowledge with an empty 200.
-        // A proxy login/error page is not a ComfyUI acknowledgment.
-        await response.body?.cancel().catch(() => {});
-        if (isHtml(contentMime(response)))
-          throw new ComfyQueueMutationError("unconfirmed", "Unexpected HTML response to ComfyUI queue operation.", status);
-        return true;
+        // The official legacy delete/clear/interrupt routes send an empty
+        // 200. A mislabeled proxy error, accepted-for-later 202, or arbitrary
+        // JSON must not promote a later absent row to a canceled job.
+        if (isHtml(contentMime(response)) || ![200, 204].includes(status)) {
+          await response.body?.cancel().catch(() => {});
+          throw new ComfyQueueMutationError("unconfirmed", "Unexpected acknowledgment for the ComfyUI queue operation.", status);
+        }
+        try {
+          const body = (await readBounded(response, 4096)).toString("utf8").trim();
+          // Some wrappers acknowledge with an empty object.
+          if (!body || /^\{\s*\}$/.test(body)) return true;
+        } catch (cause) {
+          throw new ComfyQueueMutationError("unconfirmed", "Could not read the ComfyUI queue acknowledgment.", status, cause);
+        }
+        throw new ComfyQueueMutationError("unconfirmed", "Unexpected acknowledgment for the ComfyUI queue operation.", status);
       }
       let parsed: unknown;
       try { parsed = JSON.parse((await readBounded(response, 64 * 1024)).toString("utf8")); }

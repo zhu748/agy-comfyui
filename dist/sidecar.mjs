@@ -7499,11 +7499,18 @@ var ComfyClient = class {
         throw new ComfyQueueMutationError(rejected ? "rejected" : "unconfirmed", message, status, cause);
       }
       if (!targeted) {
-        await response.body?.cancel().catch(() => {
-        });
-        if (isHtml(contentMime(response)))
-          throw new ComfyQueueMutationError("unconfirmed", "Unexpected HTML response to ComfyUI queue operation.", status);
-        return true;
+        if (isHtml(contentMime(response)) || ![200, 204].includes(status)) {
+          await response.body?.cancel().catch(() => {
+          });
+          throw new ComfyQueueMutationError("unconfirmed", "Unexpected acknowledgment for the ComfyUI queue operation.", status);
+        }
+        try {
+          const body2 = (await readBounded(response, 4096)).toString("utf8").trim();
+          if (!body2 || /^\{\s*\}$/.test(body2)) return true;
+        } catch (cause) {
+          throw new ComfyQueueMutationError("unconfirmed", "Could not read the ComfyUI queue acknowledgment.", status, cause);
+        }
+        throw new ComfyQueueMutationError("unconfirmed", "Unexpected acknowledgment for the ComfyUI queue operation.", status);
       }
       let parsed;
       try {
@@ -8176,7 +8183,8 @@ var conditioningRoutes = new Map([
     "StyleModelApply",
     "ReferenceLatent",
     "FluxKontextMultiReferenceLatentMethod",
-    "ConditioningSetAreaPercentageVideo"
+    "ConditioningSetAreaPercentageVideo",
+    "FluxDisableGuidance"
   ].map((name) => [name, [["conditioning"]]]),
   ["ConditioningSetProperties", [["cond_NEW"]]],
   ["ConditioningSetPropertiesAndCombine", [["cond", "cond_NEW"]]],
@@ -8202,8 +8210,16 @@ var conditioningRoutes = new Map([
     "WanVaceToVideo",
     "WanCameraImageToVideo",
     "ConditioningStableAudio",
-    "ConditioningStableAudioSeconds"
+    "ConditioningStableAudioSeconds",
+    "ControlNetInpaintingAliMamaApply",
+    "LTXVImgToVideo",
+    "WanFunControlToVideo",
+    "Wan22FunControlToVideo",
+    "WanFunInpaintToVideo",
+    "Kandinsky5ImageToVideo"
   ].map((name) => [name, [["positive"], ["negative"]]]),
+  // The first output is the patched MODEL. It does not carry either prompt.
+  ["LTXVReferenceAudio", [[], ["positive"], ["negative"]]],
   ["WanPhantomSubjectToVideo", [["positive"], ["negative"], ["negative"]]]
 ]);
 var textFieldsByNode = /* @__PURE__ */ new Map([
@@ -12106,6 +12122,7 @@ var OutputRangeUnsupported = class extends Error {
 var clone = (x) => structuredClone(x);
 var done = (s) => ["succeeded", "failed", "cancelled"].includes(s);
 var active = (s) => !done(s.job.status);
+var witnessedRunning = (s) => s.job.status === "running" || s.job.startedAt !== void 0;
 var delay2 = (ms) => new Promise((r) => setTimeout(r, ms));
 function waitForCaller(operation, stop) {
   if (!stop) return operation;
@@ -13320,6 +13337,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
       }
       const missing = [];
       const absent = /* @__PURE__ */ new Set();
+      const stalePending = /* @__PURE__ */ new Set();
       for (const s of group) {
         if (!unchanged(s)) continue;
         const fromPrompt = byPid.get(s.job.promptId ?? "");
@@ -13328,6 +13346,11 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
         const marked = fromMarker && byPid.get(fromMarker.pid) === fromMarker ? fromMarker : void 0;
         const conflicting = fromPrompt === null || fromMarker === null || fromMarker && !marked || exact && marked && exact !== marked || s.acknowledged && marked && marked.pid !== s.job.promptId;
         const ent = conflicting ? void 0 : exact ?? (s.acknowledged ? void 0 : marked);
+        if (ent?.state === "queued" && witnessedRunning(s)) {
+          stalePending.add(s);
+          missing.push(s);
+          continue;
+        }
         if (ent && this.identify(s, ent.pid)) {
           s.acknowledged = true;
           s.job.status = ent.state;
@@ -13385,12 +13408,12 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
           if (archive2) this.archiveCheckedAt.set(s, Date.now());
           let history;
           try {
-            history = await this.history(s, false, archive2 ? Math.min(this.httpMs, 2e3) : this.httpMs, signal);
+            history = await this.history(s, false, archive2 ? Math.min(this.httpMs, 2e3) : this.httpMs, signal, stalePending.has(s));
           } catch {
             return;
           }
-          if (history === "terminal" || !provesAbsence || !unchanged(s)) return;
-          if (history === "absent" && absent.has(s) && s.job.cancelRequested && s.queuedCancel && s.job.status !== "running") {
+          if (history === "terminal" || stalePending.has(s) || !provesAbsence || !unchanged(s)) return;
+          if (history === "absent" && absent.has(s) && s.job.cancelRequested && s.queuedCancel && !witnessedRunning(s)) {
             this.setTerminal(s, "cancelled", "Job removed from queue.");
             return;
           }
@@ -13567,7 +13590,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
         throw Error("ComfyUI did not confirm targeted cancellation.");
       declined = res.cancelled === false;
       if (res.cancelled && !done(s.job.status)) {
-        s.queuedCancel = before === "queued" && s.job.status !== "running";
+        s.queuedCancel = before === "queued" && !witnessedRunning(s);
         s.job.cancelRequested = true;
         this.changed(s, true);
       }
@@ -13577,7 +13600,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
       const fallback = await liveState();
       if (fallback === "terminal" || done(s.job.status)) return clone(s.job);
       checkPreDispatch();
-      if (fallback === "queued") {
+      if (fallback === "queued" && !witnessedRunning(s)) {
         try {
           await json(s.server, "/queue", postJson({ delete: [pid] }), this.httpMs);
           checkReadback();
@@ -13587,7 +13610,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
         }
         if (!done(s.job.status)) {
           queuedOnly = true;
-          s.queuedCancel = s.job.status !== "running";
+          s.queuedCancel = !witnessedRunning(s);
           s.job.cancelRequested = true;
           this.changed(s, true);
         }
@@ -13602,7 +13625,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     checkReadback();
     if (declined && !done(s.job.status))
       throw Error("ComfyUI did not confirm cancellation. Check the job status before trying again.");
-    if (queuedOnly && s.job.status === "running") {
+    if (queuedOnly && !done(s.job.status) && witnessedRunning(s)) {
       delete s.job.cancelRequested;
       delete s.queuedCancel;
       this.changed(s, true);
@@ -16309,13 +16332,27 @@ var PluginStore = class {
         ...patch,
         extraAllowedDirs: Array.isArray(patch.extraAllowedDirs) ? patch.extraAllowedDirs : this.state.settings.extraAllowedDirs
       };
-      validate?.(next);
+      validate?.(next, this.state.settings);
       if (next.notifyMode !== this.state.settings.notifyMode)
         this.state.notificationEpoch = randomUUID8();
       this.state.settings = next;
       logger.setDebug(next.debugLogging);
       this.save();
       return { ...next };
+    });
+  }
+  /** A background discovery belongs to the exact settings that started
+   * it. Recheck under the writer lock, after reloading peer changes. */
+  applyDetectedEndpoint(expected, discoveredUrl) {
+    return this.change(() => {
+      const current = this.state.settings;
+      if (!current.autoDetect || current.comfyUrl !== expected.comfyUrl || current.allowRemote !== expected.allowRemote) return false;
+      const comfyUrl = assertAllowedComfyUrl(discoveredUrl, current.allowRemote);
+      if (comfyUrl !== current.comfyUrl) {
+        this.state.settings = { ...current, comfyUrl };
+        this.save();
+      }
+      return true;
     });
   }
   getAuthorizedDirs() {
@@ -17163,12 +17200,8 @@ var ComfySidecarDaemon = class {
         allowRemote: settings.allowRemote
       });
       if (run.signal.aborted) return;
-      if (discovered.selected) {
-        this.store.syncIfModifiedExternally();
-        const fresh2 = this.store.getSettings();
-        if (fresh2.autoDetect && fresh2.comfyUrl === settings.comfyUrl && fresh2.allowRemote === settings.allowRemote && fresh2.comfyUrl !== discovered.selected.url)
-          this.store.updateSettings({ comfyUrl: discovered.selected.url });
-      }
+      if (discovered.selected && discovered.selected.url !== settings.comfyUrl)
+        this.store.applyDetectedEndpoint(settings, discovered.selected.url);
     }
     if (run.signal.aborted) return;
     this.store.syncIfModifiedExternally();
@@ -17218,7 +17251,7 @@ var ComfySidecarDaemon = class {
     logger.info("sidecar", "agy-comfyui background Sidecar started", {
       dataDir: this.store.paths.dataDir,
       url: this.client.getBaseUrl(),
-      notifyMode: settings.notifyMode
+      notifyMode: this.store.getSettings().notifyMode
     });
   }
   stop() {

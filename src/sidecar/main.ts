@@ -163,18 +163,8 @@ export class ComfySidecarDaemon {
         allowRemote: settings.allowRemote,
       });
       if (run.signal.aborted) return;
-      if (discovered.selected) {
-
-        this.store.syncIfModifiedExternally();
-        const fresh = this.store.getSettings();
-        if (
-          fresh.autoDetect &&
-          fresh.comfyUrl === settings.comfyUrl &&
-          fresh.allowRemote === settings.allowRemote &&
-          fresh.comfyUrl !== discovered.selected.url
-        )
-          this.store.updateSettings({ comfyUrl: discovered.selected.url });
-      }
+      if (discovered.selected && discovered.selected.url !== settings.comfyUrl)
+        this.store.applyDetectedEndpoint(settings, discovered.selected.url);
     }
 
     if (run.signal.aborted) return;
@@ -237,7 +227,7 @@ export class ComfySidecarDaemon {
     logger.info("sidecar", "agy-comfyui background Sidecar started", {
       dataDir: this.store.paths.dataDir,
       url: this.client.getBaseUrl(),
-      notifyMode: settings.notifyMode,
+      notifyMode: this.store.getSettings().notifyMode,
     });
   }
 

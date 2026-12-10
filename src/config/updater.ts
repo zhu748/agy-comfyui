@@ -505,20 +505,21 @@ function isStandardManagedPath(root: string): boolean {
   } catch { return false; }
 }
 
+// Quote paths for the documented native PowerShell or POSIX shell. An
+// installed parent directory may legitimately contain spaces or apostrophes.
+function commandPath(value: string): string {
+  return "'" + value.replaceAll("'", process.platform === "win32" ? "''" : "'\\''") + "'";
+}
+
 function buildManualCommands(info: LocalInstallInfo, branch: string, commit?: string): string[] {
-  if (info.installMode === "git") {
-    const configure = `node "${path.join(info.pluginRoot,"dist","scoped","configure.mjs")}"`;
-    return [commit ? `${configure} --update --branch "${branch}" --expected-commit "${commit}"`
-      : `${configure} --check-update --branch "${branch}"`];
-  }
   if (info.installMode === "managed" && !isStandardManagedPath(info.pluginRoot))
     return ["当前目录不是本机配置中的标准受管安装；请从实际安装目录重新检测，不要在此副本执行受管卸载。"];
-  return [
-    `下载并解压 ${UPDATE_REPO_URL}/archive/${commit ?? `refs/heads/${encodeURIComponent(branch)}`}.zip`,
-    info.installMode === "managed"
-      ? `先退出 Antigravity 并从其他目录执行 node "${path.join(info.pluginRoot, "scripts", "windows", "manage.mjs")}" uninstall --require-enabled（若旧管理脚本不支持或插件停用，请停止），再在新解压目录运行 .\\Install.ps1${info.receiptSidecar ? " -WithSidecar" : ""}，随后重载 Antigravity`
-      : `将新版本目录覆盖插件目录后重载 Antigravity`,
-  ];
+  // Point at the guarded local updater, not a bare uninstall or a recursive
+  // overlay. It rechecks the target commit and preserves existing rollback,
+  // local edits and enabled-state checks when the operator actually runs it.
+  const configure = `node ${commandPath(path.join(info.pluginRoot,"dist","scoped","configure.mjs"))}`;
+  return [commit ? `${configure} --update --branch "${branch}" --expected-commit "${commit}"`
+    : `${configure} --check-update --branch "${branch}"`];
 }
 
 export async function checkPluginUpdate(options: {
@@ -973,6 +974,9 @@ async function applyCheckedUpdate(options: UpdateOptions, root: string): Promise
       const agyCli = findOfficialAgyCli(options.agyBin);
       const oldManage = path.join(info.pluginRoot, "scripts", "windows", "manage.mjs");
       const newManage = path.join(stageDir, "scripts", "windows", "manage.mjs");
+      for (const file of [oldManage, newManage])
+        if (!fs.lstatSync(file, {throwIfNoEntry:false})?.isFile())
+          throw Error("找不到受管安装脚本，未卸载或更新：" + file);
       const sidecarFlag = info.receiptSidecar ? ["--with-sidecar"] : [];
       const stageManualResult = (message: string): UpdateApplyResult => {
         const updatesRoot = options.dataDir
@@ -998,10 +1002,10 @@ async function applyCheckedUpdate(options: UpdateOptions, root: string): Promise
           previousSha: info.localCommitSha,
           newSha: check.remoteCommitSha,
           newBuildKind:check.remoteBuildKind,
-          message: message + " 停用或状态不明时不要重装；旧管理器若不支持 --require-enabled，请保留原安装。",
+          message: message + " 先在安装目录之外修正 CLI 并验证候选；仅验证成功后，在该目录外运行原插件的带提交校验的更新命令。不要先卸载，停用或状态不明时请保留现有安装。",
           manualCommands: [
-            `node "${path.join(info.pluginRoot, "scripts", "windows", "manage.mjs")}" uninstall --require-enabled`,
-            `node "${path.join(stagedPersistent, "scripts", "windows", "manage.mjs")}" install${info.receiptSidecar ? " --with-sidecar" : ""}`,
+            `node ${commandPath(path.join(stagedPersistent, "scripts", "windows", "manage.mjs"))} validate${info.receiptSidecar ? " --with-sidecar" : ""}`,
+            ...buildManualCommands(info, branch, remoteCommitSha),
           ],
         };
       };
@@ -1129,10 +1133,10 @@ async function applyCheckedUpdate(options: UpdateOptions, root: string): Promise
 
       return stageManualResult(
         winProcessLocksRoot
-          ? "当前 MCP 服务运行目录位于插件安装目录内（Windows 无法卸载自身工作目录）；已下载并校验更新包，请在关闭 Antigravity 后运行以下升级命令。"
+          ? "当前 MCP 服务运行目录位于插件安装目录内（Windows 无法卸载自身工作目录）；已准备候选文件，尚未完成正式宿主验证。"
           : !agyCli && (options.agyBin?.trim() || process.env.AGY_CLI?.trim())
             ? "指定的 AGY_CLI 不可用，未回退到另一 CLI 或卸载；请修正该设置后再升级。"
-          : "当前为受管安装目录，且 MCP 运行环境未检测到 agy CLI；已下载并校验更新包，请在关闭 Antigravity 后在终端运行以下升级命令。",
+          : "当前为受管安装目录，且 MCP 运行环境未检测到 agy CLI；已准备候选文件，尚未完成正式宿主验证。",
       );
     }
 

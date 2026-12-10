@@ -4,6 +4,7 @@ import locks from "proper-lockfile";
 import { performance } from "node:perf_hooks";
 import path from "node:path";
 import { logger } from "../shared/logger.js";
+import { assertAllowedComfyUrl } from "../comfyui/discovery.js";
 import { persistBatchTerminal } from "../jobs/batch-terminal.js";
 import { archiveJobText } from "../jobs/text-retention.js";
 import type {
@@ -252,7 +253,7 @@ export class PluginStore {
 
   updateSettings(
     patch: Partial<PluginSettings>,
-    validate?: (settings: Readonly<PluginSettings>) => void,
+    validate?: (settings: Readonly<PluginSettings>, previous: Readonly<PluginSettings>) => void,
   ): PluginSettings {
     return this.change(() => {
       const next: PluginSettings = {
@@ -262,13 +263,32 @@ export class PluginStore {
           ? patch.extraAllowedDirs
           : this.state.settings.extraAllowedDirs,
       };
-      validate?.(next);
+      validate?.(next, this.state.settings);
       if (next.notifyMode !== this.state.settings.notifyMode)
         this.state.notificationEpoch = randomUUID();
       this.state.settings = next;
       logger.setDebug(next.debugLogging);
       this.save();
       return { ...next };
+    });
+  }
+
+  /** A background discovery belongs to the exact settings that started
+   * it. Recheck under the writer lock, after reloading peer changes. */
+  applyDetectedEndpoint(
+    expected: Pick<PluginSettings, "comfyUrl" | "allowRemote">,
+    discoveredUrl: string,
+  ): boolean {
+    return this.change(() => {
+      const current = this.state.settings;
+      if (!current.autoDetect || current.comfyUrl !== expected.comfyUrl ||
+          current.allowRemote !== expected.allowRemote) return false;
+      const comfyUrl = assertAllowedComfyUrl(discoveredUrl, current.allowRemote);
+      if (comfyUrl !== current.comfyUrl) {
+        this.state.settings = { ...current, comfyUrl };
+        this.save();
+      }
+      return true;
     });
   }
 

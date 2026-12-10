@@ -1,3 +1,33 @@
+# 第三十八轮：从草稿的执行来源到最后一张真实产物
+
+本系列第 24 轮从干净基线 `b3f517e71f3fb81b326f8e8f7335b023bfa77fd0` 独立盘点 452 个跟踪路径：104 个源码路径、23 个脚本、267 个测试/夹具、7 个已构建入口、19 个文档，另有启动器、CI、根配置、规则/技能、示例和资源。审阅按下表中的调用链划分；源码清单与测试总数并不表示 Windows、GPU 或所有节点组合都实际运行过。
+
+| 分区与实际入口 | 基线问题、复核证据与边界 |
+| --- | --- |
+| `src/mcp/{server,tools,scoped-registry,call-scope,ui-bridge}`、目录/修订/重试读取、`src/merged/{context,guarded-ui,receipts,submissions,projection,workflow-identity,ui-events}`；SDK stdio、Studio 工作流动作 | 基线会接收相互冲突的来源并向设备 POST 保存的图；批次条目 0 被自然清理后，重放把幸存的条目 1 提升为主作业。新增 `fresh24-mcp-dispatch-readback` 通过原生/已关联两条路核对未新建保留号、无发包，合法运行仍生效；查回与重放按原索引返回本地证据，未把记录缺失说成设备拒绝。 |
+| `src/workflows/{graph,convert,analyze,conditioning,params,input-schema,outputs,seed,connection-view,node-dependencies,transfer,skillpack,reference-name}`、兼容图库、模板参数页、示例；`import_workflow/validate_workflow/get_workflow` 和 Studio ZIP 入口 | 实时节点定义表明，旧包沿未使用的条件插口把节点 1 当作该改的文字；现版在同一用例改节点 2。七种双路或多输出桥及 FluxDisableGuidance 的路线逐一核对，LTXVReferenceAudio 的 MODEL 不作为条件。旧别名冲突拒改。预设在写入前检查完整父目录：Linux 能同时创建的异拼目录不再导入/导出为 Windows 上单一目录；普通平行文件仍可往返，未声称实测 NTFS。 |
+| `src/comfyui/{client,discovery,queue-readback,system-stats,ws-monitor}`、`src/jobs/{job-manager,managed-batches,batch-terminal,text-retention}`、`src/{sidecar,store,hooks}/`、共享终态与文本处理；`dist/{mcp-server,sidecar,hook}.mjs` | 旧版三个代理响应都会被误认作队列操作确认；侧车发现、原生 MCP 启动、显式连接等读取期间的跨进程选择/许可变化可被旧探测覆盖。修后写锁内对比，再取当前设置；旧式队列操作检查状态码和有界响应，不把模糊结果当作取消。六个旧版反例及原生队列、批次、归档、Hook 和侧车回归均有独立入口，监听不等于通知已送达。 |
+| `src/scoped/{contracts,configure,hook,engine,service,library}`，含 store/transport/text、运行协调、代理、目录、监视；旧协议的执行、重连、取消、产物读取 | 真实 WS 已见开始的任务，在缓存待排队行出现时曾降级为 queued，遇不支持的取消接口还会尝试老式队列删除。现在保留开始证据，互相矛盾时查询有归属的终态历史；不对已开始的作业做待排队删除。无开始证据且确实尚在待排队的旧任务仍可定向删除。`fresh24-scoped-running-evidence` 两个基线反例经公开 stdio 重放；相邻 44 项在两条 Node 线皆通过。保留旧协议不代表多段读取均有版本锁。 |
+| `src/ui/{studio,rpc,inline-card,device-queue,operator-readback,workflow-editor,workflow-skill-editor,media,archive-thumbnails,submission-recovery}`、对应桥及资源绑定 | Chromium 实际挂载发布 HTML：在操作排队时离开设置再回来，旧会话码不送出；空回执不报关联成功；已离开模板后，不发生旧 ZIP 的宿主下载调用。三项在旧版均失败。另用真实 stdio 读取两项 UI 资源，覆盖旧记录恢复、Skill 更新、任务卡与归档，模拟设备/模拟浏览器宿主不代替正式 AGY 聊天。 |
+| `src/config/{updater,bundle-checksums,bundle-update,managed-backup,paths}`，安装/卸载 PS1、CMD、`scripts/{windows,verify}/*`、build/package/test/validate、布局、CI、清单、规则与技能、README/Windows 指南 | 通过真正的 `dist/scoped/configure.mjs --update --expected-commit` 对临时本地更新源核验：候选缺规则/启动器或原包缺已登记 Sidecar 时不改来源收据；缺管理脚本时不建议卸载；无 CLI 只暂存并给出非破坏性验证及带提交号重试命令。旧版通过缺组件更新、手动首步为卸载。第一次整套回归发现还需兼容旧式无布局声明的提交：未提供的外围 README 及其原哈希应保留，而不是拒绝正常更新或重新认证本地编辑；据此收窄旧布局检查，并保留原断言。配合正式 CLI 的受管升级、故障恢复与 Chromium 的设置动作，邻近 15 项通过。单独用 Linux 正式 CLI 临时切断路径，再恢复并原样执行程序给出的两条 POSIX 命令：含单引号的暂存路径可验证，原收据在验证时不变，最终只留一个启用且含原 Sidecar 定义的目标提交，之后可卸载（见 `tests/real/fresh24-managed-staging.mjs`）；Windows CI 增加便携专项，本轮没有运行 Windows Desktop。 |
+
+**正式宿主与独立设备。** 在临时 HOME 从安装 ZIP 解包，调用 Linux 官方 AGY CLI 1.5.28 安装，检查已启用、收据 verified、宿主 recognized、唯一 MCP `comfyui`、规则 `AGENTS.md`、技能 `comfyui-studio`、Hook `comfyui-events`。按默认安装未登记可选 Sidecar；退出验收后卸载并确认列表无此项。以下设备测试直接启动已装的 MCP/侧车运行文件，不走 AGY 对话，不登录，不改变用户配置。专用 ComfyUI 0.48.0 使用 CPU，禁用自定义节点与 API 节点。
+
+- 独立的原生队列操作收到 stock 空响应；WS 提交只产生一条带原编号的历史，归档 32×24 PNG。真实条件定义和干预计划随后只改指定文字，不产生任务；另一个明确选输出的无模型图只新增一项，回读 34×16 PNG。
+- MCP 既拒绝了两个矛盾的 Studio 运行，又通过合法模板实际提交两项 21×13 PNG；重放同键后仍恰好只新增原来两条历史，两个原索引均已接受并完成，队列为空。
+- 兼容协调器使用真实 CPU 单次提交、WS 开始帧与真实终态历史；代理保留陈旧待排队行、屏蔽终态及暂扣历史，定向取消返回不支持。未发队列删除或全局中断，恢复历史后关联原客户端/作业并读到 67×51 PNG。另跑嵌套子图逐像素取反和限次补查 57×43 PNG。受控代理时序不是 GPU 调度，也不是正式通知回执。
+
+**复跑。** 在安装了锁定开发依赖的源码目录，启动专用、初始空闲且无历史的回环 CPU 实例。下列脚本会发送实际作业，按顺序执行；`URL`、`INSTALL` 分别为该实例的回环地址和独立解包/安装路径。
+
+```sh
+node tests/real/fresh24-native-queue-ack.mjs "$URL" "$INSTALL"
+node tests/real/fresh24-workflow-conditioning.mjs "$URL" "$INSTALL"
+node tests/real/fresh24-mcp-dispatch-readback.mjs "$URL" "$INSTALL"
+node tests/real/fresh24-scoped-stale-queue.mjs "$URL" "$INSTALL"
+```
+
+**整套与交付。** 两条独立 Linux 工作目录使用 Node **22.15.0 / 24.22.3**、Chromium **158.0.8127.0**、正式 AGY **1.5.28** 与真实回环 CPU 运行 `npm run verify`。每条线 **1012 项：1004 通过、0 失败、0 取消、8 条件跳过**。跳过项依赖未提供的 0.1.0、0.1.1、0.2.0 原始 ZIP 或旧发布运行目录。包含类型检查、构建、官方严格校验、双包内容与校验清单核对、分别解包启动 MCP。最终交付物从干净提交重打，再核对来源、安装/卸载、真实 CPU；源码 ZIP 用两种 Node 各重建一次，七个运行文件逐字节比较。资源清单仍为 45 个工具和 2 个 UI 资源。未验证真正的 Windows Desktop、GPU/视频扩散推理、已登录 AGY 的调用/呈现、实际通知投递或完整第三方节点兼容性。
+
 # 第三十七轮：按分支改图，按原设备核对管理操作
 
 连续审查第 23 轮。从干净提交 `7fd18346b5e9e41426794ed17b8072abe9e40bb3` 的 **445 个跟踪路径**独立划分范围：103 个 `src/`、23 个 `scripts/`、261 个 `tests/`（含测试夹具和手工验收脚本）、7 个已构建入口、19 个文档，另有 32 个根配置、CI、示例、规则、技能与资源路径。下面区分审阅、基线反例、真实设备和宿主证据；测试总数不能代替覆盖率。

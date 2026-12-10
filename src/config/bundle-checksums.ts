@@ -15,17 +15,40 @@ export function prepareBundleLayout(root: string, stage: string): boolean {
   const sums = path.join(root, BUNDLE_CHECKSUMS), stat = fileStat(sums);
   const rawSource = fileStat(path.join(root, "src/mcp/server.ts"))?.isFile() &&
     fileStat(path.join(root, "package.json"))?.isFile();
+  const declaration = path.join(stage, "scripts/package-layout.json");
+  const candidate = fileStat(declaration);
   let source = false;
   if (stat) {
     if (!stat.isFile() || stat.size > maxManifestBytes) throw Error("当前安装包的 SHA256SUMS.txt 无法核验，未更新。");
     const rows = parseReleaseChecksums(fs.readFileSync(sums, "utf8"));
+    // The swap only sees roots present in the candidate, and sidecars are
+    // optional in older layouts. A missing root must not preserve yesterday's
+    // bytes (or stay missing) while provenance is advanced to the new commit.
+    const dirs = new Set<string>();
+    for (const rel of rows.keys()) {
+      for (let i = rel.indexOf("/"); i >= 0; i = rel.indexOf("/", i+1)) dirs.add(rel.slice(0,i));
+    }
+    // Pre-layout releases did not declare the surrounding documentation. If
+    // not supplied, leave such local files and their original hashes alone.
+    // Host launch and registration inputs, however, must not be mixed.
+    const required = candidate ? layout.common : ["plugin.json", "mcp_config.json", "hooks.json",
+      "Install.ps1", "Uninstall.ps1", "scripts/windows", "sidecars", "rules", "skills", "dist"];
+    for (const rel of new Set([...required, "rules/AGENTS.md", "skills/comfyui-studio/SKILL.md",
+      "scripts/windows/manage.mjs", "sidecars/comfyui-watcher/sidecar.json"])) {
+      const directory = dirs.has(rel);
+      if (!directory && !rows.has(rel)) continue; // absent in the installed edition
+      const sameKind = (base: string) => {
+        const st = fileStat(path.join(base,rel));
+        return directory ? st?.isDirectory() : st?.isFile();
+      };
+      if (!sameKind(root)) throw Error("当前发行包存在本地改动或缺失，未更新：" + rel);
+      if (!sameKind(stage)) throw Error("目标提交缺少既有发行组件，未更新：" + rel);
+    }
     source = rows.has("src/mcp/server.ts") || rows.has("package-lock.json");
   }
   if (!source && rawSource) {
     throw Error("当前源码目录缺少可核验的源码包清单，无法安全原地更新。请将目标提交的完整源码解压到新目录，或从干净 Git 检出更新。");
   }
-  const declaration = path.join(stage, "scripts/package-layout.json");
-  const candidate = fileStat(declaration);
   const mismatch = "目标版本使用不同或不完整的发行布局，未原地更新。请将目标版本的完整发行包解压到新目录。";
   if (candidate) {
     if (!candidate.isFile() || candidate.size > 64 * 1024) throw Error(mismatch);

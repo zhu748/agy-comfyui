@@ -81,11 +81,13 @@ export function createComfyMcpRuntime(options: { dataDir?: string } = {}): Comfy
           });
           // A newer explicit selection supersedes only discovery, not the
           // rest of initialization. In particular batches still need a watcher.
-          if (!stopping && epoch === endpointEpoch.value && discovered.selected) {
-            const url = discovered.selected.url;
-            if (url !== settings.comfyUrl) store.updateSettings({ comfyUrl: url });
-            client.setEndpoint(url, settings.allowRemote);
-            ws.setEndpoint(url, settings.allowRemote);
+          if (!stopping && epoch === endpointEpoch.value) {
+            if (discovered.selected && discovered.selected.url !== settings.comfyUrl)
+              store.applyDetectedEndpoint(settings, discovered.selected.url);
+            store.syncIfModifiedExternally();
+            const current = store.getSettings();
+            client.setEndpoint(current.comfyUrl, current.allowRemote);
+            ws.setEndpoint(current.comfyUrl, current.allowRemote);
           }
         } catch (err) {
           logger.warn("mcp-server", "Startup endpoint discovery failed; using the current endpoint", {

@@ -580,7 +580,8 @@ describe("GitHub main-branch update detection & self-updater", () => {
         assert.ok(staged.manualCommands && staged.manualCommands.length === 2);
         assert.ok(!staged.manualCommands[0].includes("cd "), "manual uninstall command must not lock pluginDir via cd");
         assert.ok(!staged.manualCommands.some((c) => c.includes("&&")), "manual commands must work in Windows PowerShell 5.1");
-        assert.match(staged.manualCommands[1], /--with-sidecar/);
+        assert.match(staged.manualCommands[0], /validate --with-sidecar/);
+        assert.match(staged.manualCommands[1], /--update.*--expected-commit/);
 
         // 3. Managed install WITH agy CLI invokes oldManage from stageDir (not pluginDir) and succeeds
         const managedRes = await applyPluginUpdate({

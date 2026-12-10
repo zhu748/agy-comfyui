@@ -428,7 +428,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
 
   // Settings draft
   const legacyKey = useRef<HTMLInputElement>(null);
-  const [migrationBusy, setMigrationBusy] = useState(false);
+  const [migrationBusy, setMigrationBusy] = useState(false), migrationLock=useRef(false);
   type SettingsApproval = {draft: Partial<PluginSettings>; navigation: number; scope: number};
   const [notifyApproval,setNotifyApproval]=useState<SettingsApproval>();
   const [savingSettings,setSavingSettings]=useState(false), settingsSaveLock=useRef(false);
@@ -1326,17 +1326,25 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   };
 
   const handleExportZip = async (workflowId: string) => {
-    const app = appRef.current, scope=scopeEpoch.current;
-    if (!app) return;
+    const app=appRef.current, scope=scopeEpoch.current, navigation=visibleTab.current.revision;
+    const target=workflowVisit.current, linked=!!telemetry.current?.linkedLegacy;
+    const current=()=>appRef.current===app && scope===scopeEpoch.current && target===workflowVisit.current &&
+      target.id===workflowId && navigation===visibleTab.current.revision && visibleTab.current.tab==="workflows" &&
+      linked===!!telemetry.current?.linkedLegacy;
+    if (!app || !current()) return;
     try {
       if (!app.getHostCapabilities()?.downloadFile) throw Error(t(lang,"downloadUnsupported"));
-      const res = await callServerJson<{ filename: string; base64: string }>(
+      const res = await callServerJson<{ ok?:boolean; filename?:string; base64?:string }>(
         app,
         "comfyui_ui_workflow_action",
         { action: "export_zip", workflowId },
+        undefined,()=>{if(!current())throw Error("The workflow export selection has changed.");},
       );
-      if (appRef.current!==app || scopeEpoch.current!==scope) return;
-      if (!res.filename || !res.base64) throw Error(t(lang,"downloadInvalid"));
+      // An old visit can finish reading the ZIP, but cannot hand it off to
+      // the host after the selection, revision, tab, or linked scope changed.
+      if (!current()) return;
+      if (res.ok!==true || typeof res.filename!=="string" || !res.filename ||
+        typeof res.base64!=="string" || !res.base64) throw Error(t(lang,"downloadInvalid"));
       const outcome = await app.downloadFile({
         contents: [
           {
@@ -1350,8 +1358,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         ],
       });
       if (outcome.isError) throw Error(t(lang,"downloadRefused"));
-    } catch (err: any) {
-      setStatusBanner(err?.message || String(err));
+    } catch (error) {
+      if(current())setStatusBanner(error instanceof Error ? error.message : String(error));
     }
   };
 
@@ -2105,6 +2113,51 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     const promptId = externalId.trim();
     if (!promptId) return;
     await attachPromptId({mode:"manual",promptId});
+  };
+  const changeLegacyLink=async()=>{
+    const app=appRef.current, snapshot=telemetry.current, scope=scopeEpoch.current;
+    const navigation=visibleTab.current.revision, field=legacyKey.current;
+    if(!app || !snapshot || visibleTab.current.tab!=="settings" || migrationLock.current)return;
+    const linked=!!snapshot.linkedLegacy, key=field?.value.trim();
+    if(!linked && !/^[0-9a-f]{32}$/.test(key || "")){
+      setStatusBanner(lang==="en"?"Enter the original 32-digit lowercase hexadecimal session code.":"请输入原 32 位小写十六进制会话码。");
+      return;
+    }
+    const sameVisit=()=>appRef.current===app && visibleTab.current.tab==="settings" &&
+      visibleTab.current.revision===navigation;
+    const current=()=>sameVisit() && scope===scopeEpoch.current && linked===!!telemetry.current?.linkedLegacy &&
+      (linked || legacyKey.current===field && field?.value.trim()===key);
+    let dispatched=false;
+    migrationLock.current=true;setMigrationBusy(true);
+    try{
+      const result=await callServerJson<{linkedLegacy?:boolean;submitted?:boolean}>(
+        app,"comfyui_ui_settings_action",linked ? {action:"unlink_legacy",confirm:true} :
+          {action:"link_legacy",sessionKey:key,confirm:true},undefined,()=>{
+          if(!current())throw Error("The original legacy association intent has retired.");
+          dispatched=true;
+        },
+      );
+      // A response alone does not prove the requested association state.
+      if(result.linkedLegacy!==!linked || result.submitted!==false)
+        throw Error("The requested legacy association was not confirmed.");
+      if(current() && field)field.value="";
+      if(appRef.current===app)await loadSnapshot();
+      if(!sameVisit())return;
+      if(!!telemetry.current?.linkedLegacy!==!linked)
+        throw Error("The latest Studio state did not confirm the requested association.");
+      setStatusBanner(linked
+        ? (lang==="en"?"Legacy association removed; no old records were deleted.":"已解除关联，未删除任何旧记录。")
+        : (lang==="en"?"Legacy records are now visible. No jobs were rerun.":"旧记录已在同一套列表中显示；未重新运行任务。"));
+    }catch{
+      // A queued request may never have left this iframe. After dispatch,
+      // refresh instead of treating a lost or contradictory reply as failure.
+      if(dispatched && appRef.current===app)await loadSnapshot();
+      if(sameVisit())setStatusBanner(dispatched
+        ? (lang==="en"?"Could not verify the legacy association. Check the displayed state before retrying.":"未核实旧版资料关联结果；请先查看当前关联状态，再决定是否重试。")
+        : (lang==="en"?"The legacy association selection changed. No request was sent.":"旧版资料关联选择已变更；未发送请求。"));
+    }finally{
+      migrationLock.current=false;setMigrationBusy(false);
+    }
   };
   const saveSettings=async(approved?:SettingsApproval)=>{
     const app=appRef.current;if(!app || settingsSaveLock.current)return;
@@ -4228,40 +4281,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                 )}
                 <button
                   class="btn sm"
-                  disabled={migrationBusy}
-                  onClick={async () => {
-                    const app = appRef.current;
-                    if (!app || migrationBusy) return;
-                    const linked = !!state?.linkedLegacy;
-                    const key = legacyKey.current?.value.trim();
-                    if (!linked && !/^[0-9a-f]{32}$/i.test(key || "")) {
-                      setStatusBanner("请输入有效的 32 位旧版会话码。");
-                      return;
-                    }
-                    setMigrationBusy(true);
-                    try {
-                      await callServerJson(
-                        app,
-                        "comfyui_ui_settings_action",
-                        linked
-                          ? { action: "unlink_legacy", confirm: true }
-                          : { action: "link_legacy", sessionKey: key, confirm: true },
-                      );
-                      if (legacyKey.current) legacyKey.current.value = "";
-                      await loadSnapshot();
-                      setStatusBanner(
-                        linked
-                          ? "已解除关联，未删除任何旧记录。"
-                          : "旧记录已在同一套列表中显示；未重新运行任务。",
-                      );
-                    } catch {
-                      setStatusBanner(
-                        "未能恢复或解除关联。请检查会话码、旧数据目录和宿主版本。",
-                      );
-                    } finally {
-                      setMigrationBusy(false);
-                    }
-                  }}
+                  disabled={!state || migrationBusy}
+                  onClick={()=>void changeLegacyLink()}
                 >
                   {state?.linkedLegacy ? "解除关联（不删除）" : "恢复此会话的记录"}
                 </button>

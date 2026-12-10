@@ -44254,11 +44254,18 @@ var ComfyClient = class {
         throw new ComfyQueueMutationError(rejected ? "rejected" : "unconfirmed", message, status2, cause);
       }
       if (!targeted) {
-        await response.body?.cancel().catch(() => {
-        });
-        if (isHtml(contentMime(response)))
-          throw new ComfyQueueMutationError("unconfirmed", "Unexpected HTML response to ComfyUI queue operation.", status2);
-        return true;
+        if (isHtml(contentMime(response)) || ![200, 204].includes(status2)) {
+          await response.body?.cancel().catch(() => {
+          });
+          throw new ComfyQueueMutationError("unconfirmed", "Unexpected acknowledgment for the ComfyUI queue operation.", status2);
+        }
+        try {
+          const body2 = (await readBounded(response, 4096)).toString("utf8").trim();
+          if (!body2 || /^\{\s*\}$/.test(body2)) return true;
+        } catch (cause) {
+          throw new ComfyQueueMutationError("unconfirmed", "Could not read the ComfyUI queue acknowledgment.", status2, cause);
+        }
+        throw new ComfyQueueMutationError("unconfirmed", "Unexpected acknowledgment for the ComfyUI queue operation.", status2);
       }
       let parsed;
       try {
@@ -45981,7 +45988,8 @@ var conditioningRoutes = new Map([
     "StyleModelApply",
     "ReferenceLatent",
     "FluxKontextMultiReferenceLatentMethod",
-    "ConditioningSetAreaPercentageVideo"
+    "ConditioningSetAreaPercentageVideo",
+    "FluxDisableGuidance"
   ].map((name) => [name, [["conditioning"]]]),
   ["ConditioningSetProperties", [["cond_NEW"]]],
   ["ConditioningSetPropertiesAndCombine", [["cond", "cond_NEW"]]],
@@ -46007,8 +46015,16 @@ var conditioningRoutes = new Map([
     "WanVaceToVideo",
     "WanCameraImageToVideo",
     "ConditioningStableAudio",
-    "ConditioningStableAudioSeconds"
+    "ConditioningStableAudioSeconds",
+    "ControlNetInpaintingAliMamaApply",
+    "LTXVImgToVideo",
+    "WanFunControlToVideo",
+    "Wan22FunControlToVideo",
+    "WanFunInpaintToVideo",
+    "Kandinsky5ImageToVideo"
   ].map((name) => [name, [["positive"], ["negative"]]]),
+  // The first output is the patched MODEL. It does not carry either prompt.
+  ["LTXVReferenceAudio", [[], ["positive"], ["negative"]]],
   ["WanPhantomSubjectToVideo", [["positive"], ["negative"], ["negative"]]]
 ]);
 var textFieldsByNode = /* @__PURE__ */ new Map([
@@ -49464,13 +49480,27 @@ var PluginStore = class {
         ...patch,
         extraAllowedDirs: Array.isArray(patch.extraAllowedDirs) ? patch.extraAllowedDirs : this.state.settings.extraAllowedDirs
       };
-      validate2?.(next);
+      validate2?.(next, this.state.settings);
       if (next.notifyMode !== this.state.settings.notifyMode)
         this.state.notificationEpoch = randomUUID4();
       this.state.settings = next;
       logger.setDebug(next.debugLogging);
       this.save();
       return { ...next };
+    });
+  }
+  /** A background discovery belongs to the exact settings that started
+   * it. Recheck under the writer lock, after reloading peer changes. */
+  applyDetectedEndpoint(expected, discoveredUrl) {
+    return this.change(() => {
+      const current = this.state.settings;
+      if (!current.autoDetect || current.comfyUrl !== expected.comfyUrl || current.allowRemote !== expected.allowRemote) return false;
+      const comfyUrl = assertAllowedComfyUrl(discoveredUrl, current.allowRemote);
+      if (comfyUrl !== current.comfyUrl) {
+        this.state.settings = { ...current, comfyUrl };
+        this.save();
+      }
+      return true;
     });
   }
   getAuthorizedDirs() {
@@ -50766,6 +50796,7 @@ var OutputRangeUnsupported = class extends Error {
 var clone2 = (x) => structuredClone(x);
 var done = (s) => ["succeeded", "failed", "cancelled"].includes(s);
 var active = (s) => !done(s.job.status);
+var witnessedRunning = (s) => s.job.status === "running" || s.job.startedAt !== void 0;
 var delay2 = (ms) => new Promise((r) => setTimeout(r, ms));
 function waitForCaller(operation, stop) {
   if (!stop) return operation;
@@ -51980,6 +52011,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
       }
       const missing = [];
       const absent = /* @__PURE__ */ new Set();
+      const stalePending = /* @__PURE__ */ new Set();
       for (const s of group) {
         if (!unchanged(s)) continue;
         const fromPrompt = byPid.get(s.job.promptId ?? "");
@@ -51988,6 +52020,11 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
         const marked = fromMarker && byPid.get(fromMarker.pid) === fromMarker ? fromMarker : void 0;
         const conflicting = fromPrompt === null || fromMarker === null || fromMarker && !marked || exact && marked && exact !== marked || s.acknowledged && marked && marked.pid !== s.job.promptId;
         const ent = conflicting ? void 0 : exact ?? (s.acknowledged ? void 0 : marked);
+        if (ent?.state === "queued" && witnessedRunning(s)) {
+          stalePending.add(s);
+          missing.push(s);
+          continue;
+        }
         if (ent && this.identify(s, ent.pid)) {
           s.acknowledged = true;
           s.job.status = ent.state;
@@ -52045,12 +52082,12 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
           if (archive2) this.archiveCheckedAt.set(s, Date.now());
           let history;
           try {
-            history = await this.history(s, false, archive2 ? Math.min(this.httpMs, 2e3) : this.httpMs, signal);
+            history = await this.history(s, false, archive2 ? Math.min(this.httpMs, 2e3) : this.httpMs, signal, stalePending.has(s));
           } catch {
             return;
           }
-          if (history === "terminal" || !provesAbsence || !unchanged(s)) return;
-          if (history === "absent" && absent.has(s) && s.job.cancelRequested && s.queuedCancel && s.job.status !== "running") {
+          if (history === "terminal" || stalePending.has(s) || !provesAbsence || !unchanged(s)) return;
+          if (history === "absent" && absent.has(s) && s.job.cancelRequested && s.queuedCancel && !witnessedRunning(s)) {
             this.setTerminal(s, "cancelled", "Job removed from queue.");
             return;
           }
@@ -52227,7 +52264,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
         throw Error("ComfyUI did not confirm targeted cancellation.");
       declined = res.cancelled === false;
       if (res.cancelled && !done(s.job.status)) {
-        s.queuedCancel = before === "queued" && s.job.status !== "running";
+        s.queuedCancel = before === "queued" && !witnessedRunning(s);
         s.job.cancelRequested = true;
         this.changed(s, true);
       }
@@ -52237,7 +52274,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
       const fallback = await liveState();
       if (fallback === "terminal" || done(s.job.status)) return clone2(s.job);
       checkPreDispatch();
-      if (fallback === "queued") {
+      if (fallback === "queued" && !witnessedRunning(s)) {
         try {
           await json(s.server, "/queue", postJson({ delete: [pid] }), this.httpMs);
           checkReadback();
@@ -52247,7 +52284,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
         }
         if (!done(s.job.status)) {
           queuedOnly = true;
-          s.queuedCancel = s.job.status !== "running";
+          s.queuedCancel = !witnessedRunning(s);
           s.job.cancelRequested = true;
           this.changed(s, true);
         }
@@ -52262,7 +52299,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
     checkReadback();
     if (declined && !done(s.job.status))
       throw Error("ComfyUI did not confirm cancellation. Check the job status before trying again.");
-    if (queuedOnly && s.job.status === "running") {
+    if (queuedOnly && !done(s.job.status) && witnessedRunning(s)) {
       delete s.job.cancelRequested;
       delete s.queuedCancel;
       this.changed(s, true);
@@ -57097,6 +57134,24 @@ var retrySourceFingerprint = (job2) => createHash14("sha256").update(JSON.string
   job2.promptGraph ?? null
 ])).digest("hex");
 
+// src/mcp/submission-readback.ts
+function localReservationEntries(jobIds, evidence) {
+  return jobIds.map((jobId, index) => {
+    const job2 = evidence[index], identity2 = { jobId, index };
+    if (job2?.id !== jobId) return { ...identity2, submissionStatus: "reservation_only" };
+    if (job2.pendingPromptAck && job2.submissionStatus !== "rejected")
+      return { ...identity2, submissionStatus: "unconfirmed" };
+    return {
+      ...identity2,
+      submissionStatus: job2.submissionStatus === "rejected" ? "rejected" : "accepted",
+      lastRecordedStatus: job2.status,
+      terminal: isTerminal2(job2.status),
+      ...job2.archiveIndexOnly ? { archiveIndexOnly: true } : {},
+      ...job2.submissionIssues?.length ? { submissionIssueCount: job2.submissionIssues.length } : {}
+    };
+  });
+}
+
 // src/mcp/node-choice-page.ts
 import { createHmac as createHmac9 } from "node:crypto";
 var dict = (v) => !!v && typeof v === "object" && !Array.isArray(v);
@@ -59880,6 +59935,21 @@ function archivePath(name) {
     throw Error(`SecurityError: Unsafe path entry "${name.slice(0, 120)}" in preset zip.`);
   return norm;
 }
+function assertPortableSkillPaths(paths) {
+  const seen = /* @__PURE__ */ new Map();
+  for (const rel of /* @__PURE__ */ new Set(["SKILL.md", "references/parameters.json", ...paths])) {
+    const parts = rel.split("/");
+    let prefix = "";
+    for (const [i, part] of parts.entries()) {
+      prefix += (i ? "/" : "") + part;
+      const folded = prefix.toLowerCase(), file3 = i === parts.length - 1;
+      const prior = seen.get(folded);
+      if (prior && (prior.path !== prefix || prior.file !== file3))
+        throw Error("Conflicting preset skill destinations: use one exact spelling for each directory and file.");
+      if (!prior) seen.set(folded, { path: prefix, file: file3 });
+    }
+  }
+}
 function importWorkflowJson(store, rawWorkflow, options2, ctx = {}) {
   const draft = buildWorkflowRecord({
     id: options2.id,
@@ -59934,6 +60004,7 @@ function exportWorkflowPresetZip(store, workflowId) {
     "api_prompt.json": strToU8(JSON.stringify(wf.apiPrompt, null, 2))
   };
   const paths = listSkillPackFiles(store.paths.skillsDir, wf.id);
+  assertPortableSkillPaths(paths);
   const rootEntries = Object.values(files);
   let total = rootEntries.reduce((sum, bytes) => sum + bytes.byteLength, 0);
   const tooLarge = () => Error("Preset zip exceeds size or entry limit.");
@@ -59986,7 +60057,7 @@ function importWorkflowPresetZip(store, zipBuffer, options2 = {}, ctx = {}) {
     const norm = archivePath(entryPath);
     if (!norm.startsWith("skill/") || norm.endsWith("/")) continue;
     const safeRel = validateSafeRelativeSkillPath(norm.slice(6)), folded = safeRel.toLowerCase();
-    const rel = folded === "skill.md" ? "SKILL.md" : safeRel;
+    const rel = folded === "skill.md" ? "SKILL.md" : folded === "references/parameters.json" ? "references/parameters.json" : safeRel;
     if (used.has(folded)) throw Error("Duplicate preset skill destination.");
     if (bytes.byteLength > MAX_SKILL_FILE_BYTES) throw Error("Preset skill file is larger than 1 MiB.");
     const text3 = presetText(bytes, norm);
@@ -59994,14 +60065,8 @@ function importWorkflowPresetZip(store, zipBuffer, options2 = {}, ctx = {}) {
     used.add(folded);
     skillEntries.set(rel, text3);
   }
-  for (const name of used) {
-    const parts = name.split("/");
-    for (let i = 1; i < parts.length; i++) if (used.has(parts.slice(0, i).join("/"))) throw Error("Conflicting preset skill destinations.");
-    if (name === "references" || name.startsWith("skill.md/") || name.startsWith("references/parameters.json/")) throw Error("Conflicting default skill destination.");
-  }
-  for (const rel of skillEntries.keys()) {
-    if (rel.toLowerCase() === "references/parameters.json") skillEntries.delete(rel);
-  }
+  assertPortableSkillPaths(skillEntries.keys());
+  skillEntries.delete("references/parameters.json");
   return importWorkflowJson(
     store,
     rawWorkflow,
@@ -60247,17 +60312,49 @@ var sourceBundleRoots = [...new Set(package_layout_default.sourceOnly.map((rel) 
 function prepareBundleLayout(root, stage) {
   const sums = path23.join(root, BUNDLE_CHECKSUMS), stat2 = fileStat(sums);
   const rawSource = fileStat(path23.join(root, "src/mcp/server.ts"))?.isFile() && fileStat(path23.join(root, "package.json"))?.isFile();
+  const declaration = path23.join(stage, "scripts/package-layout.json");
+  const candidate = fileStat(declaration);
   let source = false;
   if (stat2) {
     if (!stat2.isFile() || stat2.size > maxManifestBytes) throw Error("\u5F53\u524D\u5B89\u88C5\u5305\u7684 SHA256SUMS.txt \u65E0\u6CD5\u6838\u9A8C\uFF0C\u672A\u66F4\u65B0\u3002");
     const rows = parseReleaseChecksums(fs21.readFileSync(sums, "utf8"));
+    const dirs = /* @__PURE__ */ new Set();
+    for (const rel of rows.keys()) {
+      for (let i = rel.indexOf("/"); i >= 0; i = rel.indexOf("/", i + 1)) dirs.add(rel.slice(0, i));
+    }
+    const required2 = candidate ? package_layout_default.common : [
+      "plugin.json",
+      "mcp_config.json",
+      "hooks.json",
+      "Install.ps1",
+      "Uninstall.ps1",
+      "scripts/windows",
+      "sidecars",
+      "rules",
+      "skills",
+      "dist"
+    ];
+    for (const rel of /* @__PURE__ */ new Set([
+      ...required2,
+      "rules/AGENTS.md",
+      "skills/comfyui-studio/SKILL.md",
+      "scripts/windows/manage.mjs",
+      "sidecars/comfyui-watcher/sidecar.json"
+    ])) {
+      const directory = dirs.has(rel);
+      if (!directory && !rows.has(rel)) continue;
+      const sameKind = (base) => {
+        const st = fileStat(path23.join(base, rel));
+        return directory ? st?.isDirectory() : st?.isFile();
+      };
+      if (!sameKind(root)) throw Error("\u5F53\u524D\u53D1\u884C\u5305\u5B58\u5728\u672C\u5730\u6539\u52A8\u6216\u7F3A\u5931\uFF0C\u672A\u66F4\u65B0\uFF1A" + rel);
+      if (!sameKind(stage)) throw Error("\u76EE\u6807\u63D0\u4EA4\u7F3A\u5C11\u65E2\u6709\u53D1\u884C\u7EC4\u4EF6\uFF0C\u672A\u66F4\u65B0\uFF1A" + rel);
+    }
     source = rows.has("src/mcp/server.ts") || rows.has("package-lock.json");
   }
   if (!source && rawSource) {
     throw Error("\u5F53\u524D\u6E90\u7801\u76EE\u5F55\u7F3A\u5C11\u53EF\u6838\u9A8C\u7684\u6E90\u7801\u5305\u6E05\u5355\uFF0C\u65E0\u6CD5\u5B89\u5168\u539F\u5730\u66F4\u65B0\u3002\u8BF7\u5C06\u76EE\u6807\u63D0\u4EA4\u7684\u5B8C\u6574\u6E90\u7801\u89E3\u538B\u5230\u65B0\u76EE\u5F55\uFF0C\u6216\u4ECE\u5E72\u51C0 Git \u68C0\u51FA\u66F4\u65B0\u3002");
   }
-  const declaration = path23.join(stage, "scripts/package-layout.json");
-  const candidate = fileStat(declaration);
   const mismatch = "\u76EE\u6807\u7248\u672C\u4F7F\u7528\u4E0D\u540C\u6216\u4E0D\u5B8C\u6574\u7684\u53D1\u884C\u5E03\u5C40\uFF0C\u672A\u539F\u5730\u66F4\u65B0\u3002\u8BF7\u5C06\u76EE\u6807\u7248\u672C\u7684\u5B8C\u6574\u53D1\u884C\u5305\u89E3\u538B\u5230\u65B0\u76EE\u5F55\u3002";
   if (candidate) {
     if (!candidate.isFile() || candidate.size > 64 * 1024) throw Error(mismatch);
@@ -60800,17 +60897,14 @@ function isStandardManagedPath(root) {
     return false;
   }
 }
+function commandPath(value) {
+  return "'" + value.replaceAll("'", process.platform === "win32" ? "''" : "'\\''") + "'";
+}
 function buildManualCommands(info, branch, commit) {
-  if (info.installMode === "git") {
-    const configure = `node "${path25.join(info.pluginRoot, "dist", "scoped", "configure.mjs")}"`;
-    return [commit ? `${configure} --update --branch "${branch}" --expected-commit "${commit}"` : `${configure} --check-update --branch "${branch}"`];
-  }
   if (info.installMode === "managed" && !isStandardManagedPath(info.pluginRoot))
     return ["\u5F53\u524D\u76EE\u5F55\u4E0D\u662F\u672C\u673A\u914D\u7F6E\u4E2D\u7684\u6807\u51C6\u53D7\u7BA1\u5B89\u88C5\uFF1B\u8BF7\u4ECE\u5B9E\u9645\u5B89\u88C5\u76EE\u5F55\u91CD\u65B0\u68C0\u6D4B\uFF0C\u4E0D\u8981\u5728\u6B64\u526F\u672C\u6267\u884C\u53D7\u7BA1\u5378\u8F7D\u3002"];
-  return [
-    `\u4E0B\u8F7D\u5E76\u89E3\u538B ${UPDATE_REPO_URL}/archive/${commit ?? `refs/heads/${encodeURIComponent(branch)}`}.zip`,
-    info.installMode === "managed" ? `\u5148\u9000\u51FA Antigravity \u5E76\u4ECE\u5176\u4ED6\u76EE\u5F55\u6267\u884C node "${path25.join(info.pluginRoot, "scripts", "windows", "manage.mjs")}" uninstall --require-enabled\uFF08\u82E5\u65E7\u7BA1\u7406\u811A\u672C\u4E0D\u652F\u6301\u6216\u63D2\u4EF6\u505C\u7528\uFF0C\u8BF7\u505C\u6B62\uFF09\uFF0C\u518D\u5728\u65B0\u89E3\u538B\u76EE\u5F55\u8FD0\u884C .\\Install.ps1${info.receiptSidecar ? " -WithSidecar" : ""}\uFF0C\u968F\u540E\u91CD\u8F7D Antigravity` : `\u5C06\u65B0\u7248\u672C\u76EE\u5F55\u8986\u76D6\u63D2\u4EF6\u76EE\u5F55\u540E\u91CD\u8F7D Antigravity`
-  ];
+  const configure = `node ${commandPath(path25.join(info.pluginRoot, "dist", "scoped", "configure.mjs"))}`;
+  return [commit ? `${configure} --update --branch "${branch}" --expected-commit "${commit}"` : `${configure} --check-update --branch "${branch}"`];
 }
 async function checkPluginUpdate(options2 = {}) {
   return checkUpdateForInstall(options2, detectInstallInfo(options2.pluginRoot, options2.dataDir));
@@ -61196,6 +61290,9 @@ async function applyCheckedUpdate(options2, root) {
       const agyCli = findOfficialAgyCli(options2.agyBin);
       const oldManage = path25.join(info.pluginRoot, "scripts", "windows", "manage.mjs");
       const newManage = path25.join(stageDir, "scripts", "windows", "manage.mjs");
+      for (const file3 of [oldManage, newManage])
+        if (!fs23.lstatSync(file3, { throwIfNoEntry: false })?.isFile())
+          throw Error("\u627E\u4E0D\u5230\u53D7\u7BA1\u5B89\u88C5\u811A\u672C\uFF0C\u672A\u5378\u8F7D\u6216\u66F4\u65B0\uFF1A" + file3);
       const sidecarFlag = info.receiptSidecar ? ["--with-sidecar"] : [];
       const stageManualResult = (message) => {
         const updatesRoot = options2.dataDir ? path25.join(options2.dataDir, "updates") : path25.join(os4.tmpdir(), "agy-comfyui-updates");
@@ -61219,10 +61316,10 @@ async function applyCheckedUpdate(options2, root) {
           previousSha: info.localCommitSha,
           newSha: check2.remoteCommitSha,
           newBuildKind: check2.remoteBuildKind,
-          message: message + " \u505C\u7528\u6216\u72B6\u6001\u4E0D\u660E\u65F6\u4E0D\u8981\u91CD\u88C5\uFF1B\u65E7\u7BA1\u7406\u5668\u82E5\u4E0D\u652F\u6301 --require-enabled\uFF0C\u8BF7\u4FDD\u7559\u539F\u5B89\u88C5\u3002",
+          message: message + " \u5148\u5728\u5B89\u88C5\u76EE\u5F55\u4E4B\u5916\u4FEE\u6B63 CLI \u5E76\u9A8C\u8BC1\u5019\u9009\uFF1B\u4EC5\u9A8C\u8BC1\u6210\u529F\u540E\uFF0C\u5728\u8BE5\u76EE\u5F55\u5916\u8FD0\u884C\u539F\u63D2\u4EF6\u7684\u5E26\u63D0\u4EA4\u6821\u9A8C\u7684\u66F4\u65B0\u547D\u4EE4\u3002\u4E0D\u8981\u5148\u5378\u8F7D\uFF0C\u505C\u7528\u6216\u72B6\u6001\u4E0D\u660E\u65F6\u8BF7\u4FDD\u7559\u73B0\u6709\u5B89\u88C5\u3002",
           manualCommands: [
-            `node "${path25.join(info.pluginRoot, "scripts", "windows", "manage.mjs")}" uninstall --require-enabled`,
-            `node "${path25.join(stagedPersistent, "scripts", "windows", "manage.mjs")}" install${info.receiptSidecar ? " --with-sidecar" : ""}`
+            `node ${commandPath(path25.join(stagedPersistent, "scripts", "windows", "manage.mjs"))} validate${info.receiptSidecar ? " --with-sidecar" : ""}`,
+            ...buildManualCommands(info, branch, remoteCommitSha)
           ]
         };
       };
@@ -61337,7 +61434,7 @@ async function applyCheckedUpdate(options2, root) {
         };
       }
       return stageManualResult(
-        winProcessLocksRoot ? "\u5F53\u524D MCP \u670D\u52A1\u8FD0\u884C\u76EE\u5F55\u4F4D\u4E8E\u63D2\u4EF6\u5B89\u88C5\u76EE\u5F55\u5185\uFF08Windows \u65E0\u6CD5\u5378\u8F7D\u81EA\u8EAB\u5DE5\u4F5C\u76EE\u5F55\uFF09\uFF1B\u5DF2\u4E0B\u8F7D\u5E76\u6821\u9A8C\u66F4\u65B0\u5305\uFF0C\u8BF7\u5728\u5173\u95ED Antigravity \u540E\u8FD0\u884C\u4EE5\u4E0B\u5347\u7EA7\u547D\u4EE4\u3002" : !agyCli && (options2.agyBin?.trim() || process.env.AGY_CLI?.trim()) ? "\u6307\u5B9A\u7684 AGY_CLI \u4E0D\u53EF\u7528\uFF0C\u672A\u56DE\u9000\u5230\u53E6\u4E00 CLI \u6216\u5378\u8F7D\uFF1B\u8BF7\u4FEE\u6B63\u8BE5\u8BBE\u7F6E\u540E\u518D\u5347\u7EA7\u3002" : "\u5F53\u524D\u4E3A\u53D7\u7BA1\u5B89\u88C5\u76EE\u5F55\uFF0C\u4E14 MCP \u8FD0\u884C\u73AF\u5883\u672A\u68C0\u6D4B\u5230 agy CLI\uFF1B\u5DF2\u4E0B\u8F7D\u5E76\u6821\u9A8C\u66F4\u65B0\u5305\uFF0C\u8BF7\u5728\u5173\u95ED Antigravity \u540E\u5728\u7EC8\u7AEF\u8FD0\u884C\u4EE5\u4E0B\u5347\u7EA7\u547D\u4EE4\u3002"
+        winProcessLocksRoot ? "\u5F53\u524D MCP \u670D\u52A1\u8FD0\u884C\u76EE\u5F55\u4F4D\u4E8E\u63D2\u4EF6\u5B89\u88C5\u76EE\u5F55\u5185\uFF08Windows \u65E0\u6CD5\u5378\u8F7D\u81EA\u8EAB\u5DE5\u4F5C\u76EE\u5F55\uFF09\uFF1B\u5DF2\u51C6\u5907\u5019\u9009\u6587\u4EF6\uFF0C\u5C1A\u672A\u5B8C\u6210\u6B63\u5F0F\u5BBF\u4E3B\u9A8C\u8BC1\u3002" : !agyCli && (options2.agyBin?.trim() || process.env.AGY_CLI?.trim()) ? "\u6307\u5B9A\u7684 AGY_CLI \u4E0D\u53EF\u7528\uFF0C\u672A\u56DE\u9000\u5230\u53E6\u4E00 CLI \u6216\u5378\u8F7D\uFF1B\u8BF7\u4FEE\u6B63\u8BE5\u8BBE\u7F6E\u540E\u518D\u5347\u7EA7\u3002" : "\u5F53\u524D\u4E3A\u53D7\u7BA1\u5B89\u88C5\u76EE\u5F55\uFF0C\u4E14 MCP \u8FD0\u884C\u73AF\u5883\u672A\u68C0\u6D4B\u5230 agy CLI\uFF1B\u5DF2\u51C6\u5907\u5019\u9009\u6587\u4EF6\uFF0C\u5C1A\u672A\u5B8C\u6210\u6B63\u5F0F\u5BBF\u4E3B\u9A8C\u8BC1\u3002"
       );
     }
     const sourceBundle = prepareBundleLayout(info.pluginRoot, stageDir);
@@ -62738,6 +62835,9 @@ function registerComfyTools(server, ctx) {
         comfyUrl: nextUrl,
         allowRemote: useAllowRemote,
         ...autoDetect !== void 0 ? { autoDetect } : {}
+      }, (_next, previous) => {
+        if (previous.comfyUrl !== settings.comfyUrl || previous.allowRemote !== settings.allowRemote || previous.autoDetect !== settings.autoDetect)
+          throw Error("\u8FDE\u63A5\u8BBE\u7F6E\u5DF2\u66F4\u6539\uFF1B\u672A\u4FDD\u5B58\u8FC7\u671F\u7684\u8BBE\u5907\u8FDE\u63A5\u3002\u8BF7\u91CD\u65B0\u8BFB\u53D6\u8BBE\u7F6E\u3002");
       });
       ctx.client.useVerifiedEndpoint(probe);
       ctx.ws.setEndpoint(nextUrl, useAllowRemote);
@@ -63827,7 +63927,11 @@ function registerComfyTools(server, ctx) {
               return jsonTextResult({ replayed: true, pendingConfirmation: true, batchId: batchId2, jobIds, ...revisionEvidence });
             }
           }
-          const records = jobIds.map((id2) => ctx.store.getJob(id2)).filter((j) => !!j && visibleJob(j));
+          const evidence = jobIds.map((id2) => {
+            const job2 = ctx.store.getJob(id2);
+            return job2?.id === id2 && visibleJob(job2) ? job2 : void 0;
+          });
+          const records = evidence.filter((job2) => !!job2);
           const state = submissionState(records, jobIds.length);
           const rejected = !state.submitted && !state.pendingConfirmation && records.some((j) => j.submissionStatus === "rejected");
           return jsonTextResult({
@@ -63835,8 +63939,9 @@ function registerComfyTools(server, ctx) {
             ...state,
             jobIds,
             ...revisionEvidence,
-            job: records[0] ? summarizeJobForModel(records[0]) : void 0,
+            job: evidence[0] ? summarizeJobForModel(evidence[0]) : void 0,
             jobs: records.map((j) => summarizeJobForModel(j)),
+            ...jobIds.length > 1 ? { batchCount: jobIds.length, entries: localReservationEntries(jobIds, evidence), entryEvidence: "local_records_only" } : {},
             nextStep: rejected ? "\u672A\u91CD\u65B0\u63D0\u4EA4\uFF1B\u8BF7\u67E5\u770B\u539F\u4EFB\u52A1\u7684\u8282\u70B9\u9519\u8BEF\u3002" : "\u4E0D\u8981\u518D\u63D0\u4EA4\uFF1B\u6309\u540C\u4E00\u5E42\u7B49\u952E find_submission\uFF0C\u6216\u62FF\u5DF2\u6709 jobId \u8C03\u7528 wait_job\u3002"
           }, [], rejected);
         };
@@ -64615,11 +64720,12 @@ function registerComfyTools(server, ctx) {
             allowRemote: settings.allowRemote
           }).then((res) => {
             if (serial !== epoch.value) return;
-            if (res.selected) {
-              ctx.store.updateSettings({ comfyUrl: res.selected.url });
-              ctx.client.setEndpoint(res.selected.url, settings.allowRemote);
-              ctx.ws.setEndpoint(res.selected.url, settings.allowRemote);
-            }
+            if (res.selected && res.selected.url !== settings.comfyUrl)
+              ctx.store.applyDetectedEndpoint(settings, res.selected.url);
+            ctx.store.syncIfModifiedExternally();
+            const current = ctx.store.getSettings();
+            ctx.client.setEndpoint(current.comfyUrl, current.allowRemote);
+            ctx.ws.setEndpoint(current.comfyUrl, current.allowRemote);
             ctx.ws.start();
             refreshSystemStatsAsync(true);
           }).catch(() => {
@@ -65233,14 +65339,17 @@ function registerComfyTools(server, ctx) {
         const current = ctx.store.getSettings();
         if (patch.allowRemote === true && !current.allowRemote)
           throw Error("\u5171\u4EAB\u9762\u677F\u4E0D\u80FD\u6388\u4E88\u8BBF\u95EE\u5916\u90E8\u4E3B\u673A\u7684\u6743\u9650\uFF0C\u8BF7\u5728\u672C\u673A\u9884\u5148\u914D\u7F6E\u3002");
-        for (const k of ["extraAllowedDirs", "comfyOutputDir", "comfyWorkflowsDir", "comfyModelsDir", "outputArchiveDir"]) {
-          if (patch[k] !== void 0 && JSON.stringify(patch[k]) !== JSON.stringify(current[k]))
-            throw Error("\u5171\u4EAB\u6570\u636E\u76EE\u5F55\u987B\u7531\u672C\u673A\u64CD\u4F5C\u4EBA\u9884\u5148\u914D\u7F6E\uFF0C\u5DE5\u5177\u4E0D\u80FD\u6269\u5927\u76EE\u5F55\u6388\u6743\uFF1A" + k);
-        }
         const nextAllowRemote = patch.allowRemote ?? current.allowRemote;
         const changesConnection = patch.comfyUrl !== void 0 || patch.allowRemote !== void 0;
         const nextUrl = changesConnection ? assertAllowedComfyUrl(patch.comfyUrl ?? current.comfyUrl, nextAllowRemote) : void 0;
-        const saved = ctx.store.updateSettings({ ...patch, ...nextUrl ? { comfyUrl: nextUrl } : {} });
+        const saved = ctx.store.updateSettings({ ...patch, ...nextUrl ? { comfyUrl: nextUrl } : {} }, (_next, previous) => {
+          if (changesConnection && (previous.comfyUrl !== current.comfyUrl || previous.allowRemote !== current.allowRemote))
+            throw Error("\u8FDE\u63A5\u8BBE\u7F6E\u5DF2\u66F4\u6539\uFF1B\u672A\u4FDD\u5B58\u8FC7\u671F\u7684\u8BBE\u5907\u8FDE\u63A5\u3002\u8BF7\u91CD\u65B0\u8BFB\u53D6\u8BBE\u7F6E\u3002");
+          for (const k of ["extraAllowedDirs", "comfyOutputDir", "comfyWorkflowsDir", "comfyModelsDir", "outputArchiveDir"]) {
+            if (patch[k] !== void 0 && JSON.stringify(patch[k]) !== JSON.stringify(previous[k]))
+              throw Error("\u5171\u4EAB\u6570\u636E\u76EE\u5F55\u987B\u7531\u672C\u673A\u64CD\u4F5C\u4EBA\u9884\u5148\u914D\u7F6E\uFF0C\u5DE5\u5177\u4E0D\u80FD\u6269\u5927\u76EE\u5F55\u6388\u6743\uFF1A" + k);
+          }
+        });
         if (nextUrl) {
           ++epoch.value;
           ctx.client.setEndpoint(nextUrl, nextAllowRemote);
@@ -65257,7 +65366,10 @@ function registerComfyTools(server, ctx) {
         });
         checkCurrent(serial);
         if (res.selected) {
-          ctx.store.updateSettings({ comfyUrl: res.selected.url });
+          ctx.store.updateSettings({ comfyUrl: res.selected.url }, (_next, previous) => {
+            if (previous.comfyUrl !== current.comfyUrl || previous.allowRemote !== current.allowRemote)
+              throw Error("\u8FDE\u63A5\u8BBE\u7F6E\u5DF2\u66F4\u6539\uFF1B\u672A\u4FDD\u5B58\u8FC7\u671F\u7684\u8BBE\u5907\u8FDE\u63A5\u3002\u8BF7\u91CD\u65B0\u8BFB\u53D6\u8BBE\u7F6E\u3002");
+          });
           ctx.client.setEndpoint(res.selected.url, current.allowRemote);
           ctx.ws.setEndpoint(res.selected.url, current.allowRemote);
           ctx.ws.reconnectNow();
@@ -65382,19 +65494,28 @@ var catalogJob = (j) => {
     error: rest.error ? { message: String(rest.error.message ?? "").slice(0, 600) } : void 0
   };
 };
-function reservationEntry(jobId, index, job2) {
-  const identity2 = { jobId, index };
-  if (!job2) return { ...identity2, submissionStatus: "reservation_only" };
-  if (job2.pendingPromptAck && job2.submissionStatus !== "rejected") return { ...identity2, submissionStatus: "unconfirmed" };
-  return {
-    ...identity2,
-    submissionStatus: job2.submissionStatus === "rejected" ? "rejected" : "accepted",
-    lastRecordedStatus: job2.status,
-    terminal: isTerminal2(job2.status),
-    ...job2.archiveIndexOnly ? { archiveIndexOnly: true } : {},
-    ...job2.submissionIssues?.length ? { submissionIssueCount: job2.submissionIssues.length } : {}
-  };
-}
+var studioRunFields = /* @__PURE__ */ new Set([
+  "action",
+  "workflowId",
+  "expectedWorkflowUpdatedAt",
+  "expectedComfyUrl",
+  "params",
+  "loadArea",
+  "paramOverrides",
+  "batchCount",
+  "front",
+  "outputNodes",
+  "managedBatch",
+  "startPaused",
+  "seedStrategy",
+  "seedKey",
+  "idempotencyKey"
+]);
+var conflictingWorkflowSource = () => text2({
+  code: "WORKFLOW_SOURCE_CONFLICT",
+  submitted: false,
+  error: "\u8BF7\u53EA\u6307\u5B9A\u5DF2\u4FDD\u5B58\u7684\u5DE5\u4F5C\u6D41 ID \u6216\u5F85\u68C0\u67E5\u7684\u539F\u59CB JSON\uFF0C\u4E0D\u53EF\u540C\u65F6\u63D0\u4F9B\u3002\u672A\u63D0\u4EA4\u3002"
+}, true);
 var RetrySourceChanged = class extends Error {
 };
 function graft(a, b) {
@@ -65566,6 +65687,18 @@ function combinedRegistry(server, broker, ctx) {
       if (raw.action !== "read_editor" || Object.keys(raw).some((name) => !editorArgs.has(name) && !neutral(name)))
         return text2({ ok: false, code: "WORKFLOW_EDITOR_INVALID_REQUEST", error: "\u7F16\u8F91\u5668\u53EA\u8BFB\u89C6\u56FE\u4E0D\u63A5\u53D7\u8FD0\u884C\u3001\u7F16\u8F91\u3001\u5BFC\u5165\u6216\u5BFC\u51FA\u9009\u9879\u3002" }, true);
     }
+    if (k === "ui_workflow_action" && raw.action === "run") {
+      if (raw.jsonText !== void 0) return conflictingWorkflowSource();
+      if (Object.keys(raw).some((name) => !studioRunFields.has(name) && !(name === "overwrite" && raw.overwrite === false)))
+        return text2({
+          ok: false,
+          code: "WORKFLOW_RUN_OPTION_CONFLICT",
+          submitted: false,
+          error: "\u8FD0\u884C\u547D\u4EE4\u5305\u542B\u53EA\u7528\u4E8E\u6821\u9A8C\u3001\u5BFC\u5165\u6216\u7F16\u8F91\u7684\u53C2\u6570\uFF1B\u672A\u63D0\u4EA4\u3002"
+        }, true);
+    }
+    if (k === "ui_workflow_action" && raw.action === "validate" && raw.workflowId !== void 0 && raw.jsonText !== void 0)
+      return conflictingWorkflowSource();
     const scope = await contexts.resolve(e);
     const trustedConversation = contexts.trustedConversationId(e);
     if (edgeVariantImport && scope.ownerAvailable === false)
@@ -65659,6 +65792,7 @@ function combinedRegistry(server, broker, ctx) {
             return j?.id === id2 && visibleJob(j) ? j : void 0;
           });
           const jobs = evidence.filter((j) => !!j);
+          const firstIndex = evidence.findIndex(Boolean);
           const job2 = jobs[0] ? summarizeJobForModel(jobs[0]) : void 0;
           const workflowId = job2?.workflowId;
           if (job2 && historicId(workflowId)) {
@@ -65677,9 +65811,10 @@ function combinedRegistry(server, broker, ctx) {
             found: true,
             jobIds: r.jobIds,
             job: job2,
+            ...firstIndex > 0 ? { jobIndex: firstIndex } : {},
             ...submissionState(jobs, r.jobIds.length),
             ...r.jobIds.length > 1 ? {
-              entries: r.jobIds.map((id2, index) => reservationEntry(id2, index, evidence[index])),
+              entries: localReservationEntries(r.jobIds, evidence),
               entryEvidence: "local_records_only",
               nextStep: "\u4EC5\u4E3A\u672C\u5730\u4FDD\u7559\u8BB0\u5F55\uFF0C\u4E0D\u662F\u5B9E\u65F6\u961F\u5217\u3002reservation_only \u6216 unconfirmed \u4E0D\u80FD\u8BC1\u660E\u672A\u63D0\u4EA4\uFF1B\u8BF7\u4FDD\u7559\u539F\u952E\u548C\u4EFB\u52A1 ID\uFF0C\u4E0D\u8981\u81EA\u52A8\u91CD\u8DD1\u3002"
             } : {},
@@ -65759,6 +65894,8 @@ function combinedRegistry(server, broker, ctx) {
       const targetPrivate = isPrivateFlow || legacyJob(raw.jobId) || !!parseAsset(raw.assetId);
       const dispatch = async () => {
         if (targetPrivate && unsupportedLegacyRead()) return legacyReadError();
+        if (targetPrivate && (k === "run_workflow" || k === "validate_workflow") && raw.workflowJson !== void 0)
+          return conflictingWorkflowSource();
         if (targetPrivate) {
           const unsupported = unsupportedLegacyEvidence();
           if (unsupported) return unsupported;
@@ -65980,12 +66117,11 @@ function combinedRegistry(server, broker, ctx) {
           const wantLegacyGraph = k === "get_workflow" && (raw.includeGraph ?? raw.includePromptGraph ?? false);
           if (k === "get_workflow") args = { id: raw.id ?? raw.workflowId, includeGraph: wantLegacyGraph || wantLegacyTopology };
           if (k === "run_workflow") {
-            if ((raw.batchCount ?? 1) !== 1 || raw.loadArea || raw.workflowJson) throw Error("\u65E7\u5DE5\u4F5C\u6D41\u4E0D\u63A5\u53D7\u6279\u91CF/\u539F\u59CB\u56FE/\u5171\u4EAB\u4E0A\u4F20\u8DEF\u5F84\uFF1B\u672A\u63D0\u4EA4\u3002");
+            if ((raw.batchCount ?? 1) !== 1 || raw.loadArea) throw Error("\u65E7\u5DE5\u4F5C\u6D41\u4E0D\u63A5\u53D7\u6279\u91CF/\u5171\u4EAB\u4E0A\u4F20\u8DEF\u5F84\uFF1B\u672A\u63D0\u4EA4\u3002");
             args = { workflowId: raw.workflowId, mode: raw.mode, overrides: raw.params ?? raw.overrides, idempotencyKey: raw.idempotencyKey, label: raw.workflowName ?? raw.label, timeoutMs: raw.timeoutMs ?? (raw.waitTimeoutSec ? Math.min(raw.waitTimeoutSec * 1e3, 11e4) : void 0) };
           }
           if (k === "validate_workflow") {
             if (raw.checkRemoteServer === false) throw Error("\u6B64\u65E7\u5DE5\u4F5C\u533A\u9A8C\u8BC1\u4EC5\u652F\u6301\u8054\u7F51\u6838\u5BF9\u3002\u53EF\u7528 get_workflow(includePromptGraph:true) \u83B7\u53D6 API \u56FE\uFF0C\u518D\u4F5C\u4E3A workflowJson \u505A\u9759\u6001\u68C0\u67E5\u3002");
-            if (raw.workflowJson !== void 0) throw Error("\u53EA\u53EF\u6307\u5B9A\u4E00\u4E2A\u5DE5\u4F5C\u6D41\u9A8C\u8BC1\u6E90\u3002");
             args = { workflowId: raw.workflowId, overrides: raw.params ?? raw.overrides };
           }
           if (k === "workflow_skill") {
@@ -66529,11 +66665,13 @@ function createComfyMcpRuntime(options2 = {}) {
             preferredUrl: settings.comfyUrl,
             allowRemote: settings.allowRemote
           });
-          if (!stopping && epoch === endpointEpoch.value && discovered.selected) {
-            const url2 = discovered.selected.url;
-            if (url2 !== settings.comfyUrl) store.updateSettings({ comfyUrl: url2 });
-            client.setEndpoint(url2, settings.allowRemote);
-            ws.setEndpoint(url2, settings.allowRemote);
+          if (!stopping && epoch === endpointEpoch.value) {
+            if (discovered.selected && discovered.selected.url !== settings.comfyUrl)
+              store.applyDetectedEndpoint(settings, discovered.selected.url);
+            store.syncIfModifiedExternally();
+            const current = store.getSettings();
+            client.setEndpoint(current.comfyUrl, current.allowRemote);
+            ws.setEndpoint(current.comfyUrl, current.allowRemote);
           }
         } catch (err2) {
           logger.warn("mcp-server", "Startup endpoint discovery failed; using the current endpoint", {

@@ -15,7 +15,7 @@ const conditioningRoutes = new Map<string, readonly (readonly string[])[]>([
     ['ConditioningAverage', [['conditioning_to', 'conditioning_from']]],
     ...['ConditioningMultiply', 'ConditioningSetArea', 'ConditioningSetAreaPercentage', 'ConditioningSetAreaStrength',
         'ConditioningSetMask', 'ConditioningSetTimestepRange', 'FluxGuidance', 'ControlNetApply', 'StyleModelApply',
-        'ReferenceLatent', 'FluxKontextMultiReferenceLatentMethod', 'ConditioningSetAreaPercentageVideo'].map(name => [name, [['conditioning']]] as const),
+        'ReferenceLatent', 'FluxKontextMultiReferenceLatentMethod', 'ConditioningSetAreaPercentageVideo', 'FluxDisableGuidance'].map(name => [name, [['conditioning']]] as const),
     ['ConditioningSetProperties', [['cond_NEW']]],
     ['ConditioningSetPropertiesAndCombine', [['cond', 'cond_NEW']]],
     ['ConditioningSetDefaultCombine', [['cond', 'cond_DEFAULT']]],
@@ -27,7 +27,11 @@ const conditioningRoutes = new Map<string, readonly (readonly string[])[]>([
     ['ReferenceMultiLatent', [['positive'], ['negative']]],
     ...['ControlNetApplyAdvanced', 'ControlNetApplySD3', 'InpaintModelConditioning', 'InstructPixToPixConditioning', 'SD_4XUpscale_Conditioning',
         'LTXVConditioning', 'LTXVAddGuide', 'LTXVAddLatentGuide', 'LTXVCropGuides', 'WanImageToVideo', 'WanFirstLastFrameToVideo', 'WanVaceToVideo', 'WanCameraImageToVideo',
-        'ConditioningStableAudio', 'ConditioningStableAudioSeconds'].map(name => [name, [['positive'], ['negative']]] as const),
+        'ConditioningStableAudio', 'ConditioningStableAudioSeconds',
+        'ControlNetInpaintingAliMamaApply', 'LTXVImgToVideo', 'WanFunControlToVideo', 'Wan22FunControlToVideo',
+        'WanFunInpaintToVideo', 'Kandinsky5ImageToVideo'].map(name => [name, [['positive'], ['negative']]] as const),
+    // The first output is the patched MODEL. It does not carry either prompt.
+    ['LTXVReferenceAudio', [[], ['positive'], ['negative']]],
     ['WanPhantomSubjectToVideo', [['positive'], ['negative'], ['negative']]],
 ]);
 // Exact stock contracts only. Each of these encoders returns its prompt

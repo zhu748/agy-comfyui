@@ -59,6 +59,25 @@ function archivePath(name: string): string {
 }
 
 
+/** Use one portable namespace for files and their parent directories. A
+ * pair such as docs/a.txt and Docs/b.txt has distinct leaf paths but merges
+ * on Windows; the same pack must not have two layouts on different hosts. */
+function assertPortableSkillPaths(paths: Iterable<string>): void {
+  const seen = new Map<string, { path: string; file: boolean }>();
+  for (const rel of new Set(["SKILL.md", "references/parameters.json", ...paths])) {
+    const parts = rel.split("/");
+    let prefix = "";
+    for (const [i, part] of parts.entries()) {
+      prefix += (i ? "/" : "") + part;
+      const folded = prefix.toLowerCase(), file = i === parts.length - 1;
+      const prior = seen.get(folded);
+      if (prior && (prior.path !== prefix || prior.file !== file))
+        throw Error("Conflicting preset skill destinations: use one exact spelling for each directory and file.");
+      if (!prior) seen.set(folded, { path: prefix, file });
+    }
+  }
+}
+
 export function importWorkflowJson(
   store: PluginStore,
   rawWorkflow: Record<string, any>,
@@ -142,6 +161,7 @@ export function exportWorkflowPresetZip(
   };
 
   const paths = listSkillPackFiles(store.paths.skillsDir, wf.id);
+  assertPortableSkillPaths(paths);
   const rootEntries = Object.values(files);
   let total = rootEntries.reduce((sum, bytes) => sum + bytes.byteLength, 0);
   const tooLarge = () => Error("Preset zip exceeds size or entry limit.");
@@ -207,7 +227,8 @@ export function importWorkflowPresetZip(
     const norm = archivePath(entryPath);
     if(!norm.startsWith("skill/") || norm.endsWith("/"))continue;
     const safeRel = validateSafeRelativeSkillPath(norm.slice(6)), folded = safeRel.toLowerCase();
-    const rel = folded === "skill.md" ? "SKILL.md" : safeRel;
+    const rel = folded === "skill.md" ? "SKILL.md" :
+      folded === "references/parameters.json" ? "references/parameters.json" : safeRel;
     if(used.has(folded))throw Error("Duplicate preset skill destination.");
     if (bytes.byteLength > MAX_SKILL_FILE_BYTES) throw Error("Preset skill file is larger than 1 MiB.");
     const text = presetText(bytes, norm);
@@ -215,16 +236,9 @@ export function importWorkflowPresetZip(
     used.add(folded);
     skillEntries.set(rel, text);
   }
-  for(const name of used){
-    const parts=name.split("/");
-    for(let i=1;i<parts.length;i++)if(used.has(parts.slice(0,i).join("/")))throw Error("Conflicting preset skill destinations.");
-    if(name==="references" || name.startsWith("skill.md/") || name.startsWith("references/parameters.json/"))throw Error("Conflicting default skill destination.");
-  }
-
+  assertPortableSkillPaths(skillEntries.keys());
   // This index must describe the imported ID and actual graph, not a stale attachment.
-  for (const rel of skillEntries.keys()) {
-    if (rel.toLowerCase() === "references/parameters.json") skillEntries.delete(rel);
-  }
+  skillEntries.delete("references/parameters.json");
   return importWorkflowJson(
     store,
     rawWorkflow,

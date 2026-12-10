@@ -28,6 +28,7 @@ import { readLocalNodeCandidates } from "./node-catalog-snapshot.js";
 import { isCatalogClass, liveNodeCatalog, nodeCatalogChanged } from "./live-node-catalog.js";
 import { modelCatalogChanged, modelCatalogPage, modelCatalogRevision } from "./model-catalog-page.js";
 import { hasRetrySource } from "./retry-source.js";
+import { localReservationEntries } from "./submission-readback.js";
 import { callScope,visibleAsset,visibleJob } from "./call-scope.js";
 import { checkNativeNodePolicy } from "../merged/node-policy.js";
 import { findSubmission, replaySubmission, reserveSubmission } from "../merged/submissions.js";
@@ -1452,6 +1453,12 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         comfyUrl: nextUrl,
         allowRemote: useAllowRemote,
         ...(autoDetect !== undefined ? { autoDetect } : {}),
+      }, (_next, previous) => {
+        // The read-only probe can outlive a second process's explicit device
+        // selection or its revocation of remote access.
+        if (previous.comfyUrl !== settings.comfyUrl || previous.allowRemote !== settings.allowRemote ||
+            previous.autoDetect !== settings.autoDetect)
+          throw Error("连接设置已更改；未保存过期的设备连接。请重新读取设置。");
       });
       ctx.client.useVerifiedEndpoint(probe);
       ctx.ws.setEndpoint(nextUrl, useAllowRemote);
@@ -2563,11 +2570,16 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
             try { return jsonTextResult({ replayed: true, batch: ctx.batches!.details(context.contextId, batchId), jobIds,...revisionEvidence }); }
             catch { return jsonTextResult({ replayed: true, pendingConfirmation: true, batchId, jobIds,...revisionEvidence }); }
           }
-          const records = jobIds.map(id=>ctx.store.getJob(id)).filter((j):j is ComfyJob=>!!j && visibleJob(j));
+          const evidence = jobIds.map(id => {
+            const job = ctx.store.getJob(id);
+            return job?.id === id && visibleJob(job) ? job : undefined;
+          });
+          const records = evidence.filter((job): job is ComfyJob => !!job);
           const state = submissionState(records, jobIds.length);
           const rejected = !state.submitted && !state.pendingConfirmation && records.some(j => j.submissionStatus === "rejected");
           return jsonTextResult({replayed:true,...state,jobIds,...revisionEvidence,
-            job:records[0] ? summarizeJobForModel(records[0]):undefined,jobs:records.map(j=>summarizeJobForModel(j)),
+            job:evidence[0] ? summarizeJobForModel(evidence[0]):undefined,jobs:records.map(j=>summarizeJobForModel(j)),
+            ...(jobIds.length > 1 ? { batchCount:jobIds.length,entries:localReservationEntries(jobIds,evidence),entryEvidence:"local_records_only" } : {}),
             nextStep:rejected ? "未重新提交；请查看原任务的节点错误。" :
               "不要再提交；按同一幂等键 find_submission，或拿已有 jobId 调用 wait_job。"}, [], rejected);
         };
@@ -3314,11 +3326,12 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           })
             .then((res) => {
               if (serial !== epoch.value) return;
-              if (res.selected) {
-                ctx.store.updateSettings({ comfyUrl: res.selected.url });
-                ctx.client.setEndpoint(res.selected.url, settings.allowRemote);
-                ctx.ws.setEndpoint(res.selected.url, settings.allowRemote);
-              }
+              if (res.selected && res.selected.url !== settings.comfyUrl)
+                ctx.store.applyDetectedEndpoint(settings, res.selected.url);
+              ctx.store.syncIfModifiedExternally();
+              const current = ctx.store.getSettings();
+              ctx.client.setEndpoint(current.comfyUrl, current.allowRemote);
+              ctx.ws.setEndpoint(current.comfyUrl, current.allowRemote);
               ctx.ws.start();
               refreshSystemStatsAsync(true);
             })
@@ -3947,18 +3960,19 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         const current = ctx.store.getSettings();
         if (patch.allowRemote === true && !current.allowRemote)
           throw Error('共享面板不能授予访问外部主机的权限，请在本机预先配置。');
-        // The UI sends either changed fields or a complete snapshot. Existing grants may
-        // round-trip, but callers cannot expand read/write roots through this API.
-        for (const k of ['extraAllowedDirs','comfyOutputDir','comfyWorkflowsDir','comfyModelsDir','outputArchiveDir'] as const) {
-          if (patch[k] !== undefined && JSON.stringify(patch[k]) !== JSON.stringify(current[k]))
-            throw Error('共享数据目录须由本机操作人预先配置，工具不能扩大目录授权：' + k);
-        }
         const nextAllowRemote = patch.allowRemote ?? current.allowRemote;
         const changesConnection = patch.comfyUrl !== undefined || patch.allowRemote !== undefined;
         const nextUrl = changesConnection
           ? assertAllowedComfyUrl(patch.comfyUrl ?? current.comfyUrl, nextAllowRemote)
           : undefined;
-        const saved = ctx.store.updateSettings({ ...patch, ...(nextUrl ? { comfyUrl: nextUrl } : {}) });
+        const saved = ctx.store.updateSettings({ ...patch, ...(nextUrl ? { comfyUrl: nextUrl } : {}) }, (_next, previous) => {
+          if (changesConnection && (previous.comfyUrl !== current.comfyUrl || previous.allowRemote !== current.allowRemote))
+            throw Error("连接设置已更改；未保存过期的设备连接。请重新读取设置。");
+          for (const k of ['extraAllowedDirs','comfyOutputDir','comfyWorkflowsDir','comfyModelsDir','outputArchiveDir'] as const) {
+            if (patch[k] !== undefined && JSON.stringify(patch[k]) !== JSON.stringify(previous[k]))
+              throw Error('共享数据目录须由本机操作人预先配置，工具不能扩大目录授权：' + k);
+          }
+        });
         if (nextUrl) {
           // Revoking non-loopback access while on a remote connection requires a new
           // allowed target in the same update; never persist false but keep a remote socket.
@@ -3978,7 +3992,10 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         });
         checkCurrent(serial);
         if (res.selected) {
-          ctx.store.updateSettings({ comfyUrl: res.selected.url });
+          ctx.store.updateSettings({ comfyUrl: res.selected.url }, (_next, previous) => {
+            if (previous.comfyUrl !== current.comfyUrl || previous.allowRemote !== current.allowRemote)
+              throw Error("连接设置已更改；未保存过期的设备连接。请重新读取设置。");
+          });
           ctx.client.setEndpoint(res.selected.url, current.allowRemote);
           ctx.ws.setEndpoint(res.selected.url, current.allowRemote);
           ctx.ws.reconnectNow();

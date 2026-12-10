@@ -27,7 +27,7 @@ import { wholeLegacyMedia } from '../merged/legacy-media.js';
 import * as native from '../merged/receipts.js';
 import { summarizeJobForModel,compactDetailParams,submissionState,openLocalFolder,endpointMismatch,expectedComfyUrlSchema, type ToolRuntimeContext } from './tools.js';
 import { hasRetrySource, retrySourceFingerprint, retrySourceRevisionPattern } from './retry-source.js';
-import { isTerminal } from '../jobs/job-manager.js';
+import { localReservationEntries } from './submission-readback.js';
 import type { ComfyJob } from '../shared/types.js';
 import { extractWorkflowTopology } from '../workflows/params.js';
 
@@ -89,17 +89,11 @@ const catalogJob=(j:Obj)=>{
     outputCount:j.outputCount??outputs.length,textOutputCount:j.textOutputCount??textOutputs?.length??0,
     error:rest.error?{message:String(rest.error.message??'').slice(0,600)}:undefined};
 };
-function reservationEntry(jobId:string,index:number,job:ComfyJob|undefined) {
-  const identity={jobId,index};
-  // A missing durable job is not proof that nothing was sent. The local row
-  // may have been pruned or never committed, so do not guess the queue state.
-  if(!job)return {...identity,submissionStatus:'reservation_only' as const};
-  if(job.pendingPromptAck && job.submissionStatus!=='rejected')return {...identity,submissionStatus:'unconfirmed' as const};
-  return {...identity,submissionStatus:job.submissionStatus==='rejected'?'rejected' as const:'accepted' as const,
-    lastRecordedStatus:job.status,terminal:isTerminal(job.status),
-    ...(job.archiveIndexOnly ? {archiveIndexOnly:true} : {}),
-    ...(job.submissionIssues?.length ? {submissionIssueCount:job.submissionIssues.length} : {})};
-}
+const studioRunFields=new Set(['action','workflowId','expectedWorkflowUpdatedAt','expectedComfyUrl',
+  'params','loadArea','paramOverrides','batchCount','front','outputNodes','managedBatch','startPaused',
+  'seedStrategy','seedKey','idempotencyKey']);
+const conflictingWorkflowSource=()=>text({code:'WORKFLOW_SOURCE_CONFLICT',submitted:false,
+  error:'请只指定已保存的工作流 ID 或待检查的原始 JSON，不可同时提供。未提交。'},true);
 class RetrySourceChanged extends Error {}
 function graft(a:Shape,b?:Shape):Shape {
   if(!b)return a;
@@ -236,6 +230,16 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       if(raw.action!=='read_editor'||Object.keys(raw).some(name=>!editorArgs.has(name)&&!neutral(name)))
         return text({ok:false,code:'WORKFLOW_EDITOR_INVALID_REQUEST',error:'编辑器只读视图不接受运行、编辑、导入或导出选项。'},true);
     }
+    if(k==='ui_workflow_action'&&raw.action==='run'){
+      // This app command only runs a saved template. Do not discard fields
+      // that mean something in other Studio actions before invoking /prompt.
+      if(raw.jsonText!==undefined)return conflictingWorkflowSource();
+      if(Object.keys(raw).some(name=>!studioRunFields.has(name)&&!(name==='overwrite'&&raw.overwrite===false)))
+        return text({ok:false,code:'WORKFLOW_RUN_OPTION_CONFLICT',submitted:false,
+          error:'运行命令包含只用于校验、导入或编辑的参数；未提交。'},true);
+    }
+    if(k==='ui_workflow_action'&&raw.action==='validate'&&raw.workflowId!==undefined&&raw.jsonText!==undefined)
+      return conflictingWorkflowSource();
     const scope=await contexts.resolve(e);
     const trustedConversation=contexts.trustedConversationId(e);
     if(edgeVariantImport&&scope.ownerAvailable===false)
@@ -302,6 +306,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
           ctx.store.syncIfModifiedExternally();
           const evidence=r.jobIds.map(id=>{const j=ctx.store.getJob(id);return j?.id===id&&visibleJob(j)?j:undefined;});
           const jobs=evidence.filter((j):j is ComfyJob=>!!j);
+          const firstIndex=evidence.findIndex(Boolean);
           const job=jobs[0]?summarizeJobForModel(jobs[0]):undefined;
           // Only the referenced historical-looking ID needs disambiguation.
           // If collision evidence is unavailable, an exact native handle
@@ -316,8 +321,8 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
             e.signal.throwIfAborted();
             if(qualify)job.workflowId='native:'+workflowId;
           }
-          return text({found:true,jobIds:r.jobIds,job,...submissionState(jobs,r.jobIds.length),
-            ...(r.jobIds.length>1?{entries:r.jobIds.map((id,index)=>reservationEntry(id,index,evidence[index])),
+          return text({found:true,jobIds:r.jobIds,job,...(firstIndex>0?{jobIndex:firstIndex}:{}),...submissionState(jobs,r.jobIds.length),
+            ...(r.jobIds.length>1?{entries:localReservationEntries(r.jobIds,evidence),
               entryEvidence:'local_records_only',
               nextStep:'仅为本地保留记录，不是实时队列。reservation_only 或 unconfirmed 不能证明未提交；请保留原键和任务 ID，不要自动重跑。'}:{}),
             ...partial});
@@ -391,6 +396,8 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       const targetPrivate=isPrivateFlow||legacyJob(raw.jobId)||!!parseAsset(raw.assetId);
       const dispatch=async():Promise<CallToolResult>=>{
       if(targetPrivate && unsupportedLegacyRead())return legacyReadError();
+      if(targetPrivate && (k==='run_workflow'||k==='validate_workflow') && raw.workflowJson!==undefined)
+        return conflictingWorkflowSource();
       if(targetPrivate){
         const unsupported=unsupportedLegacyEvidence();
         if(unsupported)return unsupported;
@@ -569,12 +576,11 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
         const wantLegacyGraph=k==='get_workflow'&&(raw.includeGraph??raw.includePromptGraph??false);
         if(k==='get_workflow')args={id:raw.id??raw.workflowId,includeGraph:wantLegacyGraph||wantLegacyTopology};
         if(k==='run_workflow'){
-          if((raw.batchCount??1)!==1||raw.loadArea||raw.workflowJson)throw Error('旧工作流不接受批量/原始图/共享上传路径；未提交。');
+          if((raw.batchCount??1)!==1||raw.loadArea)throw Error('旧工作流不接受批量/共享上传路径；未提交。');
           args={workflowId:raw.workflowId,mode:raw.mode,overrides:raw.params??raw.overrides,idempotencyKey:raw.idempotencyKey,label:raw.workflowName??raw.label,timeoutMs:raw.timeoutMs??(raw.waitTimeoutSec?Math.min(raw.waitTimeoutSec*1000,110000):undefined)};
         }
         if(k==='validate_workflow'){
           if(raw.checkRemoteServer===false)throw Error('此旧工作区验证仅支持联网核对。可用 get_workflow(includePromptGraph:true) 获取 API 图，再作为 workflowJson 做静态检查。');
-          if(raw.workflowJson!==undefined)throw Error('只可指定一个工作流验证源。');
           args={workflowId:raw.workflowId,overrides:raw.params??raw.overrides};
         }
         if(k==='workflow_skill'){

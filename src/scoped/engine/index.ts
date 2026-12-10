@@ -43,6 +43,7 @@ export class OutputRangeUnsupported extends Error {}
 const clone = <T>(x: T): T => structuredClone(x);
 const done = (s: Job['status']) => ['succeeded', 'failed', 'cancelled'].includes(s);
 const active = (s: IndexedStoredJob) => !done(s.job.status);
+const witnessedRunning = (s: IndexedStoredJob) => s.job.status === 'running' || s.job.startedAt !== undefined;
 const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 /** Cancel only this caller's wait for a coalesced operation. */
 function waitForCaller<T>(operation: Promise<T>, stop?: AbortSignal): Promise<T> {
@@ -1481,6 +1482,7 @@ export class JobEngine extends EventEmitter {
       // legacy ID recovery) should hide that another job is already running.
       const missing: IndexedStoredJob[] = [];
       const absent = new Set<IndexedStoredJob>();
+      const stalePending = new Set<IndexedStoredJob>();
       for (const s of group) {
         if (!unchanged(s)) continue;
         const fromPrompt = byPid.get(s.job.promptId ?? '');
@@ -1494,6 +1496,15 @@ export class JobEngine extends EventEmitter {
         // Alternate IDs are recovery candidates only until the original
         // job's server-issued prompt ID has been established.
         const ent = conflicting ? undefined : exact ?? (s.acknowledged ? undefined : marked);
+        // A pending row can be cached or captured before prompt-specific WS
+        // progress. The same job cannot go back to pending after it started.
+        // Retain the current status (including an existing unknown) until
+        // fresh running or terminal evidence arrives.
+        if (ent?.state === 'queued' && witnessedRunning(s)) {
+          stalePending.add(s);
+          missing.push(s);
+          continue;
+        }
         if (ent && this.identify(s, ent.pid)) {
           s.acknowledged = true;
           s.job.status = ent.state;
@@ -1577,12 +1588,12 @@ export class JobEngine extends EventEmitter {
           if (archive) this.archiveCheckedAt.set(s, Date.now());
           let history: HistoryObservation;
           try {
-            history = await this.history(s, false, archive ? Math.min(this.httpMs, 2000) : this.httpMs, signal);
+            history = await this.history(s, false, archive ? Math.min(this.httpMs, 2000) : this.httpMs, signal, stalePending.has(s));
           } catch {
             return;
           }
-          if (history === 'terminal' || !provesAbsence || !unchanged(s)) return;
-          if (history === 'absent' && absent.has(s) && s.job.cancelRequested && s.queuedCancel && s.job.status !== 'running') {
+          if (history === 'terminal' || stalePending.has(s) || !provesAbsence || !unchanged(s)) return;
+          if (history === 'absent' && absent.has(s) && s.job.cancelRequested && s.queuedCancel && !witnessedRunning(s)) {
             this.setTerminal(s, 'cancelled', 'Job removed from queue.');
             return;
           }
@@ -1789,7 +1800,7 @@ export class JobEngine extends EventEmitter {
         throw Error('ComfyUI did not confirm targeted cancellation.');
       declined = res.cancelled === false;
       if (res.cancelled && !done(s.job.status)) {
-        s.queuedCancel = before === 'queued' && s.job.status !== 'running';
+        s.queuedCancel = before === 'queued' && !witnessedRunning(s);
         s.job.cancelRequested = true;
         this.changed(s, true);
       }
@@ -1799,7 +1810,7 @@ export class JobEngine extends EventEmitter {
       const fallback = await liveState();
       if (fallback === 'terminal' || done(s.job.status)) return clone(s.job);
       checkPreDispatch();
-      if (fallback === 'queued') {
+      if (fallback === 'queued' && !witnessedRunning(s)) {
         try {
           await json(s.server, '/queue', postJson({ delete: [pid] }), this.httpMs);
           checkReadback();
@@ -1809,7 +1820,7 @@ export class JobEngine extends EventEmitter {
         }
         if (!done(s.job.status)) {
           queuedOnly = true;
-          s.queuedCancel = s.job.status !== 'running';
+          s.queuedCancel = !witnessedRunning(s);
           s.job.cancelRequested = true;
           this.changed(s, true);
         }
@@ -1824,7 +1835,7 @@ export class JobEngine extends EventEmitter {
     checkReadback();
     if (declined && !done(s.job.status))
       throw Error('ComfyUI did not confirm cancellation. Check the job status before trying again.');
-    if (queuedOnly && s.job.status === 'running') {
+    if (queuedOnly && !done(s.job.status) && witnessedRunning(s)) {
       delete s.job.cancelRequested;
       delete s.queuedCancel;
       this.changed(s, true);

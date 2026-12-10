@@ -1100,6 +1100,38 @@ function safeStringify(value) {
 }
 var logger = new PluginLogger();
 
+// src/comfyui/discovery.ts
+var LOOPBACK_HOSTS = /* @__PURE__ */ new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+var MAX_PORT_LOCK_BYTES = 64 * 1024;
+function normalizeBaseUrl(rawUrl) {
+  let trimmed = rawUrl.trim(), withProto = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`, parsed = new URL(withProto);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:")
+    throw new Error(`Unsupported protocol "${parsed.protocol}" for ComfyUI URL. Only http/https allowed.`);
+  if (parsed.username || parsed.password || parsed.search || parsed.hash)
+    throw new Error("ComfyUI endpoint must not contain credentials, a query, or a fragment.");
+  return `${parsed.protocol}//${parsed.host}${parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "")}`;
+}
+function isLoopbackUrl(rawUrl) {
+  try {
+    let parsed = new URL(normalizeBaseUrl(rawUrl));
+    return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return !1;
+  }
+}
+function assertAllowedComfyUrl(rawUrl, allowRemote = !1) {
+  let normalized = normalizeBaseUrl(rawUrl), parsed = new URL(normalized);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:")
+    throw new Error(
+      `Unsupported protocol "${parsed.protocol}" for ComfyUI URL. Only http/https allowed.`
+    );
+  if (!allowRemote && !LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase()))
+    throw new Error(
+      `SecurityError: Refusing non-loopback ComfyUI URL "${normalized}" while allowRemote is false.`
+    );
+  return normalized;
+}
+
 // src/jobs/batch-terminal.ts
 import fs3 from "node:fs";
 import path3 from "node:path";
@@ -1485,7 +1517,17 @@ var PluginStore = class {
         ...patch,
         extraAllowedDirs: Array.isArray(patch.extraAllowedDirs) ? patch.extraAllowedDirs : this.state.settings.extraAllowedDirs
       };
-      return validate?.(next), next.notifyMode !== this.state.settings.notifyMode && (this.state.notificationEpoch = randomUUID()), this.state.settings = next, logger.setDebug(next.debugLogging), this.save(), { ...next };
+      return validate?.(next, this.state.settings), next.notifyMode !== this.state.settings.notifyMode && (this.state.notificationEpoch = randomUUID()), this.state.settings = next, logger.setDebug(next.debugLogging), this.save(), { ...next };
+    });
+  }
+  /** A background discovery belongs to the exact settings that started
+   * it. Recheck under the writer lock, after reloading peer changes. */
+  applyDetectedEndpoint(expected, discoveredUrl) {
+    return this.change(() => {
+      let current = this.state.settings;
+      if (!current.autoDetect || current.comfyUrl !== expected.comfyUrl || current.allowRemote !== expected.allowRemote) return !1;
+      let comfyUrl = assertAllowedComfyUrl(discoveredUrl, current.allowRemote);
+      return comfyUrl !== current.comfyUrl && (this.state.settings = { ...current, comfyUrl }, this.save()), !0;
     });
   }
   getAuthorizedDirs() {
@@ -2055,7 +2097,8 @@ var ZERO_CONDITIONING = "ConditioningZeroOut", conditioningRoutes = new Map([
     "StyleModelApply",
     "ReferenceLatent",
     "FluxKontextMultiReferenceLatentMethod",
-    "ConditioningSetAreaPercentageVideo"
+    "ConditioningSetAreaPercentageVideo",
+    "FluxDisableGuidance"
   ].map((name) => [name, [["conditioning"]]]),
   ["ConditioningSetProperties", [["cond_NEW"]]],
   ["ConditioningSetPropertiesAndCombine", [["cond", "cond_NEW"]]],
@@ -2081,8 +2124,16 @@ var ZERO_CONDITIONING = "ConditioningZeroOut", conditioningRoutes = new Map([
     "WanVaceToVideo",
     "WanCameraImageToVideo",
     "ConditioningStableAudio",
-    "ConditioningStableAudioSeconds"
+    "ConditioningStableAudioSeconds",
+    "ControlNetInpaintingAliMamaApply",
+    "LTXVImgToVideo",
+    "WanFunControlToVideo",
+    "Wan22FunControlToVideo",
+    "WanFunInpaintToVideo",
+    "Kandinsky5ImageToVideo"
   ].map((name) => [name, [["positive"], ["negative"]]]),
+  // The first output is the patched MODEL. It does not carry either prompt.
+  ["LTXVReferenceAudio", [[], ["positive"], ["negative"]]],
   ["WanPhantomSubjectToVideo", [["positive"], ["negative"], ["negative"]]]
 ]), textFieldsByNode = /* @__PURE__ */ new Map([
   ["CLIPTextEncode", ["text"]],
@@ -2168,38 +2219,6 @@ var specs = {
   sample_rate: [1e3, 192e3, 1],
   channels: [1, 2, 1]
 };
-
-// src/comfyui/discovery.ts
-var LOOPBACK_HOSTS = /* @__PURE__ */ new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
-var MAX_PORT_LOCK_BYTES = 64 * 1024;
-function normalizeBaseUrl(rawUrl) {
-  let trimmed = rawUrl.trim(), withProto = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`, parsed = new URL(withProto);
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:")
-    throw new Error(`Unsupported protocol "${parsed.protocol}" for ComfyUI URL. Only http/https allowed.`);
-  if (parsed.username || parsed.password || parsed.search || parsed.hash)
-    throw new Error("ComfyUI endpoint must not contain credentials, a query, or a fragment.");
-  return `${parsed.protocol}//${parsed.host}${parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "")}`;
-}
-function isLoopbackUrl(rawUrl) {
-  try {
-    let parsed = new URL(normalizeBaseUrl(rawUrl));
-    return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
-  } catch {
-    return !1;
-  }
-}
-function assertAllowedComfyUrl(rawUrl, allowRemote = !1) {
-  let normalized = normalizeBaseUrl(rawUrl), parsed = new URL(normalized);
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:")
-    throw new Error(
-      `Unsupported protocol "${parsed.protocol}" for ComfyUI URL. Only http/https allowed.`
-    );
-  if (!allowRemote && !LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase()))
-    throw new Error(
-      `SecurityError: Refusing non-loopback ComfyUI URL "${normalized}" while allowRemote is false.`
-    );
-  return normalized;
-}
 
 // src/merged/node-policy.ts
 var policyFile = () => path6.join(dataHome(), "operator", "native-local-nodes-v1.json"), validName = (v) => typeof v == "string" && v.trim() === v && /^[\p{L}\p{N}_][\p{L}\p{N}_ .:()/-]{0,159}$/u.test(v) && !["__proto__", "constructor", "prototype"].includes(v);
@@ -2854,15 +2873,45 @@ var package_layout_default = {
 // src/config/bundle-checksums.ts
 var BUNDLE_CHECKSUMS = "SHA256SUMS.txt", maxManifestBytes = 16 * 1024 * 1024, fileStat = (file2) => fs10.lstatSync(file2, { throwIfNoEntry: !1 }), sourceBundleRoots = [...new Set(package_layout_default.sourceOnly.map((rel) => rel.split("/")[0]))];
 function prepareBundleLayout(root, stage) {
-  let sums = path10.join(root, BUNDLE_CHECKSUMS), stat2 = fileStat(sums), rawSource = fileStat(path10.join(root, "src/mcp/server.ts"))?.isFile() && fileStat(path10.join(root, "package.json"))?.isFile(), source = !1;
+  let sums = path10.join(root, BUNDLE_CHECKSUMS), stat2 = fileStat(sums), rawSource = fileStat(path10.join(root, "src/mcp/server.ts"))?.isFile() && fileStat(path10.join(root, "package.json"))?.isFile(), declaration = path10.join(stage, "scripts/package-layout.json"), candidate = fileStat(declaration), source = !1;
   if (stat2) {
     if (!stat2.isFile() || stat2.size > maxManifestBytes) throw Error("\u5F53\u524D\u5B89\u88C5\u5305\u7684 SHA256SUMS.txt \u65E0\u6CD5\u6838\u9A8C\uFF0C\u672A\u66F4\u65B0\u3002");
-    let rows = parseReleaseChecksums(fs10.readFileSync(sums, "utf8"));
+    let rows = parseReleaseChecksums(fs10.readFileSync(sums, "utf8")), dirs = /* @__PURE__ */ new Set();
+    for (let rel of rows.keys())
+      for (let i = rel.indexOf("/"); i >= 0; i = rel.indexOf("/", i + 1)) dirs.add(rel.slice(0, i));
+    let required = candidate ? package_layout_default.common : [
+      "plugin.json",
+      "mcp_config.json",
+      "hooks.json",
+      "Install.ps1",
+      "Uninstall.ps1",
+      "scripts/windows",
+      "sidecars",
+      "rules",
+      "skills",
+      "dist"
+    ];
+    for (let rel of /* @__PURE__ */ new Set([
+      ...required,
+      "rules/AGENTS.md",
+      "skills/comfyui-studio/SKILL.md",
+      "scripts/windows/manage.mjs",
+      "sidecars/comfyui-watcher/sidecar.json"
+    ])) {
+      let directory = dirs.has(rel);
+      if (!directory && !rows.has(rel)) continue;
+      let sameKind = (base) => {
+        let st = fileStat(path10.join(base, rel));
+        return directory ? st?.isDirectory() : st?.isFile();
+      };
+      if (!sameKind(root)) throw Error("\u5F53\u524D\u53D1\u884C\u5305\u5B58\u5728\u672C\u5730\u6539\u52A8\u6216\u7F3A\u5931\uFF0C\u672A\u66F4\u65B0\uFF1A" + rel);
+      if (!sameKind(stage)) throw Error("\u76EE\u6807\u63D0\u4EA4\u7F3A\u5C11\u65E2\u6709\u53D1\u884C\u7EC4\u4EF6\uFF0C\u672A\u66F4\u65B0\uFF1A" + rel);
+    }
     source = rows.has("src/mcp/server.ts") || rows.has("package-lock.json");
   }
   if (!source && rawSource)
     throw Error("\u5F53\u524D\u6E90\u7801\u76EE\u5F55\u7F3A\u5C11\u53EF\u6838\u9A8C\u7684\u6E90\u7801\u5305\u6E05\u5355\uFF0C\u65E0\u6CD5\u5B89\u5168\u539F\u5730\u66F4\u65B0\u3002\u8BF7\u5C06\u76EE\u6807\u63D0\u4EA4\u7684\u5B8C\u6574\u6E90\u7801\u89E3\u538B\u5230\u65B0\u76EE\u5F55\uFF0C\u6216\u4ECE\u5E72\u51C0 Git \u68C0\u51FA\u66F4\u65B0\u3002");
-  let declaration = path10.join(stage, "scripts/package-layout.json"), candidate = fileStat(declaration), mismatch = "\u76EE\u6807\u7248\u672C\u4F7F\u7528\u4E0D\u540C\u6216\u4E0D\u5B8C\u6574\u7684\u53D1\u884C\u5E03\u5C40\uFF0C\u672A\u539F\u5730\u66F4\u65B0\u3002\u8BF7\u5C06\u76EE\u6807\u7248\u672C\u7684\u5B8C\u6574\u53D1\u884C\u5305\u89E3\u538B\u5230\u65B0\u76EE\u5F55\u3002";
+  let mismatch = "\u76EE\u6807\u7248\u672C\u4F7F\u7528\u4E0D\u540C\u6216\u4E0D\u5B8C\u6574\u7684\u53D1\u884C\u5E03\u5C40\uFF0C\u672A\u539F\u5730\u66F4\u65B0\u3002\u8BF7\u5C06\u76EE\u6807\u7248\u672C\u7684\u5B8C\u6574\u53D1\u884C\u5305\u89E3\u538B\u5230\u65B0\u76EE\u5F55\u3002";
   if (candidate) {
     if (!candidate.isFile() || candidate.size > 64 * 1024) throw Error(mismatch);
     let next;
@@ -3304,15 +3353,14 @@ function isStandardManagedPath(root) {
     return !1;
   }
 }
+function commandPath(value) {
+  return "'" + value.replaceAll("'", process.platform === "win32" ? "''" : "'\\''") + "'";
+}
 function buildManualCommands(info, branch, commit) {
-  if (info.installMode === "git") {
-    let configure = `node "${path12.join(info.pluginRoot, "dist", "scoped", "configure.mjs")}"`;
-    return [commit ? `${configure} --update --branch "${branch}" --expected-commit "${commit}"` : `${configure} --check-update --branch "${branch}"`];
-  }
-  return info.installMode === "managed" && !isStandardManagedPath(info.pluginRoot) ? ["\u5F53\u524D\u76EE\u5F55\u4E0D\u662F\u672C\u673A\u914D\u7F6E\u4E2D\u7684\u6807\u51C6\u53D7\u7BA1\u5B89\u88C5\uFF1B\u8BF7\u4ECE\u5B9E\u9645\u5B89\u88C5\u76EE\u5F55\u91CD\u65B0\u68C0\u6D4B\uFF0C\u4E0D\u8981\u5728\u6B64\u526F\u672C\u6267\u884C\u53D7\u7BA1\u5378\u8F7D\u3002"] : [
-    `\u4E0B\u8F7D\u5E76\u89E3\u538B ${UPDATE_REPO_URL}/archive/${commit ?? `refs/heads/${encodeURIComponent(branch)}`}.zip`,
-    info.installMode === "managed" ? `\u5148\u9000\u51FA Antigravity \u5E76\u4ECE\u5176\u4ED6\u76EE\u5F55\u6267\u884C node "${path12.join(info.pluginRoot, "scripts", "windows", "manage.mjs")}" uninstall --require-enabled\uFF08\u82E5\u65E7\u7BA1\u7406\u811A\u672C\u4E0D\u652F\u6301\u6216\u63D2\u4EF6\u505C\u7528\uFF0C\u8BF7\u505C\u6B62\uFF09\uFF0C\u518D\u5728\u65B0\u89E3\u538B\u76EE\u5F55\u8FD0\u884C .\\Install.ps1${info.receiptSidecar ? " -WithSidecar" : ""}\uFF0C\u968F\u540E\u91CD\u8F7D Antigravity` : "\u5C06\u65B0\u7248\u672C\u76EE\u5F55\u8986\u76D6\u63D2\u4EF6\u76EE\u5F55\u540E\u91CD\u8F7D Antigravity"
-  ];
+  if (info.installMode === "managed" && !isStandardManagedPath(info.pluginRoot))
+    return ["\u5F53\u524D\u76EE\u5F55\u4E0D\u662F\u672C\u673A\u914D\u7F6E\u4E2D\u7684\u6807\u51C6\u53D7\u7BA1\u5B89\u88C5\uFF1B\u8BF7\u4ECE\u5B9E\u9645\u5B89\u88C5\u76EE\u5F55\u91CD\u65B0\u68C0\u6D4B\uFF0C\u4E0D\u8981\u5728\u6B64\u526F\u672C\u6267\u884C\u53D7\u7BA1\u5378\u8F7D\u3002"];
+  let configure = `node ${commandPath(path12.join(info.pluginRoot, "dist", "scoped", "configure.mjs"))}`;
+  return [commit ? `${configure} --update --branch "${branch}" --expected-commit "${commit}"` : `${configure} --check-update --branch "${branch}"`];
 }
 async function checkPluginUpdate(options = {}) {
   return checkUpdateForInstall(options, detectInstallInfo(options.pluginRoot, options.dataDir));
@@ -3608,7 +3656,11 @@ async function applyCheckedUpdate(options, root) {
     if (compareSemver(stagedVersion, info.currentVersion) < 0)
       throw new Error(`\u8FDC\u7A0B\u5305\u7248\u672C (${stagedVersion}) \u4F4E\u4E8E\u5F53\u524D\u7248\u672C (${info.currentVersion})\uFF0C\u5DF2\u4E2D\u6B62\u3002`);
     if (atomicWriteJson(path12.join(stageDir, BUILD_ORIGIN), { version: stagedVersion, commit: remoteCommitSha, branch, dirty: !1 }), info.installMode === "managed") {
-      let agyCli = findOfficialAgyCli(options.agyBin), oldManage = path12.join(info.pluginRoot, "scripts", "windows", "manage.mjs"), newManage = path12.join(stageDir, "scripts", "windows", "manage.mjs"), sidecarFlag = info.receiptSidecar ? ["--with-sidecar"] : [], stageManualResult = (message) => {
+      let agyCli = findOfficialAgyCli(options.agyBin), oldManage = path12.join(info.pluginRoot, "scripts", "windows", "manage.mjs"), newManage = path12.join(stageDir, "scripts", "windows", "manage.mjs");
+      for (let file2 of [oldManage, newManage])
+        if (!fs12.lstatSync(file2, { throwIfNoEntry: !1 })?.isFile())
+          throw Error("\u627E\u4E0D\u5230\u53D7\u7BA1\u5B89\u88C5\u811A\u672C\uFF0C\u672A\u5378\u8F7D\u6216\u66F4\u65B0\uFF1A" + file2);
+      let sidecarFlag = info.receiptSidecar ? ["--with-sidecar"] : [], stageManualResult = (message) => {
         let updatesRoot = options.dataDir ? path12.join(options.dataDir, "updates") : path12.join(os3.tmpdir(), "agy-comfyui-updates");
         fs12.mkdirSync(updatesRoot, { recursive: !0 });
         let stagedPersistent = fs12.mkdtempSync(path12.join(updatesRoot, `update-${stagedVersion}-`));
@@ -3628,10 +3680,10 @@ async function applyCheckedUpdate(options, root) {
           previousSha: info.localCommitSha,
           newSha: check.remoteCommitSha,
           newBuildKind: check.remoteBuildKind,
-          message: message + " \u505C\u7528\u6216\u72B6\u6001\u4E0D\u660E\u65F6\u4E0D\u8981\u91CD\u88C5\uFF1B\u65E7\u7BA1\u7406\u5668\u82E5\u4E0D\u652F\u6301 --require-enabled\uFF0C\u8BF7\u4FDD\u7559\u539F\u5B89\u88C5\u3002",
+          message: message + " \u5148\u5728\u5B89\u88C5\u76EE\u5F55\u4E4B\u5916\u4FEE\u6B63 CLI \u5E76\u9A8C\u8BC1\u5019\u9009\uFF1B\u4EC5\u9A8C\u8BC1\u6210\u529F\u540E\uFF0C\u5728\u8BE5\u76EE\u5F55\u5916\u8FD0\u884C\u539F\u63D2\u4EF6\u7684\u5E26\u63D0\u4EA4\u6821\u9A8C\u7684\u66F4\u65B0\u547D\u4EE4\u3002\u4E0D\u8981\u5148\u5378\u8F7D\uFF0C\u505C\u7528\u6216\u72B6\u6001\u4E0D\u660E\u65F6\u8BF7\u4FDD\u7559\u73B0\u6709\u5B89\u88C5\u3002",
           manualCommands: [
-            `node "${path12.join(info.pluginRoot, "scripts", "windows", "manage.mjs")}" uninstall --require-enabled`,
-            `node "${path12.join(stagedPersistent, "scripts", "windows", "manage.mjs")}" install${info.receiptSidecar ? " --with-sidecar" : ""}`
+            `node ${commandPath(path12.join(stagedPersistent, "scripts", "windows", "manage.mjs"))} validate${info.receiptSidecar ? " --with-sidecar" : ""}`,
+            ...buildManualCommands(info, branch, remoteCommitSha)
           ]
         };
       }, winProcessLocksRoot = process.platform === "win32" && isWithinDir(info.pluginRoot, process.cwd());
@@ -3732,7 +3784,7 @@ async function applyCheckedUpdate(options, root) {
         };
       }
       return stageManualResult(
-        winProcessLocksRoot ? "\u5F53\u524D MCP \u670D\u52A1\u8FD0\u884C\u76EE\u5F55\u4F4D\u4E8E\u63D2\u4EF6\u5B89\u88C5\u76EE\u5F55\u5185\uFF08Windows \u65E0\u6CD5\u5378\u8F7D\u81EA\u8EAB\u5DE5\u4F5C\u76EE\u5F55\uFF09\uFF1B\u5DF2\u4E0B\u8F7D\u5E76\u6821\u9A8C\u66F4\u65B0\u5305\uFF0C\u8BF7\u5728\u5173\u95ED Antigravity \u540E\u8FD0\u884C\u4EE5\u4E0B\u5347\u7EA7\u547D\u4EE4\u3002" : !agyCli && (options.agyBin?.trim() || process.env.AGY_CLI?.trim()) ? "\u6307\u5B9A\u7684 AGY_CLI \u4E0D\u53EF\u7528\uFF0C\u672A\u56DE\u9000\u5230\u53E6\u4E00 CLI \u6216\u5378\u8F7D\uFF1B\u8BF7\u4FEE\u6B63\u8BE5\u8BBE\u7F6E\u540E\u518D\u5347\u7EA7\u3002" : "\u5F53\u524D\u4E3A\u53D7\u7BA1\u5B89\u88C5\u76EE\u5F55\uFF0C\u4E14 MCP \u8FD0\u884C\u73AF\u5883\u672A\u68C0\u6D4B\u5230 agy CLI\uFF1B\u5DF2\u4E0B\u8F7D\u5E76\u6821\u9A8C\u66F4\u65B0\u5305\uFF0C\u8BF7\u5728\u5173\u95ED Antigravity \u540E\u5728\u7EC8\u7AEF\u8FD0\u884C\u4EE5\u4E0B\u5347\u7EA7\u547D\u4EE4\u3002"
+        winProcessLocksRoot ? "\u5F53\u524D MCP \u670D\u52A1\u8FD0\u884C\u76EE\u5F55\u4F4D\u4E8E\u63D2\u4EF6\u5B89\u88C5\u76EE\u5F55\u5185\uFF08Windows \u65E0\u6CD5\u5378\u8F7D\u81EA\u8EAB\u5DE5\u4F5C\u76EE\u5F55\uFF09\uFF1B\u5DF2\u51C6\u5907\u5019\u9009\u6587\u4EF6\uFF0C\u5C1A\u672A\u5B8C\u6210\u6B63\u5F0F\u5BBF\u4E3B\u9A8C\u8BC1\u3002" : !agyCli && (options.agyBin?.trim() || process.env.AGY_CLI?.trim()) ? "\u6307\u5B9A\u7684 AGY_CLI \u4E0D\u53EF\u7528\uFF0C\u672A\u56DE\u9000\u5230\u53E6\u4E00 CLI \u6216\u5378\u8F7D\uFF1B\u8BF7\u4FEE\u6B63\u8BE5\u8BBE\u7F6E\u540E\u518D\u5347\u7EA7\u3002" : "\u5F53\u524D\u4E3A\u53D7\u7BA1\u5B89\u88C5\u76EE\u5F55\uFF0C\u4E14 MCP \u8FD0\u884C\u73AF\u5883\u672A\u68C0\u6D4B\u5230 agy CLI\uFF1B\u5DF2\u51C6\u5907\u5019\u9009\u6587\u4EF6\uFF0C\u5C1A\u672A\u5B8C\u6210\u6B63\u5F0F\u5BBF\u4E3B\u9A8C\u8BC1\u3002"
       );
     }
     let sourceBundle = prepareBundleLayout(info.pluginRoot, stageDir), entriesToSync = [.../* @__PURE__ */ new Set([...MANAGED_SYNC_ENTRIES, ...sourceBundle ? sourceBundleRoots : []])];
