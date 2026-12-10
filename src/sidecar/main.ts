@@ -5,7 +5,7 @@ import { captureNativeNoticePlan } from "../scoped/service/classic-route.js";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { isMainModule } from "../../scripts/windows/entrypoint.mjs";
 import { promisify } from "node:util";
 import { ComfyClient } from "../comfyui/client.js";
 import { selectBestComfyEndpoint } from "../comfyui/discovery.js";
@@ -361,9 +361,7 @@ export class ComfySidecarDaemon {
   }
 }
 
-const isEntrypoint = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
-
-if (isEntrypoint) {
+if (isMainModule(import.meta)) {
   const daemon = new ComfySidecarDaemon();
   const exit = new AbortController();
   const handleExit = () => {

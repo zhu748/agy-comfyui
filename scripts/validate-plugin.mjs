@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isMainModule } from "./windows/entrypoint.mjs";
 
 const ALLOWED_PLUGIN_KEYS = new Set([
   "$schema",
@@ -246,10 +247,7 @@ export function validatePluginDirectory(targetDir) {
   };
 }
 
-const isEntrypoint =
-  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
-
-if (isEntrypoint) {
+if (isMainModule(import.meta)) {
   const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   const target = process.argv[2] ? path.resolve(process.argv[2]) : rootDir;
   const result = validatePluginDirectory(target);

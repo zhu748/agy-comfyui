@@ -57,8 +57,10 @@ const mimes: Record<string, string> = {
   m4a: 'audio/mp4',
   aac: 'audio/aac',
 };
-export const mediaMime = (n: string) =>
-  mimes[n.toLowerCase().split('.').pop() ?? ''] ?? 'application/octet-stream';
+export const mediaMime = (n: string): string => {
+  const extension = n.toLowerCase().split('.').pop() ?? '';
+  return Object.hasOwn(mimes, extension) ? mimes[extension] : 'application/octet-stream';
+};
 function normalizedOutputFolder(v: unknown) {
   // Windows Desktop may serialize os.path.dirname() with backslashes.
   return typeof v === 'string' ? v.replaceAll('\\', '/') : (v ?? '');

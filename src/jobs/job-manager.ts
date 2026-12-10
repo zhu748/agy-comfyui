@@ -428,6 +428,7 @@ export class JobManager extends EventEmitter {
       // positive evidence even if /prompt's HTTP response is subsequently lost.
       if (
         known.pendingPromptAck &&
+        !known.comfyEndpointInferred &&
         !isTerminal(known.status) &&
         known.clientId === this.ws.getClientId()
       )
@@ -647,10 +648,12 @@ export class JobManager extends EventEmitter {
   private current(job: ComfyJob): boolean {
     return !job.comfyUrl || job.comfyUrl === this.client.getBaseUrl();
   }
-  private find(promptId: string) {
+  private find(promptId: string, includeInferred = false) {
     this.store.syncIfModifiedExternally();
     const job = this.store.getJobByPromptId(promptId, this.client.getBaseUrl());
-    return job && this.current(job) ? job : undefined;
+    // A WS frame carries a prompt ID, not the original client/reservation
+    // markers needed to bind a job whose endpoint came from current settings.
+    return job && this.current(job) && (includeInferred || !job.comfyEndpointInferred) ? job : undefined;
   }
   private externalExecution:
     | import("../shared/types.js").ExternalExecutionSnapshot
@@ -737,7 +740,7 @@ export class JobManager extends EventEmitter {
       for (const job of jobs) {
         if (!this.current(job) || !pending.has(job.promptId) || active.has(job.promptId)) continue;
         const original = pending.get(job.promptId);
-        if (!original || !matchesNativePrompt(job, original) || job.pendingPromptAck) {
+        if (!original || !matchesBoundPrompt(job, original) || job.pendingPromptAck) {
           incomplete = true;
           continue;
         }
@@ -799,8 +802,8 @@ export class JobManager extends EventEmitter {
         throw new ComfyQueueIdentityError();
       promptId = row?.[1];
       if (promptId) {
-        job = this.find(promptId);
-        if (job && (!matchesNativePrompt(job, row) || (job.pendingPromptAck && !provesNativePrompt(job, row, promptId))))
+        job = this.find(promptId, true);
+        if (job && (!matchesBoundPrompt(job, row) || (job.pendingPromptAck && !provesNativePrompt(job, row, promptId))))
           throw new ComfyQueueIdentityError();
         // A previously terminal local record is not evidence for a different
         // execution now present under the same ID.
@@ -1640,7 +1643,7 @@ export class JobManager extends EventEmitter {
     let result: Awaited<ReturnType<ComfyClient["cancelPrompt"]>>;
     try {
       result = await this.client.cancelPrompt(job.promptId, {
-        matchesRow: row => matchesNativePrompt(job, row),
+        matchesRow: row => matchesBoundPrompt(job, row),
         beforeDispatch,
         readSignal: signal,
       });
@@ -1679,7 +1682,7 @@ export class JobManager extends EventEmitter {
       const running = q.queue_running.filter(row => row[1] === job.promptId);
       const pending = q.queue_pending.filter(row => row[1] === job.promptId);
       const row = running[0] ?? pending[0];
-      if (running.length + pending.length > 1 || (row && !matchesNativePrompt(job, row)))
+      if (running.length + pending.length > 1 || (row && !matchesBoundPrompt(job, row)))
         throw Error("ComfyUI queue does not confirm a unique target for this job.");
       if (running.length) return "running";
       if (pending.length) return "pending";
@@ -1911,7 +1914,7 @@ export class JobManager extends EventEmitter {
         )
           continue;
         const entry = located.get(live.promptId);
-        if (entry && matchesQueueReadback(live, entry.row)) {
+        if (entry && matchesBoundPrompt(live, entry.row)) {
           const running = entry.position === 0;
           this.recordQueueReadback(live, running ? "running" : "queued",
             running || pending.exact ? entry.position : undefined, before);
@@ -1978,7 +1981,7 @@ export class JobManager extends EventEmitter {
           const rank = pending.rows.findIndex(row => row[1] === job.promptId);
           const pos = pending.exact && rank >= 0 ? rank + 1 : undefined;
           const matches = running.length + pending.rows.filter(row => row[1] === job.promptId).length;
-          if (matches !== 1 || !matchesQueueReadback(job, running[0] ?? pending.rows[rank])) return;
+          if (matches !== 1 || !matchesBoundPrompt(job, running[0] ?? pending.rows[rank])) return;
           this.recordQueueReadback(job, running.length ? "running" : "queued", running.length ? 0 : pos, observed);
         }
         return;
@@ -2066,7 +2069,7 @@ export class JobManager extends EventEmitter {
         live.studioScope !== job.studioScope || live.clientId !== job.clientId || live.origin !== job.origin ||
         !this.current(live) || isTerminal(live.status)) return;
     job = live;
-    if (!matchesNativePrompt(job, entry.prompt)) return;
+    if (!matchesBoundPrompt(job, entry.prompt)) return;
     const history = terminalHistory(entry, job.promptId);
     if (!history) return;
     if (job.pendingPromptAck) {
@@ -2481,8 +2484,9 @@ function provesNativePrompt(job: ComfyJob, row: unknown, pid: string): boolean {
     !!job.clientId && row[3]?.client_id === job.clientId && row[3]?.agy_job_id === job.id;
 }
 
-function matchesQueueReadback(job: ComfyJob, row: ComfyQueueResponse["queue_pending"][number]): boolean {
-  // For old records, the store's current/default URL is not device evidence.
+function matchesBoundPrompt(job: ComfyJob, row: unknown): boolean {
+  // For old records, the store's current/default URL is not evidence that
+  // a matching prompt ID belongs to this job on the selected device.
   return job.comfyEndpointInferred ? provesNativePrompt(job, row, job.promptId) : matchesNativePrompt(job, row);
 }
 

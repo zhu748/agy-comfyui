@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { isMainModule } from "../../scripts/windows/entrypoint.mjs";
 import { createHash } from "node:crypto";
 import { getRuntimePaths, resolveDataDir, atomicWriteJson } from "../config/paths.js";
 import type { StoreSnapshot } from "../shared/types.js";
@@ -95,4 +95,4 @@ async function runCli(): Promise<void> {
     process.stdout.write("{}");
   }
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) void runCli();
+if (isMainModule(import.meta)) void runCli();

@@ -85,7 +85,7 @@ test('release 单工作台真实链路：显式恢复旧档、与 GitHub 工作�
   await page.exposeFunction('abortRelay',id=>active.get(id)?.abort());
   await page.exposeFunction('proxyTool',async(id,p)=>{
     const ac=new AbortController();active.set(id,ac);caps.add(p._meta?.['agy-comfyui/view-capability']);
-    calls.push([p.name,p.arguments.action||'']);
+    calls.push([p.name,p.arguments.action||'',Boolean(p.arguments.jobId)]);
     try{
       const r=await client.callTool(p,undefined,{signal:ac.signal,timeout:40000});
       if(!r.isError && p.name==='comfyui_ui_state')observations.push({cap:p._meta?.['agy-comfyui/view-capability'],jobs:(un(r).jobs||[]).map(j=>j.id)});
@@ -131,7 +131,9 @@ test('release 单工作台真实链路：显式恢复旧档、与 GitHub 工作�
     await f.locator('.modal-card img').evaluate(im=>im.decode());
     assert.equal(await f.locator('.modal-card img').evaluate(im=>im.naturalWidth),1);
     assert.equal(sim.posts.length,1);assert.equal(caps.size,1);assert.match([...caps][0],/^[a-f0-9]{32}$/);
-    assert.ok(calls.some(c=>c[0]==='comfyui_get_preview')&&calls.some(c=>c[0]==='comfyui_get_media'));
+    assert.ok(calls.some(c=>c[0]==='comfyui_get_preview'));
+    assert.ok(calls.some(c=>c[0]==='comfyui_ui_job_media'&&c[2]),'linked lightbox reads an exact whole-asset reply');
+    assert.equal(calls.some(c=>c[0]==='comfyui_get_media'),false,'linked lightbox never stitches old archive ranges');
     // A fresh anonymous pane must NOT see the prior pane's native pending job.
     // Exporting the bearer is an explicit Settings action; never print its value.
     await f.locator('.modal-card').getByRole('button',{name:'✕',exact:true}).click();

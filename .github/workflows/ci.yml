@@ -52,7 +52,7 @@ jobs:
       - name: Extract both ZIPs and start the bundled MCP server
         run: node scripts/verify/packages.mjs
       - name: Test update recovery and package invariants
-        run: node --import tsx --test tests/update-recovery.test.mjs tests/package-snapshot-r12.test.mjs tests/round16-install.test.mjs tests/round17-install.test.mjs tests/round18-install-mounted-diagnostics.test.mjs tests/round19-release-update.test.mjs tests/round20-install-paths.test.mjs tests/round21-install-preflight.test.mjs tests/round22-install-branch.test.mjs tests/round25-release-membership.test.mjs
+        run: node --import tsx --test tests/update-recovery.test.mjs tests/package-snapshot-r12.test.mjs tests/round16-install.test.mjs tests/round17-install.test.mjs tests/round18-install-mounted-diagnostics.test.mjs tests/round19-release-update.test.mjs tests/round20-install-paths.test.mjs tests/round21-install-preflight.test.mjs tests/round22-install-branch.test.mjs tests/round25-release-membership.test.mjs tests/round26-release-completeness.test.mjs tests/round26-entrypoint-alias.test.mjs
       - name: Check the launcher scripts with Windows PowerShell 5.1
         shell: powershell
         run: |

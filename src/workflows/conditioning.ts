@@ -33,22 +33,59 @@ export function conditioningTextFields(classType: string): readonly string[] {
     if (classType === 'CLIPTextEncodeSDXL') return ['text_g', 'text_l'];
     return ['text'];
 }
+// ComfyUI executes from output nodes, not every sampler included in an export.
+// Known core inputs suffice for offline imports; an explicit live flag wins.
+const coreOutputRoots = new Set([
+    'SaveImage', 'PreviewImage', 'SaveAnimatedWEBP', 'SaveAnimatedPNG', 'SaveVideo',
+    'SaveWEBM', 'SaveAudio', 'SaveAudioMP3', 'SaveAudioOpus', 'SaveAudioAdvanced',
+    'PreviewAudio', 'SaveLatent',
+]);
+const coreNonOutput = new Set([...textNodes, ...primitiveTextNodes, ...conditioningRoutes.keys(),
+    'ConditioningZeroOut', 'KSampler', 'KSamplerAdvanced', 'SamplerCustom', 'SamplerCustomAdvanced',
+    'BasicGuider', 'CFGGuider', 'DualCFGGuider', 'PerpNegGuider', 'VAEDecode', 'VAEDecodeTiled']);
+function outputAncestors(g: WorkflowInputs, info?: Record<string, unknown>): Set<string> | undefined {
+    const pending: string[] = [], unknown: string[] = [];
+    for (const [id,node] of Object.entries(g)) {
+        const cls = node?.class_type;
+        if (!cls) continue;
+        const def = info && Object.hasOwn(info, cls) ? info[cls] : undefined;
+        const output = def && typeof def === 'object' && Object.hasOwn(def, 'output_node')
+            ? (def as {output_node?: unknown}).output_node : undefined;
+        if (output === true || (output !== false && coreOutputRoots.has(cls))) pending.push(id);
+        else if (output !== false && !coreNonOutput.has(cls)) unknown.push(id);
+    }
+    // With no known output preserve snippet behavior. A partial catalog cannot
+    // disprove a custom output, so retain dependencies of unclassified nodes.
+    if (!pending.length) return undefined;
+    const live = new Set<string>();
+    for (const id of unknown) pending.push(id);
+    while (pending.length) {
+        const id = pending.pop()!;
+        if (live.has(id) || !Object.hasOwn(g, id)) continue;
+        live.add(id);
+        for (const value of Object.values(g[id]?.inputs ?? {}))
+            if (isApiLink(value)) pending.push(value[0]);
+    }
+    return live;
+}
 /** Trace text that actually contributes to each conditioning role; a zeroed branch
  * deliberately stops the trace because changes to its upstream text have no effect. */
-export function promptRoles(g: WorkflowInputs): Map<string, Set<PromptRole>> {
+export function promptRoles(g: WorkflowInputs, info?: Record<string, unknown>): Map<string, Set<PromptRole>> {
+    const reachable = outputAncestors(g, info);
+    const consumers = Object.entries(g).flatMap(([id, n]) => !reachable || reachable.has(id) ? [n] : []);
     const found = new Map<string, Set<PromptRole>>(), used = new Set<string>();
     const stack: Array<[
         string,
         number,
         PromptRole
     ]> = [];
-    for (const n of Object.values(g))
+    for (const n of consumers)
         for (const k of ['positive', 'negative'] as const) {
             const v = n?.inputs?.[k];
             if (isApiLink(v) && !conditioningRoutes.has(n.class_type))
                 stack.push([v[0], v[1], k]);
         }
-    for (const n of Object.values(g)) {
+    for (const n of consumers) {
         const positives = n?.class_type === 'BasicGuider' ? ['conditioning'] :
             n?.class_type === 'DualCFGGuider' ? ['cond1', 'cond2'] : [];
         for (const key of positives) {

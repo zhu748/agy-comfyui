@@ -393,7 +393,7 @@ export function buildWorkflowRecord(options: {
     throw Error("Preset api_prompt.json must contain a ComfyUI API graph.");
   const format = options.executionWorkflow ? detectWorkflowFormat(options.rawWorkflow) : converted.format;
   const { apiPrompt } = converted;
-  const extracted = extractWorkflowParams(apiPrompt);
+  const extracted = extractWorkflowParams(apiPrompt, options.objectInfo);
   const params = enrichParamsWithObjectInfo(extracted.params, options.objectInfo, apiPrompt);
   const loadArea: WorkflowLoadAreaSlot[] = extracted.loadArea;
   const now = new Date().toISOString();

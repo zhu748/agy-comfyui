@@ -1,7 +1,7 @@
 import { ManagedBatches } from "../jobs/managed-batches.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { pathToFileURL } from "node:url";
+import { isMainModule } from "../../scripts/windows/entrypoint.mjs";
 import path from "node:path";
 import { ComfyClient } from "../comfyui/client.js";
 import { selectBestComfyEndpoint } from "../comfyui/discovery.js";
@@ -115,10 +115,7 @@ export function createComfyMcpRuntime(options: { dataDir?: string } = {}): Comfy
   return { server, store, client, ws, jobManager, start, shutdown };
 }
 
-const isEntrypoint =
-  process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
-
-if (isEntrypoint) {
+if (isMainModule(import.meta)) {
   const runtime = createComfyMcpRuntime();
   let exiting = false;
   const handleExit = () => {

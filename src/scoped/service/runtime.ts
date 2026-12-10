@@ -136,13 +136,14 @@ export class Runtime {
   constructor(readonly base: string) {
     this.bus.setMaxListeners(150);
   }
-  private async persist(s: Session, update?: Partial<Store> | ((current: Store) => Partial<Store>)) {
+  private async persist(s: Session, update?: Partial<Store> | ((current: Store) => Partial<Store> | undefined)) {
     s.saving = s.saving
       .catch(() => {})
       .then(async () => {
         // Serialize snapshots at write time. A log or media write enqueued
         // during a settings change must not overwrite newly committed settings.
         const patch = typeof update === 'function' ? update(s.state) : update;
+        if (typeof update === 'function' && !patch) return;
         await atomic(path.join(s.dir, 'state.json'), patch ? { ...s.state, ...patch } : s.state);
         if (patch) Object.assign(s.state, patch);
       });
@@ -998,8 +999,11 @@ export class Runtime {
         return { outputs: this.job(s, await s.engine.refreshOutputs(s.key, a.jobId)).outputs };
       case 'get_preview':
       case 'get_media': {
-        if (method === 'get_media' && s.state.hidden.includes(hid(a.jobId, a.outputId)))
-          fail('该资产记录已移除。');
+        const checkVisible = () => {
+          if (method === 'get_media' && s.state.hidden.includes(hid(a.jobId, a.outputId)))
+            fail('该资产记录已移除。');
+        };
+        checkVisible();
         const offset = a.offset ?? 0,
           limit = Math.max(1, Math.min(a.limit ?? 384 * 1024, 384 * 1024)),
           ck = s.key + ':' + a.jobId + ':' + a.outputId;
@@ -1029,6 +1033,8 @@ export class Runtime {
               start: offset,
               end: offset + limit - 1,
             }, signal);
+            // The asset may have been forgotten during the upstream request.
+            checkVisible();
             return {
               mime: part.mime,
               filename: part.filename,
@@ -1039,7 +1045,9 @@ export class Runtime {
             };
           } catch (e) {
             if (!(e instanceof OutputRangeUnsupported)) throw e;
+            checkVisible();
             media = await s.engine.readOutput(s.key, a.jobId, a.outputId, { signal });
+            checkVisible();
             this.fallbackMedia = { ...media, key: ck, at: Date.now() };
           }
         }
@@ -1094,11 +1102,18 @@ export class Runtime {
         const j = s.engine.get(s.key, a.jobId);
         if (!j.outputs.some((o) => o.id === a.outputId)) fail('未找到资产');
         const k = hid(j.id, a.outputId);
-        if (!s.state.hidden.includes(k)) s.state.hidden.push(k);
-        await this.persist(s);
-        // A job watch projects the same visible output list; publish its
-        // new revision as well as the Studio-wide catalog revision.
-        this.bumpJob(s, j.id);
+        let changed = false;
+        await this.persist(s, (current) => {
+          if (current.hidden.includes(k)) return;
+          changed = true;
+          return { hidden: [...current.hidden, k] };
+        });
+        if (changed) {
+          if (this.fallbackMedia?.key === s.key + ':' + k) this.fallbackMedia = undefined;
+          // A job watch projects the same visible output list; publish its
+          // new revision as well as the Studio-wide catalog revision.
+          this.bumpJob(s, j.id);
+        }
         return { forgotten: true, upstreamFileDeleted: false };
       }
       case 'output_path': {

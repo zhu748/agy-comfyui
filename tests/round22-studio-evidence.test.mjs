@@ -49,7 +49,7 @@ async function fixture(t,handler,{workflow=flow,assets=[],device=first}={}){
     calls.push({name,args});
     if(name==='comfyui_ui_state')return reply({ws:{connected:true},settings:{language:'en'},activeComfyUrl:device,
       jobs:[],assets,workflows:[workflow],logs:[]});
-    if(name==='comfyui_ui_job_media')return reply({});
+    if(name==='comfyui_ui_job_media'&&!args.jobId)return reply({});
     return handler(name,args);
   });
   await page.goto('http://127.0.0.1:'+server.address().port);
@@ -113,18 +113,40 @@ test('Studio assembles a fully pinned native output and permits attaching the de
   assert.deepEqual(errors,[]);
 });
 
-test('Studio still previews the exact compatibility output alias using the old multipart contract',opts,async t=>{
+test('Studio uses one complete asset reply for a small linked output, never unpinned range reads',opts,async t=>{
   const jobId='aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',outputId='b'.repeat(24);
   const legacy={...output,id:'m_'+jobId+'_'+outputId,jobId,outputId,guarded:true};
   const {f,calls,errors}=await fixture(t,(name,args)=>{
-    assert.equal(name,'comfyui_get_media');
-    assert.equal(args.jobId,jobId);assert.equal(args.outputId,outputId);
-    assert.equal(args.mediaRevision,undefined);
-    return reply(args.offset===0?firstChunk:secondChunk);
+    // The old route returns stitchable bytes. It must not be used even then.
+    if(name==='comfyui_get_media')return reply(args.offset===0?firstChunk:secondChunk);
+    assert.equal(name,'comfyui_ui_job_media');
+    assert.deepEqual(args,{assetId:legacy.id,jobId,mode:'asset'});
+    return reply({sizeBytes:binary.length,mimeType:'image/png',dataUrl:'data:image/png;base64,'+image});
   },{assets:[legacy]});
   await openAsset(f);
   await f.locator('.lightbox-stage img').evaluate(async el=>await el.decode());
-  assert.equal(calls.filter(c=>c.name==='comfyui_get_media').length,2);
+  assert.equal(calls.filter(c=>c.name==='comfyui_get_media').length,0);
+  assert.equal(calls.filter(c=>c.name==='comfyui_ui_job_media'&&c.args.jobId===jobId).length,1);
+  assert.deepEqual(errors,[]);
+});
+
+test('Studio leaves an oversized linked asset as an exact reference and keeps path actions',opts,async t=>{
+  const jobId='aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',outputId='b'.repeat(24);
+  const legacy={...output,id:'m_'+jobId+'_'+outputId,jobId,outputId,guarded:true};
+  const {f,calls,errors}=await fixture(t,(name,args)=>{
+    if(name==='comfyui_get_media')return reply(args.offset===0?firstChunk:secondChunk);
+    assert.equal(name,'comfyui_ui_job_media');
+    assert.deepEqual(args,{assetId:legacy.id,jobId,mode:'asset'});
+    return reply({tooLargeForInline:true,sizeBytes:384*1024+1,mimeType:'image/png'});
+  },{assets:[legacy]});
+  await openAsset(f);
+  const dialog=f.getByRole('dialog');
+  await dialog.getByRole('status').filter({hasText:/too large.*safe preview/i}).waitFor();
+  assert.equal(await dialog.locator('img,video,audio').count(),0);
+  assert.equal(await dialog.getByRole('button',{name:/Copy path/i}).isEnabled(),true);
+  assert.equal(await dialog.getByRole('button',{name:/Open output folder/i}).isEnabled(),true);
+  assert.equal(await dialog.getByRole('button',{name:'将所选图片附到当前对话…',exact:true}).isDisabled(),true);
+  assert.equal(calls.filter(c=>c.name==='comfyui_get_media').length,0);
   assert.deepEqual(errors,[]);
 });
 

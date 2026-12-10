@@ -281,7 +281,7 @@ function classify(cls: string, k: string, val: Primitive, role: Set<string> | un
 }
 /** Internal inspection of a graph already passed through normalizeWorkflow. */
 export function normalizedParameters(g: WorkflowGraph, info?: ObjectInfo): WorkflowParameter[] {
-    const roles = promptRoles(g), res: WorkflowParameter[] = [];
+    const roles = promptRoles(g, info), res: WorkflowParameter[] = [];
     for (const [id, n] of Object.entries(g)) {
         const { fields } = schemaInputs(nodeSchema(info, n.class_type), n.inputs);
         for (const [k, v] of Object.entries(n.inputs)) {

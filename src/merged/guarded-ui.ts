@@ -20,15 +20,28 @@ export async function guardedUiAction(k:string,a:Obj,sessionKey:string,broker:Br
   if(asset && a.jobId && a.jobId!==asset.jobId)throw Error('Asset and job identity do not match.');
   const q=k.replace(/^comfyui_/,'');
   if(q==='ui_job_media' && (asset || typeof jobId==='string' && uuid.test(jobId))){
-    const preview=a.mode==='preview';
-    if(!preview&&!asset)throw Error('需要精确的输出标识。');
+    if(a.mode!=='preview'){
+      if(!asset)throw Error('需要精确的输出标识。');
+      // Legacy archive ranges expose no representation validator. Fetch a
+      // complete small asset in one reply or leave it as a catalog reference;
+      // equal lengths and MIME types cannot prove two slices share bytes.
+      const limit=384*1024;
+      const p=await call('get_media',{jobId,outputId:asset.outputId,offset:0,limit});
+      if(!Number.isSafeInteger(p.total)||p.total<=0||p.offset!==0||
+        typeof p.mime!=='string'||!imageOrMedia.test(p.mime))throw Error('无效的媒体片段。');
+      if(p.total>limit)return result({tooLargeForInline:true,sizeBytes:p.total,mimeType:p.mime});
+      if(p.nextOffset!==undefined||typeof p.data!=='string'||Buffer.from(p.data,'base64').length!==p.total)
+        throw Error('无效的媒体片段。');
+      return result({mimeType:p.mime,sizeBytes:p.total,dataUrl:'data:'+p.mime+';base64,'+p.data});
+    }
     const cap=650*1024;let pos=0, total=0, mime='',frame:string|undefined;const bufs:Buffer[]=[];
     while(pos===0 || pos<total){
-      const p=await call(preview?'get_preview':'get_media',{jobId,...(preview?{frameId:frame}:{outputId:asset!.outputId}),offset:pos,limit:192*1024});
+      const p=await call('get_preview',{jobId,frameId:frame,offset:pos,limit:192*1024});
       if(typeof p.data!=='string' || !p.data.length || !Number.isSafeInteger(p.total)||p.total<=0 || p.offset!==pos)throw Error('无效的媒体片段。');
       if(p.total>cap)return result({tooLargeForInline:true,sizeBytes:p.total,mimeType:p.mime});
       if(pos===0){total=p.total;mime=p.mime;frame=p.frameId;}
-      if(total!==p.total || mime!==p.mime || !imageOrMedia.test(mime) || preview && (!frame || frame!==p.frameId || !mime.startsWith('image/')))throw Error('媒体在读取期间改变。');
+      if(total!==p.total || mime!==p.mime || !frame || frame!==p.frameId ||
+        typeof mime!=='string'||!imageOrMedia.test(mime)||!mime.startsWith('image/'))throw Error('媒体在读取期间改变。');
       const b=Buffer.from(p.data,'base64');if(!b.length || b.length>192*1024 || pos+b.length>total)throw Error('媒体片段长度无效。');
       bufs.push(b);pos+=b.length;
     }

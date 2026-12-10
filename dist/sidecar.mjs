@@ -5398,7 +5398,10 @@ var mimes = {
   m4a: "audio/mp4",
   aac: "audio/aac"
 };
-var mediaMime = (n) => mimes[n.toLowerCase().split(".").pop() ?? ""] ?? "application/octet-stream";
+var mediaMime = (n) => {
+  const extension2 = n.toLowerCase().split(".").pop() ?? "";
+  return Object.hasOwn(mimes, extension2) ? mimes[extension2] : "application/octet-stream";
+};
 function normalizedOutputFolder(v) {
   return typeof v === "string" ? v.replaceAll("\\", "/") : v ?? "";
 }
@@ -8016,16 +8019,70 @@ function conditioningTextFields(classType) {
   if (classType === "CLIPTextEncodeSDXL") return ["text_g", "text_l"];
   return ["text"];
 }
-function promptRoles(g) {
+var coreOutputRoots = /* @__PURE__ */ new Set([
+  "SaveImage",
+  "PreviewImage",
+  "SaveAnimatedWEBP",
+  "SaveAnimatedPNG",
+  "SaveVideo",
+  "SaveWEBM",
+  "SaveAudio",
+  "SaveAudioMP3",
+  "SaveAudioOpus",
+  "SaveAudioAdvanced",
+  "PreviewAudio",
+  "SaveLatent"
+]);
+var coreNonOutput = /* @__PURE__ */ new Set([
+  ...textNodes,
+  ...primitiveTextNodes,
+  ...conditioningRoutes.keys(),
+  "ConditioningZeroOut",
+  "KSampler",
+  "KSamplerAdvanced",
+  "SamplerCustom",
+  "SamplerCustomAdvanced",
+  "BasicGuider",
+  "CFGGuider",
+  "DualCFGGuider",
+  "PerpNegGuider",
+  "VAEDecode",
+  "VAEDecodeTiled"
+]);
+function outputAncestors(g, info) {
+  const pending = [], unknown = [];
+  for (const [id, node] of Object.entries(g)) {
+    const cls = node?.class_type;
+    if (!cls) continue;
+    const def = info && Object.hasOwn(info, cls) ? info[cls] : void 0;
+    const output = def && typeof def === "object" && Object.hasOwn(def, "output_node") ? def.output_node : void 0;
+    if (output === true || output !== false && coreOutputRoots.has(cls)) pending.push(id);
+    else if (output !== false && !coreNonOutput.has(cls)) unknown.push(id);
+  }
+  if (!pending.length) return void 0;
+  const live = /* @__PURE__ */ new Set();
+  for (const id of unknown) pending.push(id);
+  while (pending.length) {
+    const id = pending.pop();
+    if (live.has(id) || !Object.hasOwn(g, id)) continue;
+    live.add(id);
+    for (const value of Object.values(g[id]?.inputs ?? {}))
+      if (isApiLink(value)) pending.push(value[0]);
+  }
+  return live;
+}
+function promptRoles(g, info) {
+  const reachable = outputAncestors(g, info);
+  const consumers = Object.entries(g).flatMap(([id, n]) => !reachable || reachable.has(id) ? [n] : []);
   const found = /* @__PURE__ */ new Map(), used = /* @__PURE__ */ new Set();
   const stack = [];
-  for (const n of Object.values(g))
+  for (const n of consumers)
     for (const k of ["positive", "negative"]) {
       const v = n?.inputs?.[k];
       if (isApiLink(v) && !conditioningRoutes.has(n.class_type))
         stack.push([v[0], v[1], k]);
     }
-  for (const n of Object.values(g)) {
+  for (const n of consumers) {
     const positives = n?.class_type === "BasicGuider" ? ["conditioning"] : n?.class_type === "DualCFGGuider" ? ["cond1", "cond2"] : [];
     for (const key of positives) {
       const v = n.inputs?.[key];
@@ -8356,7 +8413,7 @@ function classify(cls, k, val, role) {
   return void 0;
 }
 function normalizedParameters(g, info) {
-  const roles = promptRoles(g), res = [];
+  const roles = promptRoles(g, info), res = [];
   for (const [id, n] of Object.entries(g)) {
     const { fields: fields2 } = schemaInputs(nodeSchema(info, n.class_type), n.inputs);
     for (const [k, v] of Object.entries(n.inputs)) {
@@ -9299,7 +9356,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
     if (typeof pid !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(pid)) return;
     const known = this.store.getJobByPromptId(pid, endpoint);
     if (known) {
-      if (known.pendingPromptAck && !isTerminal(known.status) && known.clientId === this.ws.getClientId())
+      if (known.pendingPromptAck && !known.comfyEndpointInferred && !isTerminal(known.status) && known.clientId === this.ws.getClientId())
         this.store.acknowledgePrompt(known, pid);
       return;
     }
@@ -9466,10 +9523,10 @@ var JobManager = class _JobManager extends EventEmitter2 {
   current(job) {
     return !job.comfyUrl || job.comfyUrl === this.client.getBaseUrl();
   }
-  find(promptId) {
+  find(promptId, includeInferred = false) {
     this.store.syncIfModifiedExternally();
     const job = this.store.getJobByPromptId(promptId, this.client.getBaseUrl());
-    return job && this.current(job) ? job : void 0;
+    return job && this.current(job) && (includeInferred || !job.comfyEndpointInferred) ? job : void 0;
   }
   externalExecution = null;
   getExternalExecution() {
@@ -9539,7 +9596,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       for (const job of jobs) {
         if (!this.current(job) || !pending.has(job.promptId) || active2.has(job.promptId)) continue;
         const original = pending.get(job.promptId);
-        if (!original || !matchesNativePrompt(job, original) || job.pendingPromptAck) {
+        if (!original || !matchesBoundPrompt(job, original) || job.pendingPromptAck) {
           incomplete = true;
           continue;
         }
@@ -9604,8 +9661,8 @@ var JobManager = class _JobManager extends EventEmitter2 {
         throw new ComfyQueueIdentityError();
       promptId = row?.[1];
       if (promptId) {
-        job = this.find(promptId);
-        if (job && (!matchesNativePrompt(job, row) || job.pendingPromptAck && !provesNativePrompt(job, row, promptId)))
+        job = this.find(promptId, true);
+        if (job && (!matchesBoundPrompt(job, row) || job.pendingPromptAck && !provesNativePrompt(job, row, promptId)))
           throw new ComfyQueueIdentityError();
         if (job && isTerminal(job.status)) throw new ComfyQueueIdentityError();
       }
@@ -10353,7 +10410,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
     let result;
     try {
       result = await this.client.cancelPrompt(job.promptId, {
-        matchesRow: (row) => matchesNativePrompt(job, row),
+        matchesRow: (row) => matchesBoundPrompt(job, row),
         beforeDispatch,
         readSignal: signal
       });
@@ -10388,7 +10445,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       const running = q.queue_running.filter((row2) => row2[1] === job.promptId);
       const pending = q.queue_pending.filter((row2) => row2[1] === job.promptId);
       const row = running[0] ?? pending[0];
-      if (running.length + pending.length > 1 || row && !matchesNativePrompt(job, row))
+      if (running.length + pending.length > 1 || row && !matchesBoundPrompt(job, row))
         throw Error("ComfyUI queue does not confirm a unique target for this job.");
       if (running.length) return "running";
       if (pending.length) return "pending";
@@ -10566,7 +10623,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
         if (!live || !this.current(live) || isTerminal(live.status) || (live.revision ?? 0) !== before.revision || live.promptId !== before.promptId || live.comfyUrl !== before.comfyUrl)
           continue;
         const entry = located.get(live.promptId);
-        if (entry && matchesQueueReadback(live, entry.row)) {
+        if (entry && matchesBoundPrompt(live, entry.row)) {
           const running = entry.position === 0;
           this.recordQueueReadback(
             live,
@@ -10625,7 +10682,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
           const rank = pending.rows.findIndex((row) => row[1] === job.promptId);
           const pos = pending.exact && rank >= 0 ? rank + 1 : void 0;
           const matches = running.length + pending.rows.filter((row) => row[1] === job.promptId).length;
-          if (matches !== 1 || !matchesQueueReadback(job, running[0] ?? pending.rows[rank])) return;
+          if (matches !== 1 || !matchesBoundPrompt(job, running[0] ?? pending.rows[rank])) return;
           this.recordQueueReadback(job, running.length ? "running" : "queued", running.length ? 0 : pos, observed);
         }
         return;
@@ -10714,7 +10771,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
     const live = this.store.getJob(job.id);
     if (!entry || !live || live.promptId !== job.promptId || live.comfyUrl !== job.comfyUrl || live.studioScope !== job.studioScope || live.clientId !== job.clientId || live.origin !== job.origin || !this.current(live) || isTerminal(live.status)) return;
     job = live;
-    if (!matchesNativePrompt(job, entry.prompt)) return;
+    if (!matchesBoundPrompt(job, entry.prompt)) return;
     const history = terminalHistory(entry, job.promptId);
     if (!history) return;
     if (job.pendingPromptAck) {
@@ -11072,7 +11129,7 @@ function matchesNativePrompt(job, row) {
 function provesNativePrompt(job, row, pid) {
   return Array.isArray(row) && typeof pid === "string" && row[1] === pid && !!job.clientId && row[3]?.client_id === job.clientId && row[3]?.agy_job_id === job.id;
 }
-function matchesQueueReadback(job, row) {
+function matchesBoundPrompt(job, row) {
   return job.comfyEndpointInferred ? provesNativePrompt(job, row, job.promptId) : matchesNativePrompt(job, row);
 }
 function coversObservedMedia(job, refs) {
@@ -11268,7 +11325,7 @@ import path13 from "node:path";
 var date = (t) => typeof t === "number" && Number.isFinite(t) && t >= 0 && t <= 864e13 ? new Date(t).toISOString() : void 0;
 var jobPattern = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 var refRe = new RegExp("^m_(" + jobPattern + ")_([0-9a-f]{24})$", "i");
-var mappedStatus = { submitting: "queued", queued: "queued", running: "running", succeeded: "completed", failed: "failed", cancelled: "canceled", unknown: "unresolved" };
+var mappedStatus = { submitting: "unresolved", queued: "queued", running: "running", succeeded: "completed", failed: "failed", cancelled: "canceled", unknown: "unresolved" };
 var projectJobStatus = (status) => typeof status === "string" && Object.hasOwn(mappedStatus, status) ? mappedStatus[status] : "unresolved";
 function projectAssets(j) {
   return (Array.isArray(j.outputs) ? j.outputs : []).map((o) => ({
@@ -13529,6 +13586,7 @@ var Runtime = class {
     s.saving = s.saving.catch(() => {
     }).then(async () => {
       const patch = typeof update === "function" ? update(s.state) : update;
+      if (typeof update === "function" && !patch) return;
       await atomic(path12.join(s.dir, "state.json"), patch ? { ...s.state, ...patch } : s.state);
       if (patch) Object.assign(s.state, patch);
     });
@@ -14321,8 +14379,11 @@ var Runtime = class {
         return { outputs: this.job(s, await s.engine.refreshOutputs(s.key, a.jobId)).outputs };
       case "get_preview":
       case "get_media": {
-        if (method === "get_media" && s.state.hidden.includes(hid(a.jobId, a.outputId)))
-          fail("\u8BE5\u8D44\u4EA7\u8BB0\u5F55\u5DF2\u79FB\u9664\u3002");
+        const checkVisible = () => {
+          if (method === "get_media" && s.state.hidden.includes(hid(a.jobId, a.outputId)))
+            fail("\u8BE5\u8D44\u4EA7\u8BB0\u5F55\u5DF2\u79FB\u9664\u3002");
+        };
+        checkVisible();
         const offset = a.offset ?? 0, limit = Math.max(1, Math.min(a.limit ?? 384 * 1024, 384 * 1024)), ck = s.key + ":" + a.jobId + ":" + a.outputId;
         let media, frameId;
         if (method === "get_preview") {
@@ -14350,6 +14411,7 @@ var Runtime = class {
               start: offset,
               end: offset + limit - 1
             }, signal);
+            checkVisible();
             return {
               mime: part.mime,
               filename: part.filename,
@@ -14360,7 +14422,9 @@ var Runtime = class {
             };
           } catch (e) {
             if (!(e instanceof OutputRangeUnsupported)) throw e;
+            checkVisible();
             media = await s.engine.readOutput(s.key, a.jobId, a.outputId, { signal });
+            checkVisible();
             this.fallbackMedia = { ...media, key: ck, at: Date.now() };
           }
         }
@@ -14410,9 +14474,16 @@ var Runtime = class {
         const j = s.engine.get(s.key, a.jobId);
         if (!j.outputs.some((o) => o.id === a.outputId)) fail("\u672A\u627E\u5230\u8D44\u4EA7");
         const k = hid(j.id, a.outputId);
-        if (!s.state.hidden.includes(k)) s.state.hidden.push(k);
-        await this.persist(s);
-        this.bumpJob(s, j.id);
+        let changed = false;
+        await this.persist(s, (current) => {
+          if (current.hidden.includes(k)) return;
+          changed = true;
+          return { hidden: [...current.hidden, k] };
+        });
+        if (changed) {
+          if (this.fallbackMedia?.key === s.key + ":" + k) this.fallbackMedia = void 0;
+          this.bumpJob(s, j.id);
+        }
         return { forgotten: true, upstreamFileDeleted: false };
       }
       case "output_path": {
@@ -14866,7 +14937,21 @@ async function runScopedWatcher(signal) {
 import { execFile } from "node:child_process";
 import fs15 from "node:fs";
 import path15 from "node:path";
-import { pathToFileURL } from "node:url";
+
+// scripts/windows/entrypoint.mjs
+import { realpathSync as realpathSync2 } from "node:fs";
+import { fileURLToPath } from "node:url";
+function isMainModule(meta) {
+  if (typeof meta.main === "boolean") return meta.main;
+  if (!process.argv[1] || !meta.url.startsWith("file:")) return false;
+  try {
+    return realpathSync2.native(process.argv[1]) === realpathSync2.native(fileURLToPath(meta.url));
+  } catch {
+    return false;
+  }
+}
+
+// src/sidecar/main.ts
 import { promisify } from "node:util";
 
 // src/comfyui/ws-monitor.ts
@@ -16554,8 +16639,7 @@ var ComfySidecarDaemon = class {
     }
   }
 };
-var isEntrypoint = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
-if (isEntrypoint) {
+if (isMainModule(import.meta)) {
   const daemon = new ComfySidecarDaemon();
   const exit = new AbortController();
   const handleExit = () => {

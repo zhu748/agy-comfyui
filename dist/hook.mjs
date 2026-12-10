@@ -3,7 +3,21 @@ import { createRequire as __agyCreateRequire } from 'node:module'; const require
 // src/hooks/main.ts
 import fs2 from "node:fs";
 import path3 from "node:path";
-import { pathToFileURL } from "node:url";
+
+// scripts/windows/entrypoint.mjs
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+function isMainModule(meta) {
+  if (typeof meta.main === "boolean") return meta.main;
+  if (!process.argv[1] || !meta.url.startsWith("file:")) return false;
+  try {
+    return realpathSync.native(process.argv[1]) === realpathSync.native(fileURLToPath(meta.url));
+  } catch {
+    return false;
+  }
+}
+
+// src/hooks/main.ts
 import { createHash } from "node:crypto";
 
 // src/config/paths.ts
@@ -183,7 +197,7 @@ async function runCli() {
     process.stdout.write("{}");
   }
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) void runCli();
+if (isMainModule(import.meta)) void runCli();
 export {
   evaluateHookPayload
 };

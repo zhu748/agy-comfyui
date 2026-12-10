@@ -2009,6 +2009,22 @@ var conditioningRoutes = new Map([
     "ConditioningStableAudioSeconds"
   ].map((name) => [name, [["positive"], ["negative"]]]),
   ["WanPhantomSubjectToVideo", [["positive"], ["negative"], ["negative"]]]
+]), textNodes = /* @__PURE__ */ new Set(["CLIPTextEncode", "CLIPTextEncodeSDXL", "CLIPTextEncodeSDXLRefiner", "CLIPTextEncodeFlux"]), primitiveTextNodes = /* @__PURE__ */ new Set(["PrimitiveString", "PrimitiveStringMultiline"]);
+var coreNonOutput = /* @__PURE__ */ new Set([
+  ...textNodes,
+  ...primitiveTextNodes,
+  ...conditioningRoutes.keys(),
+  "ConditioningZeroOut",
+  "KSampler",
+  "KSamplerAdvanced",
+  "SamplerCustom",
+  "SamplerCustomAdvanced",
+  "BasicGuider",
+  "CFGGuider",
+  "DualCFGGuider",
+  "PerpNegGuider",
+  "VAEDecode",
+  "VAEDecodeTiled"
 ]);
 
 // src/workflows/seed.ts

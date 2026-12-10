@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { crc32, inflateSync } from 'node:zlib';
-import { pathToFileURL } from 'node:url';
+import { isMainModule } from './entrypoint.mjs';
 import { loopbackEndpoint } from './loopback.mjs';
 
 const usage = [
@@ -101,7 +101,7 @@ function exactInputs(actual, expected) {
   return actual && Object.keys(actual).length===Object.keys(expected).length &&
     Object.entries(expected).every(([key,value])=>Object.hasOwn(actual,key)&&JSON.stringify(actual[key])===JSON.stringify(value));
 }
-if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href){
+if(isMainModule(import.meta)){
   const [command,...args]=process.argv.slice(2);
   try {
     if(command==='prepare' && args.length===1) console.log(prepare(args[0]));

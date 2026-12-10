@@ -1,3 +1,24 @@
+# 第二十六轮：从原始回执到可核对的媒体
+
+基线 `91035aa890b80adbee13650506c296ec1b2625a6`。重新按 Git 索引盘点 **347 个文件**：99 个 `src/`、18 个 `scripts/`、172 个 `tests/`、7 个 `dist/`，另核对清单、启动器、CI、规则、技能、示例、许可和文档。五条独立审阅线分别检查 MCP、工作流、原生运行时、兼容运行时和 UI，整合时另查打包/安装；没有把某个修复的回归当作整仓覆盖。
+
+| 分区、文件和入口 | 检查过的场景与结论 |
+| --- | --- |
+| `src/mcp/`：server、tools、scoped 注册和分发、call-scope、ui-bridge、目录/参数/回执/固定版本、文字视图；`src/merged/`：context、guarded-ui、projection、身份/策略、提交与事件 | SDK 经实际 stdio 创建工作室、恢复关联、留出原任务 ID、等待延后的设备 ACK。修前同一回执上“待确认”与“已排队”矛盾；现查单、详情、列表、Studio 均不早报，设备确认后可按 queued 筛出。相同名称、类型及大小的 260 KiB 输出中途变化，旧桥接读取两次，现单次完整返回；440 KiB 只返回大小。显式旧 RPC 未新增分片版本保障。另覆盖匿名/跨会话拒绝、绑定/撤销、分段游标、设备与图版本中途变化、输出归属和目录许可。 |
+| `src/workflows/`：graph、convert、conditioning、params、analyze、input-schema、seed、outputs、接线/依赖、transfer、skillpack；`src/scoped/library/{graph,index}.ts`，全部 5 份实例 | API/画布、子图/旁路、双端连线、条件和输出槽、动态声明、UINT64、模型选项、选输出裁图、预设和库文件。新夹具：孤立采样器连 1，输出采样器连 3；旧版 `positive_prompt` 改 1，新版原生/旧库均识别 3，实际 stdio 导入、参数页、变更计划只改 3。覆盖无输出片段与未知/设备肯定或否定的自定义输出。五份示例均能静态解析，不意味着机器有相应模型。推断不为历史模板自动迁移别名，不在运行时按已选输出擅自重命名字段。 |
+| `src/comfyui/{client,discovery,queue-readback,system-stats,ws-monitor}`，`src/jobs/`，`src/store/store.ts`，`src/{shared,sidecar}/` | 根和 /api 路由、探测、流量/范围限制、WS 断线与解码、留号/恢复/队列排序、批次终态、归档/文字上限、锁及通知。四个新反例/对照：地址推测记录遇到同号 WS / 裸历史，定向取消和整机中断的目标校验，整机已清空但本地仍未证实的记录，以及带有效三项标识的正例。跨设备数据未混入归档、拒绝项未 POST；两次独立 HTTP 观察之间的设备变化不是原子操作。 |
+| `src/scoped/` 的 configure、contracts、hook、engine/{index,store,transport,types,text-output}、service/{runtime,broker,gate,watcher,operator,classic-route,common} | 双 Broker、租约和写关卡、断线恢复、撤销/重投限制、终态归属、旧档、Sidecar 绑定/通知认领。四个新回归：磁盘写失败不隐藏媒体、后续无关设置写不偷带失败的变更；两次并发移除仅一版，范围取回及整文件回退都不返回已移除的媒体；未知扩展名不再连带吞掉同条历史中的有效 PNG。无设备文件删除、没有真实对话投递。 |
+| `src/ui/` 的 Studio/内联卡、rpc、media、编辑器与任务/批次/设备/文本读回、i18n/CSS；`src/hooks/main.ts`、hooks.json、规则及 Skill | 编译 HTML + Chromium + 真实 stdio/模拟 HTTP/WS：标签往返时暂缓本地读文件、用户手改时暂缓远端回信；旧版两项皆失败，新版分别不发送/不覆盖。详情和图库对同一关联输出使用同一保护；小文件可实际解码，大文件不显示不可信图片、不发送附件，路径按钮仍在。原生多段须固定媒体版本；进度卡不多取媒体，Hook 依据原会话与未决任务提示。浏览器桥接不等同原生宿主。 |
+| `src/config/{updater,bundle-update,bundle-checksums,managed-backup,paths}`；全部根与 scripts 下的 PS/CMD、build/package/test/validate、windows 和 verify 脚本、CI、清单/锁文件及说明 | 更新的目标端点/分支/目录、事务和回退、安装收据与源目录、包内资源绑定及历史资料。实际从旧源码 ZIP 移走音频示例再重打：旧版两包都成功且丢失示例；修后明确报缺哪个文件，原 ZIP 的 SHA 不变。Git 与发行清单均覆盖缺整棵子目录；已暂存的有意删除允许。另从目录别名启动源码 ZIP：原来 stdio 静默退出、普通路径正常；当前实际 MCP 握手、Hook 输入、诊断 help 和无效目录的非零校验均通过。此修复只决定直接调用的入口是否运行，不授权安装器跟随链接。 |
+
+**全库与双包。** Linux、Node 24.22.3、Chromium 158.0.8127.0，`npm run verify` 完成类型检查、构建、**752 项：744 通过、0 失败、8 条件跳过**、官方严格清单检查、两份 ZIP 的逐文件 SHA、共同文件内容一致及分别解压的 MCP 握手。8 项缺少原始旧发行包：0.1.0/0.1.1 的预设、挂起任务、旧协调器，以及三款历史安装包的升级/回滚。未用自行重建包顶替。另从源码 ZIP 的解压目录（外置同一份锁定依赖）运行本轮 17 个专项，全部通过。实际发现目录别名入口故障后按相同别名重新验收，而非换成规范路径绕过去。
+
+**官方宿主安装识别。** 用官方 Linux AGY CLI **1.5.28** 在独立临时配置中，通过解开的安装 ZIP 安装。原生列表恰有一个启用的 `agy-comfyui`，含唯一 `comfyui` MCP；安装器检查收据、Hook、技能与运行字节，结果 `hostRegistration: recognized`、`integrity: verified`。未安装可选 Sidecar；卸载后原生列表已无此项。没有登录、请求模型回合、在 AGY 会话调用工具或触发实际通知。
+
+**独立 SDK → [真实 ComfyUI 0.48.0](https://github.com/Comfy-Org/ComfyUI/tree/96489a738aa2b10cf8505d63348543d5d9e0595a)。** 从已安装的 MCP 入口另起 SDK，连接仅回环的 CPU 实例，隔离运行目录并禁用自定义节点。新案例先逐类读 `/api/object_info`，证实 SaveImage 是输出、KSampler/VAEDecode/CLIPTextEncode 不是；保存的参数和预演只改输出分支的节点 3，此检查没运行模型、没排队。另用独立兼容会话上传测试 PNG，由设备实际生成小/大两份输出；633 B 小图与设备 `/view` 逐字节一致，443,923 B 大图只返回与原件相同的大小，不返回替代图像数据。另核对了 1,119 个节点、27 个模型目录、精确 Seed、Desktop 工作流、定向清历史、同名上传与像素、失败前已有输出、所选 PNG/FLAC 和 H.264 三帧（2,123 B、停机后五段读回）。这些是独立设备证据，不是已登录 AGY 界面实测，也不能证明真实 GPU、检查点、第三方节点、Windows 桌面或对话通知。
+
+**Windows 后续证据。** 上次待验的目录别名回归已在[更早版本的 GitHub Windows CI 作业](https://github.com/zhu748/agy-comfyui/actions/runs/48522233461/job/149067677472)通过（`a7749b6`）；这不是本轮提交在 Windows 上的结果。本轮增加的打包完整性与入口别名检查已纳入 Windows 工作流，当前直接验证仍是 Linux。
+
 # 第二十五轮：从请求撤回到实际队列和媒体
 
 基线 `e67d7b5189df386ce621929e845dc6ecbb0983e6`。从 Git 索引重新盘点 341 项跟踪文件：99 项 `src/`、18 项 `scripts/`、166 项 `tests/`、7 项已构建运行文件，以及清单、CI、示例、技能和说明。五个独立分区各自查找问题、复现和回归；整合时另外审查安装、更新与发行。静态审阅、协议夹具、真实设备及原生宿主是四种不同证据。

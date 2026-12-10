@@ -107,7 +107,7 @@ export function resolveSharedPromptAliases(
   return values;
 }
 
-export function extractWorkflowParams(apiPrompt: Record<string, any>): {
+export function extractWorkflowParams(apiPrompt: Record<string, any>, objectInfo?: Record<string, unknown>): {
   params: WorkflowParamSpec[];
   loadArea: WorkflowLoadAreaSlot[];
 } {
@@ -116,7 +116,7 @@ export function extractWorkflowParams(apiPrompt: Record<string, any>): {
 
   // Follow executable conditioning through common wrappers instead of guessing from
   // encoder order or titles. This is shared with the guarded API workflow library.
-  const roles = promptRoles(apiPrompt);
+  const roles = promptRoles(apiPrompt, objectInfo);
   const connectedPromptKeys = new Set<string>();
   for (const [id, role] of roles) {
     const { class_type: classType, inputs } = apiPrompt[id];

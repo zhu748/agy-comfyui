@@ -99,6 +99,22 @@ try {
     assert.equal(control.inputName, 'value');
     assert.deepEqual(await (await read('/api/history')).json(), {});
     console.log('PASS official ComfyUI /api/object_info core primitive and conditioning socket contracts, MCP prompt readback, zero submissions.');
+    // Identify a known output using this device's declarations, then check the
+    // installed MCP's semantic edit plan. No checkpoint or sampler is run.
+    for (const [cls,isOutput] of [['CLIPTextEncode',false],['KSampler',false],['VAEDecode',false],['SaveImage',true]])
+      assert.equal((await exact(cls)).output_node,isOutput,cls);
+    const branched = {
+      1:n('CLIPTextEncode',{text:'unused'}), 2:n('KSampler',{positive:['1',0]}),
+      3:n('CLIPTextEncode',{text:'feeds output'}), 4:n('KSampler',{positive:['3',0]}),
+      5:n('VAEDecode',{samples:['4',0]}), 6:n('SaveImage',{images:['5',0],filename_prefix:'proof'}),
+    };
+    const imported=(await call('import_workflow',{name:'Declared output ancestry',workflowJson:branched,autoValidate:false})).workflow;
+    const page=(await call('get_workflow',{workflowId:imported.id,parameterView:{search:'prompt'},liveChoices:true})).parameterPage;
+    assert.equal(page.items.find(p=>p.key==='positive_prompt').nodeId,'3');
+    const plan=await call('validate_workflow',{workflowId:imported.id,checkRemoteServer:false,includePlan:true,params:{positive_prompt:'edited'}});
+    assert.deepEqual(plan.executionPlan.parameterEffects.changedNodeIds,['3']);
+    assert.deepEqual(await (await read('/api/history')).json(),{});
+    console.log('PASS device-declared output ancestry: MCP prompt alias and edit plan select only the sampler feeding SaveImage; no model loaded or job submitted.');
   }
   // R21: use the device's raw numeric tokens here; JSON numbers above
   // MAX_SAFE_INTEGER must never be compared after binary64 rounding.
@@ -431,6 +447,52 @@ try {
   assert.equal(removed.receipt.verificationStatus,'confirmed');
   assert.deepEqual(Object.keys(await (await read('/api/history')).json()).sort(),fullIds.filter(x=>x!==mediaJob.promptId));
   console.log('PASS real history: blank prompt ID made no change, exact delete removed one fixture row and preserved '+(fullIds.length-1)+' siblings.');
+  // Exercise the installed compatibility adapter against real stored output
+  // representations, not synthetic chunks. Use a separate disposable scope.
+  const linked=new Client({name:'linked-asset-acceptance',version:'1'});
+  try {
+    const privateHome=path.join(home,'second-sdk');
+    await linked.connect(new StdioClientTransport({command:process.execPath,args:[bundle],stderr:'pipe',
+      env:{...env,HOME:privateHome,USERPROFILE:privateHome,AGY_COMFYUI_NO_POINTER:'1',
+        AGY_COMFYUI_PREFLIGHT:'1',AGY_COMFYUI_NATIVE_HOST:'',AGY_COMFY_HOME:path.join(privateHome,'private'),
+        AGY_COMFYUI_DATA_DIR:path.join(privateHome,'native')}}));
+    const tool=async(name,args={})=>{
+      const r=await linked.callTool({name:'comfyui_'+name,arguments:args});
+      assert.ok(!r.isError,name+': '+r.content[0]?.text);
+      return r.structuredContent??JSON.parse(r.content[0].text);
+    };
+    const {sessionKey}=await tool('open_session');
+    await tool('connect',{sessionKey,url});
+    // 384x384 RGB noise is incompressible, so its re-encoded PNG exceeds
+    // the single compatibility reply limit without involving a model.
+    const large=imageScript("from PIL import Image; import sys,random; Image.frombytes('RGB',(384,384),random.Random(26).randbytes(384*384*3)).save(sys.stdout.buffer,'PNG')");
+    const up=await tool('upload_media',{sessionKey,filename:'r26-noise.png',mime:'image/png',data:large.toString('base64')});
+    const largeInput=up.relativePath??[up.subfolder,up.name].filter(Boolean).join('/');
+    const graph={
+      1:{class_type:'EmptyImage',inputs:{width:16,height:16,batch_size:1,color:63}},
+      2:{class_type:'SaveImage',inputs:{filename_prefix:'agy-studio/r26-small',images:['1',0]}},
+      3:{class_type:'LoadImage',inputs:{image:largeInput}},
+      4:{class_type:'SaveImage',inputs:{filename_prefix:'agy-studio/r26-large',images:['3',0]}},
+    };
+    const {workflow}=await tool('import_workflow',{sessionKey,name:'Two scoped output sizes',graph});
+    await tool('restore_legacy',{sessionKey,confirm:true});
+    const {job}=await tool('run_workflow',{workflowId:workflow.id,mode:'async',idempotencyKey:'r26-legacy-media'});
+    assert.equal((await tool('wait_job',{jobId:job.id,timeoutSec:30})).job.status,'completed');
+    const assets=(await tool('get_outputs',{jobId:job.id,includeImage:false})).assets;
+    assert.equal(assets.length,2);
+    const history=(await (await read('/api/history/'+job.promptId)).json())[job.promptId];
+    const sizes=[];
+    for(const [id,prefix] of [['2','r26-small'],['4','r26-large']]){
+      const [m]=history.outputs[id].images;
+      const raw=Buffer.from(await (await read('/api/view?'+new URLSearchParams({filename:m.filename,subfolder:m.subfolder,type:m.type}))).arrayBuffer());
+      const asset=assets.find(a=>a.filename===m.filename); assert.ok(asset && m.filename.startsWith(prefix));
+      const r=await tool('ui_job_media',{mode:'asset',jobId:job.id,assetId:asset.id});
+      assert.equal(r.sizeBytes,raw.length);sizes.push(raw.length);
+      if(id==='2') assert.deepEqual(Buffer.from(r.dataUrl.split(',')[1],'base64'),raw);
+      else { assert.ok(raw.length>384*1024);assert.equal(r.tooLargeForInline,true);assert.equal(r.dataUrl,undefined); }
+    }
+    console.log('PASS real linked Studio: full small PNG ('+sizes[0]+' B) equals /view, large PNG ('+sizes[1]+' B) returned accurate metadata only.');
+  } finally { await linked.close(); }
   await stopDevice(); // Range reads must now come from the archive, not an online device.
   const {outputs:clips}=await call('get_outputs',{jobId:clip.id,includeImageBlocks:false});
   assert.equal(clips.length,1); assert.equal(clips[0].kind,'video'); assert.equal(clips[0].jobId,clip.id);

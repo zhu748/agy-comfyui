@@ -26,7 +26,7 @@ import { parseAsset } from "../merged/projection.js";
 import { JobTextPreviews } from "./job-text-output.js";
 import { DeviceQueueDrawer, isQueueAttachReceipt, useDeviceQueuePeek, type QueueAttachSelection } from "./device-queue.js";
 import { NodeCandidateReview } from "./node-candidate-review.js";
-import { inlineMediaDataUrl, LiveFrame, readBlob } from "./media.js";
+import { inlineMediaDataUrl, LiveFrame, readBlob, readLinkedAsset } from "./media.js";
 import { JobDetails,RetryJob,type RetryLedger } from "./job-tools.js";
 import {
   IconStudio,
@@ -295,7 +295,18 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [working,setWorking]=useState(false), runLock=useRef(false);
   const [savingDefaults,setSavingDefaults]=useState(false), saveDefaultsLock=useRef(false);
   const [uploadBlocks,setUploadBlocks]=useState<Record<string,string>>({});
-  const uploading=useRef(new Map<string,symbol>());
+  const uploading=useRef(new Map<string,AbortController>());
+  const clearUploadBlock = (key:string) => setUploadBlocks(prev => {
+    if (!Object.hasOwn(prev,key)) return prev;
+    const next = {...prev};
+    delete next[key];
+    return next;
+  });
+  const retireUpload = (key:string) => {
+    uploading.current.get(key)?.abort();
+    uploading.current.delete(key);
+    clearUploadBlock(key);
+  };
   type WorkflowIntent = { key: string; identity: string; workflowRevision?: string };
   type WorkflowAttempt = WorkflowIntent & { legacyBatchCount?:number; stoppedBatch?: LegacyBatchStop; stage: "sending" | "unknown" | "checking" | "unrecorded" };
   const uploadEpoch=useRef(0), editEpoch=useRef(0);
@@ -317,6 +328,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [thumbUrls, setThumbUrls] = useState<Record<string, string>>({});
   const [lightboxAsset, setLightboxAsset] = useState<AssetRecord | null>(null);
   const [lightboxDataUrl, setLightboxDataUrl] = useState<string | null>(null);
+  const [lightboxOversized, setLightboxOversized] = useState(false);
   type DeviceAction = 'clear_pending_queue' | 'interrupt_current' | 'clear_history';
   const [deviceRequest, setDeviceRequest] = useState<{ action: DeviceAction; url: string; visit: number; scope: number } | null>(null);
   const deviceAction = deviceRequest?.action;
@@ -687,6 +699,11 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const unresolved = selectedWf && attempt.current.get(selectedWf.id);
   const uncertain = unresolved && unresolved.stage !== "sending" ? unresolved.key : "";
   useLayoutEffect(() => {
+    // A tab or editor change can happen while a file is being read, an RPC is
+    // queued or the device has it. Never apply that old intent to the next visit.
+    for (const key of uploading.current.keys()) retireUpload(key);
+  }, [tab, formIdentity, scopeEpoch.current]);
+  useLayoutEffect(() => {
     if (!selectedWf || !formIdentity) {setDraftIdentity('');return;}
     skillRead.current++;setSkillLoaded(false);uploadEpoch.current++;editEpoch.current++;setUploadBlocks({});setSkillOpen(false);setSkillPath("SKILL.md");setSkillContent('');
     editedSpecs.current.clear();setEditorValues(new Map());setArchiveGap(null);
@@ -1036,7 +1053,11 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     });
   };
 
-  const setFieldValue = (p:WorkflowParamSpec,value:unknown) => {
+  const setFieldValue = (p:WorkflowParamSpec,value:unknown,uploaded=false) => {
+    if (!uploaded && (uploading.current.has(p.key) || uploadBlocks[p.key])) {
+      retireUpload(p.key);
+      editEpoch.current++;
+    }
     editedSpecs.current.set(p.key,p);
     setParamDraft(d=>({...d,[p.key]:value}));
   };
@@ -1065,12 +1086,17 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     const paramKey=parameter.key;
     const input = e.target as HTMLInputElement;
     const file = input.files?.[0];
+    input.value = "";
     const app=appRef.current, workflowId=selectedWf?.id, scope=scopeEpoch.current;
-    if (!file || !app || !workflowId) return;
+    const navigation=visibleTab.current.revision;
+    if (!file || !app || !workflowId || visibleTab.current.tab!=="workflows") return;
     const endpoint=selectedWf?.guarded ? undefined : studioEndpoint(telemetry.current);
     const visit=deviceVisit.current;
-    const op=uploadEpoch.current, token=Symbol();uploading.current.set(paramKey,token);
-    const fresh=()=>appRef.current===app && scopeEpoch.current===scope && selectedWorkflowRef.current===workflowId && op===uploadEpoch.current && uploading.current.get(paramKey)===token;
+    const op=uploadEpoch.current, token=new AbortController();
+    uploading.current.get(paramKey)?.abort();
+    uploading.current.set(paramKey,token);
+    const fresh=()=>appRef.current===app && scopeEpoch.current===scope && navigation===visibleTab.current.revision &&
+      selectedWorkflowRef.current===workflowId && op===uploadEpoch.current && uploading.current.get(paramKey)===token;
     setUploadBlocks(prev=>({...prev,[paramKey]:'正在上传…'}));editEpoch.current++;
     try {
       if (!selectedWf?.guarded && !endpoint) throw Error("未取得可核实的目标设备；未上传文件。");
@@ -1088,17 +1114,18 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
           ...(endpoint ? {expectedComfyUrl:endpoint} : {}),
           mediaBase64: toBase64(bytes),
         },
+        token.signal,
       );
       if(!fresh())return;
       if (endpoint && visit!==deviceVisit.current) throw Error("上传期间已切换 ComfyUI 设备；未将上传结果填入当前工作流。");
       if(!res.comfyRef)throw Error("服务未返回有效的 ComfyUI 输入文件名。");
-      setFieldValue(parameter,res.comfyRef);
-      setUploadBlocks(prev=>{const n={...prev};delete n[paramKey];return n;});
+      setFieldValue(parameter,res.comfyRef,true);
+      clearUploadBlock(paramKey);
       setStatusBanner(`已上传 ${file.name} 至 ComfyUI input (${res.comfyRef})`);
     } catch (err: any) {
       if(fresh()){setUploadBlocks(prev=>({...prev,[paramKey]:'上传失败；请重新选择或恢复原输入。'}));setStatusBanner(err?.message || String(err));}
     } finally {
-      if (uploading.current.get(paramKey)===token) { uploading.current.delete(paramKey); input.value = ""; }
+      if (uploading.current.get(paramKey)===token) uploading.current.delete(paramKey);
     }
   };
 
@@ -1132,7 +1159,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     }
   };
 
-  const clearLightboxMedia=()=>{mediaRead.current?.abort();currentBlob.current=null;setLightboxDataUrl(null);};
+  const clearLightboxMedia=()=>{mediaRead.current?.abort();currentBlob.current=null;setLightboxDataUrl(null);setLightboxOversized(false);};
   const handleOpenLightbox = async (asset: AssetRecord) => {
     if(lightboxIdentity.current!==asset.id)clearLightboxMedia();
     lightboxVisit.current++;lightboxIdentity.current=asset.id;setLightboxAsset(asset);setCopyFallback('');setAssetAttach(false);setForgetId('');
@@ -1152,7 +1179,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   };
   useEffect(()=>{
     const app=appRef.current, asset=lightboxAsset;
-    setLightboxDataUrl(null);currentBlob.current=null;
+    setLightboxDataUrl(null);setLightboxOversized(false);currentBlob.current=null;
     if(!app||!asset)return;
     const ac=mediaRead.current=new AbortController();
     // UI archive IDs are global. The chunk reader also checks the exact
@@ -1160,9 +1187,16 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     const projected=asset as AssetRecord & {outputId?:string;guarded?:boolean};
     const outputId=projected.outputId || asset.id;
     const legacy=parseAsset(asset.id);
-    const legacyOutput=projected.guarded===true && legacy?.jobId===asset.jobId && legacy.outputId===outputId;
-    void readBlob(app,asset.jobId,outputId,ac.signal,{allowUnpinnedLegacyOutput:legacyOutput}).then(blob=>{
+    const read=async()=>{
+      if(!projected.guarded && !legacy)return readBlob(app,asset.jobId,outputId,ac.signal);
+      if(legacy?.jobId!==asset.jobId || (projected.outputId!==undefined && legacy.outputId!==projected.outputId))
+        throw Error("未取得精确的关联媒体标识。");
+      // Legacy archive ranges do not have a stable representation revision.
+      return readLinkedAsset(app,asset.jobId,asset.id,asset.kind,ac.signal);
+    };
+    void read().then(blob=>{
       if(ac.signal.aborted||lightboxIdentity.current!==asset.id)return;
+      if(!blob){setLightboxOversized(true);return;}
       currentBlob.current={assetId:asset.id,blob};setLightboxDataUrl(URL.createObjectURL(blob));
     }).catch(e=>{if(!ac.signal.aborted&&lightboxIdentity.current===asset.id)setStatusBanner(e instanceof Error?e.message:String(e));});
     return()=>ac.abort();
@@ -2820,13 +2854,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                                       <button
                                         class="btn sm"
                                         onClick={() => {
-                                          uploading.current.delete(p.key);
+                                          retireUpload(p.key);
                                           editEpoch.current++;
-                                          setUploadBlocks((prev) => {
-                                            const n = { ...prev };
-                                            delete n[p.key];
-                                            return n;
-                                          });
                                           resetFieldValue(p);
                                         }}
                                       >
@@ -4128,6 +4157,11 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
               </button>
             </div>
 
+            {lightboxOversized && (
+              <p class="muted" role="status">{lang==="en"
+                ? "This linked output is too large for a safe preview. Use Copy path or Open folder to view the original if it is available locally."
+                : "此关联输出过大，无法安全预览。如果原文件位于本机，可复制路径或打开文件夹查看。"}</p>
+            )}
             {lightboxAsset.kind === "image" && lightboxDataUrl && (
               <div class="lightbox-stage">
                 <img key={lightboxDataUrl} src={lightboxDataUrl} alt={lightboxAsset.filename}

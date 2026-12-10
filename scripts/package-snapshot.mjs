@@ -50,6 +50,15 @@ export async function gitPackagePaths(root) {
   return paths;
 }
 export async function gatherPackageEntries(root,relative,snapshot,allowed) {
+  await collect(root,relative,snapshot,allowed);
+  // A walk sees unexpected files, but cannot see a locally deleted file or
+  // subtree. Check the selected root against the independent index before
+  // writing either ZIP. Already captured common entries remain one snapshot.
+  if(allowed) for(const [name,kind] of allowed)
+    if(kind==="file" && (name===relative || name.startsWith(relative+"/")) && !snapshot.has(name))
+      throw Error("Missing release input: "+JSON.stringify(name)+". Restore the complete source or stage an intentional removal in Git.");
+}
+async function collect(root,relative,snapshot,allowed) {
   if(allowed && !allowed.has(relative))
     throw Error('Untracked release input: '+JSON.stringify(relative)+'. Move local files out of package roots; use a Git checkout and stage new release files intentionally.');
   if (snapshot.has(relative)) return;
@@ -58,7 +67,7 @@ export async function gatherPackageEntries(root,relative,snapshot,allowed) {
   if (allowed && (st.isDirectory() ? 'directory' : 'file') !== allowed.get(relative))
     throw Error('Release input changed file type: '+JSON.stringify(relative));
   if (st.isDirectory()) {
-    for (const e of await readdir(full)) await gatherPackageEntries(root,relative+'/'+e,snapshot,allowed);
+    for (const e of await readdir(full)) await collect(root,relative+'/'+e,snapshot,allowed);
   } else if (st.isFile()) snapshot.set(relative,preparePackageEntry(await readFile(full)));
   else throw Error("Unsupported release entry: "+JSON.stringify(relative));
 }

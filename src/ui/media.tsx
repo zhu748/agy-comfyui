@@ -17,7 +17,7 @@ export function inlineMediaDataUrl(value:unknown,kind:"image"|"video"|"audio"):s
   return body.length>0 && body.length%4===0 && /^[A-Za-z0-9+/]+={0,2}$/.test(body) ? value : undefined;
 }
 export async function readBlob(app:App,jobId:string,outputId?:string,signal?:AbortSignal,
-  {cap=outputId?32*1024*1024:2*1024*1024,allowUnpinnedLegacyOutput=false}: {cap?:number;allowUnpinnedLegacyOutput?:boolean}={}){
+  {cap=outputId?32*1024*1024:2*1024*1024}: {cap?:number}={}){
   const parts:Uint8Array<ArrayBuffer>[]=[];let pos=0,total=-1,mime='',frame='';
   let mediaRevision:string|undefined;
   while(pos===0||pos<total){
@@ -40,10 +40,23 @@ export async function readBlob(app:App,jobId:string,outputId?:string,signal?:Abo
     if(!bytes.length||bytes.length>limit||bytes.length+pos>total)throw Error('媒体片段长度不一致。');
     parts.push(bytes);pos+=bytes.length;
     if(pos<total&&(x.nextOffset!==pos||(!outputId&&!frame)))throw Error('不支持稳定续读媒体。');
-    if(pos<total&&outputId&&!mediaRevision&&!allowUnpinnedLegacyOutput)
+    if(pos<total&&outputId&&!mediaRevision)
       throw Error('未取得稳定的媒体版本；无法安全拼接预览。可打开原始输出文件。');
   }
   return new Blob(parts,{type:mime});
+}
+export async function readLinkedAsset(app:App,jobId:string,assetId:string,kind:unknown,signal:AbortSignal):Promise<Blob|null>{
+  const r=await callServerJson<{dataUrl?:unknown;tooLargeForInline?:boolean;sizeBytes?:number}>(
+    app,'comfyui_ui_job_media',{jobId,assetId,mode:'asset'},signal,
+  );
+  if(r.tooLargeForInline===true)return null;
+  const dataUrl=(kind==='image'||kind==='video'||kind==='audio') && inlineMediaDataUrl(r.dataUrl,kind);
+  if(!dataUrl || typeof r.sizeBytes!=='number' || !Number.isSafeInteger(r.sizeBytes) || r.sizeBytes>384*1024)
+    throw Error('服务未返回完整的关联媒体。');
+  const comma=dataUrl.indexOf(',');
+  const bytes=Uint8Array.from(atob(dataUrl.slice(comma+1)),c=>c.charCodeAt(0));
+  if(bytes.length!==r.sizeBytes)throw Error('服务未返回完整的关联媒体。');
+  return new Blob([bytes],{type:dataUrl.slice(5,dataUrl.indexOf(';')).toLowerCase()});
 }
 let previewActive=0;
 const waiters:Array<()=>void>=[];
