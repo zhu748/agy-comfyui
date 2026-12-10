@@ -1,0 +1,266 @@
+// Deterministic MCP Apps host with a real sandboxed Chromium iframe.
+// The host holds ordinary RPCs to test dispatch after UI navigation.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { access, readFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { chromium } from "playwright-core";
+
+const root = process.env.AGY_TEST_PLUGIN_ROOT || process.env.AGY_BUNDLE_DIR ||
+  fileURLToPath(new URL("../", import.meta.url));
+let executablePath;
+for (const path of [process.env.AGY_CHROMIUM, chromium.executablePath(), "/usr/bin/chromium"].filter(Boolean)) {
+  try {
+    await access(path);
+    if (process.platform === "win32" || spawnSync(path, ["--version"], { timeout: 4000 }).status === 0) {
+      executablePath = path;
+      break;
+    }
+  } catch {}
+}
+const options = { timeout: 25000, skip: !executablePath && "No Chromium (set AGY_CHROMIUM)" };
+const en = (f, name) => f.getByRole("button", { name, exact: true });
+const reply = structuredContent => ({ structuredContent });
+const A = "http://127.0.0.1:8188", B = "http://127.0.0.1:8190";
+const state = (endpoint=A, more={}) => reply({
+  settings: { language: "en", comfyUrl: endpoint }, activeComfyUrl: endpoint, ws: { connected: true },
+  jobs: [], assets: [], workflows: [], logs: [], ...more,
+});
+const proposed = sha => reply({
+  branch: "main", remoteCommitSha: sha, repository: "fixture/plugin", installMode: "bundle",
+  currentVersion: "0.1.0", remoteVersion: "0.2.0", updateAvailable: true,
+  updateReason: "commit_ahead", checkedAt: "2026-12-10T08:00:00Z",
+});
+function latch(t) {
+  const deferred=Promise.withResolvers();
+  t.after(deferred.resolve);
+  return deferred;
+}
+
+async function scene(t, handler, launch={}) {
+  const [html, bridge] = await Promise.all([
+    readFile(join(root, "dist/ui/studio.html"), "utf8"),
+    readFile(new URL("./ui/pipeline-host.mjs", import.meta.url), "utf8"),
+  ]);
+  const server = createServer((req,res)=>{
+    res.setHeader("content-type", req.url==="/bridge" ? "text/javascript" : "text/html; charset=utf-8");
+    res.end(req.url==="/bridge" ? bridge : req.url==="/studio" ? html :
+      '<!doctype html><iframe sandbox="allow-scripts" style="height:96vh;width:100%"></iframe><script type="module" src="/bridge"></script>');
+  });
+  await new Promise((resolve,reject)=>server.once("error",reject).listen(0,"127.0.0.1",resolve));
+  t.after(()=>new Promise(resolve=>{server.close(resolve);server.closeAllConnections();}));
+  const browser = await chromium.launch({headless:true,executablePath});
+  t.after(()=>browser.close());
+  const page = await browser.newPage({viewport:{width:1150,height:900}});
+  page.setDefaultTimeout(6500);
+  const calls=[], errors=[], aborts=[];
+  page.on("pageerror",e=>errors.push(e.message));
+  await page.exposeFunction("initialScene",()=>reply(launch));
+  await page.exposeFunction("abortRelay", id=>aborts.push(id));
+  await page.exposeFunction("proxyTool",(id,{name,arguments:args})=>{
+    calls.push({id,name,args});
+    return handler(name,args);
+  });
+  await page.goto("http://127.0.0.1:"+server.address().port);
+  const navigate = initialTab => page.evaluate(initialTab=>document.querySelector("iframe").contentWindow.postMessage({
+    jsonrpc:"2.0",method:"ui/notifications/tool-result",params:{structuredContent:initialTab?{initialTab}:{}},
+  },"*"),initialTab);
+  return {f:page.frameLocator("iframe"),calls,errors,aborts,navigate};
+}
+
+test("device-wide approvals expire on host navigation and a fresh approval sends only the exact current device", options, async t=>{
+  const {f,calls,errors,navigate} = await scene(t,(name,args)=>{
+    if(name==="comfyui_ui_state")return state();
+    assert.equal(name,"comfyui_ui_job_action");
+    assert.deepEqual(args,{action:"clear_pending_queue",confirm:true,expectedComfyUrl:A});
+    return reply({ receipt:{requestStatus:"acknowledged",verificationStatus:"confirmed"} });
+  });
+  const clear=en(f,"Clear Queue"), dialog=f.getByRole("dialog");
+  const confirm=en(dialog,"Confirm: clear all pending jobs");
+  await clear.click();
+  await confirm.waitFor();
+  await navigate("settings");
+  await dialog.waitFor({state:"hidden"});
+  await f.getByText(/No request was sent. Review the device and confirm again/).waitFor();
+  assert.equal(calls.filter(x=>x.name==="comfyui_ui_job_action").length,0);
+  await clear.click();
+  await confirm.click();
+  await t.waitFor(()=>assert.equal(calls.filter(x=>x.name==="comfyui_ui_job_action").length,1));
+  assert.deepEqual(errors,[]);
+});
+
+test("a Settings update quote and its queued apply cannot survive leaving and returning to Settings", options, async t=>{
+  const hold=latch(t);
+  let checks=0, congested=false, heldWatch=false;
+  const {f,calls,errors} = await scene(t,async(name,args)=>{
+    if(name==="comfyui_ui_state"){
+      if(args.watchMs && congested){heldWatch=true;await hold.promise;}
+      return state(A,{revision:"state-revision"});
+    }
+    if(name==="comfyui_ui_job_action"){
+      assert.ok(["free_memory_only","free_memory"].includes(args.action));
+      await hold.promise;
+      return reply({});
+    }
+    assert.equal(name,"comfyui_ui_settings_action");
+    if(args.action==="check_update")return proposed(String(++checks).repeat(40));
+    assert.deepEqual(args,{action:"apply_update",confirm:true,branch:"main",expectedCommitSha:"3".repeat(40)});
+    return reply({updated:true,message:"Fresh update applied"});
+  });
+  const settings=en(f,"Settings"), queue=f.getByRole("button",{name:/^Queue/});
+  const check=en(f,"Check Updates"), apply=en(f,"Update plugin"), confirm=en(f,"Confirm plugin update · main");
+  await settings.click();
+  await check.click();
+  await apply.click();
+  await confirm.waitFor();
+  await queue.click();
+  await settings.click();
+  assert.equal(await confirm.count(),0);
+  assert.equal(await apply.count(),0);
+
+  await check.click();
+  await apply.click();
+  await confirm.waitFor();
+  congested=true;
+  await en(f,"GC Cache").click();
+  await en(f,"Free VRAM").click();
+  await t.waitFor(()=>{
+    assert.equal(calls.filter(x=>x.name==="comfyui_ui_job_action").length,2);
+    assert.ok(heldWatch);
+  });
+  await confirm.click();
+  // The button clears the quote's confirmation as soon as the call joins the
+  // local queue. Navigating away before a slot opens must retire the write.
+  await confirm.waitFor({state:"hidden"});
+  await queue.click();
+  await settings.click();
+  assert.equal(calls.filter(x=>x.args.action==="apply_update").length,0);
+  congested=false;
+  hold.resolve();
+  await check.click();
+  await apply.click();
+  await confirm.click();
+  await f.getByRole("main").getByText("Fresh update applied",{exact:true}).waitFor();
+  assert.equal(checks,3);
+  assert.deepEqual(calls.filter(x=>x.args.action==="apply_update").map(x=>x.args.expectedCommitSha),["3".repeat(40)]);
+  assert.deepEqual(errors,[]);
+});
+
+test("a media upload queued before a verified device switch never leaves Studio", options, async t=>{
+  const refresh=latch(t), held=latch(t);
+  const flow={
+    id:"upload-flow", name:"Pinned image input", updatedAt:"2026-12-10T08:00:00.000Z", category:"img2img",
+    params:[{key:"1.image",labelZh:"Image input",kind:"image",valueType:"string",currentValue:"original.png"}],
+    tags:[],loadArea:[],skillFiles:[],sourceFormat:"api",nodeCount:1,
+  };
+  let rotate=false, returned=false, maintenance=0;
+  const {f,calls,errors,navigate} = await scene(t,async(name,args)=>{
+    if(name==="comfyui_ui_state"){
+      if(rotate){await refresh.promise;returned=true;}
+      return state(returned?B:A,{workflows:[flow]});
+    }
+    if(name==="comfyui_ui_job_action"){
+      maintenance++;
+      await held.promise;
+      return reply({});
+    }
+    assert.equal(name,"comfyui_ui_workflow_action");
+    assert.equal(args.action,"upload_media");
+    assert.equal(args.filename,"fresh.png");
+    assert.equal(args.expectedComfyUrl,B);
+    return reply({comfyRef:"accepted-fresh.png"});
+  },{initialTab:"workflows",focusWorkflowId:flow.id});
+  const input=f.getByRole("textbox",{name:"Image input"});
+  const choose=name=>f.locator('input[type=file][accept="image/*"]').setInputFiles({
+    name,mimeType:"image/png",buffer:Buffer.from("image fixture"),
+  });
+  await input.waitFor();
+  // Fill two slots with maintenance calls. Fill the third with a controlled
+  // state refresh. One older queued maintenance call receives its slot, so
+  // Studio can accept device B before a fourth RPC (the old upload) gets one.
+  await en(f,"GC Cache").click();
+  await en(f,"Free VRAM").click();
+  await t.waitFor(()=>assert.equal(maintenance,2));
+  rotate=true;
+  const prior=calls.filter(x=>x.name==="comfyui_ui_state").length;
+  await navigate();
+  await t.waitFor(()=>assert.ok(calls.filter(x=>x.name==="comfyui_ui_state").length>prior));
+  await en(f,"GC Cache").click();
+  await choose("retired.png");
+  await en(f,"恢复原输入").waitFor();
+  refresh.resolve();
+  await t.waitFor(()=>assert.equal(maintenance,3));
+  // The device action dialog exposes the current verified routing target.
+  await en(f,"Clear Queue").click();
+  await f.getByRole("dialog").getByText(B,{exact:true}).waitFor();
+  await en(f,"Back, do nothing").click();
+  held.resolve();
+  await f.getByText(/已切换 ComfyUI 设备；未上传文件/).waitFor();
+  assert.equal(await input.inputValue(),"original.png");
+  assert.equal(calls.filter(x=>x.args.action==="upload_media").length,0);
+  await choose("fresh.png");
+  await t.waitFor(async()=>assert.equal(await input.inputValue(),"accepted-fresh.png"));
+  assert.equal(calls.filter(x=>x.args.action==="upload_media").length,1);
+  assert.deepEqual(errors,[]);
+});
+
+const historicFlow = "wf_11111111-2222-4333-8444-555555555555";
+const workflowStamp = "2026-12-10T08:00:00.000Z";
+function deleteScene(t,id,receipts) {
+  let rows=[{
+    id,name:"Native template",updatedAt:workflowStamp,category:"test",sourceFormat:"api",
+    params:[],tags:[],loadArea:[],skillFiles:[],nodeCount:1,
+  }];
+  return scene(t,(name,args)=>{
+    if(name==="comfyui_ui_state")return state(A,{workflows:rows,linkedLegacy:true});
+    assert.equal(name,"comfyui_ui_workflow_action");
+    assert.deepEqual(args,{action:"delete",confirm:true,workflowId:id,expectedWorkflowUpdatedAt:workflowStamp});
+    const receipt=receipts.shift();
+    assert.ok(receipt);
+    if(receipt.removed)rows=[];
+    return reply({ok:true,workflowId:receipt.id,deletedWorkflowUpdatedAt:receipt.revision??workflowStamp});
+  },{initialTab:"workflows",focusWorkflowId:id});
+}
+
+test("Studio verifies a qualified native delete receipt for the exact bare historical selection",options,async t=>{
+  const receipts=[
+    {id:"legacy:"+historicFlow},
+    {id:"native:wf_11111111-2222-4333-8444-555555555556"},
+    {id:"native:"+historicFlow,revision:"2026-12-11T08:00:00.000Z"},
+    {id:"native:"+historicFlow,removed:true},
+  ];
+  const {f,calls,errors}=await deleteScene(t,historicFlow,receipts);
+  const remove=en(f,"Delete"), confirm=en(f,"Confirm Delete?");
+  const rejected=f.getByText("Deletion was not confirmed. Check the workflow library before trying again.",{exact:true});
+  const deleted=f.getByText("The confirmed workflow revision was deleted.",{exact:true});
+  for(let attempt=0;attempt<3;attempt++){
+    const reads=calls.filter(x=>x.name==="comfyui_ui_state").length;
+    await remove.click();
+    await confirm.click();
+    await rejected.waitFor();
+    assert.equal(await deleted.count(),0);
+    await t.waitFor(()=>assert.ok(calls.filter(x=>x.name==="comfyui_ui_state").length>reads));
+    await en(f,"Close").click();
+  }
+  await remove.click();
+  await confirm.click();
+  await deleted.waitFor();
+  assert.equal(receipts.length,0);
+  assert.deepEqual(errors,[]);
+});
+
+test("Studio accepts a historical native receipt alias in reverse, but not an arbitrary native prefix",options,async t=>{
+  const old=await deleteScene(t,"native:"+historicFlow,[{id:historicFlow,removed:true}]);
+  await en(old.f,"Delete").click();
+  await en(old.f,"Confirm Delete?").click();
+  await old.f.getByText("The confirmed workflow revision was deleted.",{exact:true}).waitFor();
+  assert.deepEqual(old.errors,[]);
+  const modern=await deleteScene(t,"new-template",[{id:"native:new-template"}]);
+  await en(modern.f,"Delete").click();
+  await en(modern.f,"Confirm Delete?").click();
+  await modern.f.getByText("Deletion was not confirmed. Check the workflow library before trying again.",{exact:true}).waitFor();
+  assert.deepEqual(modern.errors,[]);
+});

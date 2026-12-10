@@ -297,6 +297,11 @@ export class PluginStore {
     );
   }
 
+  /** Snapshot-only namespace check. No name fallback, I/O, graph read, or mutation. */
+  hasExactWorkflowId(exactId: string): boolean {
+    return Object.hasOwn(this.state.workflows, exactId) && this.state.workflows[exactId].id === exactId;
+  }
+
   getWorkflow(idOrName: string, editable = false): WorkflowRecord | undefined {
     if (Object.hasOwn(this.state.workflows, idOrName)) {
       return editable ? structuredClone(this.state.workflows[idOrName]) : this.state.workflows[idOrName];

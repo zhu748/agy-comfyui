@@ -13,7 +13,7 @@ import {
   type UiSubgraphDefinition,
   type UiWorkflowGraph,
 } from "./graph.js";
-import { DYNAMIC_COMBO_V3, selectedDynamicComboInputs } from "./input-schema.js";
+import { DYNAMIC_COMBO_V3, resolveWorkflowInputSpec, selectedDynamicComboInputs } from "./input-schema.js";
 
 /**
  * Fallback widget lists for common built-in ComfyUI nodes when offline / without /object_info.
@@ -159,28 +159,46 @@ export function flattenDynamicComboInputs(
   inputSchema?: Record<string, any>,
 ): Record<string, any> {
   const out: Record<string, any> = Object.assign(Object.create(null), inputs);
-  const expand = (prefix: string, values: Record<string, any>, schema?: Record<string, any>, depth = 0) => {
-    if (depth > 12) return;
-    for (const [name, candidate] of Object.entries(values)) {
-      const key = prefix ? `${prefix}.${name}` : name;
-      if (prefix && Object.hasOwn(out, key)) continue; // explicit dotted values override envelope defaults
-      const section = INPUT_SECTIONS.find(section => isRecord(schema?.[section]) && Object.hasOwn(schema[section], name));
-      const spec = section ? schema![section][name] : undefined;
-      const wrapped = !schema || spec?.[0] === DYNAMIC_COMBO_V3 ? comboValue(candidate) : undefined;
-      const entry = wrapped?.value ?? candidate;
-      if (prefix || wrapped) out[key] = entry;
+  if (!inputSchema) {
+    for (const [key, candidate] of Object.entries(inputs)) {
+      const wrapped = comboValue(candidate);
       if (!wrapped) continue;
-      const branch = selectedDynamicComboInputs(spec, wrapped.value);
-      if (branch) {
-        expand(key, wrapped.values, branch, depth + 1);
-      } else if (!schema) {
-        for (const [child, value] of Object.entries(wrapped.values)) {
-          if (!Object.hasOwn(out, child)) out[child] = value;
-        }
-      } else throw Error(`Workflow input ${key}: unknown or ambiguous dynamic combo choice. Refresh the node catalog or export Workflow (API).`);
+      out[key] = wrapped.value;
+      for (const [child, value] of Object.entries(wrapped.values))
+        if (!Object.hasOwn(out, child)) out[child] = value;
     }
+    return { ...out };
+  }
+  const definition = { input: inputSchema };
+  // A graph can have an already-flat selector with a legacy envelope at
+  // one of its dotted children. Resolve each child only after its parents
+  // (including parents added by an envelope) have their actual wire values.
+  // Explicit dotted inputs take precedence even if listed before the root.
+  const byDepth: string[][] = [];
+  const schedule = (key: string) => {
+    if (key.length <= 256 && comboValue(out[key]))
+      (byDepth[key.split(".").length - 1] ??= []).push(key);
   };
-  expand("", inputs, inputSchema);
+  for (const key of Object.keys(inputs)) schedule(key);
+  for (let depth = 0; depth < byDepth.length; depth++) {
+    for (const key of byDepth[depth] ?? []) {
+      // An exact key can itself contain dots; the common resolver keeps
+      // exact declarations authoritative rather than parsing every dot.
+      const { spec } = resolveWorkflowInputSpec(definition, key, name => out[name]);
+      if (!Array.isArray(spec) || spec[0] !== DYNAMIC_COMBO_V3) continue;
+      const wrapped = comboValue(out[key]);
+      if (!wrapped) continue;
+      if (!selectedDynamicComboInputs(spec, wrapped.value))
+        throw Error(`Workflow input ${key}: unknown or ambiguous dynamic combo choice. Refresh the node catalog or export Workflow (API).`);
+      out[key] = wrapped.value;
+      for (const [child, value] of Object.entries(wrapped.values)) {
+        const path = `${key}.${child}`;
+        if (Object.hasOwn(out, path)) continue;
+        out[path] = value;
+        schedule(path);
+      }
+    }
+  }
   return { ...out };
 }
 

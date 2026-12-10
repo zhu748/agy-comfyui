@@ -515,7 +515,7 @@ function buildManualCommands(info: LocalInstallInfo, branch: string, commit?: st
   return [
     `下载并解压 ${UPDATE_REPO_URL}/archive/${commit ?? `refs/heads/${encodeURIComponent(branch)}`}.zip`,
     info.installMode === "managed"
-      ? `先退出 Antigravity 并从其他目录执行 node "${path.join(info.pluginRoot, "scripts", "windows", "manage.mjs")}" uninstall，再在新解压目录运行 .\\Install.ps1${info.receiptSidecar ? " -WithSidecar" : ""}，随后重载 Antigravity`
+      ? `先退出 Antigravity 并从其他目录执行 node "${path.join(info.pluginRoot, "scripts", "windows", "manage.mjs")}" uninstall --require-enabled（若旧管理脚本不支持或插件停用，请停止），再在新解压目录运行 .\\Install.ps1${info.receiptSidecar ? " -WithSidecar" : ""}，随后重载 Antigravity`
       : `将新版本目录覆盖插件目录后重载 Antigravity`,
   ];
 }
@@ -997,9 +997,9 @@ async function applyCheckedUpdate(options: UpdateOptions, root: string): Promise
           previousSha: info.localCommitSha,
           newSha: check.remoteCommitSha,
           newBuildKind:check.remoteBuildKind,
-          message,
+          message: message + " 停用或状态不明时不要重装；旧管理器若不支持 --require-enabled，请保留原安装。",
           manualCommands: [
-            `node "${path.join(info.pluginRoot, "scripts", "windows", "manage.mjs")}" uninstall`,
+            `node "${path.join(info.pluginRoot, "scripts", "windows", "manage.mjs")}" uninstall --require-enabled`,
             `node "${path.join(stagedPersistent, "scripts", "windows", "manage.mjs")}" install${info.receiptSidecar ? " --with-sidecar" : ""}`,
           ],
         };
@@ -1050,11 +1050,17 @@ async function applyCheckedUpdate(options: UpdateOptions, root: string): Promise
         if (checked.installed !== true || checked.version !== info.currentVersion || checked.integrity !== "verified") {
           throw Error("无法核验当前受管版本，未卸载。");
         }
+        // Removing then installing a disabled plugin enables it in AGY, even
+        // when the exact same receipt is restored on rollback. A file update
+        // does not authorize changing the operator's enablement preference.
+        if (checked.pluginEnabled !== true)
+          throw Error("当前插件已停用或无法确认启用状态；重装可能自动启用，未卸载或更新。要保持停用请保留现有安装。");
+        const uninstallFlags = checked.canRequireEnabledForUninstall === true ? ["--require-enabled"] : [];
         const updatesRoot = path.join(options.dataDir || path.join(os.homedir(), ".gemini", "agy-comfyui"), "updates");
         const backup = snapshotManagedInstall(info.pluginRoot, updatesRoot);
         const common = { env: extraEnv, encoding: "utf8" as const, timeout: 120000, windowsHide: true };
         const cleanupWarning = managedHandoff(backup, () => {
-          execFileSync(process.execPath, [oldManage, "uninstall"], { ...common, cwd: stageDir });
+          execFileSync(process.execPath, [oldManage, "uninstall", ...uninstallFlags], { ...common, cwd: stageDir });
           execFileSync(process.execPath, [newManage, "install", ...sidecarFlag], { ...common, cwd: stageDir });
         }, () => {
           const rows = JSON.parse(execFileSync(agyCli, ["plugin", "list", "--json"], { ...common, cwd: stageDir }));

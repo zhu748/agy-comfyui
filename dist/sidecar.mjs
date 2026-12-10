@@ -12567,7 +12567,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
       const flight = this.submitFlights.get(key);
       if (flight) {
         if (flight.signature !== sig2) throw Error("Idempotency key conflict.");
-        return clone(await flight.promise);
+        return clone(await waitForCaller(flight.promise, signal));
       }
       const mapped = this.keys.get(key);
       if (mapped) {
@@ -12588,11 +12588,12 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
   }
   async submit(input, sig2, signal) {
     const target = this.base;
+    const admission = AbortSignal.any(signal ? [this.shutdownAdmission.signal, this.recoveryAbort.signal, signal] : [this.shutdownAdmission.signal, this.recoveryAbort.signal]);
     const classes = [...new Set(Object.values(input.workflow).map((n) => n.class_type))];
     for (let i = 0; i < classes.length; i += 4) {
       await Promise.all(
         classes.slice(i, i + 4).map(async (name) => {
-          const part = await this.listNodes(name, signal);
+          const part = await this.listNodes(name, admission);
           const def = isObj(part) && Object.hasOwn(part, name) ? part[name] : void 0;
           if (!isObj(def)) throw Error("Missing local ComfyUI node: " + safeError(name));
           if (def.api_node === true || def.is_api_node === true || /^comfy_api_nodes(?:\.|$)/.test(String(def.python_module ?? "")))
@@ -12600,11 +12601,11 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
         })
       );
     }
-    signal?.throwIfAborted();
+    admission.throwIfAborted();
     if (this.base !== target) throw Error("ComfyUI endpoint changed; nothing was submitted.");
-    await this.ensureWs();
+    await waitForCaller(this.ensureWs(), admission);
     this.enforceOpen();
-    signal?.throwIfAborted();
+    admission.throwIfAborted();
     if (this.base !== target) throw Error("ComfyUI endpoint changed; nothing was submitted.");
     if (this.jobs.size + this.reserving >= 1e3 || [...this.jobs.values()].filter((s2) => active(s2) && s2.job.status !== "unknown").length + this.reserving >= 64)
       throw Error("Studio job quota reached (1,000 stored or 64 active).");
@@ -12650,8 +12651,8 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     this.index(s);
     this.pendingHttp.add(id);
     try {
-      if (this.closed || this.shutdownAdmission.signal.aborted || this.base !== target || signal?.aborted) {
-        if (signal?.aborted) delete s.notificationTag;
+      if (this.closed || admission.aborted || this.base !== target) {
+        delete s.notificationTag;
         this.setTerminal(s, "failed", "Request stopped before dispatch; no workflow was submitted.");
         await this.save(s).catch(() => {
         });
@@ -13232,7 +13233,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     if (done(s.job.status)) return clone(s.job);
     this.enforceOpen();
     const running = this.cancelFlights.get(id);
-    if (running) return clone(await running);
+    if (running) return clone(await waitForCaller(running, signal));
     const admission = this.shutdownAdmission.signal;
     const cancel = this.cancelOnce(s, signal ? AbortSignal.any([signal, admission]) : admission);
     this.cancelFlights.set(id, cancel);
@@ -13763,6 +13764,17 @@ var defaults = {
   waitTimeoutMs: 45e3,
   notificationMode: "off"
 };
+function activeClaim(state, id, claimId) {
+  const claim = state.claims?.[id];
+  return claim && claim.id === claimId && state.delivered[id] === "claimed" ? claim : void 0;
+}
+function resolvedClaim(state, id, disposition) {
+  const delivered = { ...state.delivered }, claims = { ...state.claims };
+  delete claims[id];
+  if (disposition) delivered[id] = disposition;
+  else delete delivered[id];
+  return { claims, delivered };
+}
 var safeURL = loopbackBase;
 function sig(signal, fn) {
   if (signal?.aborted) throw Error("\u5DF2\u53D6\u6D88\u7B49\u5F85\u3002");
@@ -14270,24 +14282,24 @@ var Runtime = class {
           if (this.closing || signal?.aborted) return null;
           const claimId = fresh();
           const reservation = { id: claimId, tag: armedMode, at: Date.now() };
-          const claims = s.state.claims ??= {};
-          claims[id] = reservation;
-          s.state.delivered[id] = "claimed";
+          let saved = false;
           try {
-            await this.persist(s);
+            await this.persist(s, (current) => {
+              if (this.closing || signal?.aborted || current.delivered[id] || !this.validDelivery(s, policy, armedMode, id)) return;
+              saved = true;
+              return {
+                claims: { ...current.claims, [id]: reservation },
+                delivered: { ...current.delivered, [id]: "claimed" }
+              };
+            });
           } catch {
-            delete s.state.delivered[id];
-            delete claims[id];
             break;
           }
+          if (!saved) continue;
           if (this.closing || signal?.aborted) {
-            delete s.state.delivered[id];
-            delete claims[id];
             try {
-              await this.persist(s);
+              await this.persist(s, (current) => activeClaim(current, id, claimId) ? resolvedClaim(current, id) : void 0);
             } catch {
-              claims[id] = reservation;
-              s.state.delivered[id] = "claimed";
               return null;
             }
             this.bump(s, true);
@@ -14321,7 +14333,9 @@ var Runtime = class {
     const before = this.noticeSeq;
     await locked();
     if (result) return result;
+    if (this.closing || signal?.aborted) return { notice: null };
     if (before === this.noticeSeq) await wseq(this.bus, 15e3, signal);
+    if (this.closing || signal?.aborted) return { notice: null };
     await locked();
     return result || { notice: null };
   }
@@ -14375,32 +14389,37 @@ var Runtime = class {
         };
       }
       case "internal_check_notice": {
-        const c = s.state.claims?.[a.jobId];
-        if (!c || c.id !== a.claimId || s.state.delivered[a.jobId] !== "claimed") return { allowed: false };
+        if (!activeClaim(s.state, a.jobId, a.claimId)) return { allowed: false };
         const p = await policyFor(s.dir);
+        const c = activeClaim(s.state, a.jobId, a.claimId);
+        if (!c || this.closing || signal?.aborted) return { allowed: false };
         if (this.validDelivery(s, p, c.tag, a.jobId)) return { allowed: true };
-        s.state.delivered[a.jobId] = "suppressed-after-revoke";
-        delete s.state.claims[a.jobId];
-        await this.persist(s);
-        this.bump(s);
+        let suppressed = false;
+        await this.persist(s, (current) => {
+          if (!activeClaim(current, a.jobId, a.claimId)) return;
+          suppressed = true;
+          return resolvedClaim(current, a.jobId, "suppressed-after-revoke");
+        });
+        if (suppressed) this.bump(s);
         return { allowed: false };
       }
       case "internal_notice_receipt": {
-        const c = s.state.claims?.[a.jobId];
-        if (!c || c.id !== a.claimId || s.state.delivered[a.jobId] !== "claimed") return { ok: false };
-        delete s.state.claims[a.jobId];
-        s.state.delivered[a.jobId] = a.delivered ? "accepted-by-agentapi" : "failed-or-uncertain";
-        if (!a.delivered && [
-          "project-mismatch",
-          "agentapi-missing",
-          "host-refused",
-          "timeout-or-interrupted",
-          "route-unavailable"
-        ].includes(a.reason))
-          (s.state.deliveryReasons ??= {})[a.jobId] = a.reason;
-        await this.persist(s);
-        this.bump(s);
-        return { ok: true };
+        let committed = false;
+        await this.persist(s, (current) => {
+          if (!activeClaim(current, a.jobId, a.claimId)) return;
+          committed = true;
+          const patch = resolvedClaim(current, a.jobId, a.delivered ? "accepted-by-agentapi" : "failed-or-uncertain");
+          if (!a.delivered && [
+            "project-mismatch",
+            "agentapi-missing",
+            "host-refused",
+            "timeout-or-interrupted",
+            "route-unavailable"
+          ].includes(a.reason)) patch.deliveryReasons = { ...current.deliveryReasons, [a.jobId]: a.reason };
+          return patch;
+        });
+        if (committed) this.bump(s);
+        return { ok: committed };
       }
       case "snapshot":
         return a.internalRevisionOnly === true ? this.snapshotRevision(s) : this.snapshot(s);
@@ -14832,6 +14851,7 @@ var Runtime = class {
   }
   async closeSessions() {
     this.bus.emit("wake");
+    await this.serial;
     await Promise.allSettled(this.uploads);
     for (const v of this.sessions.values()) {
       const s = await v.catch(() => null);
@@ -15224,6 +15244,22 @@ var MAX_PREVIEW_METADATA_BYTES = 64 * 1024;
 var MAX_BINARY_TEXT_READ_BYTES = TEXT_OUTPUT_LIMITS.maxUnits * 3 + 4;
 var promptIdPattern = /^[A-Za-z0-9_-]{1,128}$/;
 var validNodeStates = /* @__PURE__ */ new Set(["pending", "running", "finished", "error"]);
+var booleanServerFeatures = [
+  "supports_preview_metadata",
+  "supports_progress_text_metadata",
+  "supports_model_type_tags",
+  "node_replacements",
+  "assets"
+];
+function projectServerFeatures(data) {
+  const features = {};
+  for (const key of booleanServerFeatures) if (typeof data[key] === "boolean") features[key] = data[key];
+  if (typeof data.max_upload_size === "number" && Number.isSafeInteger(data.max_upload_size) && data.max_upload_size > 0)
+    features.max_upload_size = data.max_upload_size;
+  if (typeof data.server_boot_id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(data.server_boot_id))
+    features.server_boot_id = data.server_boot_id;
+  return features;
+}
 function readBinaryId(frame, offset, limit) {
   if (frame.length - offset < 4) return;
   const length = frame.readUInt32BE(offset);
@@ -15342,7 +15378,7 @@ var ComfyWsMonitor = class extends EventEmitter5 {
       lastEventAt: this.lastEventAt,
       lastError: this.lastError,
       reconnectAttempt: this.reconnectAttempt,
-      serverFeatures: this.serverFeatures
+      serverFeatures: this.serverFeatures ? { ...this.serverFeatures } : void 0
     };
   }
   setEndpoint(httpUrl, allowRemote = this.allowRemote) {
@@ -15616,8 +15652,8 @@ var ComfyWsMonitor = class extends EventEmitter5 {
     const timestamp = typeof data.timestamp === "number" && Number.isFinite(data.timestamp) ? data.timestamp : void 0;
     switch (type) {
       case "feature_flags":
-        this.serverFeatures = data;
-        this.emit("feature_flags", data);
+        this.serverFeatures = projectServerFeatures(data);
+        this.emit("feature_flags", { ...this.serverFeatures });
         break;
       case "status": {
         const sid = typeof data.sid === "string" ? data.sid : void 0;
@@ -16002,6 +16038,10 @@ var PluginStore = class {
     return Object.values(this.state.workflows).sort(
       (a, b) => b.updatedAt.localeCompare(a.updatedAt)
     );
+  }
+  /** Snapshot-only namespace check. No name fallback, I/O, graph read, or mutation. */
+  hasExactWorkflowId(exactId) {
+    return Object.hasOwn(this.state.workflows, exactId) && this.state.workflows[exactId].id === exactId;
   }
   getWorkflow(idOrName, editable = false) {
     if (Object.hasOwn(this.state.workflows, idOrName)) {
@@ -16665,6 +16705,7 @@ var ComfySidecarDaemon = class {
   batches;
   agentApiBin;
   reconcileIntervalMs;
+  staleRecoveryMs;
   pollTimer = null;
   lastRecovery = 0;
   noticeCursor = 0;
@@ -16692,6 +16733,7 @@ var ComfySidecarDaemon = class {
     this.batches = new ManagedBatches(this.store, this.jobManager, this.client, this.ws);
     this.agentApiBin = options.agentApiBin || process.env.AGY_COMFYUI_AGENTAPI_BIN || "agentapi";
     this.reconcileIntervalMs = options.reconcileIntervalMs ?? 5e3;
+    this.staleRecoveryMs = options.staleRecoveryMs ?? 15e3;
     this.jobManager.on("job_completed", (job) => {
       void this.handleTerminalJob(job).catch(
         () => logger.warn("sidecar", "Could not record notification; no untracked delivery attempted.")
@@ -16811,14 +16853,14 @@ var ComfySidecarDaemon = class {
       const endpoint = this.client.getBaseUrl();
       const ownClient = this.ws.getClientId();
       for (const j of jobs) {
-        if (j.status !== "running" && j.status !== "queued" || j.comfyUrl && j.comfyUrl !== endpoint || j.clientId === ownClient) continue;
+        if (j.status !== "running" && j.status !== "queued" || j.comfyUrl && j.comfyUrl !== endpoint || j.clientId === ownClient && !j.managedBatchId) continue;
         activeIds.add(j.id);
         const hash = JSON.stringify([j.status, j.progress, j.preview?.updatedAt]), old = this.observed.get(j.id);
         if (!old || old.hash !== hash) this.observed.set(j.id, { hash, at: now });
-        else if (now - old.at > 15e3) needsRecovery = true;
+        else if (now - old.at > this.staleRecoveryMs) needsRecovery = true;
       }
       for (const id of this.observed.keys()) if (!activeIds.has(id)) this.observed.delete(id);
-      if (!this.recovering && now - this.lastRecovery > 15e3 && needsRecovery) {
+      if (!this.recovering && now - this.lastRecovery > this.staleRecoveryMs && needsRecovery) {
         this.recovering = true;
         this.lastRecovery = now;
         void this.jobManager.reconcileActiveJobs().catch(() => {

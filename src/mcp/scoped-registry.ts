@@ -1,4 +1,4 @@
-import { decodeWorkflowHandle,historicId,intersectWorkflowIds,qualifyWorkflowReply } from '../merged/workflow-identity.js';
+import { decodeWorkflowHandle,historicId,intersectWorkflowIds,qualifyWorkflowReply,replyWorkflowReferences } from '../merged/workflow-identity.js';
 // One upstream MCP catalog. Previous data stays in its original directories, and
 // is projected in-place only after possession of a valid capability is proven.
 import { createHash, randomUUID } from 'node:crypto';
@@ -126,6 +126,14 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
   const instance=randomUUID();
   const visibleNativeJob=(id:string)=>{const j=ctx.store.getJob(id);if(!visibleJob(j)) throw Error('当前上下文没有此任务');return j!;};
   const callback=async(k:string,a:Obj,e:Extra)=>{const t=handlers.get(k);if(!t)throw Error('操作不可用：'+k);return t.cb(t.schema.parse(a),e);};
+  function legacyWorkflowIntersection(ids:string[],key:string,signal:AbortSignal){
+    return intersectWorkflowIds(ids,async offset=>{
+      const page=await broker.call('list_workflows',{sessionKey:key,offset,limit:250},signal);
+      return {workflows:page.workflows,total:page.total};
+    });
+  }
+  const uncertainIdentity=()=>text({code:'WORKFLOW_IDENTITY_UNAVAILABLE',submitted:false,
+    error:'已关联的旧工作区未能核对这个模板 ID。请使用已知来源的 native: 或 legacy: 限定 ID，或恢复旧工作区后重查；没有执行操作。'},true);
   function publish(k:string,config:Obj,handler:Handler,hidden=false,publicSchema?:Shape){
     const full='comfyui_'+k; const input=config.inputSchema as Shape;
     if(!hidden) {
@@ -294,13 +302,10 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
           // If collision evidence is unavailable, an exact native handle
           // still describes the provenance of this recovered record.
           const workflowId=job?.workflowId;
-          if(key&&job&&historicId(workflowId)){
-            let qualify=legacyUnavailable;
-            if(!qualify)try{
-              const overlap=await intersectWorkflowIds([workflowId],async offset=>{
-                const page=await broker.call('list_workflows',{sessionKey:key,offset,limit:250},e.signal);
-                return {workflows:page.workflows,total:page.total};
-              });
+          if(job&&historicId(workflowId)){
+            let qualify=legacyUnavailable||!ctx.store.hasExactWorkflowId(workflowId);
+            if(key&&!qualify)try{
+              const overlap=await legacyWorkflowIntersection([workflowId],key,e.signal);
               qualify=overlap.has(workflowId);
             }catch{e.signal.throwIfAborted();qualify=true;}
             e.signal.throwIfAborted();
@@ -318,7 +323,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
           const job=projectJob(old.job);
           if(historicId(job.workflowId)){
             ctx.store.syncIfModifiedExternally();
-            if(ctx.store.getWorkflow(job.workflowId)?.id===job.workflowId)job.workflowId='legacy:'+job.workflowId;
+            if(ctx.store.hasExactWorkflowId(job.workflowId))job.workflowId='legacy:'+job.workflowId;
           }
           return text({found:true,jobIds:[job.id],job,
             ...(old.job.status==='submitting'||old.job.status==='unknown'?{pendingConfirmation:true}:{})});
@@ -335,15 +340,14 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
           // A historical-looking ID is native here only if it is an exact
           // native record, not a name match. Preserve explicit disambiguation
           // for old and native stores linked into the same authorized view.
-          if(ctx.store.getWorkflow(id)?.id!==id)
+          if(!ctx.store.hasExactWorkflowId(id))
             return handle?.origin==='native'
               ? edgeVariantRefusal('WORKFLOW_EDGE_VARIANT_SOURCE_UNAVAILABLE','指定的原生模板不存在。未保存或提交。')
               : edgeVariantLegacy();
           if(!handle&&key){
-            const overlap=await intersectWorkflowIds([id],async offset=>{
-              const page=await broker.call('list_workflows',{sessionKey:key,offset,limit:250},e.signal);
-              return {workflows:page.workflows,total:page.total};
-            });
+            let overlap:Set<string>;
+            try{overlap=await legacyWorkflowIntersection([id],key,e.signal);}
+            catch{e.signal.throwIfAborted();return uncertainIdentity();}
             if(overlap.has(id))
               return edgeVariantRefusal('WORKFLOW_EDGE_VARIANT_AMBIGUOUS_SOURCE',
                 '此 ID 同时指向两个已授权来源；请使用 native: 限定的模板并保留原生预览凭证。未保存或提交。');
@@ -358,26 +362,27 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       const keyArgs=(a:Obj)=>({...a,sessionKey:requiredKey(key)});
       const privateCall=(name:ToolName,args:Obj)=>callScoped(broker,name,keyArgs(keep(args)),e);
       ctx.store.syncIfModifiedExternally();
-      // Typically no source query at all: native slugs rarely match a legacy UUID. Only the
-      // explicitly linked key is ever consulted; a distinct view learns nothing about it.
-      const collisions=()=>key?intersectWorkflowIds(ctx.store.listWorkflows().map(w=>w.id),async offset=>{
-        const x=await broker.call('list_workflows',{sessionKey:key,offset,limit:250},e.signal);
-        return {workflows:x.workflows,total:x.total};
-      }):Promise.resolve(new Set<string>());
-      let overlap=await collisions();
       const rawId=raw.workflowId??raw.id, h=decodeWorkflowHandle(rawId),fid=h?.id??rawId;
       if(raw.workflowId!==undefined && raw.id!==undefined && raw.workflowId!==raw.id)throw Error('工作流标识不一致；未执行。');
-      if(!h && typeof fid==='string' && overlap.has(fid))throw Error('该工作流 ID 在两个已授权的来源中都存在。请从当前工作流列表选择带 native: 或 legacy: 的精确 ID；未执行。');
+      // Only a bare historical ID present in the native store can be an
+      // ambiguous input. Queue/settings calls and exact namespace handles do
+      // not depend on the health of an unrelated legacy workflow index.
+      if(key&&!h&&historicId(fid)&&ctx.store.hasExactWorkflowId(fid)){
+        let overlap:Set<string>;
+        try{overlap=await legacyWorkflowIntersection([fid],key,e.signal);}
+        catch{e.signal.throwIfAborted();return uncertainIdentity();}
+        if(overlap.has(fid))throw Error('该工作流 ID 在两个已授权的来源中都存在。请从当前工作流列表选择带 native: 或 legacy: 的精确 ID；未执行。');
+      }
       if(h){
         if(h.origin==='legacy')requiredKey(key);
         const pinned = raw.expectedWorkflowUpdatedAt !== undefined && (k==='run_workflow'||k==='validate_workflow'||k==='get_workflow'||k==='delete_workflow'||
           k==='ui_workflow_action' && (raw.action==='run'||raw.action==='validate'||raw.action==='read_editor'||raw.action==='update_params'||raw.action==='delete'));
         // A pinned native callback owns precise stale errors and, for submissions,
         // replay of an existing receipt even after the template was removed.
-        if(h.origin==='native' && !pinned && ctx.store.getWorkflow(fid)?.id!==fid)throw Error('当前原生工作流不存在。');
+        if(h.origin==='native' && !pinned && !ctx.store.hasExactWorkflowId(fid))throw Error('当前原生工作流不存在。');
         raw={...raw,...(raw.workflowId!==undefined?{workflowId:fid}:{}),...(raw.id!==undefined?{id:fid}:{})};
       }
-      const isPrivateFlow=h?h.origin==='legacy':legacyFlow(fid) && ctx.store.getWorkflow(fid)?.id!==fid;
+      const isPrivateFlow=h?h.origin==='legacy':legacyFlow(fid) && !ctx.store.hasExactWorkflowId(fid);
       const targetPrivate=isPrivateFlow||legacyJob(raw.jobId)||!!parseAsset(raw.assetId);
       const dispatch=async():Promise<CallToolResult>=>{
       if(targetPrivate && unsupportedLegacyRead())return legacyReadError();
@@ -390,7 +395,12 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
         // Older engines used independent per-workspace key namespaces. Once a studio
         // links one, never turn an ambiguous replay into an extra submission.
         const foreign=targetPrivate?await findSubmission(ctx.store.paths.dataDir,scope.contextId,raw.idempotencyKey):
-          (await broker.call('find_submission',{sessionKey:key,idempotencyKey:raw.idempotencyKey},e.signal)).found;
+          await broker.call('find_submission',{sessionKey:key,idempotencyKey:raw.idempotencyKey},e.signal).then(read=>{
+            if(typeof read?.found!=='boolean'||(read.found&&!legacyJob(read.job?.id)))
+              throw Error('未能核对旧工作区的幂等键；请保留原键，未再次提交。');
+            return read.found;
+          });
+        e.signal.throwIfAborted();
         if(foreign)throw Error('此幂等键在另一份已授权记录中已使用。请用 find_submission 查看原任务；未再提交。');
       }
       if(targetPrivate && ((k==='validate_workflow'||k==='ui_workflow_action'&&raw.action==='validate') && (raw.batchCount??1)>1 || raw.loadArea!==undefined || raw.outputNodes || raw.managedBatch || raw.startPaused || raw.seedStrategy || raw.seedKey || raw.front || raw.paramOverrides))throw Error('已恢复的旧流程请导入当前工作流库后再使用增强运行选项。');
@@ -631,8 +641,31 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
           }
         }catch{/* A watch grant failure must not turn a committed submission into a tool failure. */}
       }
-      if(key && (k==='import_workflow' || k==='control' && raw.action==='sync_userdata_workflows' || k==='ui_workflow_action' && ['import_json','import_zip','import_comfy_userdata','sync_all_comfy_userdata'].includes(raw.action)))overlap=await collisions();
-      return qualifyWorkflowReply(result,overlap);
+      const refs=replyWorkflowReferences(result),qualified=new Set<string>(),references:string[]=[];
+      for(const id of refs.native){
+        // A receipt can point at a template deleted by this very dispatch,
+        // or an archived job can outlive its template. Its ID must not route
+        // to a legacy template that happens to still exist under the same ID.
+        if(!ctx.store.hasExactWorkflowId(id))qualified.add(id);
+        else if(key&&!refs.legacy.has(id))references.push(id);
+      }
+      for(const id of refs.legacy)if(ctx.store.hasExactWorkflowId(id))qualified.add(id);
+      if(!key||!references.length)return qualifyWorkflowReply(result,qualified);
+      // Namespace decoration happens after dispatch. A failing optional read
+      // must not turn a saved template or accepted job into an apparent
+      // failed operation. Emit known-provenance handles if overlap is unknown.
+      const projection=AbortSignal.any([e.signal,AbortSignal.timeout(2500)]);
+      let stop:()=>void=()=>{};
+      const deadline=new Promise<never>((_,reject)=>{
+        stop=()=>reject(projection.reason);
+        projection.addEventListener('abort',stop,{once:true});
+        if(projection.aborted)stop();
+      });
+      try{
+        const overlap=await Promise.race([legacyWorkflowIntersection(references,key,projection),deadline]);
+        return qualifyWorkflowReply(result,new Set([...qualified,...overlap]));
+      }catch{return qualifyWorkflowReply(result,new Set([...qualified,...references]));}
+      finally{projection.removeEventListener('abort',stop);}
 
     });
   }

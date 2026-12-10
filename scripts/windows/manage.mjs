@@ -322,6 +322,7 @@ async function inspect() {
             hostRegistration: current.hostRegistration ? "recognized" : "unconfirmed",
             pluginEnabled: current.pluginEnabled,
             hostEnabled: "not-read",
+            canRequireEnabledForUninstall: true,
           }
         : { installed: false },
       null,
@@ -329,9 +330,11 @@ async function inspect() {
     ),
   );
 }
-async function uninstall(checkOnly) {
+async function uninstall(checkOnly, requireEnabled) {
   const current = await readInstalled();
   if (!current) fail("This managed plugin is not installed.");
+  if (requireEnabled && current.pluginEnabled !== true)
+    fail("Plugin is disabled or its enablement is unknown; refusing update uninstall. Nothing changed.");
   const pkg = await manifest(source);
   // v2 marker also prevents the already-shipped v1 uninstaller from deleting this version.
   if (current.version !== pkg.version || current.marker !== marker)
@@ -522,7 +525,7 @@ try {
     validate: ["--with-sidecar"],
     inspect: [],
     "cli-path": [],
-    uninstall: ["--check-only"],
+    uninstall: ["--check-only", "--require-enabled"],
   };
   if (
     !Object.hasOwn(allowed, action) ||
@@ -530,7 +533,7 @@ try {
     args.some((x) => !allowed[action].includes(x))
   )
     fail(
-      "Usage: manage.mjs inspect | cli-path | validate [--with-sidecar] | install [--with-sidecar] [--check-only] | uninstall [--check-only]",
+      "Usage: manage.mjs inspect | cli-path | validate [--with-sidecar] | install [--with-sidecar] [--check-only] | uninstall [--check-only] [--require-enabled]",
     );
   const checkOnly = args.includes("--check-only"),
     sidecar = args.includes("--with-sidecar");
@@ -538,7 +541,7 @@ try {
   else if (action === "inspect") await inspect();
   else if (action === "validate") await install({ sidecar, validateOnly: true });
   else {
-    const operation = () => (action === "install" ? install({ sidecar, checkOnly }) : uninstall(checkOnly));
+    const operation = () => (action === "install" ? install({ sidecar, checkOnly }) : uninstall(checkOnly, args.includes("--require-enabled")));
     if (checkOnly) await operation();
     else await exclusive(operation);
   }

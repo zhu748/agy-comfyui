@@ -10,6 +10,7 @@ import type { ToolName } from '../scoped/service/common.js';
 import { definitions } from '../scoped/contracts.js';
 import type { ScopedCallContext } from '../mcp/scoped-calls.js';
 import { projectJob, parseAsset } from './projection.js';
+import { wholeLegacyMedia } from './legacy-media.js';
 type Obj=Record<string,any>;
 const uuid=/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const result=(payload: Obj):CallToolResult=>({content:[{type:'text',text:JSON.stringify(payload,(k,v)=>k==='dataUrl'||k==='base64'?'[see structuredContent]':v)}],structuredContent:payload});
@@ -26,13 +27,12 @@ export async function guardedUiAction(k:string,a:Obj,sessionKey:string,broker:Br
       // complete small asset in one reply or leave it as a catalog reference;
       // equal lengths and MIME types cannot prove two slices share bytes.
       const limit=384*1024;
-      const p=await call('get_media',{jobId,outputId:asset.outputId,offset:0,limit});
-      if(!Number.isSafeInteger(p.total)||p.total<=0||p.offset!==0||
-        typeof p.mime!=='string'||!imageOrMedia.test(p.mime))throw Error('无效的媒体片段。');
-      if(p.total>limit)return result({tooLargeForInline:true,sizeBytes:p.total,mimeType:p.mime});
-      if(p.nextOffset!==undefined||typeof p.data!=='string'||Buffer.from(p.data,'base64').length!==p.total)
+      const p=wholeLegacyMedia(await call('get_media',{jobId,outputId:asset.outputId,offset:0,limit}),limit);
+      extra.signal.throwIfAborted();
+      if(p.kind==='invalid'||!imageOrMedia.test(p.kind==='complete'?p.media.mime:p.mime))
         throw Error('无效的媒体片段。');
-      return result({mimeType:p.mime,sizeBytes:p.total,dataUrl:'data:'+p.mime+';base64,'+p.data});
+      if(p.kind==='too_large')return result({tooLargeForInline:true,sizeBytes:p.total,mimeType:p.mime});
+      return result({mimeType:p.media.mime,sizeBytes:p.media.total,dataUrl:'data:'+p.media.mime+';base64,'+p.media.data});
     }
     const cap=650*1024;let pos=0, total=0, mime='',frame:string|undefined;const bufs:Buffer[]=[];
     while(pos===0 || pos<total){

@@ -128,6 +128,9 @@ test('release device controls: no unbound or stale confirmation, and affirmative
     await f.getByRole('button',{name:open,exact:true}).click();
     await f.getByRole('button',{name:confirm,exact:true}).click();
     await f.getByRole('dialog').waitFor({state:'hidden'});
+    // Closing the iframe dialog precedes delivery of postMessage to the
+    // parent. Observe host dispatch, not just the local render transition.
+    await t.waitFor(() => assert.equal(actions().length, before + 1));
     assert.deepEqual(actions().slice(before).map(c=>c.arguments),[{action,confirm:true,expectedComfyUrl:a}]);
   }
   assert.deepEqual(errors,[]);

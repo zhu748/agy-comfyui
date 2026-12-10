@@ -18,6 +18,23 @@ const MAX_PREVIEW_METADATA_BYTES = 64 * 1024;
 const MAX_BINARY_TEXT_READ_BYTES = TEXT_OUTPUT_LIMITS.maxUnits * 3 + 4;
 const promptIdPattern = /^[A-Za-z0-9_-]{1,128}$/;
 const validNodeStates = new Set(["pending", "running", "finished", "error"]);
+const booleanServerFeatures = [
+  "supports_preview_metadata", "supports_progress_text_metadata",
+  "supports_model_type_tags", "node_replacements", "assets",
+] as const;
+
+// This state is transferred in every Studio connection snapshot and written
+// in every sidecar heartbeat. ComfyUI also echoes arbitrary deployment
+// feature flags, which are neither protocol evidence nor connection telemetry.
+function projectServerFeatures(data: Record<string, unknown>) {
+  const features: Record<string, unknown> = {};
+  for (const key of booleanServerFeatures) if (typeof data[key] === "boolean") features[key] = data[key];
+  if (typeof data.max_upload_size === "number" && Number.isSafeInteger(data.max_upload_size) && data.max_upload_size > 0)
+    features.max_upload_size = data.max_upload_size;
+  if (typeof data.server_boot_id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(data.server_boot_id))
+    features.server_boot_id = data.server_boot_id;
+  return features;
+}
 
 function readBinaryId(frame: Buffer, offset: number, limit: number) {
   if (frame.length - offset < 4) return;
@@ -224,7 +241,7 @@ export class ComfyWsMonitor extends EventEmitter {
       lastEventAt: this.lastEventAt,
       lastError: this.lastError,
       reconnectAttempt: this.reconnectAttempt,
-      serverFeatures: this.serverFeatures,
+      serverFeatures: this.serverFeatures ? { ...this.serverFeatures } : undefined,
     };
   }
 
@@ -549,8 +566,8 @@ export class ComfyWsMonitor extends EventEmitter {
 
     switch (type) {
       case "feature_flags":
-        this.serverFeatures = data;
-        this.emit("feature_flags", data);
+        this.serverFeatures = projectServerFeatures(data);
+        this.emit("feature_flags", { ...this.serverFeatures });
         break;
 
       case "status": {

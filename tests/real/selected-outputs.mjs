@@ -6,6 +6,7 @@ import { once } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import net from 'node:net';
 import { nestedInvertCanvas, assertNestedGraph } from './nested-invert-fixture.mjs';
+import { mixedSelectorsCpu } from './fresh18-mixed-selectors.mjs';
 import { multiOutputCpu } from './fresh17-multi-output.mjs';
 import { assertScopedCanvasWidths } from './fresh17-virtual-scope.mjs';
 import os from 'node:os';
@@ -659,6 +660,7 @@ try {
     }
     console.log('PASS real linked Studio and canonical MCP: full small PNG ('+sizes[0]+' B) equals /view; large PNG ('+sizes[1]+' B) and short/unpinned ranges return no partial data.');
   } finally { await linked.close(); }
+  await mixedSelectorsCpu({ call, read, endpoint, imageScript });
   const checkMultiOutputArchive = await multiOutputCpu({ call, read, endpoint, imageScript });
   await stopDevice(); // Range reads must now come from the archive, not an online device.
   const {outputs:clips}=await call('get_outputs',{jobId:clip.id,includeImageBlocks:false});

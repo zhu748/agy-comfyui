@@ -4,6 +4,7 @@ import type { RequestHandlerExtra } from '@modelcontextprotocol/sdk/shared/proto
 import type { Broker } from '../scoped/service/broker.js';
 import { terminal, type ToolName, type Obj } from '../scoped/service/common.js';
 import { definitions } from '../scoped/contracts.js';
+import { wholeLegacyMedia } from '../merged/legacy-media.js';
 function result(o: Obj): CallToolResult {
   let text = JSON.stringify(o, (k, v) =>
     k === 'data' && typeof v === 'string' ? '[分片见 structuredContent.data]' : v,
@@ -133,15 +134,11 @@ export async function callScoped(broker: Broker, k: ToolName, raw: Obj, extra: S
             { sessionKey: a.sessionKey, jobId: a.jobId, outputId: im.id, limit: 320 * 1024 },
             extra.signal,
           );
-          if (
-            media.offset === 0 &&
-            media.nextOffset === undefined &&
-            media.total > 0 &&
-            media.total <= 320 * 1024 &&
-            typeof media.data === 'string' &&
-            typeof media.mime === 'string' &&
-            media.mime.startsWith('image/')
-          ) images.push({ type: 'image', data: media.data, mimeType: media.mime });
+          extra.signal.throwIfAborted();
+          const checked = wholeLegacyMedia(media, 320 * 1024);
+          if (checked.kind === 'complete' && checked.media.mime.startsWith('image/'))
+            images.push({ type: 'image', data: checked.media.data, mimeType: checked.media.mime });
+          else out = {...out, inlineImageUnavailable:true};
         } catch {
           // Archived metadata stays useful even when an optional inline image
           // is gone or the original ComfyUI media endpoint is unavailable.

@@ -520,7 +520,7 @@ describe("GitHub main-branch update detection & self-updater", () => {
         'import fs from "node:fs";',
         'const [cmd] = process.argv.slice(2);',
         `fs.appendFileSync(${JSON.stringify(cwdLog)}, cmd + ":" + process.cwd() + "\\n");`,
-        'if (cmd === "inspect") { console.log(JSON.stringify({ installed: true, version: "0.2.3-beta.1", integrity: "verified" })); }',
+        'if (cmd === "inspect") { console.log(JSON.stringify({ installed: true, version: "0.2.3-beta.1", integrity: "verified", pluginEnabled: true })); }',
         `else if (cmd === "uninstall") { fs.rmSync(${JSON.stringify(pluginDir)}, { recursive: true, force: true }); }`,
       ].join("\n");
       fs.mkdirSync(path.join(pluginDir, "scripts/windows"), { recursive: true });

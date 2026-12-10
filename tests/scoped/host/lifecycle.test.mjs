@@ -443,7 +443,13 @@ for (const legacyVersion of ["0.1.0", "0.1.1", "0.2.0"]) {
         check(wrapper(oldDir, "Install", "-WithSidecar"));
         assert.equal(await version(), legacyVersion);
         const oldState = inspect();
+        // The new manager inspects old receipt formats; component recognition
+        // of those original releases need not meet today's integration contract.
+        assert.ok(["recognized", "unconfirmed"].includes(oldState.hostRegistration));
         assert.deepEqual(oldState, {
+          hostRegistration: oldState.hostRegistration,
+          pluginEnabled: true,
+          canRequireEnabledForUninstall: true,
           installed: true,
           version: legacyVersion,
           sidecarDefinition: true,
@@ -526,6 +532,9 @@ for (const legacyVersion of ["0.1.0", "0.1.1", "0.2.0"]) {
         check(wrapper(newDir, "Install"));
         assert.equal(await version(), currentMeta.version);
         assert.deepEqual(inspect(), {
+          hostRegistration: "recognized",
+          pluginEnabled: true,
+          canRequireEnabledForUninstall: true,
           installed: true,
           version: currentMeta.version,
           sidecarDefinition: false,

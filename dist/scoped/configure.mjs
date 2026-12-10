@@ -1508,6 +1508,10 @@ var PluginStore = class {
       (a, b) => b.updatedAt.localeCompare(a.updatedAt)
     );
   }
+  /** Snapshot-only namespace check. No name fallback, I/O, graph read, or mutation. */
+  hasExactWorkflowId(exactId) {
+    return Object.hasOwn(this.state.workflows, exactId) && this.state.workflows[exactId].id === exactId;
+  }
   getWorkflow(idOrName, editable = !1) {
     if (Object.hasOwn(this.state.workflows, idOrName))
       return editable ? structuredClone(this.state.workflows[idOrName]) : this.state.workflows[idOrName];
@@ -3154,7 +3158,7 @@ function buildManualCommands(info, branch, commit) {
   }
   return info.installMode === "managed" && !isStandardManagedPath(info.pluginRoot) ? ["\u5F53\u524D\u76EE\u5F55\u4E0D\u662F\u672C\u673A\u914D\u7F6E\u4E2D\u7684\u6807\u51C6\u53D7\u7BA1\u5B89\u88C5\uFF1B\u8BF7\u4ECE\u5B9E\u9645\u5B89\u88C5\u76EE\u5F55\u91CD\u65B0\u68C0\u6D4B\uFF0C\u4E0D\u8981\u5728\u6B64\u526F\u672C\u6267\u884C\u53D7\u7BA1\u5378\u8F7D\u3002"] : [
     `\u4E0B\u8F7D\u5E76\u89E3\u538B ${UPDATE_REPO_URL}/archive/${commit ?? `refs/heads/${encodeURIComponent(branch)}`}.zip`,
-    info.installMode === "managed" ? `\u5148\u9000\u51FA Antigravity \u5E76\u4ECE\u5176\u4ED6\u76EE\u5F55\u6267\u884C node "${path12.join(info.pluginRoot, "scripts", "windows", "manage.mjs")}" uninstall\uFF0C\u518D\u5728\u65B0\u89E3\u538B\u76EE\u5F55\u8FD0\u884C .\\Install.ps1${info.receiptSidecar ? " -WithSidecar" : ""}\uFF0C\u968F\u540E\u91CD\u8F7D Antigravity` : "\u5C06\u65B0\u7248\u672C\u76EE\u5F55\u8986\u76D6\u63D2\u4EF6\u76EE\u5F55\u540E\u91CD\u8F7D Antigravity"
+    info.installMode === "managed" ? `\u5148\u9000\u51FA Antigravity \u5E76\u4ECE\u5176\u4ED6\u76EE\u5F55\u6267\u884C node "${path12.join(info.pluginRoot, "scripts", "windows", "manage.mjs")}" uninstall --require-enabled\uFF08\u82E5\u65E7\u7BA1\u7406\u811A\u672C\u4E0D\u652F\u6301\u6216\u63D2\u4EF6\u505C\u7528\uFF0C\u8BF7\u505C\u6B62\uFF09\uFF0C\u518D\u5728\u65B0\u89E3\u538B\u76EE\u5F55\u8FD0\u884C .\\Install.ps1${info.receiptSidecar ? " -WithSidecar" : ""}\uFF0C\u968F\u540E\u91CD\u8F7D Antigravity` : "\u5C06\u65B0\u7248\u672C\u76EE\u5F55\u8986\u76D6\u63D2\u4EF6\u76EE\u5F55\u540E\u91CD\u8F7D Antigravity"
   ];
 }
 async function checkPluginUpdate(options = {}) {
@@ -3471,9 +3475,9 @@ async function applyCheckedUpdate(options, root) {
           previousSha: info.localCommitSha,
           newSha: check.remoteCommitSha,
           newBuildKind: check.remoteBuildKind,
-          message,
+          message: message + " \u505C\u7528\u6216\u72B6\u6001\u4E0D\u660E\u65F6\u4E0D\u8981\u91CD\u88C5\uFF1B\u65E7\u7BA1\u7406\u5668\u82E5\u4E0D\u652F\u6301 --require-enabled\uFF0C\u8BF7\u4FDD\u7559\u539F\u5B89\u88C5\u3002",
           manualCommands: [
-            `node "${path12.join(info.pluginRoot, "scripts", "windows", "manage.mjs")}" uninstall`,
+            `node "${path12.join(info.pluginRoot, "scripts", "windows", "manage.mjs")}" uninstall --require-enabled`,
             `node "${path12.join(stagedPersistent, "scripts", "windows", "manage.mjs")}" install${info.receiptSidecar ? " --with-sidecar" : ""}`
           ]
         };
@@ -3519,8 +3523,10 @@ async function applyCheckedUpdate(options, root) {
         }));
         if (checked.installed !== !0 || checked.version !== info.currentVersion || checked.integrity !== "verified")
           throw Error("\u65E0\u6CD5\u6838\u9A8C\u5F53\u524D\u53D7\u7BA1\u7248\u672C\uFF0C\u672A\u5378\u8F7D\u3002");
-        let updatesRoot = path12.join(options.dataDir || path12.join(os3.homedir(), ".gemini", "agy-comfyui"), "updates"), backup = snapshotManagedInstall(info.pluginRoot, updatesRoot), common = { env: extraEnv, encoding: "utf8", timeout: 12e4, windowsHide: !0 }, cleanupWarning = managedHandoff(backup, () => {
-          execFileSync(process.execPath, [oldManage, "uninstall"], { ...common, cwd: stageDir }), execFileSync(process.execPath, [newManage, "install", ...sidecarFlag], { ...common, cwd: stageDir });
+        if (checked.pluginEnabled !== !0)
+          throw Error("\u5F53\u524D\u63D2\u4EF6\u5DF2\u505C\u7528\u6216\u65E0\u6CD5\u786E\u8BA4\u542F\u7528\u72B6\u6001\uFF1B\u91CD\u88C5\u53EF\u80FD\u81EA\u52A8\u542F\u7528\uFF0C\u672A\u5378\u8F7D\u6216\u66F4\u65B0\u3002\u8981\u4FDD\u6301\u505C\u7528\u8BF7\u4FDD\u7559\u73B0\u6709\u5B89\u88C5\u3002");
+        let uninstallFlags = checked.canRequireEnabledForUninstall === !0 ? ["--require-enabled"] : [], updatesRoot = path12.join(options.dataDir || path12.join(os3.homedir(), ".gemini", "agy-comfyui"), "updates"), backup = snapshotManagedInstall(info.pluginRoot, updatesRoot), common = { env: extraEnv, encoding: "utf8", timeout: 12e4, windowsHide: !0 }, cleanupWarning = managedHandoff(backup, () => {
+          execFileSync(process.execPath, [oldManage, "uninstall", ...uninstallFlags], { ...common, cwd: stageDir }), execFileSync(process.execPath, [newManage, "install", ...sidecarFlag], { ...common, cwd: stageDir });
         }, () => {
           let rows = JSON.parse(execFileSync(agyCli, ["plugin", "list", "--json"], { ...common, cwd: stageDir }));
           return Array.isArray(rows) && !rows.some((row) => String(row?.name).toLowerCase() === UPDATE_REPO_NAME) && !fs12.lstatSync(info.pluginRoot, { throwIfNoEntry: !1 });

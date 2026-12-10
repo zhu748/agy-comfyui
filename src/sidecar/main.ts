@@ -22,6 +22,7 @@ export interface SidecarRuntimeOptions {
   dataDir?: string;
   agentApiBin?: string;
   reconcileIntervalMs?: number;
+  staleRecoveryMs?: number;
 }
 
 export class ComfySidecarDaemon {
@@ -32,6 +33,7 @@ export class ComfySidecarDaemon {
   private batches: ManagedBatches;
   private readonly agentApiBin: string;
   private readonly reconcileIntervalMs: number;
+  private readonly staleRecoveryMs: number;
   private pollTimer: NodeJS.Timeout | null = null;
   private lastRecovery = 0;
   private noticeCursor = 0;
@@ -60,6 +62,7 @@ export class ComfySidecarDaemon {
     this.batches = new ManagedBatches(this.store, this.jobManager, this.client, this.ws);
     this.agentApiBin = options.agentApiBin || process.env.AGY_COMFYUI_AGENTAPI_BIN || "agentapi";
     this.reconcileIntervalMs = options.reconcileIntervalMs ?? 5000;
+    this.staleRecoveryMs = options.staleRecoveryMs ?? 15_000;
 
     this.jobManager.on("job_completed", (job: ComfyJob) => {
       void this.handleTerminalJob(job).catch(() =>
@@ -196,8 +199,9 @@ export class ComfySidecarDaemon {
       const changed = this.storeChanged;
       this.storeChanged = false;
       if (changed || firstPass) this.jobManager.resumePendingAcknowledgements();
-      // A submitting stdio client may have exited; its WS clientId then receives no events.
-      // Reconcile only stale, active foreign work, never poll ComfyUI while idle/healthy.
+      // A submitting stdio client may have exited. Our own managed batch can
+      // also stall when a terminal frame is lost, even on a connected socket.
+      // Keep the read-only fallback limited to stale active work; no idle polling.
       const now = Date.now();
       let needsRecovery = false;
       const activeIds = new Set<string>();
@@ -207,15 +211,16 @@ export class ComfySidecarDaemon {
       const ownClient = this.ws.getClientId();
       for (const j of jobs) {
         if ((j.status !== "running" && j.status !== "queued") ||
-            (j.comfyUrl && j.comfyUrl !== endpoint) || j.clientId === ownClient) continue;
+            (j.comfyUrl && j.comfyUrl !== endpoint) ||
+            (j.clientId === ownClient && !j.managedBatchId)) continue;
         activeIds.add(j.id);
         const hash = JSON.stringify([j.status, j.progress, j.preview?.updatedAt]),
           old = this.observed.get(j.id);
         if (!old || old.hash !== hash) this.observed.set(j.id, { hash, at: now });
-        else if (now - old.at > 15_000) needsRecovery = true;
+        else if (now - old.at > this.staleRecoveryMs) needsRecovery = true;
       }
       for (const id of this.observed.keys()) if (!activeIds.has(id)) this.observed.delete(id);
-      if (!this.recovering && now - this.lastRecovery > 15_000 && needsRecovery) {
+      if (!this.recovering && now - this.lastRecovery > this.staleRecoveryMs && needsRecovery) {
         this.recovering = true;
         this.lastRecovery = now;
         void this.jobManager

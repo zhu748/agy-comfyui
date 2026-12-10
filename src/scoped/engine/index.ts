@@ -810,7 +810,7 @@ export class JobEngine extends EventEmitter {
       const flight = this.submitFlights.get(key);
       if (flight) {
         if (flight.signature !== sig) throw Error('Idempotency key conflict.');
-        return clone(await flight.promise);
+        return clone(await waitForCaller(flight.promise, signal));
       }
       const mapped = this.keys.get(key);
       if (mapped) {
@@ -831,13 +831,16 @@ export class JobEngine extends EventEmitter {
   }
   private async submit(input: RunInput, sig: string, signal?: AbortSignal): Promise<Job> {
     const target = this.base;
+    const admission = AbortSignal.any(signal
+      ? [this.shutdownAdmission.signal, this.recoveryAbort.signal, signal]
+      : [this.shutdownAdmission.signal, this.recoveryAbort.signal]);
     // Installed node catalogs may be tens of MiB. Check only the distinct classes in this
     // specific submission, including retries, with bounded fan-out and no whole-catalog clone.
     const classes = [...new Set(Object.values(input.workflow).map((n) => n.class_type))];
     for (let i = 0; i < classes.length; i += 4) {
       await Promise.all(
         classes.slice(i, i + 4).map(async (name) => {
-          const part = await this.listNodes(name, signal);
+          const part = await this.listNodes(name, admission);
           const def = isObj(part) && Object.hasOwn(part, name) ? part[name] : undefined;
           if (!isObj(def)) throw Error('Missing local ComfyUI node: ' + safeError(name));
           if (
@@ -849,11 +852,11 @@ export class JobEngine extends EventEmitter {
         }),
       );
     }
-    signal?.throwIfAborted();
+    admission.throwIfAborted();
     if (this.base !== target) throw Error('ComfyUI endpoint changed; nothing was submitted.');
-    await this.ensureWs();
+    await waitForCaller(this.ensureWs(), admission);
     this.enforceOpen();
-    signal?.throwIfAborted();
+    admission.throwIfAborted();
     if (this.base !== target) throw Error('ComfyUI endpoint changed; nothing was submitted.');
     if (
       this.jobs.size + this.reserving >= 1000 ||
@@ -906,8 +909,8 @@ export class JobEngine extends EventEmitter {
     this.pendingHttp.add(id);
     try {
       // Write the request identity BEFORE dispatch. A crash or timeout never replays POST /prompt.
-      if (this.closed || this.shutdownAdmission.signal.aborted || this.base !== target || signal?.aborted) {
-        if (signal?.aborted) delete s.notificationTag;
+      if (this.closed || admission.aborted || this.base !== target) {
+        delete s.notificationTag;
         this.setTerminal(s, 'failed', 'Request stopped before dispatch; no workflow was submitted.');
         await this.save(s).catch(() => {});
         return clone(s.job);
@@ -1613,7 +1616,7 @@ export class JobEngine extends EventEmitter {
     if (done(s.job.status)) return clone(s.job);
     this.enforceOpen();
     const running = this.cancelFlights.get(id);
-    if (running) return clone(await running);
+    if (running) return clone(await waitForCaller(running, signal));
     // Closing stops ownership probes and prevents a second (legacy fallback)
     // dispatch, but must not abandon an already-sent cancellation.
     const admission = this.shutdownAdmission.signal;

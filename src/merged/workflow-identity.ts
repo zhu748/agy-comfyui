@@ -1,6 +1,6 @@
-/** Both genuine historical stores may independently contain the same workflow ID. Qualify the
- * public reference only on a real collision in the *already-authorized* pair of stores. Nothing
- * on disk is renamed, and workflow JSON/secret input values are never recursively rewritten. */
+/** Both authorized historical stores may contain the same workflow ID. Qualify a reference on a
+ * known collision, or preserve known provenance when verifying overlap after a successful dispatch
+ * is not possible. Never rename on disk or recursively rewrite workflow JSON/input values. */
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 type Obj=Record<string,any>;
 export type WorkflowOrigin='legacy'|'native';
@@ -15,22 +15,56 @@ export function decodeWorkflowHandle(id:unknown){
 export async function intersectWorkflowIds(ids:string[],list:(offset:number)=>Promise<{workflows:Obj[],total:number}>){
  const possible=new Set(ids.filter(historicId)),found=new Set<string>();
  if(!possible.size)return found;
- let offset=0;
+ const seen=new Set<string>();
+ let offset=0,total:number|undefined;
  do{
    const p=await list(offset);
-   for(const w of p.workflows){if(possible.has(w.id))found.add(w.id);}
+   // Reject an incomplete/moving catalog instead of claiming absence.
+   if(!Array.isArray(p.workflows)||!Number.isSafeInteger(p.total)||p.total<0||p.total>500||
+     (total!==undefined&&total!==p.total)||offset+p.workflows.length>p.total||(!p.workflows.length&&offset<p.total))
+     throw Error('Legacy workflow index did not return a complete page.');
+   total=p.total;
+   for(const w of p.workflows){
+     if(typeof w?.id!=='string'||seen.has(w.id))throw Error('Legacy workflow index changed during lookup.');
+     seen.add(w.id);
+     if(possible.has(w.id))found.add(w.id);
+   }
    offset+=p.workflows.length;
    if(!p.workflows.length||offset>=p.total||found.size===possible.size)break;
  }while(offset<500); // old archive enforces a 500-workflow hard limit
  return found;
 }
-export function qualifyWorkflowReply(out:CallToolResult,collisions:Set<string>):CallToolResult{
- if(!collisions.size||out.isError)return out;
+function replyData(out:CallToolResult):Obj|undefined{
+ if(out.isError)return undefined;
  const block=out.content.find(x=>x.type==='text');
- if(!out.structuredContent&&!block)return out;
- let data:Obj;
- try{data=out.structuredContent??JSON.parse(block!.text);}catch{return out;}
- if(!data||typeof data!=='object')return out;
+ if(!out.structuredContent&&!block)return undefined;
+ try{
+   const data=out.structuredContent??JSON.parse(block!.text);
+   return data&&typeof data==='object'&&!Array.isArray(data)?data:undefined;
+ }catch{return undefined;}
+}
+function workflowReferences(data:Obj,visit:(v:Obj,key:string)=>void){
+ const workflow=(v:Obj)=>{if(v&&typeof v==='object'){visit(v,'id');visit(v,'skillId');}};
+ const row=(v:Obj)=>{if(v&&typeof v==='object')visit(v,'workflowId');};
+ workflow(data);
+ workflow(data.workflow);
+ for(const w of Array.isArray(data.workflows)?data.workflows:[])workflow(w);
+ row(data.job);
+ for(const j of Array.isArray(data.jobs)?data.jobs:[])row(j);
+ for(const o of Array.isArray(data.assets)?data.assets:[])row(o);
+ // Native skill reads and control receipts can return the reference at the top level.
+ row(data);
+}
+export function replyWorkflowReferences(out:CallToolResult){
+ const data=replyData(out),references={native:new Set<string>(),legacy:new Set<string>()};
+ if(data)workflowReferences(data,(v,k)=>{if(historicId(v[k]))references[v.guarded?'legacy':'native'].add(v[k]);});
+ return references;
+}
+export function qualifyWorkflowReply(out:CallToolResult,collisions:Set<string>):CallToolResult{
+ if(!collisions.size)return out;
+ let data=replyData(out);
+ if(!data)return out;
+ const block=out.content.find(x=>x.type==='text');
  // Some fast native catalog reads expose a live store record; never persist qualified handles.
  data={...data};
  if(data.workflow)data.workflow={...data.workflow};
@@ -41,16 +75,7 @@ export function qualifyWorkflowReply(out:CallToolResult,collisions:Set<string>):
  const qualify=(v:Obj,key:string)=>{if(typeof v[key]==='string'&&collisions.has(v[key])){
    v[key]=(v.guarded?'legacy:':'native:')+v[key];edited=true;
  }};
- const workflow=(v:Obj)=>{if(!v||typeof v!=='object')return;qualify(v,'id');qualify(v,'skillId');};
- const row=(v:Obj)=>{if(!v||typeof v!=='object')return;qualify(v,'workflowId');};
- if(data.id&&collisions.has(data.id))workflow(data);
- if(data.workflow)workflow(data.workflow);
- for(const w of data.workflows??[])workflow(w);
- if(data.job)row(data.job);
- for(const j of data.jobs??[])row(j);
- for(const o of data.assets??[])row(o);
- // Native skill read returns workflowId in the response envelope. A guarded read returns only a text/skill reference.
- row(data);
+ workflowReferences(data,qualify);
  if(!edited)return out;
  const encoded=JSON.stringify(data);
  return {...out,...(out.structuredContent?{structuredContent:data}:{}),

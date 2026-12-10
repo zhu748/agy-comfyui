@@ -54,6 +54,17 @@ type Store = {
   deliveryReasons?: Record<string, string>;
   log?: { at: number; event: string; jobId?: string }[];
 };
+function activeClaim(state: Store, id: string, claimId: unknown) {
+  const claim = state.claims?.[id];
+  return claim && claim.id === claimId && state.delivered[id] === 'claimed' ? claim : undefined;
+}
+function resolvedClaim(state: Store, id: string, disposition?: string): Partial<Store> {
+  const delivered = { ...state.delivered }, claims = { ...state.claims };
+  delete claims[id];
+  if (disposition) delivered[id] = disposition;
+  else delete delivered[id];
+  return { claims, delivered };
+}
 type Session = {
   key: string;
   dir: string;
@@ -638,28 +649,30 @@ export class Runtime {
           if (this.closing || signal?.aborted) return null;
           const claimId = fresh();
           const reservation = { id: claimId, tag: armedMode, at: Date.now() };
-          const claims = (s.state.claims ??= {});
-          claims[id] = reservation;
-          s.state.delivered[id] = 'claimed';
+          let saved = false;
           try {
-            await this.persist(s);
+            await this.persist(s, current => {
+              if (this.closing || signal?.aborted || current.delivered[id] ||
+                  !this.validDelivery(s, policy, armedMode, id)) return;
+              saved = true;
+              return {
+                claims: { ...current.claims, [id]: reservation },
+                delivered: { ...current.delivered, [id]: 'claimed' },
+              };
+            });
           } catch {
-            delete s.state.delivered[id];
-            delete claims[id];
             break; // No claim for this studio can be saved; let other studios deliver.
           }
+          if (!saved) continue;
           if (this.closing || signal?.aborted) {
             // The caller left during persistence. No claim has been returned
             // to a watcher yet, so releasing it cannot duplicate a delivery.
             // Keep this serialized with other takers and fail closed if the
             // release cannot be written. Never release a handed-off claim.
-            delete s.state.delivered[id];
-            delete claims[id];
             try {
-              await this.persist(s);
+              await this.persist(s, current =>
+                activeClaim(current, id, claimId) ? resolvedClaim(current, id) : undefined);
             } catch {
-              claims[id] = reservation;
-              s.state.delivered[id] = 'claimed';
               return null;
             }
             this.bump(s, true);
@@ -692,7 +705,9 @@ export class Runtime {
     const before = this.noticeSeq;
     await locked();
     if (result) return result;
+    if (this.closing || signal?.aborted) return { notice: null };
     if (before === this.noticeSeq) await wseq(this.bus, 15000, signal);
+    if (this.closing || signal?.aborted) return { notice: null };
     await locked();
     return result || { notice: null };
   }
@@ -760,35 +775,33 @@ export class Runtime {
         };
       }
       case 'internal_check_notice': {
-        const c = s.state.claims?.[a.jobId];
-        if (!c || c.id !== a.claimId || s.state.delivered[a.jobId] !== 'claimed') return { allowed: false };
+        if (!activeClaim(s.state, a.jobId, a.claimId)) return { allowed: false };
         const p = await policyFor(s.dir);
+        const c = activeClaim(s.state, a.jobId, a.claimId);
+        if (!c || this.closing || signal?.aborted) return { allowed: false };
         if (this.validDelivery(s, p, c.tag, a.jobId)) return { allowed: true };
-        s.state.delivered[a.jobId] = 'suppressed-after-revoke';
-        delete s.state.claims![a.jobId];
-        await this.persist(s);
-        this.bump(s);
+        let suppressed = false;
+        await this.persist(s, current => {
+          if (!activeClaim(current, a.jobId, a.claimId)) return;
+          suppressed = true;
+          return resolvedClaim(current, a.jobId, 'suppressed-after-revoke');
+        });
+        if (suppressed) this.bump(s);
         return { allowed: false };
       }
       case 'internal_notice_receipt': {
-        const c = s.state.claims?.[a.jobId];
-        if (!c || c.id !== a.claimId || s.state.delivered[a.jobId] !== 'claimed') return { ok: false };
-        delete s.state.claims![a.jobId];
-        s.state.delivered[a.jobId] = a.delivered ? 'accepted-by-agentapi' : 'failed-or-uncertain';
-        if (
-          !a.delivered &&
-          [
-            'project-mismatch',
-            'agentapi-missing',
-            'host-refused',
-            'timeout-or-interrupted',
-            'route-unavailable',
-          ].includes(a.reason)
-        )
-          (s.state.deliveryReasons ??= {})[a.jobId] = a.reason;
-        await this.persist(s);
-        this.bump(s);
-        return { ok: true };
+        let committed = false;
+        await this.persist(s, current => {
+          if (!activeClaim(current, a.jobId, a.claimId)) return;
+          committed = true;
+          const patch = resolvedClaim(current, a.jobId, a.delivered ? 'accepted-by-agentapi' : 'failed-or-uncertain');
+          if (!a.delivered && [
+            'project-mismatch', 'agentapi-missing', 'host-refused', 'timeout-or-interrupted', 'route-unavailable',
+          ].includes(a.reason)) patch.deliveryReasons = { ...current.deliveryReasons, [a.jobId]: a.reason };
+          return patch;
+        });
+        if (committed) this.bump(s);
+        return { ok: committed };
       }
       case 'snapshot':
         return a.internalRevisionOnly === true ? this.snapshotRevision(s) : this.snapshot(s);
@@ -1240,6 +1253,9 @@ export class Runtime {
   }
   private async closeSessions() {
     this.bus.emit('wake');
+    // A closing coordinator must finish rolling back a claim it never
+    // handed off before a replacement coordinator reads the studio state.
+    await this.serial;
     // A dispatched upload can still reach ComfyUI after the requester leaves.
     // Keep the writer role until acknowledged upload records finish saving.
     await Promise.allSettled(this.uploads);

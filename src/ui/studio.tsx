@@ -178,6 +178,14 @@ function queueJobIdentity(job: ComfyJob & {guarded?:boolean}) {
   return JSON.stringify([job.id, job.origin, job.promptId, job.comfyUrl, job.createdAt, job.workflowId, job.guarded,
     ["queued","running"].includes(job.status) ? "active" : job.status]);
 }
+function matchesNativeWorkflowReceipt(selected:string, reported:unknown) {
+  const source=decodeWorkflowHandle(selected), receipt=decodeWorkflowHandle(reported);
+  if(source?.origin==="legacy" || receipt?.origin==="legacy")return false;
+  // A collision may be learned after the request, and older servers may
+  // report the bare ID. Alias only the historical native workflow handle.
+  return reported===selected || (source?.origin==="native" && source.id===reported) ||
+    (receipt?.origin==="native" && receipt.id===selected);
+}
 type QueueJobTarget = { id: string; identity: string; page: number; scope: number; device: number };
 function archiveIdentity(asset: AssetRecord) {
   const projected = asset as AssetRecord & {outputId?:string;guarded?:boolean};
@@ -363,16 +371,20 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [lightboxDataUrl, setLightboxDataUrl] = useState<string | null>(null);
   const [lightboxOversized, setLightboxOversized] = useState(false);
   type DeviceAction = 'clear_pending_queue' | 'interrupt_current' | 'clear_history';
-  const [deviceRequest, setDeviceRequest] = useState<{ action: DeviceAction; url: string; visit: number; scope: number } | null>(null);
+  const [deviceRequest, setDeviceRequest] = useState<{
+    action: DeviceAction; url: string; visit: number; scope: number; navigation: number;
+  } | null>(null);
   const deviceAction = deviceRequest?.action;
   const deviceCanConfirm = !!studioEndpoint(state)?.trim();
   const confirmDeviceAction = (action: DeviceAction) => {
     const url = studioEndpoint(telemetry.current);
     if (!url?.trim() || deviceBusy.current) return;
-    setDeviceRequest({ action, url, visit: deviceVisit.current, scope: scopeEpoch.current });
+    setDeviceRequest({ action, url, visit: deviceVisit.current, scope: scopeEpoch.current,
+      navigation: visibleTab.current.revision });
   };
   const currentDeviceRequest = (request: NonNullable<typeof deviceRequest>) =>
     request.visit === deviceVisit.current && request.scope === scopeEpoch.current &&
+    request.navigation === visibleTab.current.revision &&
     request.url === studioEndpoint(telemetry.current);
   const retireDeviceRequest = () => {
     setDeviceRequest(null);
@@ -381,7 +393,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   };
   const deviceDialog = useRef<HTMLDialogElement>(null);
   const deviceBusy = useRef(false);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const dialog = deviceDialog.current;
     if (!dialog) return;
     if (deviceRequest && !currentDeviceRequest(deviceRequest)) {
@@ -389,7 +401,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       retireDeviceRequest();
     } else if (deviceAction && !dialog.open) dialog.showModal();
     else if (!deviceAction && dialog.open) dialog.close();
-  }, [deviceRequest, state]);
+  }, [deviceRequest, state, tab]);
   const [forgetId,setForgetId]=useState('');
   const [forgetError,setForgetError]=useState('');
   const forgetting = useRef(false);
@@ -411,25 +423,38 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const visibleNotifyApproval = notifyApproval && currentSettingsApproval(notifyApproval) ? notifyApproval : undefined;
 
   // Main-branch update check & apply
-  const [updateReceipt, setUpdateCheck] = useState<UpdateCheckView | null>(null);
+  type UpdateVisit = { branch:string; branchVisit:number; navigation:number; scope:number };
+  type UpdateQuote = { result:UpdateCheckView; visit:UpdateVisit };
+  const [updateReceipt, setUpdateCheck] = useState<UpdateQuote | null>(null);
   const [updateChecking, setUpdateChecking] = useState(false);
   const [updateApplying, setUpdateApplying] = useState(false);
-  const [updateApproval, setUpdateConfirm] = useState<UpdateCheckView | null>(null);
+  const [updateApproval, setUpdateConfirm] = useState<UpdateQuote | null>(null);
   const updateLock = useRef(false);
   const [updateApplied, setUpdateApplied] = useState<UpdateApplyView | null>(null);
   const [updateBranch,setUpdateBranch] = useState<string>();
   const selectedUpdateBranch = updateBranch ?? state?.pluginInfo?.channel ?? "main";
-  const currentUpdateBranch = useRef(selectedUpdateBranch.trim());
-  currentUpdateBranch.current = selectedUpdateBranch.trim();
-  const updateCheck = updateReceipt?.branch === currentUpdateBranch.current ? updateReceipt : null;
-  const updateConfirm = !!updateCheck && updateApproval === updateCheck;
+  const currentUpdateBranch = useRef({name:selectedUpdateBranch.trim(),visit:0});
+  const setCurrentUpdateBranch = (name:string) => {
+    if(currentUpdateBranch.current.name!==name)
+      currentUpdateBranch.current={name,visit:currentUpdateBranch.current.visit+1};
+  };
+  setCurrentUpdateBranch(selectedUpdateBranch.trim());
+  const currentUpdateVisit = (visit:UpdateVisit) => visit.branch===currentUpdateBranch.current.name &&
+    visit.branchVisit===currentUpdateBranch.current.visit &&
+    visibleTab.current.tab==="settings" && visit.navigation===visibleTab.current.revision &&
+    visit.scope===scopeEpoch.current;
+  const updateQuote = updateReceipt && currentUpdateVisit(updateReceipt.visit) ? updateReceipt : null;
+  const updateCheck = updateQuote?.result ?? null;
+  const updateConfirm = !!updateQuote && updateApproval === updateQuote;
   const buildLabel = (kind?: "official" | "experimental" | "unknown") =>
     t(lang,kind === "official" ? "officialBuild" : kind === "experimental" ? "experimentalBuild" : "unknownBuild");
 
   const handleCheckUpdate = async () => {
     const app = appRef.current;
-    const branch = currentUpdateBranch.current;
-    if (!app || updateLock.current || !branch) return;
+    const {name:branch,visit:branchVisit} = currentUpdateBranch.current;
+    const visit:UpdateVisit={branch,branchVisit,navigation:visibleTab.current.revision,scope:scopeEpoch.current};
+    const current=()=>appRef.current===app && currentUpdateVisit(visit);
+    if (!app || updateLock.current || !branch || !current()) return;
     updateLock.current = true;
     setUpdateChecking(true);
     // A newer attempt supersedes the old quote even when the new read fails.
@@ -439,12 +464,12 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       const res = await callServerJson<UpdateCheckView>(app, "comfyui_ui_settings_action", {
         action: "check_update",
         branch,
-      });
-      if (appRef.current !== app || currentUpdateBranch.current !== branch) return;
+      },undefined,()=>{if(!current())throw Error("Update check retired.");});
+      if (!current()) return;
       if (res.branch !== branch) throw Error(lang === "en"
         ? "The update check returned a different branch. No update is available to confirm."
         : "更新检测返回了不同的分支，未提供可确认的更新。");
-      setUpdateCheck(res);
+      setUpdateCheck({result:res,visit});
       setUpdateApplied(null);
       if (res.updateAvailable) {
         setStatusBanner(
@@ -458,7 +483,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         );
       }
     } catch (e) {
-      setStatusBanner(e instanceof Error ? e.message : String(e));
+      if(current())setStatusBanner(e instanceof Error ? e.message : String(e));
     } finally {
       updateLock.current = false;
       setUpdateChecking(false);
@@ -466,9 +491,10 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   };
 
   const handleApplyUpdate = async () => {
-    const app = appRef.current;
+    const app = appRef.current, quote = updateQuote;
     if (!app || updateLock.current || !updateConfirm || !updateCheck?.updateAvailable ||
-      updateCheck.branch !== currentUpdateBranch.current || !updateCheck.remoteCommitSha) return;
+      !quote || !currentUpdateVisit(quote.visit) || !updateCheck.remoteCommitSha) return;
+    const current=()=>appRef.current===app && currentUpdateVisit(quote.visit);
     updateLock.current = true;
     setUpdateApplying(true);
     setUpdateConfirm(null);
@@ -478,13 +504,15 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         confirm: true,
         branch: updateCheck.branch,
         expectedCommitSha: updateCheck.remoteCommitSha,
-      });
-      setUpdateApplied(res);
-      if (res.updated) setUpdateCheck(null);
-      setStatusBanner(res.message);
-      await loadSnapshot();
+      },undefined,()=>{if(!current())throw Error("Update confirmation retired.");});
+      if(current()){
+        setUpdateApplied(res);
+        if (res.updated) setUpdateCheck(null);
+        setStatusBanner(res.message);
+      }
+      if(appRef.current===app)await loadSnapshot();
     } catch (e) {
-      setStatusBanner(e instanceof Error ? e.message : String(e));
+      if(current())setStatusBanner(e instanceof Error ? e.message : String(e));
     } finally {
       updateLock.current = false;
       setUpdateApplying(false);
@@ -1220,13 +1248,18 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     uploading.current.set(paramKey,token);
     const fresh=()=>appRef.current===app && scopeEpoch.current===scope && navigation===visibleTab.current.revision &&
       selectedWorkflowRef.current===workflowId && op===uploadEpoch.current && uploading.current.get(paramKey)===token;
+    const checkUploadTarget=()=>{
+      if(!fresh())throw Error("工作流或所选文件已切换；未上传旧文件。");
+      if(endpoint && (visit!==deviceVisit.current || endpoint!==studioEndpoint(telemetry.current)))
+        throw Error("已切换 ComfyUI 设备；未上传文件。请重新选择文件。");
+    };
     setUploadBlocks(prev=>({...prev,[paramKey]:'正在上传…'}));editEpoch.current++;
     try {
       if (!selectedWf?.guarded && !endpoint) throw Error("未取得可核实的目标设备；未上传文件。");
       if(!file.size||file.size>24*1024*1024)throw Error("文件为空或超过 24 MiB。");
       const bytes = new Uint8Array(await file.arrayBuffer());
       if (!fresh()) return;
-      if (endpoint && visit!==deviceVisit.current) throw Error("已切换 ComfyUI 设备；未上传文件。请重新选择文件。");
+      checkUploadTarget();
       const res = await callServerJson<{ comfyRef: string }>(
         app,
         "comfyui_ui_workflow_action",
@@ -1237,7 +1270,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
           ...(endpoint ? {expectedComfyUrl:endpoint} : {}),
           mediaBase64: toBase64(bytes),
         },
-        token.signal,
+        token.signal,checkUploadTarget,
       );
       if(!fresh())return;
       if (endpoint && visit!==deviceVisit.current) throw Error("上传期间已切换 ComfyUI 设备；未将上传结果填入当前工作流。");
@@ -1458,9 +1491,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
           if(!sameView() || !currentDelete(target))throw Error(revisionNotConfirmed);
         },
       );
-      const handle=decodeWorkflowHandle(target.id);
-      const projectedId=handle?.origin==="native" ? handle.id : undefined;
-      if (r.ok!==true || (r.workflowId!==target.id && (!projectedId || r.workflowId!==projectedId)) ||
+      if (r.ok!==true || !matchesNativeWorkflowReceipt(target.id,r.workflowId) ||
         r.deletedWorkflowUpdatedAt!==target.revision)
         throw Error(lang==="en" ? "Deletion was not confirmed. Check the workflow library before trying again."
           : "未核实删除结果。请先检查工作流库，再决定是否重试。");
@@ -3909,7 +3940,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                     {t(lang,"updateBranch")}
                     <input type="text" value={selectedUpdateBranch} placeholder="main" maxLength={120}
                       disabled={updateChecking || updateApplying}
-                      onInput={e=>{currentUpdateBranch.current=e.currentTarget.value.trim();setUpdateBranch(e.currentTarget.value);setUpdateCheck(null);setUpdateConfirm(null);}} />
+                      onInput={e=>{setCurrentUpdateBranch(e.currentTarget.value.trim());setUpdateBranch(e.currentTarget.value);setUpdateCheck(null);setUpdateConfirm(null);}} />
                   </label>
                   <button
                     class="btn sm"
@@ -3938,7 +3969,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                       <button
                         class="btn primary sm"
                         disabled={updateApplying}
-                        onClick={() => setUpdateConfirm(updateCheck)}
+                        onClick={() => setUpdateConfirm(updateQuote)}
                       >
                         <IconDownload size={12} />
                         {t(lang, updateCheck.remoteBuildKind === "experimental" ? "experimentalUpdate" : "applyUpdate")}

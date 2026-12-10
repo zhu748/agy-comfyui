@@ -44760,6 +44760,22 @@ var MAX_PREVIEW_METADATA_BYTES = 64 * 1024;
 var MAX_BINARY_TEXT_READ_BYTES = TEXT_OUTPUT_LIMITS.maxUnits * 3 + 4;
 var promptIdPattern = /^[A-Za-z0-9_-]{1,128}$/;
 var validNodeStates = /* @__PURE__ */ new Set(["pending", "running", "finished", "error"]);
+var booleanServerFeatures = [
+  "supports_preview_metadata",
+  "supports_progress_text_metadata",
+  "supports_model_type_tags",
+  "node_replacements",
+  "assets"
+];
+function projectServerFeatures(data) {
+  const features = {};
+  for (const key2 of booleanServerFeatures) if (typeof data[key2] === "boolean") features[key2] = data[key2];
+  if (typeof data.max_upload_size === "number" && Number.isSafeInteger(data.max_upload_size) && data.max_upload_size > 0)
+    features.max_upload_size = data.max_upload_size;
+  if (typeof data.server_boot_id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(data.server_boot_id))
+    features.server_boot_id = data.server_boot_id;
+  return features;
+}
 function readBinaryId(frame, offset, limit) {
   if (frame.length - offset < 4) return;
   const length = frame.readUInt32BE(offset);
@@ -44878,7 +44894,7 @@ var ComfyWsMonitor = class extends EventEmitter2 {
       lastEventAt: this.lastEventAt,
       lastError: this.lastError,
       reconnectAttempt: this.reconnectAttempt,
-      serverFeatures: this.serverFeatures
+      serverFeatures: this.serverFeatures ? { ...this.serverFeatures } : void 0
     };
   }
   setEndpoint(httpUrl2, allowRemote = this.allowRemote) {
@@ -45152,8 +45168,8 @@ var ComfyWsMonitor = class extends EventEmitter2 {
     const timestamp = typeof data.timestamp === "number" && Number.isFinite(data.timestamp) ? data.timestamp : void 0;
     switch (type) {
       case "feature_flags":
-        this.serverFeatures = data;
-        this.emit("feature_flags", data);
+        this.serverFeatures = projectServerFeatures(data);
+        this.emit("feature_flags", { ...this.serverFeatures });
         break;
       case "status": {
         const sid = typeof data.sid === "string" ? data.sid : void 0;
@@ -49248,6 +49264,10 @@ var PluginStore = class {
       (a, b) => b.updatedAt.localeCompare(a.updatedAt)
     );
   }
+  /** Snapshot-only namespace check. No name fallback, I/O, graph read, or mutation. */
+  hasExactWorkflowId(exactId) {
+    return Object.hasOwn(this.state.workflows, exactId) && this.state.workflows[exactId].id === exactId;
+  }
   getWorkflow(idOrName, editable = false) {
     if (Object.hasOwn(this.state.workflows, idOrName)) {
       return editable ? structuredClone(this.state.workflows[idOrName]) : this.state.workflows[idOrName];
@@ -51119,7 +51139,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
       const flight = this.submitFlights.get(key2);
       if (flight) {
         if (flight.signature !== sig2) throw Error("Idempotency key conflict.");
-        return clone2(await flight.promise);
+        return clone2(await waitForCaller(flight.promise, signal));
       }
       const mapped = this.keys.get(key2);
       if (mapped) {
@@ -51140,11 +51160,12 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
   }
   async submit(input2, sig2, signal) {
     const target = this.base;
+    const admission = AbortSignal.any(signal ? [this.shutdownAdmission.signal, this.recoveryAbort.signal, signal] : [this.shutdownAdmission.signal, this.recoveryAbort.signal]);
     const classes = [...new Set(Object.values(input2.workflow).map((n) => n.class_type))];
     for (let i = 0; i < classes.length; i += 4) {
       await Promise.all(
         classes.slice(i, i + 4).map(async (name) => {
-          const part = await this.listNodes(name, signal);
+          const part = await this.listNodes(name, admission);
           const def = isObj(part) && Object.hasOwn(part, name) ? part[name] : void 0;
           if (!isObj(def)) throw Error("Missing local ComfyUI node: " + safeError(name));
           if (def.api_node === true || def.is_api_node === true || /^comfy_api_nodes(?:\.|$)/.test(String(def.python_module ?? "")))
@@ -51152,11 +51173,11 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
         })
       );
     }
-    signal?.throwIfAborted();
+    admission.throwIfAborted();
     if (this.base !== target) throw Error("ComfyUI endpoint changed; nothing was submitted.");
-    await this.ensureWs();
+    await waitForCaller(this.ensureWs(), admission);
     this.enforceOpen();
-    signal?.throwIfAborted();
+    admission.throwIfAborted();
     if (this.base !== target) throw Error("ComfyUI endpoint changed; nothing was submitted.");
     if (this.jobs.size + this.reserving >= 1e3 || [...this.jobs.values()].filter((s2) => active(s2) && s2.job.status !== "unknown").length + this.reserving >= 64)
       throw Error("Studio job quota reached (1,000 stored or 64 active).");
@@ -51202,8 +51223,8 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
     this.index(s);
     this.pendingHttp.add(id2);
     try {
-      if (this.closed || this.shutdownAdmission.signal.aborted || this.base !== target || signal?.aborted) {
-        if (signal?.aborted) delete s.notificationTag;
+      if (this.closed || admission.aborted || this.base !== target) {
+        delete s.notificationTag;
         this.setTerminal(s, "failed", "Request stopped before dispatch; no workflow was submitted.");
         await this.save(s).catch(() => {
         });
@@ -51784,7 +51805,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
     if (done(s.job.status)) return clone2(s.job);
     this.enforceOpen();
     const running = this.cancelFlights.get(id2);
-    if (running) return clone2(await running);
+    if (running) return clone2(await waitForCaller(running, signal));
     const admission = this.shutdownAdmission.signal;
     const cancel = this.cancelOnce(s, signal ? AbortSignal.any([signal, admission]) : admission);
     this.cancelFlights.set(id2, cancel);
@@ -52315,6 +52336,17 @@ var defaults = {
   waitTimeoutMs: 45e3,
   notificationMode: "off"
 };
+function activeClaim(state, id2, claimId) {
+  const claim2 = state.claims?.[id2];
+  return claim2 && claim2.id === claimId && state.delivered[id2] === "claimed" ? claim2 : void 0;
+}
+function resolvedClaim(state, id2, disposition) {
+  const delivered = { ...state.delivered }, claims = { ...state.claims };
+  delete claims[id2];
+  if (disposition) delivered[id2] = disposition;
+  else delete delivered[id2];
+  return { claims, delivered };
+}
 var safeURL = loopbackBase;
 function sig(signal, fn) {
   if (signal?.aborted) throw Error("\u5DF2\u53D6\u6D88\u7B49\u5F85\u3002");
@@ -52822,24 +52854,24 @@ var Runtime = class {
           if (this.closing || signal?.aborted) return null;
           const claimId = fresh();
           const reservation = { id: claimId, tag: armedMode, at: Date.now() };
-          const claims = s.state.claims ??= {};
-          claims[id2] = reservation;
-          s.state.delivered[id2] = "claimed";
+          let saved = false;
           try {
-            await this.persist(s);
+            await this.persist(s, (current) => {
+              if (this.closing || signal?.aborted || current.delivered[id2] || !this.validDelivery(s, policy, armedMode, id2)) return;
+              saved = true;
+              return {
+                claims: { ...current.claims, [id2]: reservation },
+                delivered: { ...current.delivered, [id2]: "claimed" }
+              };
+            });
           } catch {
-            delete s.state.delivered[id2];
-            delete claims[id2];
             break;
           }
+          if (!saved) continue;
           if (this.closing || signal?.aborted) {
-            delete s.state.delivered[id2];
-            delete claims[id2];
             try {
-              await this.persist(s);
+              await this.persist(s, (current) => activeClaim(current, id2, claimId) ? resolvedClaim(current, id2) : void 0);
             } catch {
-              claims[id2] = reservation;
-              s.state.delivered[id2] = "claimed";
               return null;
             }
             this.bump(s, true);
@@ -52873,7 +52905,9 @@ var Runtime = class {
     const before = this.noticeSeq;
     await locked();
     if (result3) return result3;
+    if (this.closing || signal?.aborted) return { notice: null };
     if (before === this.noticeSeq) await wseq(this.bus, 15e3, signal);
+    if (this.closing || signal?.aborted) return { notice: null };
     await locked();
     return result3 || { notice: null };
   }
@@ -52927,32 +52961,37 @@ var Runtime = class {
         };
       }
       case "internal_check_notice": {
-        const c = s.state.claims?.[a.jobId];
-        if (!c || c.id !== a.claimId || s.state.delivered[a.jobId] !== "claimed") return { allowed: false };
+        if (!activeClaim(s.state, a.jobId, a.claimId)) return { allowed: false };
         const p = await policyFor(s.dir);
+        const c = activeClaim(s.state, a.jobId, a.claimId);
+        if (!c || this.closing || signal?.aborted) return { allowed: false };
         if (this.validDelivery(s, p, c.tag, a.jobId)) return { allowed: true };
-        s.state.delivered[a.jobId] = "suppressed-after-revoke";
-        delete s.state.claims[a.jobId];
-        await this.persist(s);
-        this.bump(s);
+        let suppressed = false;
+        await this.persist(s, (current) => {
+          if (!activeClaim(current, a.jobId, a.claimId)) return;
+          suppressed = true;
+          return resolvedClaim(current, a.jobId, "suppressed-after-revoke");
+        });
+        if (suppressed) this.bump(s);
         return { allowed: false };
       }
       case "internal_notice_receipt": {
-        const c = s.state.claims?.[a.jobId];
-        if (!c || c.id !== a.claimId || s.state.delivered[a.jobId] !== "claimed") return { ok: false };
-        delete s.state.claims[a.jobId];
-        s.state.delivered[a.jobId] = a.delivered ? "accepted-by-agentapi" : "failed-or-uncertain";
-        if (!a.delivered && [
-          "project-mismatch",
-          "agentapi-missing",
-          "host-refused",
-          "timeout-or-interrupted",
-          "route-unavailable"
-        ].includes(a.reason))
-          (s.state.deliveryReasons ??= {})[a.jobId] = a.reason;
-        await this.persist(s);
-        this.bump(s);
-        return { ok: true };
+        let committed = false;
+        await this.persist(s, (current) => {
+          if (!activeClaim(current, a.jobId, a.claimId)) return;
+          committed = true;
+          const patch = resolvedClaim(current, a.jobId, a.delivered ? "accepted-by-agentapi" : "failed-or-uncertain");
+          if (!a.delivered && [
+            "project-mismatch",
+            "agentapi-missing",
+            "host-refused",
+            "timeout-or-interrupted",
+            "route-unavailable"
+          ].includes(a.reason)) patch.deliveryReasons = { ...current.deliveryReasons, [a.jobId]: a.reason };
+          return patch;
+        });
+        if (committed) this.bump(s);
+        return { ok: committed };
       }
       case "snapshot":
         return a.internalRevisionOnly === true ? this.snapshotRevision(s) : this.snapshot(s);
@@ -53384,6 +53423,7 @@ var Runtime = class {
   }
   async closeSessions() {
     this.bus.emit("wake");
+    await this.serial;
     await Promise.allSettled(this.uploads);
     for (const v of this.sessions.values()) {
       const s = await v.catch(() => null);
@@ -53670,10 +53710,16 @@ function decodeWorkflowHandle(id2) {
 async function intersectWorkflowIds(ids, list) {
   const possible = new Set(ids.filter(historicId)), found = /* @__PURE__ */ new Set();
   if (!possible.size) return found;
-  let offset = 0;
+  const seen = /* @__PURE__ */ new Set();
+  let offset = 0, total;
   do {
     const p = await list(offset);
+    if (!Array.isArray(p.workflows) || !Number.isSafeInteger(p.total) || p.total < 0 || p.total > 500 || total !== void 0 && total !== p.total || offset + p.workflows.length > p.total || !p.workflows.length && offset < p.total)
+      throw Error("Legacy workflow index did not return a complete page.");
+    total = p.total;
     for (const w of p.workflows) {
+      if (typeof w?.id !== "string" || seen.has(w.id)) throw Error("Legacy workflow index changed during lookup.");
+      seen.add(w.id);
       if (possible.has(w.id)) found.add(w.id);
     }
     offset += p.workflows.length;
@@ -53681,17 +53727,47 @@ async function intersectWorkflowIds(ids, list) {
   } while (offset < 500);
   return found;
 }
-function qualifyWorkflowReply(out2, collisions) {
-  if (!collisions.size || out2.isError) return out2;
+function replyData(out2) {
+  if (out2.isError) return void 0;
   const block = out2.content.find((x) => x.type === "text");
-  if (!out2.structuredContent && !block) return out2;
-  let data;
+  if (!out2.structuredContent && !block) return void 0;
   try {
-    data = out2.structuredContent ?? JSON.parse(block.text);
+    const data = out2.structuredContent ?? JSON.parse(block.text);
+    return data && typeof data === "object" && !Array.isArray(data) ? data : void 0;
   } catch {
-    return out2;
+    return void 0;
   }
-  if (!data || typeof data !== "object") return out2;
+}
+function workflowReferences(data, visit2) {
+  const workflow2 = (v) => {
+    if (v && typeof v === "object") {
+      visit2(v, "id");
+      visit2(v, "skillId");
+    }
+  };
+  const row = (v) => {
+    if (v && typeof v === "object") visit2(v, "workflowId");
+  };
+  workflow2(data);
+  workflow2(data.workflow);
+  for (const w of Array.isArray(data.workflows) ? data.workflows : []) workflow2(w);
+  row(data.job);
+  for (const j of Array.isArray(data.jobs) ? data.jobs : []) row(j);
+  for (const o of Array.isArray(data.assets) ? data.assets : []) row(o);
+  row(data);
+}
+function replyWorkflowReferences(out2) {
+  const data = replyData(out2), references = { native: /* @__PURE__ */ new Set(), legacy: /* @__PURE__ */ new Set() };
+  if (data) workflowReferences(data, (v, k) => {
+    if (historicId(v[k])) references[v.guarded ? "legacy" : "native"].add(v[k]);
+  });
+  return references;
+}
+function qualifyWorkflowReply(out2, collisions) {
+  if (!collisions.size) return out2;
+  let data = replyData(out2);
+  if (!data) return out2;
+  const block = out2.content.find((x) => x.type === "text");
   data = { ...data };
   if (data.workflow) data.workflow = { ...data.workflow };
   if (data.job) data.job = { ...data.job };
@@ -53703,22 +53779,7 @@ function qualifyWorkflowReply(out2, collisions) {
       edited = true;
     }
   };
-  const workflow2 = (v) => {
-    if (!v || typeof v !== "object") return;
-    qualify(v, "id");
-    qualify(v, "skillId");
-  };
-  const row = (v) => {
-    if (!v || typeof v !== "object") return;
-    qualify(v, "workflowId");
-  };
-  if (data.id && collisions.has(data.id)) workflow2(data);
-  if (data.workflow) workflow2(data.workflow);
-  for (const w of data.workflows ?? []) workflow2(w);
-  if (data.job) row(data.job);
-  for (const j of data.jobs ?? []) row(j);
-  for (const o of data.assets ?? []) row(o);
-  row(data);
+  workflowReferences(data, qualify);
   if (!edited) return out2;
   const encoded = JSON.stringify(data);
   return {
@@ -53955,6 +54016,19 @@ var definitions = {
   snapshot: [object3(session), "\u8BFB\u53D6\u672C\u5DE5\u4F5C\u5BA4\u961F\u5217\u3001\u5A92\u4F53\u6982\u89C8\u3001\u8BBE\u7F6E\u53CA\u7248\u672C\uFF0C\u7528\u4E8E\u9762\u677F\u521D\u59CB\u89C6\u56FE\u3002", true]
 };
 
+// src/merged/legacy-media.ts
+function wholeLegacyMedia(response, limit) {
+  const { offset, total, mime, filename, data, nextOffset } = response;
+  if (offset !== 0 || typeof total !== "number" || !Number.isSafeInteger(total) || total <= 0 || typeof filename !== "string" || typeof mime !== "string" || mime === "application/octet-stream" || mediaMime(filename) !== mime)
+    return { kind: "invalid" };
+  if (total > limit) return { kind: "too_large", total, mime };
+  if (nextOffset !== void 0 || typeof data !== "string" || data.length !== Math.ceil(total / 3) * 4)
+    return { kind: "invalid" };
+  const decoded = Buffer.from(data, "base64");
+  if (decoded.length !== total || decoded.toString("base64") !== data) return { kind: "invalid" };
+  return { kind: "complete", media: { offset, total, filename, mime, data } };
+}
+
 // src/mcp/scoped-calls.ts
 function result(o) {
   let text3 = JSON.stringify(
@@ -54056,7 +54130,11 @@ async function callScoped(broker, k, raw, extra, integrated = false) {
             { sessionKey: a.sessionKey, jobId: a.jobId, outputId: im.id, limit: 320 * 1024 },
             extra.signal
           );
-          if (media.offset === 0 && media.nextOffset === void 0 && media.total > 0 && media.total <= 320 * 1024 && typeof media.data === "string" && typeof media.mime === "string" && media.mime.startsWith("image/")) images.push({ type: "image", data: media.data, mimeType: media.mime });
+          extra.signal.throwIfAborted();
+          const checked2 = wholeLegacyMedia(media, 320 * 1024);
+          if (checked2.kind === "complete" && checked2.media.mime.startsWith("image/"))
+            images.push({ type: "image", data: checked2.media.data, mimeType: checked2.media.mime });
+          else out2 = { ...out2, inlineImageUnavailable: true };
         } catch {
           extra.signal.throwIfAborted();
           out2 = { ...out2, inlineImageUnavailable: true };
@@ -55479,12 +55557,12 @@ async function guardedUiAction(k, a, sessionKey, broker, extra) {
     if (a.mode !== "preview") {
       if (!asset) throw Error("\u9700\u8981\u7CBE\u786E\u7684\u8F93\u51FA\u6807\u8BC6\u3002");
       const limit = 384 * 1024;
-      const p = await call("get_media", { jobId, outputId: asset.outputId, offset: 0, limit });
-      if (!Number.isSafeInteger(p.total) || p.total <= 0 || p.offset !== 0 || typeof p.mime !== "string" || !imageOrMedia.test(p.mime)) throw Error("\u65E0\u6548\u7684\u5A92\u4F53\u7247\u6BB5\u3002");
-      if (p.total > limit) return result2({ tooLargeForInline: true, sizeBytes: p.total, mimeType: p.mime });
-      if (p.nextOffset !== void 0 || typeof p.data !== "string" || Buffer.from(p.data, "base64").length !== p.total)
+      const p = wholeLegacyMedia(await call("get_media", { jobId, outputId: asset.outputId, offset: 0, limit }), limit);
+      extra.signal.throwIfAborted();
+      if (p.kind === "invalid" || !imageOrMedia.test(p.kind === "complete" ? p.media.mime : p.mime))
         throw Error("\u65E0\u6548\u7684\u5A92\u4F53\u7247\u6BB5\u3002");
-      return result2({ mimeType: p.mime, sizeBytes: p.total, dataUrl: "data:" + p.mime + ";base64," + p.data });
+      if (p.kind === "too_large") return result2({ tooLargeForInline: true, sizeBytes: p.total, mimeType: p.mime });
+      return result2({ mimeType: p.media.mime, sizeBytes: p.media.total, dataUrl: "data:" + p.media.mime + ";base64," + p.media.data });
     }
     const cap = 650 * 1024;
     let pos = 0, total = 0, mime = "", frame;
@@ -55610,19 +55688,6 @@ async function guardedUiAction(k, a, sessionKey, broker, extra) {
     throw Error("\u65E7\u7248\u539F\u59CB\u6A21\u677F\u4E3A\u53EA\u8BFB\uFF1B\u53EF\u7F16\u8F91\u53C2\u6570\u540E\u8FD0\u884C\uFF0C\u4F46\u4E0D\u4F1A\u8986\u76D6\u539F\u59CB\u6A21\u677F\u6216\u4E13\u5C5E\u6587\u4EF6\u3002");
   }
   return void 0;
-}
-
-// src/merged/legacy-media.ts
-function wholeLegacyMedia(response, limit) {
-  const { offset, total, mime, filename, data, nextOffset } = response;
-  if (offset !== 0 || typeof total !== "number" || !Number.isSafeInteger(total) || total <= 0 || typeof filename !== "string" || typeof mime !== "string" || mime === "application/octet-stream" || mediaMime(filename) !== mime)
-    return { kind: "invalid" };
-  if (total > limit) return { kind: "too_large", total, mime };
-  if (nextOffset !== void 0 || typeof data !== "string" || data.length !== Math.ceil(total / 3) * 4)
-    return { kind: "invalid" };
-  const decoded = Buffer.from(data, "base64");
-  if (decoded.length !== total || decoded.toString("base64") !== data) return { kind: "invalid" };
-  return { kind: "complete", media: { offset, total, filename, mime, data } };
 }
 
 // src/merged/directory-policy.ts
@@ -56851,28 +56916,40 @@ function comboValue(value) {
 }
 function flattenDynamicComboInputs(inputs, inputSchema) {
   const out2 = Object.assign(/* @__PURE__ */ Object.create(null), inputs);
-  const expand = (prefix, values, schema, depth = 0) => {
-    if (depth > 12) return;
-    for (const [name, candidate] of Object.entries(values)) {
-      const key2 = prefix ? `${prefix}.${name}` : name;
-      if (prefix && Object.hasOwn(out2, key2)) continue;
-      const section = INPUT_SECTIONS.find((section2) => isRecord(schema?.[section2]) && Object.hasOwn(schema[section2], name));
-      const spec = section ? schema[section][name] : void 0;
-      const wrapped = !schema || spec?.[0] === DYNAMIC_COMBO_V3 ? comboValue(candidate) : void 0;
-      const entry = wrapped?.value ?? candidate;
-      if (prefix || wrapped) out2[key2] = entry;
+  if (!inputSchema) {
+    for (const [key2, candidate] of Object.entries(inputs)) {
+      const wrapped = comboValue(candidate);
       if (!wrapped) continue;
-      const branch = selectedDynamicComboInputs(spec, wrapped.value);
-      if (branch) {
-        expand(key2, wrapped.values, branch, depth + 1);
-      } else if (!schema) {
-        for (const [child, value] of Object.entries(wrapped.values)) {
-          if (!Object.hasOwn(out2, child)) out2[child] = value;
-        }
-      } else throw Error(`Workflow input ${key2}: unknown or ambiguous dynamic combo choice. Refresh the node catalog or export Workflow (API).`);
+      out2[key2] = wrapped.value;
+      for (const [child, value] of Object.entries(wrapped.values))
+        if (!Object.hasOwn(out2, child)) out2[child] = value;
     }
+    return { ...out2 };
+  }
+  const definition = { input: inputSchema };
+  const byDepth = [];
+  const schedule = (key2) => {
+    if (key2.length <= 256 && comboValue(out2[key2]))
+      (byDepth[key2.split(".").length - 1] ??= []).push(key2);
   };
-  expand("", inputs, inputSchema);
+  for (const key2 of Object.keys(inputs)) schedule(key2);
+  for (let depth = 0; depth < byDepth.length; depth++) {
+    for (const key2 of byDepth[depth] ?? []) {
+      const { spec } = resolveWorkflowInputSpec(definition, key2, (name) => out2[name]);
+      if (!Array.isArray(spec) || spec[0] !== DYNAMIC_COMBO_V3) continue;
+      const wrapped = comboValue(out2[key2]);
+      if (!wrapped) continue;
+      if (!selectedDynamicComboInputs(spec, wrapped.value))
+        throw Error(`Workflow input ${key2}: unknown or ambiguous dynamic combo choice. Refresh the node catalog or export Workflow (API).`);
+      out2[key2] = wrapped.value;
+      for (const [child, value] of Object.entries(wrapped.values)) {
+        const path29 = `${key2}.${child}`;
+        if (Object.hasOwn(out2, path29)) continue;
+        out2[path29] = value;
+        schedule(path29);
+      }
+    }
+  }
   return { ...out2 };
 }
 function positionalWidgetInputs(def, node2, values) {
@@ -60178,7 +60255,7 @@ function buildManualCommands(info, branch, commit) {
     return ["\u5F53\u524D\u76EE\u5F55\u4E0D\u662F\u672C\u673A\u914D\u7F6E\u4E2D\u7684\u6807\u51C6\u53D7\u7BA1\u5B89\u88C5\uFF1B\u8BF7\u4ECE\u5B9E\u9645\u5B89\u88C5\u76EE\u5F55\u91CD\u65B0\u68C0\u6D4B\uFF0C\u4E0D\u8981\u5728\u6B64\u526F\u672C\u6267\u884C\u53D7\u7BA1\u5378\u8F7D\u3002"];
   return [
     `\u4E0B\u8F7D\u5E76\u89E3\u538B ${UPDATE_REPO_URL}/archive/${commit ?? `refs/heads/${encodeURIComponent(branch)}`}.zip`,
-    info.installMode === "managed" ? `\u5148\u9000\u51FA Antigravity \u5E76\u4ECE\u5176\u4ED6\u76EE\u5F55\u6267\u884C node "${path25.join(info.pluginRoot, "scripts", "windows", "manage.mjs")}" uninstall\uFF0C\u518D\u5728\u65B0\u89E3\u538B\u76EE\u5F55\u8FD0\u884C .\\Install.ps1${info.receiptSidecar ? " -WithSidecar" : ""}\uFF0C\u968F\u540E\u91CD\u8F7D Antigravity` : `\u5C06\u65B0\u7248\u672C\u76EE\u5F55\u8986\u76D6\u63D2\u4EF6\u76EE\u5F55\u540E\u91CD\u8F7D Antigravity`
+    info.installMode === "managed" ? `\u5148\u9000\u51FA Antigravity \u5E76\u4ECE\u5176\u4ED6\u76EE\u5F55\u6267\u884C node "${path25.join(info.pluginRoot, "scripts", "windows", "manage.mjs")}" uninstall --require-enabled\uFF08\u82E5\u65E7\u7BA1\u7406\u811A\u672C\u4E0D\u652F\u6301\u6216\u63D2\u4EF6\u505C\u7528\uFF0C\u8BF7\u505C\u6B62\uFF09\uFF0C\u518D\u5728\u65B0\u89E3\u538B\u76EE\u5F55\u8FD0\u884C .\\Install.ps1${info.receiptSidecar ? " -WithSidecar" : ""}\uFF0C\u968F\u540E\u91CD\u8F7D Antigravity` : `\u5C06\u65B0\u7248\u672C\u76EE\u5F55\u8986\u76D6\u63D2\u4EF6\u76EE\u5F55\u540E\u91CD\u8F7D Antigravity`
   ];
 }
 async function checkPluginUpdate(options2 = {}) {
@@ -60588,9 +60665,9 @@ async function applyCheckedUpdate(options2, root) {
           previousSha: info.localCommitSha,
           newSha: check2.remoteCommitSha,
           newBuildKind: check2.remoteBuildKind,
-          message,
+          message: message + " \u505C\u7528\u6216\u72B6\u6001\u4E0D\u660E\u65F6\u4E0D\u8981\u91CD\u88C5\uFF1B\u65E7\u7BA1\u7406\u5668\u82E5\u4E0D\u652F\u6301 --require-enabled\uFF0C\u8BF7\u4FDD\u7559\u539F\u5B89\u88C5\u3002",
           manualCommands: [
-            `node "${path25.join(info.pluginRoot, "scripts", "windows", "manage.mjs")}" uninstall`,
+            `node "${path25.join(info.pluginRoot, "scripts", "windows", "manage.mjs")}" uninstall --require-enabled`,
             `node "${path25.join(stagedPersistent, "scripts", "windows", "manage.mjs")}" install${info.receiptSidecar ? " --with-sidecar" : ""}`
           ]
         };
@@ -60639,11 +60716,14 @@ async function applyCheckedUpdate(options2, root) {
         if (checked.installed !== true || checked.version !== info.currentVersion || checked.integrity !== "verified") {
           throw Error("\u65E0\u6CD5\u6838\u9A8C\u5F53\u524D\u53D7\u7BA1\u7248\u672C\uFF0C\u672A\u5378\u8F7D\u3002");
         }
+        if (checked.pluginEnabled !== true)
+          throw Error("\u5F53\u524D\u63D2\u4EF6\u5DF2\u505C\u7528\u6216\u65E0\u6CD5\u786E\u8BA4\u542F\u7528\u72B6\u6001\uFF1B\u91CD\u88C5\u53EF\u80FD\u81EA\u52A8\u542F\u7528\uFF0C\u672A\u5378\u8F7D\u6216\u66F4\u65B0\u3002\u8981\u4FDD\u6301\u505C\u7528\u8BF7\u4FDD\u7559\u73B0\u6709\u5B89\u88C5\u3002");
+        const uninstallFlags = checked.canRequireEnabledForUninstall === true ? ["--require-enabled"] : [];
         const updatesRoot = path25.join(options2.dataDir || path25.join(os4.homedir(), ".gemini", "agy-comfyui"), "updates");
         const backup = snapshotManagedInstall(info.pluginRoot, updatesRoot);
         const common = { env: extraEnv, encoding: "utf8", timeout: 12e4, windowsHide: true };
         const cleanupWarning = managedHandoff(backup, () => {
-          execFileSync(process.execPath, [oldManage, "uninstall"], { ...common, cwd: stageDir });
+          execFileSync(process.execPath, [oldManage, "uninstall", ...uninstallFlags], { ...common, cwd: stageDir });
           execFileSync(process.execPath, [newManage, "install", ...sidecarFlag], { ...common, cwd: stageDir });
         }, () => {
           const rows = JSON.parse(execFileSync(agyCli, ["plugin", "list", "--json"], { ...common, cwd: stageDir }));
@@ -64739,6 +64819,17 @@ function combinedRegistry(server, broker, ctx) {
     if (!t) throw Error("\u64CD\u4F5C\u4E0D\u53EF\u7528\uFF1A" + k);
     return t.cb(t.schema.parse(a), e);
   };
+  function legacyWorkflowIntersection(ids, key2, signal) {
+    return intersectWorkflowIds(ids, async (offset) => {
+      const page2 = await broker.call("list_workflows", { sessionKey: key2, offset, limit: 250 }, signal);
+      return { workflows: page2.workflows, total: page2.total };
+    });
+  }
+  const uncertainIdentity = () => text2({
+    code: "WORKFLOW_IDENTITY_UNAVAILABLE",
+    submitted: false,
+    error: "\u5DF2\u5173\u8054\u7684\u65E7\u5DE5\u4F5C\u533A\u672A\u80FD\u6838\u5BF9\u8FD9\u4E2A\u6A21\u677F ID\u3002\u8BF7\u4F7F\u7528\u5DF2\u77E5\u6765\u6E90\u7684 native: \u6216 legacy: \u9650\u5B9A ID\uFF0C\u6216\u6062\u590D\u65E7\u5DE5\u4F5C\u533A\u540E\u91CD\u67E5\uFF1B\u6CA1\u6709\u6267\u884C\u64CD\u4F5C\u3002"
+  }, true);
   function publish(k, config2, handler, hidden = false, publicSchema) {
     const full = "comfyui_" + k;
     const input2 = config2.inputSchema;
@@ -64946,14 +65037,11 @@ function combinedRegistry(server, broker, ctx) {
           const jobs = evidence.filter((j) => !!j);
           const job2 = jobs[0] ? summarizeJobForModel(jobs[0]) : void 0;
           const workflowId = job2?.workflowId;
-          if (key2 && job2 && historicId(workflowId)) {
-            let qualify = legacyUnavailable;
-            if (!qualify) try {
-              const overlap3 = await intersectWorkflowIds([workflowId], async (offset) => {
-                const page2 = await broker.call("list_workflows", { sessionKey: key2, offset, limit: 250 }, e.signal);
-                return { workflows: page2.workflows, total: page2.total };
-              });
-              qualify = overlap3.has(workflowId);
+          if (job2 && historicId(workflowId)) {
+            let qualify = legacyUnavailable || !ctx.store.hasExactWorkflowId(workflowId);
+            if (key2 && !qualify) try {
+              const overlap2 = await legacyWorkflowIntersection([workflowId], key2, e.signal);
+              qualify = overlap2.has(workflowId);
             } catch {
               e.signal.throwIfAborted();
               qualify = true;
@@ -64983,7 +65071,7 @@ function combinedRegistry(server, broker, ctx) {
           const job2 = projectJob(old2.job);
           if (historicId(job2.workflowId)) {
             ctx.store.syncIfModifiedExternally();
-            if (ctx.store.getWorkflow(job2.workflowId)?.id === job2.workflowId) job2.workflowId = "legacy:" + job2.workflowId;
+            if (ctx.store.hasExactWorkflowId(job2.workflowId)) job2.workflowId = "legacy:" + job2.workflowId;
           }
           return text2({
             found: true,
@@ -65001,14 +65089,17 @@ function combinedRegistry(server, broker, ctx) {
         const id2 = handle?.id ?? source;
         ctx.store.syncIfModifiedExternally();
         if (historicId(id2)) {
-          if (ctx.store.getWorkflow(id2)?.id !== id2)
+          if (!ctx.store.hasExactWorkflowId(id2))
             return handle?.origin === "native" ? edgeVariantRefusal("WORKFLOW_EDGE_VARIANT_SOURCE_UNAVAILABLE", "\u6307\u5B9A\u7684\u539F\u751F\u6A21\u677F\u4E0D\u5B58\u5728\u3002\u672A\u4FDD\u5B58\u6216\u63D0\u4EA4\u3002") : edgeVariantLegacy();
           if (!handle && key2) {
-            const overlap3 = await intersectWorkflowIds([id2], async (offset) => {
-              const page2 = await broker.call("list_workflows", { sessionKey: key2, offset, limit: 250 }, e.signal);
-              return { workflows: page2.workflows, total: page2.total };
-            });
-            if (overlap3.has(id2))
+            let overlap2;
+            try {
+              overlap2 = await legacyWorkflowIntersection([id2], key2, e.signal);
+            } catch {
+              e.signal.throwIfAborted();
+              return uncertainIdentity();
+            }
+            if (overlap2.has(id2))
               return edgeVariantRefusal(
                 "WORKFLOW_EDGE_VARIANT_AMBIGUOUS_SOURCE",
                 "\u6B64 ID \u540C\u65F6\u6307\u5411\u4E24\u4E2A\u5DF2\u6388\u6743\u6765\u6E90\uFF1B\u8BF7\u4F7F\u7528 native: \u9650\u5B9A\u7684\u6A21\u677F\u5E76\u4FDD\u7559\u539F\u751F\u9884\u89C8\u51ED\u8BC1\u3002\u672A\u4FDD\u5B58\u6216\u63D0\u4EA4\u3002"
@@ -65022,21 +65113,25 @@ function combinedRegistry(server, broker, ctx) {
       const keyArgs = (a) => ({ ...a, sessionKey: requiredKey(key2) });
       const privateCall = (name, args) => callScoped(broker, name, keyArgs(keep(args)), e);
       ctx.store.syncIfModifiedExternally();
-      const collisions = () => key2 ? intersectWorkflowIds(ctx.store.listWorkflows().map((w) => w.id), async (offset) => {
-        const x = await broker.call("list_workflows", { sessionKey: key2, offset, limit: 250 }, e.signal);
-        return { workflows: x.workflows, total: x.total };
-      }) : Promise.resolve(/* @__PURE__ */ new Set());
-      let overlap2 = await collisions();
       const rawId = raw.workflowId ?? raw.id, h2 = decodeWorkflowHandle(rawId), fid = h2?.id ?? rawId;
       if (raw.workflowId !== void 0 && raw.id !== void 0 && raw.workflowId !== raw.id) throw Error("\u5DE5\u4F5C\u6D41\u6807\u8BC6\u4E0D\u4E00\u81F4\uFF1B\u672A\u6267\u884C\u3002");
-      if (!h2 && typeof fid === "string" && overlap2.has(fid)) throw Error("\u8BE5\u5DE5\u4F5C\u6D41 ID \u5728\u4E24\u4E2A\u5DF2\u6388\u6743\u7684\u6765\u6E90\u4E2D\u90FD\u5B58\u5728\u3002\u8BF7\u4ECE\u5F53\u524D\u5DE5\u4F5C\u6D41\u5217\u8868\u9009\u62E9\u5E26 native: \u6216 legacy: \u7684\u7CBE\u786E ID\uFF1B\u672A\u6267\u884C\u3002");
+      if (key2 && !h2 && historicId(fid) && ctx.store.hasExactWorkflowId(fid)) {
+        let overlap2;
+        try {
+          overlap2 = await legacyWorkflowIntersection([fid], key2, e.signal);
+        } catch {
+          e.signal.throwIfAborted();
+          return uncertainIdentity();
+        }
+        if (overlap2.has(fid)) throw Error("\u8BE5\u5DE5\u4F5C\u6D41 ID \u5728\u4E24\u4E2A\u5DF2\u6388\u6743\u7684\u6765\u6E90\u4E2D\u90FD\u5B58\u5728\u3002\u8BF7\u4ECE\u5F53\u524D\u5DE5\u4F5C\u6D41\u5217\u8868\u9009\u62E9\u5E26 native: \u6216 legacy: \u7684\u7CBE\u786E ID\uFF1B\u672A\u6267\u884C\u3002");
+      }
       if (h2) {
         if (h2.origin === "legacy") requiredKey(key2);
         const pinned = raw.expectedWorkflowUpdatedAt !== void 0 && (k === "run_workflow" || k === "validate_workflow" || k === "get_workflow" || k === "delete_workflow" || k === "ui_workflow_action" && (raw.action === "run" || raw.action === "validate" || raw.action === "read_editor" || raw.action === "update_params" || raw.action === "delete"));
-        if (h2.origin === "native" && !pinned && ctx.store.getWorkflow(fid)?.id !== fid) throw Error("\u5F53\u524D\u539F\u751F\u5DE5\u4F5C\u6D41\u4E0D\u5B58\u5728\u3002");
+        if (h2.origin === "native" && !pinned && !ctx.store.hasExactWorkflowId(fid)) throw Error("\u5F53\u524D\u539F\u751F\u5DE5\u4F5C\u6D41\u4E0D\u5B58\u5728\u3002");
         raw = { ...raw, ...raw.workflowId !== void 0 ? { workflowId: fid } : {}, ...raw.id !== void 0 ? { id: fid } : {} };
       }
-      const isPrivateFlow = h2 ? h2.origin === "legacy" : legacyFlow(fid) && ctx.store.getWorkflow(fid)?.id !== fid;
+      const isPrivateFlow = h2 ? h2.origin === "legacy" : legacyFlow(fid) && !ctx.store.hasExactWorkflowId(fid);
       const targetPrivate = isPrivateFlow || legacyJob(raw.jobId) || !!parseAsset(raw.assetId);
       const dispatch = async () => {
         if (targetPrivate && unsupportedLegacyRead()) return legacyReadError();
@@ -65046,7 +65141,12 @@ function combinedRegistry(server, broker, ctx) {
         }
         const submissionOp = k === "run_workflow" || k === "retry_job" || k === "ui_workflow_action" && raw.action === "run" || k === "ui_job_action" && raw.action === "retry" || k === "batch_control" && raw.action === "retry_failed";
         if (submissionOp && key2 && raw.idempotencyKey) {
-          const foreign = targetPrivate ? await findSubmission(ctx.store.paths.dataDir, scope.contextId, raw.idempotencyKey) : (await broker.call("find_submission", { sessionKey: key2, idempotencyKey: raw.idempotencyKey }, e.signal)).found;
+          const foreign = targetPrivate ? await findSubmission(ctx.store.paths.dataDir, scope.contextId, raw.idempotencyKey) : await broker.call("find_submission", { sessionKey: key2, idempotencyKey: raw.idempotencyKey }, e.signal).then((read2) => {
+            if (typeof read2?.found !== "boolean" || read2.found && !legacyJob(read2.job?.id))
+              throw Error("\u672A\u80FD\u6838\u5BF9\u65E7\u5DE5\u4F5C\u533A\u7684\u5E42\u7B49\u952E\uFF1B\u8BF7\u4FDD\u7559\u539F\u952E\uFF0C\u672A\u518D\u6B21\u63D0\u4EA4\u3002");
+            return read2.found;
+          });
+          e.signal.throwIfAborted();
           if (foreign) throw Error("\u6B64\u5E42\u7B49\u952E\u5728\u53E6\u4E00\u4EFD\u5DF2\u6388\u6743\u8BB0\u5F55\u4E2D\u5DF2\u4F7F\u7528\u3002\u8BF7\u7528 find_submission \u67E5\u770B\u539F\u4EFB\u52A1\uFF1B\u672A\u518D\u63D0\u4EA4\u3002");
         }
         if (targetPrivate && ((k === "validate_workflow" || k === "ui_workflow_action" && raw.action === "validate") && (raw.batchCount ?? 1) > 1 || raw.loadArea !== void 0 || raw.outputNodes || raw.managedBatch || raw.startPaused || raw.seedStrategy || raw.seedKey || raw.front || raw.paramOverrides)) throw Error("\u5DF2\u6062\u590D\u7684\u65E7\u6D41\u7A0B\u8BF7\u5BFC\u5165\u5F53\u524D\u5DE5\u4F5C\u6D41\u5E93\u540E\u518D\u4F7F\u7528\u589E\u5F3A\u8FD0\u884C\u9009\u9879\u3002");
@@ -65342,8 +65442,29 @@ function combinedRegistry(server, broker, ctx) {
         } catch {
         }
       }
-      if (key2 && (k === "import_workflow" || k === "control" && raw.action === "sync_userdata_workflows" || k === "ui_workflow_action" && ["import_json", "import_zip", "import_comfy_userdata", "sync_all_comfy_userdata"].includes(raw.action))) overlap2 = await collisions();
-      return qualifyWorkflowReply(result3, overlap2);
+      const refs = replyWorkflowReferences(result3), qualified2 = /* @__PURE__ */ new Set(), references = [];
+      for (const id2 of refs.native) {
+        if (!ctx.store.hasExactWorkflowId(id2)) qualified2.add(id2);
+        else if (key2 && !refs.legacy.has(id2)) references.push(id2);
+      }
+      for (const id2 of refs.legacy) if (ctx.store.hasExactWorkflowId(id2)) qualified2.add(id2);
+      if (!key2 || !references.length) return qualifyWorkflowReply(result3, qualified2);
+      const projection = AbortSignal.any([e.signal, AbortSignal.timeout(2500)]);
+      let stop = () => {
+      };
+      const deadline = new Promise((_, reject) => {
+        stop = () => reject(projection.reason);
+        projection.addEventListener("abort", stop, { once: true });
+        if (projection.aborted) stop();
+      });
+      try {
+        const overlap2 = await Promise.race([legacyWorkflowIntersection(references, key2, projection), deadline]);
+        return qualifyWorkflowReply(result3, /* @__PURE__ */ new Set([...qualified2, ...overlap2]));
+      } catch {
+        return qualifyWorkflowReply(result3, /* @__PURE__ */ new Set([...qualified2, ...references]));
+      } finally {
+        projection.removeEventListener("abort", stop);
+      }
     });
   }
   function withImage(d) {
