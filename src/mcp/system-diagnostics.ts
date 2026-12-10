@@ -1,4 +1,4 @@
-import type { ComfyDiagnosticRead, ComfyDiagnosticUnavailable } from "../comfyui/client.js";
+import type { ComfyDeviceLogs, ComfyDiagnosticRead, ComfyDiagnosticUnavailable } from "../comfyui/client.js";
 
 const OUTPUT_BUDGET = 32 * 1024;
 const NAME_COUNT_LIMIT = 200;
@@ -32,4 +32,35 @@ export function projectDiagnosticNames(result: ComfyDiagnosticRead<string[]>) {
   const total = result.data.length;
   return { readback: { status: "available" as const, total, returned: data.length,
     ...(data.length < total ? { truncated: true } : {}) }, data };
+}
+
+
+export function projectDiagnosticLogs(result: ComfyDiagnosticRead<ComfyDeviceLogs>) {
+  if (result.status === "unavailable") return { readback: result };
+  if ("raw" in result.data) {
+    const raw = result.data.raw.slice(-4096).replace(/^[\udc00-\udfff]/, "");
+    const truncated = raw.length < result.data.raw.length;
+    return {
+      readback: { status: "available" as const, format: "text", ...(truncated ? { truncated } : {}) },
+      data: { raw, ...(truncated ? { truncated } : {}) },
+    };
+  }
+  const entries: Array<{ t: string; m: string }> = [];
+  const total = result.data.entries.length;
+  let bytes = 0;
+  for (let i = total - 1; i >= 0 && entries.length < 120; i--) {
+    const entry = result.data.entries[i];
+    const cost = Buffer.byteLength(JSON.stringify(entry, null, 2), "utf8") + 32;
+    if (cost > OUTPUT_BUDGET) continue; // Do not replace a log entry with misleading partial JSON.
+    if (bytes + cost > OUTPUT_BUDGET) break;
+    bytes += cost;
+    entries.push(entry);
+  }
+  entries.reverse();
+  const truncated = entries.length < total;
+  return {
+    readback: { status: "available" as const, format: "entries", total, returned: entries.length,
+      ...(truncated ? { truncated } : {}) },
+    data: { entries, ...(truncated ? { truncated } : {}) },
+  };
 }

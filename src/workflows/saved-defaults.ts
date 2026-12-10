@@ -1,5 +1,6 @@
 import type { WorkflowParamSpec } from "../shared/types.js";
 import { DYNAMIC_COMBO_V3, displacedDynamicWidgets, resolveWorkflowInputSpec, selectedDynamicComboInputs, visitActiveWorkflowInputs } from "./input-schema.js";
+import { isSeedInput, validateSeedForInputSpec } from "./seed.js";
 
 type Node = { class_type: string; inputs: Record<string, unknown> };
 type Graph = Record<string, Node>;
@@ -43,6 +44,34 @@ export class SavedBranchError extends Error {
   }
 }
 
+/** For a retained widget, equal input names do not prove equal contracts.
+ * E.g. SaveVideo's AV1 CRF accepts 63, while H.264 stops at 51. Never coerce,
+ * clamp or silently drop a value that still occupies an active socket. */
+function scalarFitsBranch(key: string, value: unknown, spec: unknown[]): boolean {
+  const [type, metadata] = spec;
+  const meta = metadata && typeof metadata === "object" && !Array.isArray(metadata)
+    ? metadata as Record<string, unknown> : undefined;
+  if (type === DYNAMIC_COMBO_V3) return selectedDynamicComboInputs(spec, value) !== undefined;
+  if (Array.isArray(type)) return type.includes(value);
+  if (type === "COMBO") return Array.isArray(meta?.options) && meta.options.includes(value);
+  if (typeof type !== "string" ||
+      !(typeof value === "string" || typeof value === "boolean" || typeof value === "number" && Number.isFinite(value))) return false;
+  const fits = (kind: string): boolean => {
+    switch (kind) {
+      case "INT": return isSeedInput(key) ? validateSeedForInputSpec(value, ["INT", metadata]) : Number.isSafeInteger(value);
+      case "FLOAT": return typeof value === "number";
+      case "STRING": return typeof value === "string";
+      case "BOOLEAN": return typeof value === "boolean";
+      case "*": case "ANY": return true;
+      default: return false;
+    }
+  };
+  if (!type.split(",").some(kind => fits(kind.trim()))) return false;
+  return typeof value !== "number" ||
+    !((typeof meta?.min === "number" && value < meta.min) ||
+      (typeof meta?.max === "number" && value > meta.max));
+}
+
 /** Mutates only the private configured copy. The caller saves nothing unless
  * every candidate branch is resolvable and its existing contents still fit. */
 export function reconcileSavedBranchDefaults(edits: Edits, catalog: Record<string, unknown>) {
@@ -57,7 +86,7 @@ export function reconcileSavedBranchDefaults(edits: Edits, catalog: Record<strin
     const previous = read(before), next = read(node);
     const fail = (key: string): never => {
       throw new SavedBranchError("WORKFLOW_BRANCH_EDIT_REQUIRES_GRAPH",
-        `节点 ${id}.${key} 无法保留或补齐当前分支的输入。请核对选项，或在 ComfyUI 编辑后重新导入 API 图。尚未保存。`);
+        `节点 ${id}.${key} 无法保留或补齐当前分支的输入。请同时提供符合新分支的输入值，或在 ComfyUI 编辑后重新导入 API 图。尚未保存。`);
     };
     const active: string[] = [];
     for (const key of selectors) {
@@ -82,11 +111,10 @@ export function reconcileSavedBranchDefaults(edits: Edits, catalog: Record<strin
       if (!inBranch(key) || retired.has(key)) continue;
       const spec = resolveWorkflowInputSpec(definition, key, next).spec;
       if (!Array.isArray(spec)) return fail(key);
-      const [type, metadata] = spec;
       const value = next(key);
-      const choices = Array.isArray(type) ? type : type === "COMBO" ? metadata?.options : undefined;
-      if (type === DYNAMIC_COMBO_V3 && !selectedDynamicComboInputs(spec, value)) fail(key);
-      if (!Array.isArray(value) && Array.isArray(choices) && !choices.includes(value)) fail(key);
+      if (spec[0] === DYNAMIC_COMBO_V3 || !Array.isArray(value)) {
+        if (!scalarFitsBranch(key, value, spec)) fail(key);
+      }
     }
     const scan = visitActiveWorkflowInputs(definition, next, 256, key => {
       if (!inBranch(key)) return;

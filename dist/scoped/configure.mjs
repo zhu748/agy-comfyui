@@ -3214,11 +3214,20 @@ function resolveUpdateEndpoints(overrides) {
   let envManifest = process.env.AGY_COMFYUI_UPDATE_MANIFEST_URL?.trim(), envCommit = process.env.AGY_COMFYUI_UPDATE_COMMIT_URL?.trim(), envArchive = process.env.AGY_COMFYUI_UPDATE_ARCHIVE_URL?.trim(), customManifest = overrides?.manifestUrl || envManifest, ref = `refs/heads/${branch}`, manifestUrl = customManifest || DEFAULT_MANIFEST_URL.replace(`/${UPDATE_BRANCH}/plugin.json`, `/${ref}/plugin.json`), commitUrl = overrides?.commitUrl || envCommit || DEFAULT_COMMIT_URL.replace(/main$/, encodeURIComponent(ref)), archiveUrl = overrides?.archiveUrl || envArchive;
   return assertTrustedUrl(manifestUrl, !!(overrides?.manifestUrl || envManifest)), assertTrustedUrl(commitUrl, !!(overrides?.commitUrl || envCommit)), archiveUrl && assertTrustedUrl(archiveUrl, !0), { branch, manifestUrl, customManifest, commitUrl, archiveUrl };
 }
+function insideInstall(pluginRoot, location) {
+  return isWithinDir(canonicalCandidate(pluginRoot), canonicalCandidate(location));
+}
+function updateStorageOutsideInstall(root, location) {
+  let resolved = canonicalCandidate(location);
+  if (insideInstall(root, resolved))
+    throw Error("\u63D2\u4EF6\u66F4\u65B0\u6570\u636E\u76EE\u5F55\u4E0D\u80FD\u4F4D\u4E8E\u5B89\u88C5\u76EE\u5F55\u5185\u3002\u8BF7\u5C06 AGY_COMFYUI_DATA_DIR \u548C\u5176\u4E2D\u7684 updates \u6307\u5411\u72EC\u7ACB\u76EE\u5F55\uFF1B\u672A\u6267\u884C\u66F4\u65B0\u3002");
+  return resolved;
+}
 function readUpdateState(dataDir, pluginRoot) {
   if (!dataDir) return null;
   try {
     let file2 = path12.join(dataDir, "update-state.json");
-    if (!fs12.existsSync(file2)) return null;
+    if (insideInstall(pluginRoot, file2) || !fs12.existsSync(file2)) return null;
     let raw = JSON.parse(fs12.readFileSync(file2, "utf8"));
     return path12.resolve(raw.pluginRoot || "") !== path12.resolve(pluginRoot) ? null : raw;
   } catch {
@@ -3228,7 +3237,9 @@ function readUpdateState(dataDir, pluginRoot) {
 function writeUpdateState(dataDir, patch) {
   if (dataDir)
     try {
-      let file2 = path12.join(dataDir, "update-state.json"), prev = readUpdateState(dataDir, patch.pluginRoot) || { pluginRoot: patch.pluginRoot };
+      let file2 = path12.join(dataDir, "update-state.json");
+      if (insideInstall(patch.pluginRoot, file2) || insideInstall(patch.pluginRoot, dataDir)) return;
+      let prev = readUpdateState(dataDir, patch.pluginRoot) || { pluginRoot: patch.pluginRoot };
       atomicWriteJson(file2, { ...prev, ...patch });
     } catch {
     }
@@ -3541,6 +3552,10 @@ async function applyPluginUpdate(options = {}) {
     root = path12.resolve(target);
   }
   if (root = fs12.realpathSync(root), isReceiptlessHostProfile(root)) throw Error(hostProfileAdvice);
+  if (options.dataDir) {
+    let dataDir = updateStorageOutsideInstall(root, options.dataDir);
+    updateStorageOutsideInstall(root, path12.join(dataDir, "updates")), updateStorageOutsideInstall(root, path12.join(dataDir, "update-state.json")), options = { ...options, dataDir };
+  }
   let release = await import_proper_lockfile5.default.lock(root, {
     realpath: !1,
     stale: 3e5,
@@ -3689,7 +3704,7 @@ async function applyCheckedUpdate(options, root) {
         if (!fs12.lstatSync(file2, { throwIfNoEntry: !1 })?.isFile())
           throw Error("\u627E\u4E0D\u5230\u53D7\u7BA1\u5B89\u88C5\u811A\u672C\uFF0C\u672A\u5378\u8F7D\u6216\u66F4\u65B0\uFF1A" + file2);
       let sidecarFlag = info.receiptSidecar ? ["--with-sidecar"] : [], stageManualResult = (message) => {
-        let updatesRoot = options.dataDir ? path12.join(options.dataDir, "updates") : path12.join(os3.tmpdir(), "agy-comfyui-updates");
+        let updatesRoot = updateStorageOutsideInstall(root, options.dataDir ? path12.join(options.dataDir, "updates") : path12.join(os3.tmpdir(), "agy-comfyui-updates"));
         fs12.mkdirSync(updatesRoot, { recursive: !0 });
         let stagedPersistent = fs12.mkdtempSync(path12.join(updatesRoot, `update-${stagedVersion}-`));
         return fs12.cpSync(stageDir, stagedPersistent, { recursive: !0 }), keepStage = !1, {
@@ -3760,7 +3775,7 @@ async function applyCheckedUpdate(options, root) {
           throw Error("\u5F53\u524D\u63D2\u4EF6\u5DF2\u505C\u7528\u6216\u65E0\u6CD5\u786E\u8BA4\u542F\u7528\u72B6\u6001\uFF1B\u91CD\u88C5\u53EF\u80FD\u81EA\u52A8\u542F\u7528\uFF0C\u672A\u5378\u8F7D\u6216\u66F4\u65B0\u3002\u8981\u4FDD\u6301\u505C\u7528\u8BF7\u4FDD\u7559\u73B0\u6709\u5B89\u88C5\u3002");
         if (checked.canRequireEnabledForUninstall !== !0)
           throw Error("\u5F53\u524D\u7BA1\u7406\u811A\u672C\u4E0D\u80FD\u5728\u5378\u8F7D\u65F6\u590D\u6838\u63D2\u4EF6\u662F\u5426\u4ECD\u542F\u7528\uFF0C\u672A\u5378\u8F7D\u6216\u66F4\u65B0\u3002\u8BF7\u4FDD\u7559\u73B0\u6709\u5B89\u88C5\u3002");
-        let updatesRoot = path12.join(options.dataDir || path12.join(os3.homedir(), ".gemini", "agy-comfyui"), "updates"), common = { env: extraEnv, encoding: "utf8", timeout: 12e4, windowsHide: !0 }, fingerprint = (dir, rel) => {
+        let updatesRoot = updateStorageOutsideInstall(root, path12.join(options.dataDir || path12.join(os3.homedir(), ".gemini", "agy-comfyui"), "updates")), common = { env: extraEnv, encoding: "utf8", timeout: 12e4, windowsHide: !0 }, fingerprint = (dir, rel) => {
           let file2 = path12.join(dir, rel);
           if (!fs12.lstatSync(file2, { throwIfNoEntry: !1 })?.isFile()) throw Error("\u672A\u627E\u5230\u9884\u671F\u7684\u5B89\u88C5\u6587\u4EF6\uFF1A" + rel);
           return createHash4("sha256").update(fs12.readFileSync(file2)).digest("hex");

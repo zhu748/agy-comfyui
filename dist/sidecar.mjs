@@ -7310,8 +7310,8 @@ var ComfyClient = class {
     );
     return projectComfySystemStats(stats);
   }
-  async readDiagnostic(route, valid, timeoutMs, limit, signal) {
-    let bytes;
+  async readDiagnostic(route, valid, timeoutMs, limit, signal, plainText = false) {
+    let bytes, type;
     try {
       const response = await this.requestRaw(route, { signal }, timeoutMs);
       if (!response.ok) {
@@ -7320,6 +7320,7 @@ var ComfyClient = class {
         signal?.throwIfAborted();
         return { status: "unavailable", reason: "http_error", statusCode: response.status };
       }
+      type = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
       bytes = await readBounded(response, limit);
     } catch (error) {
       signal?.throwIfAborted();
@@ -7327,7 +7328,8 @@ var ComfyClient = class {
     }
     signal?.throwIfAborted();
     try {
-      const data = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+      const content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      const data = plainText && type === "text/plain" ? content : JSON.parse(content);
       if (valid(data)) return { status: "available", data };
     } catch {
     }
@@ -7821,31 +7823,34 @@ var ComfyClient = class {
     });
   }
   async getLogs(signal) {
-    for (const route of ["/internal/logs/raw", "/logs"]) {
-      try {
-        const res = await this.requestRaw(route, { signal }, 8e3);
-        if (!res.ok) {
-          await res.body?.cancel().catch(() => {
-          });
-          continue;
-        }
-        const body = (await readBounded(res, 2 * 1024 * 1024)).toString("utf8");
-        try {
-          const parsed = JSON.parse(body);
-          if (parsed && typeof parsed === "object") {
-            return {
-              entries: Array.isArray(parsed.entries) ? parsed.entries : void 0,
-              raw: typeof parsed.raw === "string" ? parsed.raw : body
-            };
-          }
-        } catch {
-          return { raw: body };
-        }
-      } catch {
-        signal?.throwIfAborted();
-      }
+    const limit = 2 * 1024 * 1024;
+    const raw = await this.readDiagnostic(
+      "/internal/logs/raw",
+      (value) => {
+        if (!value || typeof value !== "object" || !("entries" in value) || !Array.isArray(value.entries)) return false;
+        return value.entries.every((entry) => entry && typeof entry === "object" && typeof entry.t === "string" && typeof entry.m === "string");
+      },
+      4e3,
+      limit,
+      signal
+    );
+    if (raw.status === "available") return { status: "available", data: {
+      entries: raw.data.entries.map(({ t, m }) => ({ t, m }))
+    } };
+    let failure = raw;
+    for (const route of ["/internal/logs", "/logs"]) {
+      const text = await this.readDiagnostic(
+        route,
+        (value) => typeof value === "string",
+        4e3,
+        limit,
+        signal,
+        true
+      );
+      if (text.status === "available") return { status: "available", data: { raw: text.data } };
+      if (failure.reason === "http_error" && failure.statusCode === 404) failure = text;
     }
-    return {};
+    return failure;
   }
   readDiagnosticNames(route, signal) {
     return this.readDiagnostic(
@@ -9756,6 +9761,39 @@ var JobManager = class _JobManager extends EventEmitter2 {
     const job = this.store.getJobByPromptId(promptId, this.client.getBaseUrl());
     return job && this.current(job) && (includeInferred || !job.comfyEndpointInferred) ? job : void 0;
   }
+  queueStatusRevision = 0;
+  externalRefresh;
+  refreshAdoptedJobs() {
+    const selection = this.client.getEndpointSignal?.();
+    const epoch = this.identityEpoch, endpoint = this.client.getBaseUrl();
+    const previous = this.externalRefresh;
+    if (previous?.epoch === epoch && previous.selection === selection) {
+      previous.dirty = true;
+      return;
+    }
+    const refresh = { epoch, selection, dirty: true };
+    this.externalRefresh = refresh;
+    const isCurrent = () => this.externalRefresh === refresh && !selection?.aborted && epoch === this.identityEpoch && endpoint === this.client.getBaseUrl();
+    void (async () => {
+      try {
+        while (isCurrent() && refresh.dirty) {
+          refresh.dirty = false;
+          this.store.syncIfModifiedExternally();
+          if (!this.store.listJobs().some((job) => job.origin === "external" && this.current(job) && (job.status === "running" || job.status === "queued"))) return;
+          const prior = this.activeReconcile;
+          if (prior?.epoch === epoch && prior.selection === selection && prior.endpoint === endpoint)
+            await prior.task.catch(() => {
+            });
+          if (!isCurrent()) return;
+          refresh.dirty = false;
+          await this.reconcileActiveJobs().catch(() => {
+          });
+        }
+      } finally {
+        if (this.externalRefresh === refresh) this.externalRefresh = void 0;
+      }
+    })().catch((error) => logger.warn("job-manager", "Adopted-job queue readback failed: " + String(error)));
+  }
   externalExecution = null;
   getExternalExecution() {
     return this.externalExecution ? { ...this.externalExecution } : null;
@@ -9970,6 +10008,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       for (const read of this.terminalReads.values()) read.controller.abort();
       this.terminalReads.clear();
       this.unresolvedCursor = 0;
+      this.externalRefresh = void 0;
       this.early.clear();
       this.externalExecution = null;
       this.identityEpoch++;
@@ -10020,10 +10059,8 @@ var JobManager = class _JobManager extends EventEmitter2 {
       });
     });
     this.ws.on("status", ({ queueRemaining }) => {
-      if (this.store.listJobs().some((j) => j.origin === "external" && this.current(j) && !isTerminal(j.status))) {
-        void this.reconcileActiveJobs().catch(() => {
-        });
-      }
+      this.queueStatusRevision++;
+      this.refreshAdoptedJobs();
       if (queueRemaining === 0) {
         this.externalExecution = null;
       }
@@ -10566,6 +10603,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       assertEndpoint();
       return latest2;
     }
+    const beforeQueueStatus = this.queueStatusRevision;
     const queue = await readOnSelection(() => this.client.getQueue(signal));
     const runningMatches = queue.queue_running.filter((row2) => row2[1] === promptId);
     const pending = pendingQueueOrder(queue.queue_pending);
@@ -10607,6 +10645,8 @@ var JobManager = class _JobManager extends EventEmitter2 {
     this.emit("job_updated", newJob);
     assertEndpoint();
     if (history) await readOnSelection(() => this.reconcileHistoryEntry(newJob, history));
+    if (status !== "unresolved" && this.queueStatusRevision !== beforeQueueStatus)
+      this.refreshAdoptedJobs();
     const latest = readOwned(newJob.id);
     assertEndpoint();
     return latest;
@@ -17178,15 +17218,20 @@ var ComfySidecarDaemon = class {
     }
   }
   deliverPending() {
-    if (this.stopped || this.store.getSettings().notifyMode === "none") return;
-    const pending = this.store.listPendingWakeups();
-    for (let i = 0; i < Math.min(pending.length, 32); i++) {
-      const w = pending[(this.noticeCursor + i) % pending.length], job = this.store.getJob(w.jobId);
-      if (job?.noticePlan && !job.notifiedAgent && ["completed", "failed", "canceled"].includes(job.status))
-        void this.handleTerminalJob(job).catch(() => {
-        });
+    const { notifyMode } = this.store.getSettings();
+    if (this.stopped || notifyMode === "none") return;
+    const epoch = this.store.getNotificationEpoch();
+    const eligible = [];
+    for (const w of this.store.listPendingWakeups()) {
+      const job = this.store.getJob(w.jobId);
+      if (job?.noticePlan?.mode === notifyMode && job.noticePlan.epoch === epoch && !job.notifiedAgent && ["completed", "failed", "canceled"].includes(job.status))
+        eligible.push(job);
     }
-    this.noticeCursor = pending.length ? (this.noticeCursor + 32) % pending.length : 0;
+    const count = Math.min(eligible.length, 32);
+    for (let i = 0; i < count; i++)
+      void this.handleTerminalJob(eligible[(this.noticeCursor + i) % eligible.length]).catch(() => {
+      });
+    this.noticeCursor = eligible.length ? (this.noticeCursor + count) % eligible.length : 0;
   }
   watchStore() {
     const changed = (_, name) => {

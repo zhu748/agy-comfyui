@@ -61,7 +61,7 @@ test('stdio pins queue, system diagnostics and userdata pages; stale reads have 
     const status=userdata&&userdataUnavailable?503:200;
     const payload=queue?{queue_running:[],queue_pending:[]}:
       userdata?['workflows/zeta.json','workflows/a/alpha.json','workflows/β.json']:
-      logs?{entries:Array.from({length:50},(_,i)=>({message:'中文'.repeat(500),i}))}:
+      logs?{entries:Array.from({length:50},(_,i)=>({t:new Date(i * 1000).toISOString(),m:'中文'.repeat(500)}))}:
       req.url==='/features'?{}:{system:{os:'fixture'},devices:[]};
     res.writeHead(status,{'content-type':'application/json'});res.end(JSON.stringify(payload));
   });
@@ -84,7 +84,7 @@ test('stdio pins queue, system diagnostics and userdata pages; stale reads have 
   assert.equal(diagnostic.url,device);
   assert.equal(diagnostic.logs.truncated,true);
   assert.ok(diagnostic.logs.entries.length>0);
-  assert.equal(diagnostic.logs.entries.at(-1).i,49);
+  assert.equal(diagnostic.logs.entries.at(-1).t,new Date(49000).toISOString());
   assert.ok(Buffer.byteLength(JSON.stringify(diagnostic.logs))<49*1024);
   assert.equal((await call('get_queue',{expectedComfyUrl:device,includeHistory:false})).pendingCount,0);
   const p=await call('list_workflows',{includeComfyUserData:true,expectedComfyUrl:device,comfyUserDataLimit:1});

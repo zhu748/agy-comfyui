@@ -94,15 +94,24 @@ export class ComfySidecarDaemon {
     }
   }
   private deliverPending() {
-    if (this.stopped || this.store.getSettings().notifyMode === "none") return;
-    const pending = this.store.listPendingWakeups();
-    for (let i = 0; i < Math.min(pending.length, 32); i++) {
-      const w = pending[(this.noticeCursor + i) % pending.length],
-        job = this.store.getJob(w.jobId);
-      if (job?.noticePlan && !job.notifiedAgent && ["completed", "failed", "canceled"].includes(job.status))
-        void this.handleTerminalJob(job).catch(() => {});
+    const { notifyMode } = this.store.getSettings();
+    if (this.stopped || notifyMode === "none") return;
+    const epoch = this.store.getNotificationEpoch();
+    // The shared wakeup list also feeds passive host hooks. Old hook-only
+    // records and revoked plans must not use up this active dispatch budget.
+    // Leave those records intact for their original readers.
+    const eligible: ComfyJob[] = [];
+    for (const w of this.store.listPendingWakeups()) {
+      const job = this.store.getJob(w.jobId);
+      if (job?.noticePlan?.mode === notifyMode && job.noticePlan.epoch === epoch &&
+          !job.notifiedAgent && ["completed", "failed", "canceled"].includes(job.status))
+        eligible.push(job);
     }
-    this.noticeCursor = pending.length ? (this.noticeCursor + 32) % pending.length : 0;
+    const count = Math.min(eligible.length, 32);
+    for (let i = 0; i < count; i++)
+      // The live route, epoch and claim still get checked at handoff.
+      void this.handleTerminalJob(eligible[(this.noticeCursor + i) % eligible.length]).catch(() => {});
+    this.noticeCursor = eligible.length ? (this.noticeCursor + count) % eligible.length : 0;
   }
   private watchStore() {
     // The prompt's WS events go to the submitting MCP clientId. Event-trigger on its atomic

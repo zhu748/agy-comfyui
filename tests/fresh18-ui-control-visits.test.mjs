@@ -242,7 +242,7 @@ test("Studio verifies a qualified native delete receipt for the exact bare histo
     await rejected.waitFor();
     assert.equal(await deleted.count(),0);
     await t.waitFor(()=>assert.ok(calls.filter(x=>x.name==="comfyui_ui_state").length>reads));
-    await en(f,"Close").click();
+    await en(f,"Dismiss status").click();
   }
   await remove.click();
   await confirm.click();

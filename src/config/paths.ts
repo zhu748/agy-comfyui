@@ -145,7 +145,7 @@ export function isWithinDir(baseDir: string, candidatePath: string): boolean {
  * Validates that a user/agent-supplied file path resides inside one of the authorized directories
  * (e.g., workspace root, plugin dataDir, upload temp dir, or user-approved extra directories).
  */
-function canonicalCandidate(candidate: string): string {
+export function canonicalCandidate(candidate: string): string {
   // Resolve the nearest *existing* ancestor (including reparse points). Do not
   // trust the original spelling on a permission error or a dangling symlink.
   const full = path.resolve(candidate);

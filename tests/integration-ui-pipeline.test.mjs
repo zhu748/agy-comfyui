@@ -136,7 +136,7 @@ test('release 单工作台真实链路：显式恢复旧档、与 GitHub 工作�
     const detail=f.getByRole('dialog',{name:'任务详情'});
     await detail.getByRole('button',{name:'查看 result.png',exact:true}).click();
     await f.locator('.modal-card img').evaluate(im=>im.decode());
-    await f.locator('.modal-card').getByRole('button',{name:'✕',exact:true}).click();
+    await f.locator('.modal-card').getByRole('button',{name:'关闭预览',exact:true}).click();
     await f.getByRole('button',{name:'关闭任务详情'}).click();
     await f.getByRole('button',{name:/生成资产/}).click();
     const open=f.locator('.asset-grid img, img.asset-thumb, .gallery img, .asset-card img, .card img').first();
@@ -149,7 +149,7 @@ test('release 单工作台真实链路：显式恢复旧档、与 GitHub 工作�
     assert.equal(calls.some(c=>c[0]==='comfyui_get_media'),false,'linked lightbox never stitches old archive ranges');
     // A fresh anonymous pane must NOT see the prior pane's native pending job.
     // Exporting the bearer is an explicit Settings action; never print its value.
-    await f.locator('.modal-card').getByRole('button',{name:'✕',exact:true}).click();
+    await f.locator('.modal-card').getByRole('button',{name:'关闭预览',exact:true}).click();
     await f.getByRole('button',{name:'设置',exact:true}).click();
     await f.getByText('无宿主会话标识的视图恢复码',{exact:true}).click();
     assert.equal(await f.getByLabel('我的视图恢复码',{exact:true}).count(),0);

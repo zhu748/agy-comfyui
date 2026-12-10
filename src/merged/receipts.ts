@@ -105,9 +105,12 @@ function visible(store: PluginStore, j: ComfyJob) {
     );
   });
 }
-function sameVisibleOutput(store:PluginStore,job:ComfyJob,output:JobOutputMedia,current:ComfyJob|undefined) {
-  const asset=current && identity(current)===identity(job) && current.comfyUrl===job.comfyUrl &&
-    current.comfyEndpointInferred===job.comfyEndpointInferred && current.origin===job.origin
+export function sameNativeJobForMedia(job: ComfyJob, current: ComfyJob) {
+  return identity(current) === identity(job) && current.comfyUrl === job.comfyUrl &&
+    current.comfyEndpointInferred === job.comfyEndpointInferred && current.origin === job.origin;
+}
+export function sameVisibleOutput(store:PluginStore,job:ComfyJob,output:JobOutputMedia,current:ComfyJob|undefined) {
+  const asset=current && sameNativeJobForMedia(job,current)
     ? visible(store,current).find(o=>o.id===output.id) : undefined;
   const identityFields=(o:JobOutputMedia)=>JSON.stringify([o.filename,o.subfolder,o.type,o.kind,o.localPath,
     o.nodeId,o.nodeIds]);

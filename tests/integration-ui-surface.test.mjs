@@ -252,7 +252,7 @@ test('one Studio · real audio/video players and exact multichunk PCM asset ID; 
    });
    const {mime,buf}=files[name.split('.')[0]];
    assert.equal(decoded,'data:'+mime+';base64,'+buf.toString('base64'));
-   await f.locator('.modal-card').getByRole('button',{name:'✕',exact:true}).click();
+   await f.locator('.modal-card').getByRole('button',{name:'关闭预览',exact:true}).click();
  }
  const audioReads=calls.filter(c=>c.name==='comfyui_get_media'&&c.arguments.outputId==='sound').map(c=>c.arguments.offset);
  assert.deepEqual(audioReads,[0,192*1024]);assert.deepEqual(errors,[]);

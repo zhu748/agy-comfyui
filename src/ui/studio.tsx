@@ -60,6 +60,8 @@ import {
   IconSend,
   IconList,
 } from "./icons.js";
+import { StudioModal } from "./studio-modal.js";
+import { FilePicker } from "./file-picker.js";
 import "./styles.css";
 
 interface UiWorkflowSummary {
@@ -2248,16 +2250,6 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const ramPct = ramTotal > 0 ? Math.min(100, Math.round((ramUsed / ramTotal) * 100)) : 0;
 
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      if (lightboxAsset) closeLightbox();
-      else if (importModalOpen) showImportDialog(false);
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [lightboxAsset, importModalOpen]);
-
-  useEffect(() => {
     const mo = new MutationObserver(() => {
       setTheme(document.documentElement.dataset.theme === "dark" ? "dark" : "light");
     });
@@ -2274,6 +2266,25 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const activeJobCount =
     state?.jobs.filter((j) => j.status === "running" || j.status === "queued").length || 0;
   const tone = statusBanner ? bannerTone(statusBanner) : "info";
+  const renderStatusBanner = (insideModal = false) => statusBanner && (
+    <div class={insideModal ? undefined : "banner-wrap"}>
+      <div class={`status-banner ${tone}`} role="status">
+        <div class="status-banner-body">
+          {tone === "success" ? (
+            <IconCheck size={14} />
+          ) : tone === "danger" || tone === "warn" ? (
+            <IconAlert size={14} />
+          ) : (
+            <IconInfo size={14} />
+          )}
+          <span>{statusBanner}</span>
+        </div>
+        <button class="btn ghost sm icon-only" aria-label={lang === "en" ? "Dismiss status" : "关闭状态提示"} onClick={() => setStatusBanner(null)}>
+          ✕
+        </button>
+      </div>
+    </div>
+  );
   const activeParams: EditorParameter[] = pagedWorkflow ? (editor.page?.items??[]).map(p=>editorValues.get(p.key)??p) :
     selectedWf && liveChoicesState?.wfId === selectedWf.id
       ? liveChoicesState.params
@@ -2526,25 +2537,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
         </nav>
       </div>
 
-      {statusBanner && (
-        <div class="banner-wrap">
-          <div class={`status-banner ${tone}`} role="status">
-            <div class="status-banner-body">
-              {tone === "success" ? (
-                <IconCheck size={14} />
-              ) : tone === "danger" || tone === "warn" ? (
-                <IconAlert size={14} />
-              ) : (
-                <IconInfo size={14} />
-              )}
-              <span>{statusBanner}</span>
-            </div>
-            <button class="btn ghost sm icon-only" aria-label="Close" onClick={() => setStatusBanner(null)}>
-              ✕
-            </button>
-          </div>
-        </div>
-      )}
+      {!importModalOpen && !lightboxAsset && renderStatusBanner()}
 
       <main class="main-area">
         {state?.truncated && Object.values(state.truncated).some((n) => n > 0) && (
@@ -3064,17 +3057,10 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                   <IconUpload size={12} />
                   {t(lang, "importJson")}
                 </button>
-                <label class="btn sm" style={{ cursor: "pointer" }}>
+                <FilePicker accept=".json,.zip" disabled={importing} onChange={e=>void handleFileImport(e)}>
                   <IconFolder size={12} />
                   {t(lang, "importZip")}
-                  <input
-                    type="file"
-                    accept=".json,.zip"
-                    disabled={importing}
-                    style={{ display: "none" }}
-                    onChange={(e) => void handleFileImport(e)}
-                  />
-                </label>
+                </FilePicker>
               </div>
             </div>
 
@@ -3425,22 +3411,12 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                                     </span>
                                   )}
                                   {isMedia && (
-                                    <label class="btn sm" style={{ cursor: "pointer" }}>
+                                    <FilePicker accept={p.kind+"/*"}
+                                      label={t(lang,"uploadMedia") + ": " + p.labelZh + " (" + p.key + ")"}
+                                      onChange={e=>void handleMediaParamUpload(p,e)}>
                                       <IconUpload size={11} />
                                       {t(lang, "uploadMedia")}
-                                      <input
-                                        type="file"
-                                        accept={
-                                          p.kind === "image"
-                                            ? "image/*"
-                                            : p.kind === "video"
-                                              ? "video/*"
-                                              : "audio/*"
-                                        }
-                                        style={{ display: "none" }}
-                                        onChange={(e) => void handleMediaParamUpload(p, e)}
-                                      />
-                                    </label>
+                                    </FilePicker>
                                   )}
                                 </div>
 
@@ -4533,15 +4509,16 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
 
       {/* Import Workflow Modal */}
       {importModalOpen && tab==="workflows" && (
-        <div class="modal-backdrop" onClick={() => showImportDialog(false)}>
-          <div class="modal-card" role="dialog" aria-modal="true" aria-label="导入 ComfyUI 工作流 JSON"
-            aria-busy={importing} onClick={(e) => e.stopPropagation()}>
+        <StudioModal label={lang === "en" ? "Import ComfyUI workflow JSON" : "导入 ComfyUI 工作流 JSON"}
+          busy={importing} onDismiss={() => showImportDialog(false)}>
             <div class="modal-header">
-              <strong style={{ fontSize: "15px" }}>导入 ComfyUI 工作流 JSON</strong>
-              <button class="btn ghost sm icon-only" onClick={() => showImportDialog(false)}>
+              <strong style={{ fontSize: "15px" }}>{lang === "en" ? "Import ComfyUI workflow JSON" : "导入 ComfyUI 工作流 JSON"}</strong>
+              <button class="btn ghost sm icon-only" autoFocus aria-label={lang === "en" ? "Close import" : "关闭导入窗口"}
+                onClick={() => showImportDialog(false)}>
                 ✕
               </button>
             </div>
+            {renderStatusBanner(true)}
             <div class="form-stack">
               <div class="form-field">
                 <input
@@ -4602,11 +4579,10 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                 导入并提取参数
               </button>
             </div>
-          </div>
-        </div>
+        </StudioModal>
       )}
 
-      {detailJob && appRef.current && !lightboxAsset && (
+      {detailJob && appRef.current && (
         <JobDetails
           key={detailJob}
           app={appRef.current}
@@ -4621,8 +4597,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
 
       {/* Asset Lightbox Modal */}
       {lightboxAsset && (
-        <div class="modal-backdrop" onClick={closeLightbox}>
-          <div class="modal-card" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+        <StudioModal label={lightboxAsset.filename} onDismiss={closeLightbox}>
             <div class="modal-header">
               <div style={{ minWidth: 0 }}>
                 <strong style={{ fontSize: "14.5px", wordBreak: "break-all" }}>
@@ -4632,11 +4607,13 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                   {lightboxAsset.workflowName}
                 </div>
               </div>
-              <button class="btn ghost sm icon-only" onClick={closeLightbox}>
+              <button class="btn ghost sm icon-only" autoFocus aria-label={lang === "en" ? "Close preview" : "关闭预览"}
+                onClick={closeLightbox}>
                 ✕
               </button>
             </div>
 
+            {renderStatusBanner(true)}
             {lightboxOversized && (
               <p class="muted" role="status">{lang==="en"
                 ? "This linked output is too large for a safe preview. Use Copy path or Open folder to view the original if it is available locally."
@@ -4795,8 +4772,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                 {t(lang, "openFolder")}
               </button>
             </div>
-          </div>
-        </div>
+        </StudioModal>
       )}
     </div>
   );

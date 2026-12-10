@@ -54,7 +54,7 @@ async function fixture(t, {start='queue', snapshot, tool}) {
     return tool(name,args);
   });
   await page.goto('http://127.0.0.1:'+server.address().port);
-  return {f:page.frameLocator('iframe'),calls,downloads,errors};
+  return {page,f:page.frameLocator('iframe'),calls,downloads,errors};
 }
 
 test('legacy link queued behind three other RPCs cannot carry an old code into a later settings visit',opts,async t=>{
@@ -200,5 +200,80 @@ test('an unrelated settings receipt cannot clear or claim to save the edited dra
   await f.getByText('设置已保存。',{exact:true}).waitFor();
   assert.deepEqual(calls.map(([,a])=>a),Array(2).fill({action:'save',settings:{defaultTimeoutSec:42}}));
   assert.equal(await field.inputValue(),'42');
+  assert.deepEqual(errors,[]);
+});
+
+test('workflow import is keyboard-modal, deactivates the underlying Studio and restores focus on Escape',opts,async t=>{
+  const {f,calls,errors}=await fixture(t,{start:'workflows',tool(){
+    assert.fail('Opening and closing import without submitting must not dispatch a tool');
+  }});
+  const opener=visible(f,'导入 JSON');
+  await opener.click();
+  const dialog=f.getByRole('dialog',{name:'导入 ComfyUI 工作流 JSON'});
+  await dialog.waitFor();
+  await t.waitFor(async()=>assert.equal(await dialog.evaluate(el=>el.contains(document.activeElement)),true));
+  // Focus must not walk out into the Studio queue/device controls.
+  const close=dialog.getByRole('button',{name:'关闭导入窗口',exact:true});
+  await close.press('Shift+Tab');
+  await t.waitFor(async()=>assert.equal(await dialog.evaluate(el=>el.contains(document.activeElement) ||
+    document.activeElement===document.body),true));
+  const toolbar=f.locator('.topbar .btn').first();
+  await toolbar.evaluate(el=>el.focus());
+  assert.equal(await toolbar.evaluate(el=>el===document.activeElement),false,'underlying controls are inert, not only visually covered');
+  await close.press('Escape');
+  await dialog.waitFor({state:'detached'});
+  assert.equal(await opener.evaluate(el=>el===document.activeElement),true);
+  assert.deepEqual(calls,[]);
+  assert.deepEqual(errors,[]);
+});
+
+test('asset lightbox is modal over job details, preserving the exact output and focus on close',opts,async t=>{
+  const output={id:'output_1',filename:'sample.png',kind:'image',type:'output',subfolder:'',sizeBytes:68,mimeType:'image/png'};
+  const job={id:'job_'+ 'b'.repeat(32), status:'completed', workflowId:flow.id, workflowName:'Nested asset job',
+    createdAt:'2026-12-10T08:00:00Z', progress:{percent:100,label:'Complete'}, outputs:[output]};
+  const {f,calls,errors}=await fixture(t,{snapshot:()=>({jobs:[job]}),tool:(name,args)=>{
+    if(name==='comfyui_get_job')return reply({job});
+    if(name==='comfyui_get_outputs')return reply({jobId:job.id,assets:[]});
+    assert.equal(name,'comfyui_get_media');
+    assert.equal(args.jobId,job.id);
+    assert.equal(args.outputId,output.id);
+    const data='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jp1sAAAAASUVORK5CYII=';
+    return reply({mime:'image/png',total:Buffer.from(data,'base64').length,offset:0,data});
+  }});
+  const opener=visible(f,'任务详情');
+  await opener.click();
+  const details=f.getByRole('dialog',{name:'任务详情'});
+  const asset=details.getByRole('button',{name:'查看 sample.png',exact:true});
+  await asset.click();
+  const lightbox=f.getByRole('dialog',{name:'sample.png',exact:true});
+  await lightbox.waitFor();
+  const close=lightbox.getByRole('button',{name:'关闭预览',exact:true});
+  await t.waitFor(async()=>assert.equal(await close.evaluate(el=>document.activeElement===el),true));
+  await close.press('Escape');
+  await lightbox.waitFor({state:'detached'});
+  assert.equal(await asset.evaluate(el=>document.activeElement===el),true);
+  assert.equal(calls.filter(([name])=>name==='comfyui_get_job').length,1,'closing preview does not remount/re-read job details');
+  const closeDetails=details.getByRole('button',{name:'关闭任务详情',exact:true});
+  await closeDetails.press('Escape');
+  await details.waitFor({state:'detached'});
+  assert.equal(await opener.evaluate(el=>document.activeElement===el),true);
+  assert.deepEqual(errors,[]);
+});
+
+test('pressing Enter on the workflow preset control opens the native file chooser',opts,async t=>{
+  let workflows=[flow];
+  const imported={...flow,id:'chosen_zip',name:'Keyboard-selected preset'};
+  const bytes=Buffer.from('UEsFBgAAAAAAAAAAAAAAAAAAAAAAAA==','base64');
+  const {f,page,calls,errors}=await fixture(t,{start:'workflows',snapshot:()=>({workflows}),tool:(name,args)=>{
+    assert.equal(name,'comfyui_ui_workflow_action');
+    assert.deepEqual(args,{action:'import_zip',zipBase64:bytes.toString('base64'),overwrite:false});
+    workflows=[flow,imported];
+    return reply({ok:true,workflow:imported});
+  }});
+  const input=visible(f,'导入 .zip 预设');
+  const [chooser]=await Promise.all([page.waitForEvent('filechooser',{timeout:6000}),input.press('Enter')]);
+  await chooser.setFiles({name:'fixture.zip',mimeType:'application/zip',buffer:bytes});
+  await f.getByRole('button',{name:/Keyboard-selected preset/}).waitFor();
+  assert.equal(calls.length,1);
   assert.deepEqual(errors,[]);
 });

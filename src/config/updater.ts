@@ -10,7 +10,7 @@ import locks from "proper-lockfile";
 import { BUNDLE_TRANSACTION_DIR, recoverBundleSwap, swapBundleEntries } from "./bundle-update.js";
 import { BUNDLE_CHECKSUMS, prepareBundleLayout, sourceBundleRoots, stageBundleChecksums } from "./bundle-checksums.js";
 import { snapshotManagedInstall, managedHandoff } from "./managed-backup.js";
-import { atomicWriteJson, isWithinDir } from "./paths.js";
+import { atomicWriteJson, canonicalCandidate, isWithinDir } from "./paths.js";
 import { VERSION } from "../scoped/service/common.js";
 import releaseCommits from "../../release-commits.json" with { type: "json" };
 
@@ -316,10 +316,25 @@ function resolveUpdateEndpoints(overrides?: {
   return { branch, manifestUrl, customManifest, commitUrl, archiveUrl };
 }
 
+// A managed receipt inventories the whole installation. Even a read-only
+// update check must not create a cache under it. Resolve missing children via
+// their existing ancestors, including directory junctions and the updates folder.
+function insideInstall(pluginRoot: string, location: string): boolean {
+  return isWithinDir(canonicalCandidate(pluginRoot), canonicalCandidate(location));
+}
+
+function updateStorageOutsideInstall(root: string, location: string): string {
+  const resolved = canonicalCandidate(location);
+  if (insideInstall(root, resolved))
+    throw Error("插件更新数据目录不能位于安装目录内。请将 AGY_COMFYUI_DATA_DIR 和其中的 updates 指向独立目录；未执行更新。");
+  return resolved;
+}
+
 function readUpdateState(dataDir: string | undefined, pluginRoot: string): StoredUpdateState | null {
   if (!dataDir) return null;
   try {
     const file = path.join(dataDir, "update-state.json");
+    if (insideInstall(pluginRoot, file)) return null;
     if (!fs.existsSync(file)) return null;
     const raw = JSON.parse(fs.readFileSync(file, "utf8")) as StoredUpdateState;
     if (path.resolve(raw.pluginRoot || "") !== path.resolve(pluginRoot)) return null;
@@ -333,6 +348,7 @@ function writeUpdateState(dataDir: string | undefined, patch: Partial<StoredUpda
   if (!dataDir) return;
   try {
     const file = path.join(dataDir, "update-state.json");
+    if (insideInstall(patch.pluginRoot, file) || insideInstall(patch.pluginRoot, dataDir)) return;
     const prev = readUpdateState(dataDir, patch.pluginRoot) || { pluginRoot: patch.pluginRoot };
     atomicWriteJson(file, { ...prev, ...patch });
   } catch {
@@ -802,6 +818,12 @@ export async function applyPluginUpdate(options: UpdateOptions = {}): Promise<Up
   // different locks while renaming files in the same installation.
   root = fs.realpathSync(root);
   if (isReceiptlessHostProfile(root)) throw Error(hostProfileAdvice);
+  if (options.dataDir) {
+    const dataDir = updateStorageOutsideInstall(root,options.dataDir);
+    updateStorageOutsideInstall(root,path.join(dataDir,"updates"));
+    updateStorageOutsideInstall(root,path.join(dataDir,"update-state.json"));
+    options = { ...options, dataDir };
+  }
   const release = await locks.lock(root, { realpath:false, stale:300000, retries:0,
     lockfilePath:root+".agy-comfyui-update.lock" });
   try {
@@ -1004,9 +1026,9 @@ async function applyCheckedUpdate(options: UpdateOptions, root: string): Promise
           throw Error("找不到受管安装脚本，未卸载或更新：" + file);
       const sidecarFlag = info.receiptSidecar ? ["--with-sidecar"] : [];
       const stageManualResult = (message: string): UpdateApplyResult => {
-        const updatesRoot = options.dataDir
+        const updatesRoot = updateStorageOutsideInstall(root, options.dataDir
           ? path.join(options.dataDir, "updates")
-          : path.join(os.tmpdir(), "agy-comfyui-updates");
+          : path.join(os.tmpdir(), "agy-comfyui-updates"));
         fs.mkdirSync(updatesRoot, { recursive: true });
         const stagedPersistent = fs.mkdtempSync(path.join(updatesRoot, `update-${stagedVersion}-`));
         fs.cpSync(stageDir, stagedPersistent, { recursive: true });
@@ -1090,7 +1112,7 @@ async function applyCheckedUpdate(options: UpdateOptions, root: string): Promise
         // cannot recheck this preference inside its own operation.
         if (checked.canRequireEnabledForUninstall !== true)
           throw Error("当前管理脚本不能在卸载时复核插件是否仍启用，未卸载或更新。请保留现有安装。");
-        const updatesRoot = path.join(options.dataDir || path.join(os.homedir(), ".gemini", "agy-comfyui"), "updates");
+        const updatesRoot = updateStorageOutsideInstall(root, path.join(options.dataDir || path.join(os.homedir(), ".gemini", "agy-comfyui"), "updates"));
         const common = { env: extraEnv, encoding: "utf8" as const, timeout: 120000, windowsHide: true };
         // A managed installer can exit successfully even when it didn't install
         // the intended build. Equal manifest versions are common on this branch.

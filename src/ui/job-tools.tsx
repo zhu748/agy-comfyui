@@ -8,6 +8,7 @@ import { t, formatDuration } from "./i18n.js";
 import { IconRefresh, IconAssets } from "./icons.js";
 import { JobTextPreviews, JobTextReader } from "./job-text-output.js";
 import { jobReadbackFeedback } from "./job-readback.js";
+import { StudioModal } from "./studio-modal.js";
 
 type App = ReturnType<typeof createStudioApp>;
 type RetryStage = "ready" | "confirm" | "pending" | "unknown" | "unrecorded";
@@ -183,11 +184,7 @@ export function JobDetails({ app, id, summary, deviceView, lang, onClose, onAsse
   liveDeviceView.current = deviceView;
   const [revision, setRevision] = useState(0);
   const [n, setN] = useState(30);
-  const close = useRef<HTMLButtonElement>(null);
   const request = useRef<{controller: AbortController; reconcile: boolean}>();
-  useEffect(() => {
-    close.current?.focus();
-  }, []);
   useLayoutEffect(() => {
     if (request.current?.reconcile) {
       request.current.controller.abort();
@@ -292,17 +289,7 @@ export function JobDetails({ app, id, summary, deviceView, lang, onClose, onAsse
   };
 
   return (
-    <div class="modal-backdrop" onClick={onClose}>
-      <section
-        class="modal-card"
-        role="dialog"
-        aria-modal="true"
-        aria-label={show ? "Job details" : "任务详情"}
-        onClick={(e) => e.stopPropagation()}
-        onKeyDown={(e) => {
-          if (e.key === "Escape") onClose();
-        }}
-      >
+    <StudioModal label={show ? "Job details" : "任务详情"} onDismiss={onClose}>
         <header class="modal-header">
           <div style={{ minWidth: 0 }}>
             <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
@@ -313,7 +300,7 @@ export function JobDetails({ app, id, summary, deviceView, lang, onClose, onAsse
               {id}
             </div>
           </div>
-          <button ref={close} class="btn sm" onClick={onClose}>
+          <button autoFocus class="btn sm" onClick={onClose}>
             {show ? "Close" : "关闭任务详情"}
           </button>
         </header>
@@ -457,7 +444,6 @@ export function JobDetails({ app, id, summary, deviceView, lang, onClose, onAsse
             {deviceRead && <p role="status">{deviceRead}</p>}
           </>
         )}
-      </section>
-    </div>
+    </StudioModal>
   );
 }

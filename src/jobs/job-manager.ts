@@ -690,6 +690,43 @@ export class JobManager extends EventEmitter {
     // markers needed to bind a job whose endpoint came from current settings.
     return job && this.current(job) && (includeInferred || !job.comfyEndpointInferred) ? job : undefined;
   }
+  private queueStatusRevision = 0;
+  private externalRefresh?: { epoch: number; selection?: AbortSignal; dirty: boolean };
+
+  private refreshAdoptedJobs(): void {
+    const selection = this.client.getEndpointSignal?.();
+    const epoch = this.identityEpoch, endpoint = this.client.getBaseUrl();
+    const previous = this.externalRefresh;
+    if (previous?.epoch === epoch && previous.selection === selection) {
+      previous.dirty = true;
+      return;
+    }
+    const refresh = { epoch, selection, dirty: true };
+    this.externalRefresh = refresh;
+    const isCurrent = () => this.externalRefresh === refresh && !selection?.aborted &&
+      epoch === this.identityEpoch && endpoint === this.client.getBaseUrl();
+    void (async () => {
+      try {
+        while (isCurrent() && refresh.dirty) {
+          refresh.dirty = false;
+          this.store.syncIfModifiedExternally();
+          if (!this.store.listJobs().some(job => job.origin === "external" && this.current(job) &&
+            (job.status === "running" || job.status === "queued"))) return;
+          const prior = this.activeReconcile;
+          // Stock ComfyUI sends task-specific events to the submitting socket
+          // only. The last broadcast may arrive while another read holds an
+          // older snapshot; wait for that read and then start a fresh scan.
+          if (prior?.epoch === epoch && prior.selection === selection && prior.endpoint === endpoint)
+            await prior.task.catch(() => {});
+          if (!isCurrent()) return;
+          refresh.dirty = false;
+          await this.reconcileActiveJobs().catch(() => {});
+        }
+      } finally {
+        if (this.externalRefresh === refresh) this.externalRefresh = undefined;
+      }
+    })().catch(error => logger.warn("job-manager", "Adopted-job queue readback failed: " + String(error)));
+  }
   private externalExecution:
     | import("../shared/types.js").ExternalExecutionSnapshot
     | null = null;
@@ -918,6 +955,7 @@ export class JobManager extends EventEmitter {
       for (const read of this.terminalReads.values()) read.controller.abort();
       this.terminalReads.clear();
       this.unresolvedCursor = 0;
+      this.externalRefresh = undefined;
       this.early.clear();
       this.externalExecution = null;
       this.identityEpoch++;
@@ -979,9 +1017,8 @@ export class JobManager extends EventEmitter {
     });
 
     this.ws.on("status", ({ queueRemaining }) => {
-      if (this.store.listJobs().some(j => j.origin === "external" && this.current(j) && !isTerminal(j.status))) {
-        void this.reconcileActiveJobs().catch(() => {});
-      }
+      this.queueStatusRevision++;
+      this.refreshAdoptedJobs();
       if (queueRemaining === 0) {
         this.externalExecution = null;
       }
@@ -1631,6 +1668,7 @@ export class JobManager extends EventEmitter {
       return latest;
     }
 
+    const beforeQueueStatus = this.queueStatusRevision;
     const queue = await readOnSelection(() => this.client.getQueue(signal));
     const runningMatches = queue.queue_running.filter(row => row[1] === promptId);
     const pending = pendingQueueOrder(queue.queue_pending);
@@ -1662,6 +1700,10 @@ export class JobManager extends EventEmitter {
     // for it again (especially not from a reselected device after association).
     assertEndpoint();
     if (history) await readOnSelection(() => this.reconcileHistoryEntry(newJob, history));
+    // A job can finish while the initial queue snapshot is being delivered,
+    // before the status handler knows it is tracked. Preserve that wakeup.
+    if (status !== "unresolved" && this.queueStatusRevision !== beforeQueueStatus)
+      this.refreshAdoptedJobs();
     const latest = readOwned(newJob.id);
     assertEndpoint();
     return latest;

@@ -1,3 +1,27 @@
+# 第四十轮：从外部任务的一次广播到实际可交付的产物
+
+基线 `1e6ff89be6859cb51c1e6ec947dee4e341137a63`；`git ls-files` 478 项：`src/` 108、`tests/` 289、`scripts/` 23、`dist/` 7、`docs/` 19、`examples/` 6、其余 26 项（CI、清单、规则/技能、安装器、许可等）。先按实际入口划分范围，再在工作副本构造基线反例，最后在整合后的发行包上验证。这不是用总测试数代替源码覆盖，也不是给第三方模型或宿主出具兼容保证。
+
+| 检查范围与入口 | 场景、结果和限制 |
+| --- | --- |
+| MCP/AI：`src/mcp/{server,tools,call-scope,scoped-calls,scoped-registry,system-diagnostics,ui-bridge}`、目录/续页、重试和提交收据、`src/merged/{context,projection,receipts,submissions,guarded-ui}` 和 `src/comfyui/client.ts` | 同一 MCP 会话读取两张归档，暂停第二张读取，再经公开工具确认隐藏第一张：基线仍返回第一张的元数据和字节。现在按当前可见的任务、端点和每份产物逐一核对；当前任务无法核对不复用旧快照。新测试还核对默认不取设备日志、stock 结构化条目/兼容文本、HTTP 错误、无效响应和输入/输出上限。800 KiB 预览编码后超过 1 MiB 的基线回包；现测量实际 JSON 回复，必要时降为状态/版本摘要，`get_preview` 按同一帧续读；巨量转义文本不影响进度查询。旧诊断夹具的消息和序号换为 stock 的时间戳/消息结构，保留截断、次序断言。空列表与不可读不再等价；没有扩大普通会话的日志读取权限。相关回归包含设备选择变更、工具可见性、提交键回放和旧工作室的归属。 |
+| 工作流：`src/workflows/{graph,convert,input-schema,saved-defaults,analyze,conditioning,params,seed,outputs,connection-view,edge-draft,node-dependencies,parameter-page,skillpack,transfer}`、`src/scoped/library/graph.ts`、示例 01–05 | 真实 SaveVideo 声明 AV1 的 CRF 最大 63，H.264 最大 51。旧版预检拒绝而正式保存保留 60；修复后两个保存入口均拒绝越界/类型不对的活动子输入，保留版本和执行图，显式 51 成功。还核查嵌套图与虚拟连线、选定输出闭包、参数页、模型文件名、精确 Seed、预设/迁移。侧重已识别动态分支，不试图为任意第三方节点猜值或保证编码质量。 |
+| 设备与任务：`src/comfyui/{client,discovery,ws-monitor,queue-readback,system-stats}`、`src/jobs/*`、`src/store/store.ts`、共享终态/文本证据 | 在附加外部任务时暂扣一份已产生的队列应答，另测扫描期间连续收到多条全局状态（队列中还有其他任务）。两种情形基线都可停在 running；现在按原连接将多个变动合并为一次后续扫描，真实历史入库，无第二次 POST。另测原生取消前撤回、发送后回读、WS 更换连接、批次退出和多进程归档。新行为不保证断线期间收到任何广播，也不将其他客户端的事件归给本次任务。 |
+| Sidecar/旧工作室：`src/{sidecar,hooks}/main.ts`、`src/scoped/{configure,hook,contracts,engine,service,library}`、`src/merged/{directory-policy,legacy-media,node-policy,receipts}`、Watcher 定义及两项 Hook | 两个存储实例共用真实文件监听，前方 70 条是无主动投递计划或旧授权记录。基线下一次唤醒没处理新任务；现从仍有资格的终态里取最多 32 个，不耗掉 71 条被动读取记录。32 是每批交接上限，不是扫描的行数；本轮未基准测试超大待办表的扫描成本。此用例截在交接前，未执行 AgentAPI。另测撤销授权、输出/模型目录范围、上传中断、旧协调器、失联 WS 和过期队列。项目没有附带 Python Sidecar 或数据集管理服务；Python 是另起的 stock 后端。 |
+| Studio：`src/ui/{studio,rpc,job-tools,inline-card,media,archive-thumbnails,workflow-editor,workflow-readback,workflow-revision,workflow-skill-editor,device-queue,submission-recovery}`、`styles.css`、双 HTML 和浏览器夹具 | 真实 Chromium sandbox iframe 验证模态对话框阻止聚焦后台、Esc 返回触发器、嵌套预览返回同一详情/产物而非重建，键盘唤起原生文件选择器。旧夹具改用明确关闭按钮；未取消换页、过期回执、重排输出、草稿、批次或权限场景。实际浏览器并非 AGY 聊天窗口；未做屏幕阅读器验收。顶栏自动发现和设置中的重连没有和有副作用的设备操作相同的 UI 排队访问检查，本轮没有证明能引发错写。 |
+| 安装、配置和发布：`src/config/{paths,updater,bundle-update,bundle-checksums,managed-backup}`、`scripts/{windows,verify}/*`、build/test/package/validate、PS/CMD 包装、CI、清单、README/Windows 指南、技能与许可 | 配置数据目录直接或经链接指入安装目录时，基线仅查更新就向收据覆盖的目录写新文件；外置数据根的 updates 子目录指回安装目录时，基线还能把候选放进去。现保留版本查询，但不向安装目录写缓存；执行前检查实际路径。外部数据目录仍能正常保存结果。覆盖 Windows CI 便携专项，但本机只跑 Linux；既有 Git/便携更新、托管回退、包清单/校验及入口绑定独立复查。 |
+
+**真实宿主安装与独立设备执行是两件事。** 在新的 Linux profile 从解开的安装 ZIP 调用公开管理器，由正式 AGY CLI 1.5.28 安装，`plugin list --json` 与管理器 `inspect` 分别检查唯一启用项、MCP `comfyui`、规则 `AGENTS.md`、技能 `comfyui-studio`、Hook `comfyui-events`，收据完整且宿主识别；默认未安装 Sidecar 定义。故意把更新数据根设在安装目录内后执行检查及拒绝的更新，再次核对同一收据。最后用管理器卸载，重新查列表。**没有登录、没有通过 AGY 调用插件、模型或发通知**。以下执行均由独立 SDK、Sidecar 或测试浏览器直接连接本机 CPU ComfyUI 0.48.0。
+
+- 在初始为空的独立 CPU 队列上，向设备提交其他 client_id 的图，暂扣真实队列应答直至完成广播，再让内置 Sidecar 保存接管记录。相比基线卡住，本版找到原编号的终态并读取 1800×1200 PNG；没有前台 wait、定时恢复或第二次提交。紧接着通过 MCP 和 Studio RPC 分别保存视频分支，拒绝 60，接受 51；单独运行的 H.264 MP4 有四帧 64×64、时长一秒。可用 `node tests/real/fresh26-native-external-readback.mjs "$URL" "$INSTALL"`、`node tests/real/fresh26-workflow-branch-bounds.mjs "$URL" "$INSTALL"` 按序复验，勿指向日常设备。
+- 真实日志经 stdio 有可用的结构化条目。两个 SaveImage 产物回给前台后，复用提交键不重投；隐藏第一张再等同一任务，只返回第二张，但设备历史保有两张。Chromium 在实际 `resources/read` 返回的 Studio 上用键盘导入 JSON、执行、查看 29×19 PNG 并逐层退回原焦点；另独立通过键盘选取 PNG，经 LoadImage→SaveImage 生成第二份 29×19 输出。测试宿主只转发本机 MCP，不是正式 AGY 对话界面。
+- 运行 `tests/real/selected-outputs.mjs` 另验路径从 GUI 子图到 stock CPU 的真实执行（包括 4,096 个逐像素反色结果）、双份同名上传、部分失败时保留早先输出、断开设备后读整份 PNG/FLAC、按修订分五段读回 2,123 B 的 MP4。单独检查公开示例 01/04/05 对应 PNG、VP9 WebM、FLAC；缺权重的 02/03 只验证被正确阻止、无提交。未装模型权重。
+
+
+一次整合的浏览器回归仍按旧按钮名 `Close` 查找提示栏关闭按钮，导致删除回执用例超时。改为查找该提示栏现在明确的 `Dismiss status`；未删去原用例的三次错误回执、重新读取与正确版本才宣布删除的断言。
+
+**整套与交付。** Linux 的 Node 22.15.0 与 24.22.3 在独立源码副本、独立 profile、启用 Chromium 158.0.8127.0、正式 AGY 和真实回环 CPU 的条件下分别执行 `npm run verify`。每条线 1043 项：1035 通过，0 失败，0 取消，8 条件跳过（未提供所需的 0.1.x/0.2.0 历史原包或相应旧协调器；未用本轮包顶替）。包含类型检查、重建、宿主严格验证、双 ZIP 文件及来源核对、两种布局各自解包启动 stdio。最终从干净本地提交打包，重验宿主登记与真实 CPU；从源码 ZIP 用两种 Node 各重建 7 个运行文件并逐字节核对。独立 stdio 目录保持 45 个工具、两项 UI 资源。未验证真实 Windows Desktop、GPU 推理、AGY 聊天界面或实际通知送达。
+
 # 第三十九轮：从保存分支到核对正式安装
 
 基线 `721f486d8f11436b2b4503721c341892d0f6522d`，本系列第 25 轮。按 Git 清单分区：466 条跟踪路径，其中源码 105、测试及夹具 280、脚本 23、文档 19、打包入口 7。其余包含 PowerShell 启动器、CI、清单与锁文件、资源、6 项示例文件、规则和技能。下面区分实际运行、源码核对、未覆盖条件；总数不是全平台覆盖率。

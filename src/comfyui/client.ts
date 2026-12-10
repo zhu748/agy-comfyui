@@ -18,6 +18,7 @@ export type ComfyDiagnosticUnavailable =
   | { status: "unavailable"; reason: "http_error"; statusCode: number }
   | { status: "unavailable"; reason: "invalid_response" | "response_too_large" | "read_failed" | "output_budget" };
 export type ComfyDiagnosticRead<T> = { status: "available"; data: T } | ComfyDiagnosticUnavailable;
+export type ComfyDeviceLogs = { entries: Array<{ t: string; m: string }> } | { raw: string };
 
 export interface ComfyPromptResponse {
   prompt_id: string;
@@ -416,8 +417,8 @@ export class ComfyClient {
   }
 
   private async readDiagnostic<T>(route: string, valid: (value: unknown) => value is T,
-    timeoutMs: number, limit: number, signal?: AbortSignal): Promise<ComfyDiagnosticRead<T>> {
-    let bytes: Buffer;
+    timeoutMs: number, limit: number, signal?: AbortSignal, plainText = false): Promise<ComfyDiagnosticRead<T>> {
+    let bytes: Buffer, type: string | undefined;
     try {
       const response = await this.requestRaw(route, { signal }, timeoutMs);
       if (!response.ok) {
@@ -425,6 +426,7 @@ export class ComfyClient {
         signal?.throwIfAborted();
         return { status: "unavailable", reason: "http_error", statusCode: response.status };
       }
+      type = response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
       bytes = await readBounded(response, limit);
     } catch (error) {
       signal?.throwIfAborted();
@@ -432,7 +434,8 @@ export class ComfyClient {
     }
     signal?.throwIfAborted();
     try {
-      const data: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+      const content = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      const data: unknown = plainText && type === "text/plain" ? content : JSON.parse(content);
       if (valid(data)) return { status: "available", data };
     } catch {/* An empty, invalid UTF-8 or non-JSON response is not a confirmed empty catalog. */}
     return { status: "unavailable", reason: "invalid_response" };
@@ -1053,32 +1056,28 @@ export class ComfyClient {
     });
   }
 
-  async getLogs(signal?: AbortSignal): Promise<{ entries?: Array<Record<string, unknown>>; raw?: string }> {
-    for (const route of ["/internal/logs/raw", "/logs"]) {
-      try {
-        const res = await this.requestRaw(route, { signal }, 8000);
-        if (!res.ok) {
-          await res.body?.cancel().catch(() => {});
-          continue;
-        }
-        const body = (await readBounded(res, 2 * 1024 * 1024)).toString("utf8");
-        try {
-          const parsed = JSON.parse(body);
-          if (parsed && typeof parsed === "object") {
-            return {
-              entries: Array.isArray((parsed as any).entries) ? (parsed as any).entries : undefined,
-              raw: typeof (parsed as any).raw === "string" ? (parsed as any).raw : body,
-            };
-          }
-        } catch {
-          return { raw: body };
-        }
-      } catch {
-        signal?.throwIfAborted();
-        // try next endpoint
-      }
+  async getLogs(signal?: AbortSignal): Promise<ComfyDiagnosticRead<ComfyDeviceLogs>> {
+    const limit = 2 * 1024 * 1024;
+    // Stock builds use /internal/logs/raw JSON and /internal/logs JSON
+    // text. Keep the old plain /logs fallback, but never treat an HTML
+    // index or an unexpected JSON object as device log evidence.
+    const raw = await this.readDiagnostic("/internal/logs/raw",
+      (value): value is { entries: Array<{ t: string; m: string }> } => {
+        if (!value || typeof value !== "object" || !("entries" in value) || !Array.isArray(value.entries)) return false;
+        return value.entries.every(entry => entry && typeof entry === "object" &&
+          typeof entry.t === "string" && typeof entry.m === "string");
+      }, 4000, limit, signal);
+    if (raw.status === "available") return { status: "available", data: {
+      entries: raw.data.entries.map(({ t, m }) => ({ t, m })),
+    } };
+    let failure = raw;
+    for (const route of ["/internal/logs", "/logs"]) {
+      const text = await this.readDiagnostic(route, (value): value is string => typeof value === "string",
+        4000, limit, signal, true);
+      if (text.status === "available") return { status: "available", data: { raw: text.data } };
+      if (failure.reason === "http_error" && failure.statusCode === 404) failure = text;
     }
-    return {};
+    return failure;
   }
 
   private readDiagnosticNames(route: "/embeddings" | "/extensions", signal?: AbortSignal) {
