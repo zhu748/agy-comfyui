@@ -431,8 +431,9 @@ describe("GitHub main-branch update detection & self-updater", () => {
           res.end(p === "/" ? top : p === "/studio" ? html : bridge);
         });
         await new Promise((r) => uiSrv.listen(0, "127.0.0.1", r));
-        const browser = await chromium.launch({ headless: true, executablePath: executable });
+        let browser;
         try {
+          browser = await chromium.launch({ headless: true, executablePath: executable });
           const page = await browser.newPage({ viewport: { width: 1000, height: 820 } });
           await page.exposeFunction("initialScene", () => ({ content: [{ type: "text", text: "{}" }] }));
           await page.exposeFunction("abortRelay", () => {});
@@ -451,8 +452,8 @@ describe("GitHub main-branch update detection & self-updater", () => {
           assert.match(fs.readFileSync(path.join(pluginDir, "dist/mcp-server.mjs"), "utf8"), /mcp-e2e-updated/);
           assert.equal(detectInstallInfo(pluginDir).localBranch,"fix/experimental");
         } finally {
-          await browser.close();
-          await new Promise((r) => uiSrv.close(r));
+          try { await browser?.close(); }
+          finally { await new Promise((r) => uiSrv.close(r)); }
         }
       }
     } finally {

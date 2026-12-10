@@ -46,7 +46,7 @@ async function bounded(url,cap) {
 function requireProof(condition,why) { if(!condition) throw Error(why); }
 // Verify the specific stock EmptyImage output without decoding arbitrary media.
 // RGB8, noninterlaced, known dimensions/color; bound IDAT expansion before allocating.
-function verifyCard(png) {
+export function verifyColorCardPng(png) {
   const bad=()=>{ throw Error('设备文件不是此次预期的完整 128×96 RGB 色卡。'); };
   if(!png.subarray(0,8).equals(Buffer.from('89504e470d0a1a0a','hex'))) bad();
   let pos=8, ended=false; const data=[];
@@ -94,7 +94,7 @@ export async function check(raw,nonce,jobId,promptId) {
   requireProof(f?.subfolder==='agy-studio' && f.type==='output' && typeof f.filename==='string' &&
     new RegExp('^host-'+nonce+'_[0-9]+_?\\.png$').test(f.filename),'设备输出不属于本次验收。');
   const png=await bounded(base+'/view?'+new URLSearchParams({filename:f.filename,subfolder:f.subfolder,type:f.type}),1024*1024);
-  verifyCard(png);
+  verifyColorCardPng(png);
   return {jobId,promptId,filename:f.filename,width:128,height:96,deviceBytes:png.length,sha256:createHash('sha256').update(png).digest('hex')};
 }
 function exactInputs(actual, expected) {

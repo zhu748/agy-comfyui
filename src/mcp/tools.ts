@@ -51,6 +51,7 @@ import {
   enrichWorkflowParamsLive,
   extractWorkflowParams,
   extractWorkflowTopology,
+  resolveSharedPromptAliases,
 } from "../workflows/params.js";
 import {
   ensureWorkflowSkillPack, validateSkillReferenceImports, writeWorkflowReferenceImports,
@@ -555,20 +556,7 @@ function summarizeParameterEffects(base: Record<string, any>, configured: Record
 // workflow import, and misspelt names must never silently re-run the original graph.
 export function configuredPrompt(base:Record<string,any>,specs:WorkflowRecord['params'],values:Record<string,unknown>={},options?:Parameters<typeof applyWorkflowParams>[3]){
   const checkLayer = (values:Record<string,unknown>) => {
-    values={...values};
-    // Some legitimate workflows feed both conditioning sockets from the SAME text
-    // encoder. Older packs label that scalar as negative_prompt. Only bridge the missing
-    // alias when the graph shows the shared producer and there is exactly one candidate.
-    for(const friendly of ['positive_prompt','negative_prompt','prompt']){
-      if(!Object.hasOwn(values,friendly)||specs.some(s=>s.key===friendly||friendly==='prompt'&&s.kind==='positive_prompt'))continue;
-      const connected=specs.filter(s=>s.inputName==='text'&&['positive_prompt','negative_prompt'].includes(s.kind)&&
-        Object.values(base).some(n=>Array.isArray(n?.inputs?.positive)&&Array.isArray(n?.inputs?.negative)&&
-          String(n.inputs.positive[0])===s.nodeId&&String(n.inputs.negative[0])===s.nodeId));
-      if(connected.length!==1)continue;
-      const actual=connected[0].key,value=values[friendly];
-      if(Object.hasOwn(values,actual)&&values[actual]!==value)throw Error('此工作流的正反提示词连接同一文本输入，不能单独覆盖不同值。');
-      delete values[friendly];values[actual]=value;
-    }
+    values=resolveSharedPromptAliases(base,specs,values);
     for(const [key,v] of Object.entries(values)){
       if(!['string','number','boolean'].includes(typeof v)||typeof v==='number'&&!Number.isFinite(v))throw Error('参数必须是有限标量值：'+key);
       const dot=/^([^.]+)\.(.+)$/.exec(key);
@@ -1810,7 +1798,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Get Workflow Details & Parameters",
       description:
-        "Inspect a saved workflow. Use parameterView for compact parameter keys and optional choices; continue with the same filters and parameterPage.revision as parameterView.expectedRevision. Pin the returned updatedAt and live comfyUrl on follow-up reads. Use connectionView for a value-free page of one target node's ports and compatible existing source slots. Neither view returns prompts or a graph. With a saved revision and live candidate revision, proposedSource previews one edge without saving or running it. An eligible authorized preview can return a short-lived proof to explicitly save a separate new, unverified copy. Restored legacy workflows support the saved graph and its static topology, not output-node or live choice views.",
+        "Inspect a saved workflow. Use parameterView for compact parameter keys and optional choices; continue with the same filters and parameterPage.revision as parameterView.expectedRevision. Pin the returned updatedAt via expectedWorkflowUpdatedAt on any native read using the exact workflow ID, and pin the live comfyUrl when following up on device evidence. Use connectionView for a value-free page of one target node's ports and compatible existing source slots. Neither view returns prompts or a graph. With a saved revision and live candidate revision, proposedSource previews one edge without saving or running it. An eligible authorized preview can return a short-lived proof to explicitly save a separate new, unverified copy. Restored legacy workflows support the saved graph and its static topology, not output-node or live choice views.",
       inputSchema: z.strictObject({
         workflowId: z.string().describe("Workflow ID or exact name"),
         includePromptGraph: z.boolean().optional().default(false),
@@ -1842,11 +1830,11 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       const target=readbackSelection();
       const mismatch=endpointMismatch(expectedComfyUrl,target.endpoint);
       if(mismatch)return jsonTextResult({...mismatch,...(connectionView?.proposedSource?edgePreviewFlags:{})},[],true);
-      if(connectionView!==undefined || expectedWorkflowUpdatedAt!==undefined && !parameterView){
+      if(connectionView!==undefined){
         const proposedSource=connectionView?.proposedSource;
         const fail=(code:string,error:string,details:Record<string,unknown>={})=>jsonTextResult({code,error,...details,...(proposedSource?edgePreviewFlags:{})},[],true);
-        if(!connectionView || parameterView || includePromptGraph || includeTopology || includeOutputNodes || topologyOffset!==undefined || topologyLimit!==undefined || topologyClassFilter!==undefined)
-          return fail('WORKFLOW_CONNECTION_OPTION_CONFLICT','版本条件必须与 connectionView 一起使用；连线视图不能与参数页、完整图、拓扑或输出清单混用。');
+        if(parameterView || includePromptGraph || includeTopology || includeOutputNodes || topologyOffset!==undefined || topologyLimit!==undefined || topologyClassFilter!==undefined)
+          return fail('WORKFLOW_CONNECTION_OPTION_CONFLICT','连线视图不能与参数页、完整图、拓扑或输出清单混用。');
         if(proposedSource){
           if(!connectionView.inputName||connectionView.offset!==undefined||connectionView.limit!==undefined)
             return fail('WORKFLOW_CONNECTION_PROPOSAL_OPTIONS_REQUIRED','单条连线预演须指定目标输入，且不能与分页参数同时使用。');
@@ -2018,6 +2006,15 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       const objectInfo = needObjectInfo ? await ctx.client.getObjectInfo(undefined,target.signal(extra.signal)).catch(() => undefined) : undefined;
       extra.signal.throwIfAborted();
       if (needObjectInfo && target.changed())return target.staleReply();
+      if (expectedWorkflowUpdatedAt !== undefined) {
+        // A catalog read can yield while another Studio process replaces the
+        // saved graph. Do not return the old graph under a successful pin.
+        try { assertWorkflowRevision(ctx.store, expectedWorkflowUpdatedAt, wf.id); }
+        catch (error) {
+          if (error instanceof WorkflowRevisionError) return jsonTextResult(error.detail, [], true);
+          throw error;
+        }
+      }
       const liveCatalogAvailable = !!objectInfo && typeof objectInfo === "object" && !Array.isArray(objectInfo) && Object.keys(objectInfo).length > 0;
       const params = liveChoices && liveCatalogAvailable ? enrichWorkflowParamsLive(wf.params, objectInfo, wf.apiPrompt) : wf.params;
       const wantTopology = Boolean(includeTopology || topologyOffset !== undefined || topologyLimit !== undefined || topologyClassFilter !== undefined);
@@ -2314,7 +2311,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Control Local ComfyUI Engine & Queue",
       description:
-        "Control the local ComfyUI device and sync or save Desktop workflows. Pin the inspected device with expectedComfyUrl. Global clear/interrupt/history/save actions require confirm:true. For clear_history, omit promptId only to clear device-wide history; provide an exact nonblank ID to remove one item. Review its write/readback receipt before taking another action. For save_userdata_workflow choose original (imported JSON) or api (current API graph).",
+        "Control the local ComfyUI device and sync or save Desktop workflows. Pin the inspected device with expectedComfyUrl. Global clear/interrupt/history/save actions require confirm:true. Only clear_history accepts promptId: omit it only to clear device-wide history, or provide an exact nonblank ID to remove one item. Use comfyui_cancel_job for a specific running or queued job. Review its write/readback receipt before taking another action. For save_userdata_workflow choose original (imported JSON) or api (current API graph).",
       inputSchema: z.strictObject({
         action: z.enum([
           "free_vram",
@@ -2339,6 +2336,15 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     },
     async ({ action, confirm, promptId, workflowId, filename, format, overwrite, expectedWorkflowUpdatedAt, expectedComfyUrl }, extra) => {
       extra.signal.throwIfAborted();
+      const hasWorkflowOptions = [workflowId,filename,format,overwrite,expectedWorkflowUpdatedAt].some(value => value !== undefined);
+      if (action === "clear_history") {
+        if ((promptId !== undefined && (!promptId.trim() || promptId.length > 128 || promptId.trim() !== promptId ||
+              /[\u0000-\u001f\u007f]/u.test(promptId))) || hasWorkflowOptions)
+          return queueControlResult({action},{requestStatus:"not_sent",verificationStatus:"not_checked",reason:"invalid_history_target"});
+      } else if (promptId !== undefined || (action !== "save_userdata_workflow" && hasWorkflowOptions)) {
+        return queueControlResult({action,nextStep:"请核对操作范围。单项任务取消请使用 comfyui_cancel_job；promptId 只用于单项历史删除。"},
+          {requestStatus:"not_sent",verificationStatus:"not_checked",reason:"incompatible_control_target"});
+      }
       requireGlobalConfirmation(action, confirm);
       const target=readbackSelection();
       const mismatch = endpointMismatch(expectedComfyUrl, target.endpoint);
@@ -2359,13 +2365,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         const { receipt, ...res } = await ctx.jobManager.clearPendingQueueWithReceipt();
         return queueControlResult({ action, ...res }, receipt);
       }
-      if (action === "clear_history") {
-        if ((promptId !== undefined && (!promptId.trim() || promptId.length > 128 || promptId.trim() !== promptId ||
-              /[\u0000-\u001f\u007f]/u.test(promptId))) ||
-              [workflowId,filename,format,overwrite,expectedWorkflowUpdatedAt].some(value => value !== undefined))
-          return queueControlResult({action},{requestStatus:"not_sent",verificationStatus:"not_checked",reason:"invalid_history_target"});
-        return clearDeviceHistory(target,promptId,extra.signal);
-      }
+      if (action === "clear_history") return clearDeviceHistory(target,promptId,extra.signal);
       if (action === "interrupt_current") {
         const {receipt,...res} = await ctx.jobManager.interruptActiveWithReceipt();
         return queueControlResult({action,...res},receipt);
@@ -2854,7 +2854,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     "comfyui_batch_control",
     {
       title: "Manage Studio Batch",
-      description: "List, inspect, pause, resume, skip an unstaged entry, cancel or retry failed items in managed batches belonging to this Studio. Cancellation and retry require confirmation.",
+      description: "List, inspect, pause, resume, skip an unstaged entry, cancel or retry failed items in managed batches belonging to this Studio. Only skip_entry or retry_failed accepts an exact jobId. Cancel affects the entire batch and requires confirmation, as does retry.",
       inputSchema: z.strictObject({
         action: z.enum(["list", "get", "pause", "resume", "skip_entry", "cancel", "retry_failed"]),
         batchId: z.string().optional(),
@@ -2864,6 +2864,10 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       }),
     },
     async ({ action, batchId, jobId, confirm, idempotencyKey },extra) => {
+      if ((jobId !== undefined && ((action !== "skip_entry" && action !== "retry_failed") || !jobId.trim() || jobId.trim() !== jobId)) ||
+          (idempotencyKey !== undefined && action !== "retry_failed") || (batchId !== undefined && action === "list"))
+        return jsonTextResult({code:"BATCH_CONTROL_TARGET_CONFLICT",action,submitted:false,
+          error:"批次操作与指定范围不匹配。只有跳过或重跑失败项接受精确的 jobId；取消会影响整个批次，本次未执行。"},[],true);
       const scope = callScope()?.contextId, manager = ctx.batches;
       if (!scope || !manager) throw Error("当前 Studio 的批次管理器不可用。");
       if (action === "list") return jsonTextResult({ batches: manager.list(scope) });
@@ -3447,8 +3451,12 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         },
       },
     },
-    async ({ action, jobId, assetId, confirm, expectedComfyUrl }, extra) => {
+    async ({ action, jobId, assetId, idempotencyKey, confirm, expectedComfyUrl }, extra) => {
       extra.signal.throwIfAborted();
+      const deviceOrLogs = action !== "cancel" && action !== "retry" && action !== "delete_asset" && action !== "open_dir";
+      if (deviceOrLogs && (jobId !== undefined || assetId !== undefined || idempotencyKey !== undefined))
+        return queueControlResult({action},{requestStatus:"not_sent",verificationStatus:"not_checked",
+          reason:action==="clear_history"?"invalid_history_target":"incompatible_control_target"});
       requireGlobalConfirmation(action, confirm);
       const target=readbackSelection();
       const mismatch = endpointMismatch(expectedComfyUrl, target.endpoint);
@@ -3465,11 +3473,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         const { receipt, ...res } = await ctx.jobManager.clearPendingQueueWithReceipt();
         return queueControlResult(res, receipt);
       }
-      if (action === "clear_history") {
-        if (jobId !== undefined || assetId !== undefined)
-          return queueControlResult({action},{requestStatus:"not_sent",verificationStatus:"not_checked",reason:"invalid_history_target"});
-        return clearDeviceHistory(target,undefined,extra.signal);
-      }
+      if (action === "clear_history") return clearDeviceHistory(target,undefined,extra.signal);
       if (action === "interrupt_current") {
         const {receipt,...res} = await ctx.jobManager.interruptActiveWithReceipt();
         return queueControlResult(res,receipt);

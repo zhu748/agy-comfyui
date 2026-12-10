@@ -135,7 +135,8 @@ export function RetryJob({
 }
 
 type JobResponse = { job: ComfyJob; notificationDelivery?: string };
-const settled = (job: ComfyJob) => job.status === "completed" || job.status === "failed" || job.status === "canceled";
+export const partialTerminal = (job?: ComfyJob | null) => job?.status === "failed" || job?.status === "canceled";
+const settled = (job: ComfyJob) => job.status === "completed" || partialTerminal(job);
 function displayedJob(summary: ComfyJob | undefined, exact: ComfyJob | undefined) {
   if (!summary || !exact) return exact ?? summary;
   // Native revisions are comparable. For older/legacy rows, an exact
@@ -161,19 +162,30 @@ export function JobDetails({ app, id, summary, lang, onClose, onAsset }: DetailP
   const [reply, setReply] = useState<JobResponse | null>(null);
   const [assets, setAssets] = useState<AssetRecord[]>([]);
   const [error, setError] = useState("");
+  const [deviceRead, setDeviceRead] = useState<"busy" | "pending" | "checked">();
   const [revision, setRevision] = useState(0);
   const [n, setN] = useState(30);
   const close = useRef<HTMLButtonElement>(null);
+  const request = useRef<{controller: AbortController; reconcile: boolean}>();
   useEffect(() => {
     close.current?.focus();
   }, []);
-  useEffect(() => {
-    const ac = new AbortController();
+  const read = async (expectedTerminal?: ComfyJob["status"]) => {
+    if (request.current?.reconcile) return;
+    request.current?.controller.abort();
+    const current = {controller: new AbortController(), reconcile: expectedTerminal !== undefined};
+    request.current = current;
+    const {signal} = current.controller;
     setError("");
-    void (async () => {
-      const r = await callServerJson<JobResponse>(app, "comfyui_get_job", { jobId: id }, ac.signal);
+    if (current.reconcile) setDeviceRead("busy");
+    else setDeviceRead(undefined);
+    try {
+      const r = await callServerJson<JobResponse>(app, "comfyui_get_job",
+        { jobId: id, ...(current.reconcile ? {reconcile: true} : {}) }, signal);
+      if (current.reconcile && (r.job?.id !== id || r.job.status !== expectedTerminal))
+        throw Error(t(lang, "terminalOutputMismatch"));
       if (r.job?.id !== id) throw Error("返回任务与所选任务不符。");
-      if (ac.signal.aborted) return;
+      if (signal.aborted) return;
       setReply(r);
       setAssets([]);
       if (r.job.status === "completed" || r.job.outputs?.length) {
@@ -181,25 +193,35 @@ export function JobDetails({ app, id, summary, lang, onClose, onAsset }: DetailP
           app,
           "comfyui_get_outputs",
           { jobId: id, includeImage: false, limit: 50 },
-          ac.signal,
+          signal,
         );
-        if (!ac.signal.aborted && (!x.jobId || x.jobId === id)) {
+        if (!signal.aborted && (!x.jobId || x.jobId === id)) {
           setAssets((x.assets ?? []).filter((a) => a.jobId === id));
         }
       }
-    })().catch((e) => {
-      if (!ac.signal.aborted) setError(e.message || String(e));
-    });
-    return () => ac.abort();
-  }, [
-    app,
-    id,
-    revision,
-    summary?.status === "completed",
-    summary?.status === "failed",
-    summary?.status === "canceled",
+      if (!signal.aborted && current.reconcile)
+        setDeviceRead(r.job.pendingTerminalOutputs ? "pending" : "checked");
+    } catch (e) {
+      if (!signal.aborted) {
+        setDeviceRead(undefined);
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      if (current === request.current) request.current = undefined;
+    }
+  };
+  useEffect(() => () => {
+    request.current?.controller.abort();
+    request.current = undefined;
+  }, [app, id]);
+  useEffect(() => {void read();}, [
+    app, id, revision,
+    summary?.status === "completed", summary?.status === "failed", summary?.status === "canceled",
   ]);
   const job = displayedJob(summary?.id===id ? summary : undefined, reply?.job);
+  // Only an exact local job read may advertise this operation; it is never
+  // inferred from a failed status or started by opening or refreshing details.
+  const readbackJob = reply?.job?.id === id && partialTerminal(reply.job) ? reply.job : undefined;
   const textJob=reply?.job?.id===id && reply.job.textOutputs?.length ? reply.job : job;
   const show = lang === "en";
   const p = job?.progress;
@@ -366,7 +388,7 @@ export function JobDetails({ app, id, summary, lang, onClose, onAsset }: DetailP
               <div style={{ marginTop: "12px" }}>
                 <div class="section-heading" style={{ marginTop: 0, marginBottom: "6px" }}>
                   <span>
-                    {show ? "Outputs" : "生成输出"} ({all.size})
+                    {partialTerminal(job) ? t(lang, "partialOutputs") : show ? "Outputs" : "生成输出"} ({all.size})
                   </span>
                 </div>
                 <div class="detail-outputs">
@@ -387,11 +409,20 @@ export function JobDetails({ app, id, summary, lang, onClose, onAsset }: DetailP
             )}
 
             <div class="modal-footer">
-              <button class="btn sm" onClick={() => setRevision((x) => x + 1)}>
+              <button class="btn sm" disabled={deviceRead === "busy"} onClick={() => setRevision((x) => x + 1)}>
                 <IconRefresh size={12} />
                 {show ? "Refresh outputs and delivery status" : "重新读取输出及投递状态"}
               </button>
+              {readbackJob?.pendingTerminalOutputs === true && (
+                <button class="btn sm" disabled={deviceRead === "busy"}
+                  onClick={() => void read(readbackJob.status)}>
+                  {t(lang, deviceRead === "busy" ? "checkingPartialOutputs" : "checkPartialOutputs")}
+                </button>
+              )}
             </div>
+            {(deviceRead === "pending" || deviceRead === "checked") && (
+              <p role="status">{t(lang, deviceRead === "pending" ? "partialOutputsPending" : "partialOutputsChecked")}</p>
+            )}
           </>
         )}
       </section>

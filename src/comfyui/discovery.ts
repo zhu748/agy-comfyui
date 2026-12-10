@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type { ComfyEndpointDiscovery } from "../shared/types.js";
 import { hasComfySystemStats } from "./system-stats.js";
 
@@ -189,20 +190,23 @@ export async function probeComfyEndpoint(
     const cleanUrl = normalizeBaseUrl(url);
     // A random HTTP 200 (including a desktop login page) is not a Comfy endpoint.
     // GET probes are bounded; never follow a loopback redirect to another service.
-    const routes = ["/system_stats", "/queue"];
-    if (!new URL(cleanUrl).pathname.endsWith("/api")) routes.push("/api/system_stats", "/api/queue");
-    for (const route of routes) {
+    const namespaces = new URL(cleanUrl).pathname.endsWith("/api") ? [""] : ["", "/api"];
+    // A proxy can leave the root namespace hanging even while /api works.
+    // Race the inexpensive stats routes first. Queue can contain all pending
+    // workflow graphs, so only hedge when stats fails or takes too long.
+    let answered = false;
+    const probe = async (route: string) => {
       const res = await fetch(cleanUrl + route, {
         signal: controller.signal,
         redirect: "manual",
         credentials: "omit",
       });
+      answered = true;
       if (!res.ok || !res.body) {
         await res.body?.cancel().catch(() => {});
-        continue;
+        throw Error("Unrecognized response");
       }
-      const reader = res.body.getReader(),
-        chunks: Uint8Array[] = [];
+      const reader = res.body.getReader(), chunks: Uint8Array[] = [];
       let size = 0;
       try {
         for (;;) {
@@ -211,33 +215,42 @@ export async function probeComfyEndpoint(
           size += r.value.byteLength;
           if (size > 256 * 1024) {
             await reader.cancel();
-            break;
+            throw Error("Oversized probe response");
           }
           chunks.push(r.value);
         }
       } finally {
         reader.releaseLock();
       }
-      if (size > 256 * 1024) continue;
-      let data;
-      try {
-        data = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-      } catch {
-        continue;
+      const data = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      if ((route.endsWith("/system_stats") && hasComfySystemStats(data)) ||
+          (route.endsWith("/queue") && isComfyQueueRows(data?.queue_running) &&
+           isComfyQueueRows(data?.queue_pending))) return;
+      throw Error("Unrecognized response");
+    };
+    const stats = Promise.any(namespaces.map(prefix => probe(prefix + "/system_stats")));
+    const hedge = Promise.race([
+      stats.then(() => false, () => true),
+      delay(Math.min(150, Math.floor(timeoutMs / 4)), true, { signal: controller.signal }),
+    ]);
+    const queue = hedge.then(allowed => {
+      if (allowed) return Promise.any(namespaces.map(prefix => probe(prefix + "/queue")));
+    });
+    try {
+      await Promise.any([stats, queue]);
+      return { reachable: true, latencyMs: Date.now() - start };
+    } catch (error) {
+      if (!answered && error instanceof AggregateError) {
+        const first = error.errors[0];
+        throw first instanceof AggregateError ? first.errors[0] ?? first : first;
       }
-      if (
-        (route.endsWith("/system_stats") && hasComfySystemStats(data)) ||
-        (route.endsWith("/queue") &&
-          isComfyQueueRows(data?.queue_running) &&
-          isComfyQueueRows(data?.queue_pending))
-      )
-        return { reachable: true, latencyMs: Date.now() - start };
+      return { reachable: false, error: "Not a recognized ComfyUI API" };
     }
-    return { reachable: false, error: "Not a recognized ComfyUI API" };
   } catch (err: any) {
     return { reachable: false, error: err?.message || String(err) };
   } finally {
     clearTimeout(timer);
+    controller.abort();
   }
 }
 

@@ -230,7 +230,13 @@ export class ComfyWsMonitor extends EventEmitter {
     if (nextUrl === this.httpUrl && (this.connected || this.ws)) {
       return;
     }
-    if (nextUrl !== this.httpUrl) this.emit("endpoint_changing");
+    if (nextUrl !== this.httpUrl) {
+      this.emit("endpoint_changing");
+      // A stopped monitor won't pass through reconnectNow(). Do not keep
+      // the previous device's /api/ws fallback when it is next started.
+      this.apiWs = false;
+      this.lastError = undefined;
+    }
     this.httpUrl = nextUrl;
     if (!this.closedExplicitly) {
       this.reconnectNow();

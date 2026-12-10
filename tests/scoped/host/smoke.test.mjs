@@ -48,7 +48,7 @@ test("smoke command read-only inventories real stdio + mock ComfyUI, never submi
   assert.equal(m.requests.filter((s) => s.startsWith("POST")).length, 0);
   assert.ok(!out.stdout.includes("fixture.safetensors"));
 });
-test("smoke --generate submits exactly one fixed card, returns owned file and checks the PNG IHDR", async (t) => {
+test("smoke --generate submits exactly one fixed card, returns owned file and checks its complete PNG", async (t) => {
   const run = await fixture(t);
   const m = await mock({
     objectInfo: info,
@@ -71,7 +71,7 @@ test("smoke --generate submits exactly one fixed card, returns owned file and ch
   t.after(() => m.stop());
   const out = await run("--url", m.base, "--generate");
   assert.match(out.stdout, /PASS 收到任务成功终态/);
-  assert.match(out.stdout, /PASS 已读回 PNG 头，尺寸 128×96/);
+  assert.match(out.stdout, /PASS 已校验完整 PNG 色卡，尺寸 128×96/);
   assert.match(out.stdout, /不测试采样步数/);
   assert.equal(m.posts.length, 1);
   assert.deepEqual(
@@ -81,6 +81,23 @@ test("smoke --generate submits exactly one fixed card, returns owned file and ch
     ["EmptyImage", "SaveImage"],
   );
   assert.ok(!m.requests.some((x) => x.startsWith("POST /upload") || x.startsWith("DELETE")));
+});
+test("smoke refuses a 128x96 PNG containing the wrong color and does not submit again", async (t) => {
+  const run = await fixture(t);
+  const m = await mock({
+    objectInfo: info,
+    onSubmit(state, id, d) {
+      const filename = d.prompt["2"].inputs.filename_prefix.split("/").at(-1) + "_00001_.png";
+      state.media.set(filename, png(128, 96, [40, 41, 45]));
+      setTimeout(() => state.finish(id, {
+        outputs: { 2: { images: [{ filename, subfolder: "agy-studio", type: "output" }] } },
+      }), 60);
+    },
+  });
+  t.after(() => m.stop());
+  await assert.rejects(run("--url", m.base, "--generate"),
+    e => e.code === 1 && /不是此次预期的完整 128×96 RGB 色卡/.test(e.stderr) && /不会自动重试/.test(e.stdout));
+  assert.equal(m.posts.length, 1);
 });
 test("non-local or unavailable service fails explicitly; a denied prompt is not retried", async (t) => {
   const run = await fixture(t);

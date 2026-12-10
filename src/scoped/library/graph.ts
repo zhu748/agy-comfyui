@@ -1,4 +1,4 @@
-import { promptRoles, textNodes } from "../../workflows/conditioning.js";
+import { primitiveTextNodes, promptRoles, textNodes } from "../../workflows/conditioning.js";
 import { identifyWorkflowSource, isApiLink } from "../../workflows/graph.js";
 import { DYNAMIC_COMBO_V3, dynamicComboChoiceSlots, dynamicComboOptions, selectedDynamicComboInputs } from "../../workflows/input-schema.js";
 import { isSeedInput, parseWorkflowJson, seedInteger, validateSeedForInputSpec } from "../../workflows/seed.js";
@@ -252,10 +252,9 @@ const numericNodeKeys: Readonly<Record<string, readonly string[]>> = {
     ConditioningStableAudioSeconds: ['seconds_start', 'seconds_total'], PrimitiveInt: ['value'], PrimitiveFloat: ['value']
 };
 function classify(cls: string, k: string, val: Primitive, role: Set<string> | undefined): ParamKind | undefined {
-    if (textNodes.has(cls) && ['text', 'text_l', 'text_g', 'clip_l', 't5xxl'].includes(k) && typeof val === 'string')
+    if (typeof val === 'string' && (textNodes.has(cls) && ['text', 'text_l', 'text_g', 'clip_l', 't5xxl'].includes(k) ||
+        primitiveTextNodes.has(cls) && k === 'value'))
         return role?.size === 1 && role.has('positive') ? 'positive' : role?.size === 1 && role.has('negative') ? 'negative' : 'prompt';
-    if (cls === 'PrimitiveString' || cls === 'PrimitiveStringMultiline')
-        if (k === 'value' && typeof val === 'string') return 'prompt';
     const pc = own(pathClasses, cls) ? pathClasses[cls] : undefined;
     if (pc && own(pc, k) && typeof val === 'string')
         return pc[k];

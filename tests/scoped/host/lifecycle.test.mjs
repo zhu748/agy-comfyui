@@ -564,7 +564,7 @@ for (const legacyVersion of ["0.1.0", "0.1.1", "0.2.0"]) {
           assert.match(read.stdout, /PASS 本机 ComfyUI HTTP \+ WebSocket/);
           assert.equal(base.posts.length, 0);
           const written = await run(process.execPath, [smoke, "--url", base.base, "--generate"], opts);
-          assert.match(written.stdout, /PASS 已读回 PNG 头，尺寸 128×96/);
+          assert.match(written.stdout, /PASS 已校验完整 PNG 色卡，尺寸 128×96/);
           assert.equal(base.posts.length, 1);
         } finally {
           await base.stop();

@@ -44,24 +44,51 @@ export function projectedQueueNumber(row: QueueRow): number | null {
   return raw != null && Number.isFinite(n) ? n : null;
 }
 
-/** Return the exact leading priority window for valid devices. The queue is a
- * heap, not pre-sorted; equal priorities retain original array order. */
+/** Python compares heap tuples by numeric priority, then by string prompt ID.
+ * Compare Unicode code points (not UTF-16 units or the system locale). */
+function comparePromptIds(a: string, b: string) {
+  let at = 0;
+  while (at < a.length && at < b.length) {
+    const left = a.codePointAt(at)!, right = b.codePointAt(at)!;
+    if (left !== right) return left - right;
+    at += left > 0xffff ? 2 : 1;
+  }
+  return a.length - b.length;
+}
+
+function compareQueueRows(a: QueueRow, b: QueueRow): number {
+  return comparePromptIds(String(a[1]), String(b[1]));
+}
+
+const hasExactPriority = (row: QueueRow) => typeof row[0] === "number" && Number.isFinite(row[0]);
+const legacyComparison = (a: QueueRow, b: QueueRow) => coercePriority(a[0]) - coercePriority(b[0]);
+
+/** Restore the pending heap's execution order. Malformed priorities preserve
+ * the compatibility presentation, but cannot prove any particular rank. */
+export function pendingQueueOrder<T extends QueueRow>(rows: readonly T[]) {
+  const exact = rows.every(hasExactPriority);
+  return {
+    rows: [...rows].sort(exact ? ((a, b) => legacyComparison(a, b) || compareQueueRows(a, b)) : legacyComparison),
+    exact,
+  };
+}
+
+/** Exact bounded window of the pending heap for valid devices. */
 export function leadingPendingQueue<T extends QueueRow>(rows: readonly T[]) {
   type Rank = { index: number; value: number; row: T };
   const heap: Rank[] = [];
   const cap = QUEUE_READBACK_LIMITS.pending;
-  const cmp = (a: Rank, b: Rank) => a.value - b.value || a.index - b.index;
-  let malformedPriorities = false;
+  const cmp = (a: Rank, b: Rank) => a.value - b.value ||
+    compareQueueRows(a.row, b.row) || a.index - b.index;
   for (let index = 0; index < rows.length; index++) {
     const row = rows[index];
     const raw = row[0];
     const value = coercePriority(raw);
-    if (!Number.isFinite(value)) {
+    if (typeof raw !== "number" || !Number.isFinite(value)) {
       // Old custom proxies sometimes offer no usable ordering. Preserve the
       // former stable-sort projection and explicitly decline to verify it.
-      return { rows: [...rows].sort((a, b) => coercePriority(a[0]) - coercePriority(b[0])).slice(0, cap), malformedPriorities: true };
+      return { rows: [...rows].sort(legacyComparison).slice(0, cap), malformedPriorities: true };
     }
-    if (typeof raw !== "number") malformedPriorities = true;
     if (heap.length < cap) {
       const entry = { index, value, row };
       let at = heap.length;
@@ -76,9 +103,9 @@ export function leadingPendingQueue<T extends QueueRow>(rows: readonly T[]) {
       continue;
     }
     const first = heap[0];
-    // This row always came later, so a tie can't displace an equal first row.
-    if (value >= first.value) continue;
+    if (value > first.value) continue;
     const entry = { index, value, row };
+    if (cmp(entry, first) >= 0) continue;
     let at = 0;
     for (;;) {
       const left = at * 2 + 1;
@@ -91,5 +118,5 @@ export function leadingPendingQueue<T extends QueueRow>(rows: readonly T[]) {
     }
     heap[at] = entry;
   }
-  return { rows: heap.sort(cmp).map(item => item.row), malformedPriorities };
+  return { rows: heap.sort(cmp).map(item => item.row), malformedPriorities: false };
 }

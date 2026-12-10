@@ -106,16 +106,26 @@ test("release preflight requires manifest tools, both Studio routes and exact se
   await put(root, "mcp_config.json", JSON.stringify(config));
   for (const file of ["studio.html", "inline-card.html"]) await put(root, "dist/ui/" + file, html);
   const makeRuntime = async (mode) => {
-    const tools = Object.keys(toolCfg)
+    const card = ["comfyui_run_workflow", "comfyui_wait_job", "comfyui_watch_job"];
+    const studio = ["comfyui_ui_state", "comfyui_ui_job_media", "comfyui_ui_job_action",
+      "comfyui_ui_workflow_action", "comfyui_ui_settings_action"];
+    const tools = [...new Set([...Object.keys(toolCfg), ...card, ...studio])]
       .filter(name => mode !== "missing" || name !== "comfyui_list_workflows")
-      .map(name => name === "comfyui_open_panel" ? {
-        name, _meta: {
-          ui: { resourceUri: prefix + "studio.html" },
-          "com.google.antigravity/ui": {
+      .filter(name => mode !== "missing-studio-rpc" || name !== "comfyui_ui_job_action")
+      .map(name => {
+        const panel = name === "comfyui_open_panel", appOnly = studio.includes(name);
+        const cardPath = name === "comfyui_wait_job" && mode === "dangling-card" ? "gone.html" : "inline-card.html";
+        const uri = card.includes(name) ? prefix + cardPath : panel || appOnly ? prefix + "studio.html" : undefined;
+        if (!uri || (mode === "missing-card" && name === "comfyui_watch_job")) return { name };
+        return { name, _meta: {
+          ui: { resourceUri: uri, ...(appOnly && !(mode === "visible-studio-rpc" && name === "comfyui_ui_job_action")
+            ? { visibility: ["app"] } : {}) },
+          "ui/resourceUri": mode === "stale-legacy" && name === "comfyui_run_workflow" ? prefix + "studio.html" : uri,
+          ...(panel ? { "com.google.antigravity/ui": {
             entrypoints: [{ type: "global" }, ...(mode === "route" ? [] : [{ type: "aux_pane" }])],
-          },
-        },
-      } : { name });
+          } } : {}),
+        } };
+      });
     const list = {
       initialize: { serverInfo: { name: "agy-comfyui", version: "1.0.0" } },
       "tools/list": { tools },
@@ -137,6 +147,11 @@ createInterface({ input: process.stdin }).on("line", line => {
     ["missing", /missing required integration tool: comfyui_list_workflows/],
     ["route", /native navigation entrypoint/],
     ["fallback", /does not match packaged HTML/],
+    ["dangling-card", /binding.*comfyui_wait_job/],
+    ["missing-card", /binding.*comfyui_watch_job/],
+    ["stale-legacy", /binding.*comfyui_run_workflow/],
+    ["missing-studio-rpc", /missing required integration tool.*comfyui_ui_job_action/],
+    ["visible-studio-rpc", /visibility.*comfyui_ui_job_action/],
   ]) {
     await makeRuntime(mode);
     await assert.rejects(verifyRuntime(root, "1.0.0"), expected);

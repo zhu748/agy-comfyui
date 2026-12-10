@@ -1971,6 +1971,46 @@ var import_proper_lockfile2 = __toESM(require_proper_lockfile(), 1);
 import { promises as fs6 } from "node:fs";
 import path6 from "node:path";
 
+// src/workflows/conditioning.ts
+var conditioningRoutes = new Map([
+  ["ConditioningCombine", [["conditioning_1", "conditioning_2"]]],
+  ["ConditioningConcat", [["conditioning_to", "conditioning_from"]]],
+  ["ConditioningAverage", [["conditioning_to", "conditioning_from"]]],
+  ...[
+    "ConditioningMultiply",
+    "ConditioningSetArea",
+    "ConditioningSetAreaPercentage",
+    "ConditioningSetAreaStrength",
+    "ConditioningSetMask",
+    "ConditioningSetTimestepRange",
+    "FluxGuidance",
+    "ControlNetApply",
+    "StyleModelApply",
+    "ReferenceLatent"
+  ].map((name) => [name, [["conditioning"]]]),
+  ["ConditioningSetProperties", [["cond_NEW"]]],
+  ["ConditioningSetPropertiesAndCombine", [["cond", "cond_NEW"]]],
+  ["ConditioningSetDefaultCombine", [["cond", "cond_DEFAULT"]]],
+  ["PairConditioningSetProperties", [["positive_NEW"], ["negative_NEW"]]],
+  ["PairConditioningSetPropertiesAndCombine", [["positive", "positive_NEW"], ["negative", "negative_NEW"]]],
+  ["PairConditioningCombine", [["positive_A", "positive_B"], ["negative_A", "negative_B"]]],
+  ["PairConditioningSetDefaultCombine", [["positive", "positive_DEFAULT"], ["negative", "negative_DEFAULT"]]],
+  ...[
+    "ControlNetApplyAdvanced",
+    "InpaintModelConditioning",
+    "InstructPixToPixConditioning",
+    "SD_4XUpscale_Conditioning",
+    "LTXVConditioning",
+    "WanImageToVideo",
+    "WanFirstLastFrameToVideo",
+    "WanVaceToVideo",
+    "WanCameraImageToVideo",
+    "ConditioningStableAudio",
+    "ConditioningStableAudioSeconds"
+  ].map((name) => [name, [["positive"], ["negative"]]]),
+  ["WanPhantomSubjectToVideo", [["positive"], ["negative"], ["negative"]]]
+]);
+
 // src/workflows/seed.ts
 var MAX_SEED = (1n << 64n) - 1n;
 

@@ -296,10 +296,10 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       if(!h && typeof fid==='string' && overlap.has(fid))throw Error('该工作流 ID 在两个已授权的来源中都存在。请从当前工作流列表选择带 native: 或 legacy: 的精确 ID；未执行。');
       if(h){
         if(h.origin==='legacy')requiredKey(key);
-        const pinned = raw.expectedWorkflowUpdatedAt !== undefined && (k==='run_workflow'||k==='validate_workflow'||k==='get_workflow'&&(raw.connectionView!==undefined||raw.parameterView!==undefined)||
+        const pinned = raw.expectedWorkflowUpdatedAt !== undefined && (k==='run_workflow'||k==='validate_workflow'||k==='get_workflow'||
           k==='ui_workflow_action' && (raw.action==='run'||raw.action==='validate'||raw.action==='read_editor'||raw.action==='update_params'));
-        // A previously dispatched pinned request can be replayed even after the
-        // template was removed. The exact native route owns replay vs stale errors.
+        // A pinned native callback owns precise stale errors and, for submissions,
+        // replay of an existing receipt even after the template was removed.
         if(h.origin==='native' && !pinned && ctx.store.getWorkflow(fid)?.id!==fid)throw Error('当前原生工作流不存在。');
         raw={...raw,...(raw.workflowId!==undefined?{workflowId:fid}:{}),...(raw.id!==undefined?{id:fid}:{})};
       }

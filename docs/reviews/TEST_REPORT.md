@@ -1,3 +1,34 @@
+# 第二十四轮：从操作范围到真实设备输出
+
+基线 `b7ae54f325477c493f6e588c68a930d517c31664`。先按 Git 盘点 336 个跟踪条目：98 项 `src/`（含库说明）、18 项 `scripts/`、162 项 `tests/`、7 项 `dist/`，以及清单、CI、说明和示例。五个独立分区负责工具、工作流、原生运行时、UI/Hook、安装打包；整合时另查兼容协调器、历史证据及发布产物。下表区分运行过的场景和代码审阅，不表示每个文件都在原生宿主上执行过。
+
+| 审阅覆盖 | 新增或重点回归的实际场景 |
+| --- | --- |
+| `src/mcp/` 的 server、两套路由和注册、作用域、队列/边/参数/节点/模型目录、工作流、文字预览与 UI bridge；`src/merged/` 上下文、投影、回执、提交、目录及节点许可、工作流身份、UI 动作和事件 | `round24-mcp-pinned-details-and-action-targets` 从 stdio 验证重名模板的精确来源、普通详情/整图/拓扑续页/输出节点、联网期间另一进程改图；检查有内容的等待队列面对指向单项的清空请求时不变、已有暂停批次面对指向单项的整批取消时不变、合法设备动作仍可用。三组在基线均失败。 |
+| 全部 `src/workflows/` 的图转换、分析、条件、参数、种子、模型与输出、边、输入声明、引用和预设；`src/scoped/library/{index,graph}`、`src/comfyui/discovery` 及五个示例 | `round24-workflow-prompt-evidence` 核对有用与悬空编码器、交叉/清零/错误槽位、正确的可编辑字符串、同一字符串被正负共用时同值合并/冲突拒绝/旧别名不改错节点、参数页不回显文字，健康状态回复不触发队列 GET；代理根路径停滞时有界探测可用的 `/api` 并停止其他读取。旧的画布/子图、模型选择、精确种子、预设和媒体测试一并执行。 |
+| `src/comfyui/{client,queue-readback,system-stats,ws-monitor}`、`src/jobs/{job-manager,managed-batches,batch-terminal,text-retention}`、`src/{sidecar,store,shared}/` | `round24-runtime-queue-and-ws` 用 SDK、回环 HTTP/WS 核对设备堆同优先级按 Unicode 码点排 ID；列表、接管和再次查询保持一致。优先级异常时取消旧名次，重复或多运行目标不发中断；停止后改绑设备不沿用前次 `/api/ws`。批次、断线/丢回执、持久化、归档分块和授权通知另有回归。 |
+| `src/scoped/{contracts,engine,service}/` 的引擎、传输、文字及存储、Broker 选主、读写门、策略、运行时和通知观察 | 两套引擎复用终态标志判定。扩展 `round22-scoped-outputs`：基线会把 `completed:false` 与成功冲突的记录当成功，也会把“中断+失败”历史中的文件封存；新版本从真实 stdio 经回环设备验证矛盾结果不改变已知终态、不登记媒体/文字，修复原历史后能读回正确输出，重启仍可读，设备始终只收到一个 POST。 |
+| 全部 `src/ui/`、`src/hooks/main`、`src/scoped/hook`、`src/merged/{guarded-ui,ui-events}` 与 Hook 清单 | Chromium 内真实 iframe + 模拟 MCP Apps 宿主：`round24-studio-terminal-outputs` 单独检查被动刷新、显式核对、返回别的作业或不同终态、部分产物向 Agent 交付及进度卡的限制。同时覆盖队列/批次、编辑器、设备撤销、资产和媒体、入口卡、事件退订/Hook；非原生 AGY 桌面。 |
+| `src/config/`、`src/scoped/configure`、根与 scripts 下 PowerShell/CMD、`scripts/{build,test,package*,validate-plugin,verify/*,windows/*}`、CI、包与锁清单、插件/MCP/Sidecar 清单、Skill/规则、README 与宿主/架构/许可证说明 | 预检用真实发行 stdio 和故意错误的 UI 资源声明测绑定、UI 可见性；随包 smoke 拒绝同尺寸错误颜色的有效 PNG，且不补投。回归升级回滚、保留清单外本地文件、Git/ZIP 路径以及更新期间改指的目录。Linux 临时故障夹具和原生 Windows 不是同一证据。 |
+
+**整套回归：710 项，702 通过，0 失败，8 条件跳过。** Linux Node 24.22.3、Chromium 158、启用官方 CLI/旧上游样本/真实设备声明。`npm run verify` 的类型检查、重建、自动发现的测试、严格插件校验和两种 ZIP 的逐项校验、公共内容逐字节一致及各自独立解包后的 stdio 握手均通过。跳过的是 0.1.0/0.1.1 旧预设或任务、正式旧安装 ZIP 升级/回滚及跨版本旧协调器，没有当成通过。另在独立解开的源码 ZIP 内，沿包中实际 stdio 入口和源文件复测所选的 17 个工具、端点、工作流与历史场景：17/17。用本机相同锁定依赖运行，没有用源码目录的运行文件替代包中服务。
+
+整合时从基线复现，新增负例没有弱化原来断言：内联详情曾因摘要从“未知”变“运行”多读一次并覆盖明细，调整为只在进入终态时自动刷新；共享正负输入与闲置编码器组合时，新增按真实插口处理别名的正反例。对发现流程又加一项“设备状态立即可读时，零队列 GET”，避免为检测设备拉取整队列工作流。
+
+**官方 AGY 安装识别**与**独立 SDK → 真实 ComfyUI**分开验收。官方 Linux CLI 1.5.28 在空 profile 中安装独立解开的 ZIP；`agy plugin list --json` 返回唯一启用的 `agy-comfyui` 及 `comfyui` MCP，管理器报告 `integrity:verified`、`hostRegistration:recognized`、未安装 Sidecar。比对安装入口字节，卸载后再核对名单消失。未登录，没有发起 AGY 模型回合、宿主工具请求或真实通知。
+
+独立 SDK 启动上面**实际安装的** MCP 文件，连接[官方固定 ComfyUI 0.48.0](https://github.com/Comfy-Org/ComfyUI/tree/96489a738aa2b10cf8505d63348543d5d9e0595a)，CPU、隔离数据、禁用所有自定义节点。实测：
+
+- 从设备读取两种 Primitive 字符串、CLIP、条件属性与配对结点、音频条件和 Wan 三个槽的输入输出声明；公开工具把提示词指向有实际连线的 `2.value` 而非闲置编码器，设备历史仍为空。这条只检验元数据和参数绑定，未加载模型生成。
+- 精确锁定已存模板与端点，读回的 API 图逐字段相同；返回三个输出节点正好是两个保存图片节点和一个音频保存节点。已有一条真实历史时，给 `clear_history` 错配工作流 ID，工具报告 `not_sent`，原历史逐字段不变。
+- 同时复验 1,119 个节点与 27 个模型分类、64 位 Seed 边界、动态音频选项、Desktop 往返、部分失败原图、精确删除及同名上传。离线取回的 PNG/FLAC 与设备相同，三帧 64×48 的 H.264 在五段读回后可解码。这里的设备生成均非 AGY 调用。
+
+**Windows CI 回流。** [前一公开轮 Windows 作业](https://github.com/zhu748/agy-comfyui/actions/runs/48518643715/job/149055275019)仍在“改指后的 junction 现在到达第二套安装”断言失败：同一文件的 inode 值一致，`stat.dev` 经 junction 和直接访问却分别是 `1289416398` 和 `0`。改用两个根各自的随机标记，实际从起始别名、移动后的别名及更新回执所列路径打开文件；并核验只有第一套版本及运行文件更新，第二套版本、文件清单和原标记不变。Linux 专项 5/5；**本次改动在原生 Windows/PowerShell 的 CI 结果仍待推送后确认。**
+
+复验：设置 `AGY_TEST_CLI`、`AGY_CLI`、`AGY_REQUIRE_CLI=1`、`AGY_CHROMIUM`、`AGY_TEST_UPSTREAM_DIR`、`AGY_ROUND18_REAL_URL`，运行 `npm run verify`。另从独立解包的安装 ZIP 执行 `node scripts/windows/manage.mjs install` → `agy plugin list --json` → `manage.mjs inspect`；用 `AGY_BUNDLE_DIR=/已安装目录 node tests/real/selected-outputs.mjs /path/to/ComfyUI /path/to/python` 复验设备；结束后在隔离 profile 卸载。未测试 GPU 权重推理、未具名的第三方节点、原生宿主 GUI、真实通知投递和缺少历史包的正式版升级。
+
+---
+
 # 第二十三轮：从参数页到部分输出
 
 基线 `362963c7768dc32c1ed8e583cd707f4e2c1cbc35`，盘点 333 个已跟踪条目：`src/` 97（含库说明）、`scripts/` 18、`tests/` 160、`dist/` 7。五组从公开调用、工作流、执行与持久化、Studio／Hook、安装发布分别审查，随后检查组合后的发行入口；没有把静态审阅当成宿主或设备实测。

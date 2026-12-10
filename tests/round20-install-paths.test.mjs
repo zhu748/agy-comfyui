@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs/promises";
 import { createServer } from "node:http";
@@ -96,14 +96,19 @@ test("updating a checksum inventory never blesses a portable alias to an untouch
 
 test("the updater keeps using the canonical install even if the named alias moves during a check", async t => {
   const dir = await fixture(t), first = path.join(dir, "first"), second = path.join(dir, "second"), alias = path.join(dir, "current");
+  const marker = "operator-identity.txt", originalId = randomUUID(), movedId = randomUUID();
   await put(first, "plugin.json", meta("1.2.3"));
   await put(second, "plugin.json", meta("1.2.2"));
+  await put(first, marker, originalId);
+  await put(second, marker, movedId);
   try {
     await fs.symlink(first, alias, "junction");
   } catch (e) {
     if (e.code === "EACCES" || e.code === "EPERM") return t.skip("directory aliases are not allowed");
     throw e;
   }
+  const identity = dir => fs.readFile(path.join(dir, marker), "utf8");
+  assert.equal(await identity(alias), originalId, "the starting junction must lead to the original installation");
   const paths = ["mcp_config.json", "hooks.json", "dist/mcp-server.mjs",
     "dist/ui/studio.html", "dist/ui/inline-card.html", "dist/hook.mjs", "dist/sidecar.mjs",
     "dist/scoped/configure.mjs", "dist/scoped/hook.mjs", "skills/comfyui-studio/SKILL.md"];
@@ -126,21 +131,16 @@ test("the updater keeps using the canonical install even if the named alias move
   });
   const applied = await applyPluginUpdate({ confirm: true, expectedCommitSha: sha, pluginRoot: alias, ...urls });
   assert.equal(switched, true);
-  // GetFinalPathNameByHandle and realpath can spell the same Windows temp
-  // directory differently (RUNNER~1 vs runneradmin). Prove which directory
-  // the receipt denotes, not which spelling a particular API chose.
-  const identity = async name => {
-    const entry = await fs.stat(name, { bigint: true });
-    assert.ok(entry.isDirectory());
-    return [entry.dev, entry.ino];
-  };
-  const [reported, original, moved, aliasNow] =
-    await Promise.all([applied.pluginRoot, first, second, alias].map(identity));
-  assert.notDeepEqual(original, moved, "the two installations must be distinct");
-  assert.deepEqual(aliasNow, moved, "the junction now points to the other installation");
-  assert.deepEqual(reported, original, "the update receipt must identify the originally locked installation");
+  // Distinct user-file payloads identify the targets even when Windows returns
+  // short path names or different stat.dev values through a junction.
+  assert.equal(await identity(first), originalId);
+  assert.equal(await identity(second), movedId);
+  assert.equal(await identity(alias), movedId, "the junction now points to the other installation");
+  assert.equal(await identity(applied.pluginRoot), originalId, "the update receipt must identify the originally locked installation");
   assert.equal(await fs.readFile(path.join(first, "plugin.json"), "utf8"), meta("1.2.4"));
   assert.equal(await fs.readFile(path.join(second, "plugin.json"), "utf8"), meta("1.2.2"));
+  assert.equal(await fs.readFile(path.join(first, "dist/mcp-server.mjs"), "utf8"), "release fixture");
+  assert.deepEqual((await fs.readdir(second)).sort(), [marker, "plugin.json"].sort());
 });
 
 test("the stand-alone installer rejects an aliased checksum tree before official validation", async t => {

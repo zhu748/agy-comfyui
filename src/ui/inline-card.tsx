@@ -1,12 +1,12 @@
 import { render } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { ComfyJob, MediaKind, WsStatusSnapshot } from "../shared/types.js";
-import { formatDuration } from "./i18n.js";
+import { formatDuration, t } from "./i18n.js";
 import { callServerJson, connectStudioApp, createStudioApp, retireStudioApp, ServerToolError } from "./rpc.js";
 import { inlineMediaDataUrl } from "./media.js";
 import { controlReadback, controlReceipt } from "./operator-readback.js";
 import { JobTextPreviews } from "./job-text-output.js";
-import { RetryJob, type RetryLedger } from "./job-tools.js";
+import { partialTerminal, RetryJob, type RetryLedger } from "./job-tools.js";
 import { IconStudio, IconStop, IconSend } from "./icons.js";
 import "./styles.css";
 
@@ -20,11 +20,17 @@ function isJobSnapshot(value: unknown): value is ComfyJob {
     !!job.progress && typeof job.progress === "object" &&
     (job.outputs === undefined || Array.isArray(job.outputs));
 }
+function displayableOutput(job?: ComfyJob | null) {
+  if (job?.status !== "completed" && !partialTerminal(job)) return;
+  return job?.outputs?.find(
+    (o) => !!o && jobIdOk(o.id) && (o.kind === "image" || o.kind === "video" || o.kind === "audio"),
+  );
+}
 
 function InlineJobCard() {
   const [job, setJob] = useState<ComfyJob | null>(null);
   const [ws, setWs] = useState<WsStatusSnapshot | null>(null);
-  const [outputMedia, setOutputMedia] = useState<{ dataUrl: string; kind: MediaKind } | null>(null);
+  const [outputMedia, setOutputMedia] = useState<{ dataUrl: string; kind: MediaKind; outputId: string } | null>(null);
   const [progressOnly, setProgressOnly] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [actionMessage,setActionMessage] = useState<string|null>(null);
@@ -91,17 +97,14 @@ function InlineJobCard() {
       const signal = controller.signal;
       const alive = () => epoch === generation && !closed && !signal.aborted;
       const loadMedia = async (snapshot: ComfyJob) => {
-        if (snapshot.status !== "completed") return;
-        const output = snapshot.outputs?.find(
-          (o) => !!o && jobIdOk(o.id) && (o.kind === "image" || o.kind === "video" || o.kind === "audio"),
-        );
+        const output = displayableOutput(snapshot);
         const kind=output?.kind;
         if (!output || (kind!=="image" && kind!=="video" && kind!=="audio"))return;
         const value = await callServerJson<{ dataUrl?: string }>(
           app, "comfyui_ui_job_media", { assetId: output.id, jobId: id, mode: "asset" }, signal,
         ).catch(() => ({} as { dataUrl?: string }));
         const dataUrl=inlineMediaDataUrl(value.dataUrl,kind);
-        if (alive() && dataUrl) setOutputMedia({ dataUrl, kind });
+        if (alive() && dataUrl) setOutputMedia({ dataUrl, kind, outputId: output.id });
       };
       // The invocation can already have delivered a verified terminal result.
       // No progress call is needed and a callback error must not imply it failed.
@@ -185,7 +188,7 @@ function InlineJobCard() {
         setJob(data || null);
       } else if (data) {
         setJob(data);
-        if (data.status !== "completed") setOutputMedia(null);
+        if (!displayableOutput(data)) setOutputMedia(null);
       }
       if (initialProgressOnly) setWatchAccess(true);
       if (watchProof) proof = watchProof;
@@ -277,6 +280,7 @@ function InlineJobCard() {
     actionLock.current = true;
     setBusy(true);
     const target = job.id;
+    const terminalStatus = action === "recheck" && partialTerminal(job) ? job.status : undefined;
     const visit = targetVisit.current, epoch = access.current.epoch;
     const isCurrent = () => targetRef.current === target && targetVisit.current === visit && access.current.epoch === epoch;
     setActionMessage(null);
@@ -307,12 +311,12 @@ function InlineJobCard() {
         throw Error("任务编号不匹配；未展示其他任务的结果。");
       }
       if (!isJobSnapshot(res.job)) throw Error("宿主未返回可显示的任务快照。");
+      if (terminalStatus && res.job.status !== terminalStatus)
+        throw Error(t("zh-CN", "terminalOutputMismatch"));
       if (action === "recheck") {
-        setErrorMsg(
-          res.job.status === "unresolved"
-            ? "仍未取得可核实的历史记录；未重新提交任务。"
-            : null,
-        );
+        setErrorMsg(res.job.status === "unresolved" ? t("zh-CN", "stillUnresolved") : null);
+        if (terminalStatus)
+          setActionMessage(t("zh-CN", res.job.pendingTerminalOutputs ? "partialOutputsPending" : "partialOutputsChecked"));
       }
       selectRef.current(target, res.job);
     } catch (err: any) {
@@ -324,7 +328,9 @@ function InlineJobCard() {
   };
 
   const pct = job?.status === "unresolved" ? null : job?.progress.percent;
-  const visibleMedia = progressOnly ? null : outputMedia;
+  const expectedOutput = displayableOutput(job);
+  const visibleMedia = !progressOnly && expectedOutput && outputMedia?.outputId === expectedOutput.id &&
+    outputMedia.kind === expectedOutput.kind ? outputMedia : null;
   const imgSrc = progressOnly ? null : (visibleMedia?.kind === "image" ? visibleMedia.dataUrl : null) || inlineMediaDataUrl(job?.preview?.dataUrl,"image");
 
   return (
@@ -384,6 +390,9 @@ function InlineJobCard() {
           </span>
         </div>
 
+        {visibleMedia && partialTerminal(job) && (
+          <p class="muted">{t("zh-CN", "partialOutputs")}</p>
+        )}
         {visibleMedia?.kind === "video" && (
           <div class="inline-media-stage">
             <video src={visibleMedia.dataUrl} controls />
@@ -416,6 +425,11 @@ function InlineJobCard() {
             {!progressOnly && job.status === "unresolved" && (
               <button disabled={busy} class="btn sm" onClick={() => void handleAction("recheck")}>
                 核对原任务结果
+              </button>
+            )}
+            {!progressOnly && partialTerminal(job) && job.pendingTerminalOutputs === true && (
+              <button disabled={busy} class="btn sm" onClick={() => void handleAction("recheck")}>
+                {t("zh-CN", busy ? "checkingPartialOutputs" : "checkPartialOutputs")}
               </button>
             )}
             {!progressOnly && (job.status === "running" || job.status === "queued") && (

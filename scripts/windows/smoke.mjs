@@ -11,6 +11,7 @@ import { isDeepStrictEqual } from "node:util";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { loopbackEndpoint } from "./loopback.mjs";
+import { verifyColorCardPng } from "./host-proof.mjs";
 
 const bundle = fileURLToPath(new URL("../../", import.meta.url));
 const usage = "node scripts/windows/smoke.mjs [--url http://127.0.0.1:8188[/api]] [--generate]";
@@ -346,17 +347,15 @@ async function run(o) {
       );
     check(im, "终态未找到这次验收专属的新 PNG 输出；请查看本机输出目录。");
     check(outputs.length === 1 && media._images.length === 1, "结果集合不唯一；已停止校验。");
-    const b = Buffer.from(media._images[0].data || "", "base64");
+    const image = media._images[0];
     check(
-      b.length >= 33 &&
-        b.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex")) &&
-        b.toString("ascii", 12, 16) === "IHDR" &&
-        b.readUInt32BE(16) === 128 &&
-        b.readUInt32BE(20) === 96,
-      "输出的 PNG 头部或尺寸不符合测试色卡。",
+      image.mimeType === "image/png" && typeof image.data === "string" &&
+        image.data.length <= 4 * Math.ceil((1024 * 1024) / 3),
+      "返回的图像不是验收大小限制内的 PNG。",
     );
+    verifyColorCardPng(Buffer.from(image.data, "base64"));
     pass(
-      "已读回 PNG 头，尺寸 128×96；文件保留在 ComfyUI 输出目录相对路径：" +
+      "已校验完整 PNG 色卡，尺寸 128×96；文件保留在 ComfyUI 输出目录相对路径：" +
         clean(im.subfolder + "/" + im.filename),
     );
   } catch (e) {

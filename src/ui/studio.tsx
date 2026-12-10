@@ -852,7 +852,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     finally { pendingRechecks.current.delete(jobId); }
   };
 
-  const handleSendJobToAgent = async (job: Pick<ComfyJob,'id'|'outputs'>, forceNewThread = false, image=false, selectedOutput?:string) => {
+  const handleSendJobToAgent = async (job: Pick<ComfyJob,'id'|'outputs'> & Partial<Pick<ComfyJob,'status'>>, forceNewThread = false, image=false, selectedOutput?:string) => {
     if (!appRef.current) return;
     if(!/^[a-zA-Z0-9._:-]{1,128}$/.test(job.id))return;
     // Approval in the lightbox is for the bytes that were shown, not a
@@ -867,10 +867,15 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       (!selectedOutput || lightboxIdentity.current===selectedOutput && lightboxVisit.current===visit && currentBlob.current===selected);
     const useNew = forceNewThread || !supportsCurrentChatMessage;
     try {
-      let text='ComfyUI 任务 '+job.id+' 已完成。请在原 Studio 中查看结果，不要重复生成。';
+      // An output can exist even when later workflow steps fail or are
+      // interrupted. The asset itself does not prove the parent job succeeded.
+      const subject='ComfyUI 任务 '+job.id+(job.status==='completed'?' 已完成。':
+        job.status==='failed'?' 运行失败；附件是已取得的部分输出。':
+        job.status==='canceled'?' 已取消；附件是已取得的部分输出。':' 附带了一项输出；请核对任务状态。');
+      let text=subject+'请在原 Studio 中查看结果，不要重复生成。';
       try {
         const r=await callServerJson<{receipt?:string}>(app,'comfyui_create_receipt',{jobId:job.id});
-        if(/^[a-f0-9]{48}$/.test(r.receipt||''))text='ComfyUI 任务 '+job.id+' 已完成。可用 comfyui_read_completion 查看这个任务的只读回执：'+r.receipt+'。不要重复生成。';
+        if(/^[a-f0-9]{48}$/.test(r.receipt||''))text=subject+'可用 comfyui_read_completion 查看这个任务的只读回执：'+r.receipt+'。不要重复生成。';
       }catch{/* Older host: send the informational ID only, not filesystem paths or a write capability. */}
       if(!permitted())return;
       const content:any[]=[{type:'text',text}];
@@ -4214,7 +4219,8 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                       onClick={() => {
                         setAssetAttach(false);
                         void handleSendJobToAgent(
-                          { id: lightboxAsset.jobId, outputs: [lightboxAsset] },
+                          { id: lightboxAsset.jobId, outputs: [lightboxAsset],
+                            status: state?.jobs.find(job=>job.id===lightboxAsset.jobId)?.status },
                           false,
                           true,
                           lightboxAsset.id,

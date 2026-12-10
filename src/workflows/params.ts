@@ -1,4 +1,4 @@
-import { promptRoles, textNodes } from "./conditioning.js";
+import { conditioningTextFields, primitiveTextNodes, promptRoles, textNodes } from "./conditioning.js";
 import { DYNAMIC_COMBO_V3, dynamicComboChoiceSlots, parameterInputLookup } from "./input-schema.js";
 import { isApiLink } from "./graph.js";
 import { isSeedInput, seedInteger, seedValue, type SeedTarget } from "./seed.js";
@@ -61,14 +61,50 @@ const MEDIA_LOAD_NODES: Array<{
   { types: /LoadAudio|VHS_LoadAudio/i, mediaType: "audio", inputName: "audio", labelZh: "输入音频" },
 ];
 
-function promptFields(classType: string): readonly string[] {
-  if (classType === "CLIPTextEncodeFlux") return ["clip_l", "t5xxl"];
-  if (classType === "CLIPTextEncodeSDXL") return ["text_g", "text_l"];
-  return ["text"];
-}
-
 function promptKey(negative: boolean, field: string): string {
   return field === "text" ? (negative ? "negative_prompt" : "positive_prompt") : `${negative ? "negative" : "positive"}_${field}`;
+}
+
+/** Bridge the missing friendly aliases of one shared text socket without
+ * silently redirecting a stored key that points at a different input. */
+export function resolveSharedPromptAliases(
+  graph: Record<string, any>, specs: readonly WorkflowParamSpec[], overrides: Record<string, unknown>,
+): Record<string, unknown> {
+  const friendly = ["positive_prompt", "negative_prompt", "prompt"] as const;
+  if (!friendly.some(key => Object.hasOwn(overrides, key))) return overrides;
+  const generic = [...promptRoles(graph)].flatMap(([nodeId, role]) => {
+    const node = graph[nodeId];
+    const inputName = primitiveTextNodes.has(node.class_type) ? "value" :
+      conditioningTextFields(node.class_type).includes("text") ? "text" : undefined;
+    return inputName && typeof node.inputs[inputName] === "string" ? [{ nodeId, role, inputName }] : [];
+  });
+  if (!generic.some(binding => binding.role.size === 2)) return overrides;
+  const values = { ...overrides };
+  for (const key of friendly) {
+    if (!Object.hasOwn(values, key)) continue;
+    const alias = key === "prompt" ? "positive_prompt" : key;
+    const role = alias === "positive_prompt" ? "positive" : "negative";
+    const candidates = generic.filter(binding => binding.role.has(role));
+    const matches = (spec: WorkflowParamSpec, candidate: typeof generic[number]) =>
+      spec.nodeId === candidate.nodeId && spec.inputName === candidate.inputName;
+    const existing = specs.find(spec => spec.key === key) ?? specs.find(spec => spec.key === alias);
+    if (existing) {
+      if (!candidates.some(candidate => matches(existing, candidate)))
+        throw Error("保存的提示词别名与实际连线不符。请使用确切的节点 ID.输入名，或重新导入后核对参数。");
+      continue;
+    }
+    if (candidates.length !== 1 || candidates[0].role.size !== 2)
+      throw Error("提示词别名对应不唯一的活动输入，请使用确切的节点 ID.输入名。");
+    const target = specs.find(spec => matches(spec, candidates[0]));
+    if (!target)
+      throw Error("已保存的参数没有列出共享提示词输入。请使用确切的节点 ID.输入名，或重新导入后核对参数。");
+    if (Object.hasOwn(values, target.key) && values[target.key] !== values[key])
+      throw Error("此工作流的正反提示词连接同一文本输入，不能单独覆盖不同值。");
+    const value = values[key];
+    delete values[key];
+    values[target.key] = value;
+  }
+  return values;
 }
 
 export function extractWorkflowParams(apiPrompt: Record<string, any>): {
@@ -82,10 +118,14 @@ export function extractWorkflowParams(apiPrompt: Record<string, any>): {
   // encoder order or titles. This is shared with the guarded API workflow library.
   const roles = promptRoles(apiPrompt);
   const connectedPromptKeys = new Set<string>();
-  for (const [id, role] of roles)
-    for (const field of promptFields(apiPrompt[id].class_type))
-      if (typeof apiPrompt[id].inputs[field] === "string")
-        connectedPromptKeys.add(promptKey(role.has("negative"), field));
+  for (const [id, role] of roles) {
+    const { class_type: classType, inputs } = apiPrompt[id];
+    const fields = primitiveTextNodes.has(classType) ? ["text"] :
+      conditioningTextFields(classType).filter(field => typeof inputs[field] === "string");
+    for (const field of fields)
+      for (const active of role)
+        connectedPromptKeys.add(promptKey(active === "negative", field));
+  }
 
   let imgIdx = 0;
   let vidIdx = 0;
@@ -130,26 +170,27 @@ export function extractWorkflowParams(apiPrompt: Record<string, any>): {
       });
     }
 
-    if (textNodes.has(classType) || (typeof inputs.text === "string" && /CLIPTextEncode/i.test(classType))) {
+    const role = roles.get(nodeId);
+    const linkedPrompt = !!role && primitiveTextNodes.has(classType);
+    if (linkedPrompt || textNodes.has(classType) || (typeof inputs.text === "string" && /CLIPTextEncode/i.test(classType))) {
       const titleLower = (title || "").toLowerCase();
-      const role = roles.get(nodeId);
-      // Preserve the legacy alias when both actual conditioning sockets use the same encoder.
-      // The caller already bridges that shared-input case without accepting different values.
+      // Preserve the legacy negative alias for one shared scalar, but reserve
+      // both names above so an inactive literal cannot claim the positive alias.
       const isNegative = role?.has("negative") ?? (
         /(?:^|[^a-z0-9])neg(?:ative)?(?:$|[^a-z0-9])/.test(titleLower) ||
         titleLower.includes("负") ||
         titleLower.includes("反向")
       );
       const kind: ParamKind = isNegative ? "negative_prompt" : "positive_prompt";
-      const textFields = promptFields(classType);
+      const textFields = linkedPrompt ? ["value"] : conditioningTextFields(classType);
 
       for (const field of textFields) {
         if (typeof inputs[field] !== "string") continue;
-        const preferred = promptKey(isNegative, field);
+        const preferred = promptKey(isNegative, linkedPrompt ? "text" : field);
         params.push({
           key: claimKey(preferred, nodeId, field, !role && connectedPromptKeys.has(preferred)),
-          label: `${isNegative ? "Negative" : "Positive"} Prompt (${field})`,
-          labelZh: isNegative ? "反向提示词" : "正向提示词",
+          label: `${role?.size === 2 ? "Shared Positive/Negative" : isNegative ? "Negative" : "Positive"} Prompt (${field})`,
+          labelZh: role?.size === 2 ? "正反共用提示词" : isNegative ? "反向提示词" : "正向提示词",
           kind,
           valueType: "string",
           nodeId,
@@ -160,7 +201,7 @@ export function extractWorkflowParams(apiPrompt: Record<string, any>): {
           currentValue: inputs[field],
         });
       }
-      if (typeof inputs.guidance === "number") {
+      if (!linkedPrompt && typeof inputs.guidance === "number") {
         params.push({
           key: claimKey("guidance", nodeId, "guidance"),
           label: "Guidance",

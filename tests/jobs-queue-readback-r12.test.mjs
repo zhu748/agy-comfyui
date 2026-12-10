@@ -14,6 +14,8 @@ const legacyClasses = graph => [...new Set(
   Object.values(graph).map(n => n && typeof n.class_type==="string"?n.class_type:"").filter(Boolean),
 )].slice(0,10);
 const legacyPending = rows => [...rows].sort((a,b)=>Number(a[0]??0)-Number(b[0]??0)).slice(0,100);
+// ComfyUI heapq compares complete tuples; these fixtures use ASCII prompt IDs.
+const officialPending = rows => [...rows].sort((a,b)=>a[0]-b[0] || (a[1]<b[1]?-1:a[1]>b[1]?1:0)).slice(0,100);
 const selection = rows => rows.map(row=>row[1]);
 
 test("large graph retains exact key count and stable class sample, but reads only the needed values", t=>{
@@ -42,7 +44,7 @@ test("oversize escaped class names are omitted, not returned as invented clipped
   assert.deepEqual(summary,{nodeCount:5,classTypes:["KnownClass","另一种节点"],classTypesSampled:true});
 });
 
-test("bounded priority heap matches former sort including ties while reading each priority once", t=>{
+test("bounded priority heap matches ComfyUI tuple order including ties while reading each priority once", t=>{
   let visits=0, seed=917431;
   const rows=Array.from({length:8000},(_,i)=>{
     seed=(Math.imul(seed,1664525)+1013904223)>>>0;
@@ -52,7 +54,7 @@ test("bounded priority heap matches former sort including ties while reading eac
     return row;
   });
   const original=selection(rows);
-  const baseline=selection(legacyPending(rows)), before=visits;
+  const baseline=selection(officialPending(rows)), before=visits;
   visits=0;
   const selected=leadingPendingQueue(rows);
   assert.equal(selected.malformedPriorities,false);
@@ -127,7 +129,7 @@ test("the real stdio queue reports bounded coverage and keeps HTTP requests, own
   assert.equal(out.runningTruncated,true);
   assert.equal(out.pendingTruncated,true);
   assert.deepEqual(out.running.map(row=>row.promptId),selection(queue_running.slice(0,20)));
-  assert.deepEqual(out.pending.map(row=>row.promptId),selection(legacyPending(queue_pending)));
+  assert.deepEqual(out.pending.map(row=>row.promptId),selection(officialPending(queue_pending)));
   for(const row of [...out.running,...out.pending]){
     assert.equal(row.nodeCount,125);
     assert.deepEqual(row.classTypes,legacyClasses(graph));
@@ -149,5 +151,5 @@ test("the real stdio queue reports bounded coverage and keeps HTTP requests, own
   assert.ok(!system.isError,system.content[0]?.text);
   const info = system.structuredContent ?? JSON.parse(system.content[0].text);
   assert.deepEqual(info.systemStats,{system:{os:"test",ram_total:1024},devices:[{name:"cpu",type:"cpu"}]});
-  assert.deepEqual(info.queueDetails.pending.map(row=>row.promptId),selection(legacyPending(queue_pending).slice(0,50)));
+  assert.deepEqual(info.queueDetails.pending.map(row=>row.promptId),selection(officialPending(queue_pending).slice(0,50)));
 });

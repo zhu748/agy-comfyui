@@ -1,4 +1,5 @@
 import { wirePromptSeeds } from "../../workflows/seed.js";
+import { terminalEvidence } from '../../shared/terminal-evidence.js';
 import { EventEmitter } from 'node:events';
 import { createHash, randomUUID } from 'node:crypto';
 import WebSocket, { type RawData } from 'ws';
@@ -235,8 +236,9 @@ export class JobEngine extends EventEmitter {
   }
   private matchingMeta(s: IndexedStoredJob, meta: any) {
     return (
-      (!meta?.client_id || meta.client_id === this.store.clientId) &&
-      (!meta?.agy_comfyui_job_id || meta.agy_comfyui_job_id === s.job.id)
+      (meta === undefined || isObj(meta) &&
+        (!Object.hasOwn(meta, 'client_id') || meta.client_id === this.store.clientId) &&
+        (!Object.hasOwn(meta, 'agy_comfyui_job_id') || meta.agy_comfyui_job_id === s.job.id))
     );
   }
   notificationPlans(scope: string, terminalOnly = false): { jobId: string; tag: string }[] {
@@ -1089,32 +1091,16 @@ export class JobEngine extends EventEmitter {
       return done(s.job.status);
     // Reject history explicitly assigned to another client, even if a stale prompt ID happens to match.
     if (
-      Array.isArray(h.prompt) &&
-      ((h.prompt[1] && h.prompt[1] !== pid) || !this.matchingMeta(s, h.prompt[3]))
+      Object.hasOwn(h, 'prompt') &&
+      (!Array.isArray(h.prompt) || h.prompt[1] !== pid || !this.matchingMeta(s, h.prompt[3]))
     )
       return false;
-    const st = h.status;
-    const msgs = Array.isArray(st?.messages) ? st.messages : [];
-    // Official history embeds the prompt ID in terminal messages. A proxy or a
-    // partially assembled record can explicitly contradict its dictionary key.
-    // Do not apply either output descriptors or a terminal status from it.
-    const terminalTypes = ['execution_interrupted', 'execution_error', 'execution_success'];
-    if (msgs.some((m: unknown) => Array.isArray(m) && terminalTypes.includes(m[0]) &&
-        isObj(m[1]) && Object.hasOwn(m[1], 'prompt_id') && m[1].prompt_id !== pid)) return false;
-    const interrupt = msgs.find((m: any) => Array.isArray(m) && m[0] === 'execution_interrupted');
-    const issue = msgs.find((m: any) => Array.isArray(m) && m[0] === 'execution_error');
-    const success =
-      st?.completed === true ||
-      st?.status_str === 'success' ||
-      msgs.some((m: any) => Array.isArray(m) && m[0] === 'execution_success');
-    // Success/interrupt and materialization of the UI output map are separate
-    // facts. A status-only or malformed reply cannot seal later readback.
-    const historyStatus = interrupt ? 'cancelled' : st?.status_str === 'error' || issue ? 'failed' :
-      success ? 'succeeded' : undefined;
-    if (done(s.job.status) && enrich) {
-      if (historyStatus !== s.job.status || (historyStatus !== 'succeeded' &&
-          (success || !this.ownsTextHistory(s, pid, h)))) return false;
-    }
+    const evidence = terminalEvidence(h.status, pid);
+    if (!evidence) return false;
+    const historyStatus = evidence.outcome === 'completed' ? 'succeeded' :
+      evidence.outcome === 'canceled' ? 'cancelled' : evidence.outcome;
+    if (done(s.job.status) && enrich && (historyStatus !== s.job.status ||
+        historyStatus !== 'succeeded' && !this.ownsTextHistory(s, pid, h))) return false;
     const count = s.job.outputs.length;
     const observedOutputs = isObj(h.outputs) ? Object.entries(h.outputs) : undefined;
     const missingKnownMedia = new Set(s.job.outputs.map(o => o.id));
@@ -1154,7 +1140,7 @@ export class JobEngine extends EventEmitter {
     }
     // An ordinary status/history match allows older metadata/media, but
     // text capture requires *both* original markers and an exact prompt ID.
-    if (s.textCaptureVersion === 1 && (interrupt || st?.status_str === 'error' || issue || success) &&
+    if (s.textCaptureVersion === 1 && historyStatus &&
       observedOutputs && this.ownsTextHistory(s, pid, h)) {
       if (verifiedOutputMap) s.localText = completeScopedTextOutputs(s.localText, h.outputs);
       else for (const [n, v] of observedOutputs) s.localText = addScopedTextOutput(s.localText, n, v);
@@ -1163,15 +1149,15 @@ export class JobEngine extends EventEmitter {
       if (verifiedOutputMap && this.ownsTextHistory(s, pid, h)) s.historyComplete = true;
       else s.pendingTerminalOutputs = true;
     }
-    if (interrupt) this.setTerminal(s, 'cancelled', 'Execution interrupted.');
-    else if (st?.status_str === 'error' || issue) {
-      this.setNode(s, issue?.[1]?.node_id, issue?.[1]?.node_type);
+    if (historyStatus === 'cancelled') this.setTerminal(s, 'cancelled', 'Execution interrupted.');
+    else if (historyStatus === 'failed') {
+      this.setNode(s, evidence.error?.node_id, evidence.error?.node_type);
       this.setTerminal(
         s,
         'failed',
-        safeError(issue?.[1]?.exception_message ?? 'ComfyUI reported an execution error.'),
+        safeError(evidence.error?.exception_message ?? 'ComfyUI reported an execution error.'),
       );
-    } else if (success) {
+    } else if (historyStatus === 'succeeded') {
       if (verifiedOutputMap) s.historyComplete = true;
       this.setTerminal(s, 'succeeded');
     } else return false;

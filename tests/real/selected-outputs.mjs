@@ -68,6 +68,38 @@ try {
   };
   const endpoint=url+'/api';
   assert.equal((await call('connect',{url:endpoint,autoDetect:false})).connected,true);
+  // R24: real input names and output-slot order, not class-name guesses.
+  {
+    const exact = async type => (await (await read('/api/object_info/'+type)).json())[type];
+    for (const type of ['PrimitiveString', 'PrimitiveStringMultiline']) {
+      const def=await exact(type);
+      assert.equal(def.input.required.value[0], 'STRING');
+      assert.equal(def.output[0], 'STRING');
+    }
+    assert.equal((await exact('CLIPTextEncode')).input.required.text[0], 'STRING');
+    assert.equal((await exact('ConditioningSetProperties')).input.required.cond_NEW[0], 'CONDITIONING');
+    const pair=await exact('PairConditioningSetPropertiesAndCombine');
+    for (const key of ['positive', 'positive_NEW', 'negative', 'negative_NEW'])
+      assert.equal(pair.input.required[key][0], 'CONDITIONING');
+    assert.deepEqual(pair.output_name, ['positive','negative']);
+    assert.deepEqual((await exact('ConditioningStableAudio')).output_name, ['positive','negative']);
+    assert.deepEqual((await exact('WanPhantomSubjectToVideo')).output_name.slice(0,3), ['positive','negative_text','negative_img_text']);
+    const n=(class_type,inputs)=>({class_type,inputs});
+    const graph={
+      1:n('CLIPTextEncode',{text:'orphan'}),
+      2:n('PrimitiveString',{value:'active'}),
+      3:n('CLIPTextEncode',{text:['2',0]}),
+      4:n('ConditioningSetProperties',{cond_NEW:['3',0], strength:1,set_cond_area:'default'}),
+      5:n('BasicGuider',{conditioning:['4',0]}),
+    };
+    const saved=(await call('import_workflow',{name:'Actual object_info prompt proof',workflowJson:graph,autoValidate:false})).workflow;
+    const res=await call('get_workflow',{workflowId:saved.id, parameterView:{search:'prompt'}, liveChoices:true});
+    const control=res.parameterPage.items.find(x=>x.key==='positive_prompt');
+    assert.equal(control.nodeId, '2');
+    assert.equal(control.inputName, 'value');
+    assert.deepEqual(await (await read('/api/history')).json(), {});
+    console.log('PASS official ComfyUI /api/object_info core primitive and conditioning socket contracts, MCP prompt readback, zero submissions.');
+  }
   // R21: use the device's raw numeric tokens here; JSON numbers above
   // MAX_SAFE_INTEGER must never be compared after binary64 rounding.
   const noiseInfo=JSON.parse(await (await read('/api/object_info/RandomNoise')).text(),
@@ -165,6 +197,12 @@ try {
   assert.deepEqual(await (await read('/history')).json(),{});
   console.log('PASS real SaveAudioAdvanced /object_info: pinned MP3 continuation, crossed Opus pin refused, saved Opus parameter choices match the device; zero jobs.');
   const {workflow}=await call('import_workflow',{name:'Test selected outputs',workflowJson:graph});
+  const pinnedRead={workflowId:workflow.id,expectedWorkflowUpdatedAt:workflow.updatedAt,expectedComfyUrl:endpoint};
+  const exactRead=await call('get_workflow',{...pinnedRead,includePromptGraph:true,includeOutputNodes:true});
+  assert.deepEqual(exactRead.apiPrompt,graph);
+  assert.deepEqual(exactRead.outputNodes.map(n=>n.id).sort(),['2','4','5']);
+  assert.equal(exactRead.comfyUrl,endpoint);assert.equal(exactRead.updatedAt,workflow.updatedAt);
+  console.log('PASS real pinned API graph and output-node readback exactly matches saved graph and three device output nodes.');
   // The Studio button submits this exact pinned action. Verify the official
   // service actually wrote our private fixture, not just a successful tool reply.
   const push={action:'save_comfy_userdata',workflowId:workflow.id,confirm:true,expectedWorkflowUpdatedAt:workflow.updatedAt,expectedComfyUrl:endpoint};
@@ -219,6 +257,15 @@ try {
   assert.equal((await call('wait_job',{jobId:job.id,timeoutSec:30})).job.status,'completed');
   const replay=await call('run_workflow',req); assert.equal(replay.replayed,true); assert.equal(replay.job.id,job.id);
   const history=await (await read('/history')).json(); assert.deepEqual(Object.keys(history),[job.promptId]);
+  // An unrelated workflow ID may not silently turn this into a whole-device
+  // history deletion. This is an isolated disposable device with one result.
+  const wrongTarget=await client.callTool({name:'comfyui_control',arguments:{
+    action:'clear_history',workflowId:workflow.id,confirm:true,expectedComfyUrl:endpoint}});
+  assert.equal(wrongTarget.isError,true);
+  const refusedTarget=wrongTarget.structuredContent ?? JSON.parse(wrongTarget.content[0].text);
+  assert.equal(refusedTarget.receipt?.requestStatus,'not_sent');
+  assert.deepEqual(await (await read('/history')).json(),history);
+  console.log('PASS real populated history unchanged after mismatched clear target; receipt reports not_sent.');
   const entry=history[job.promptId]; assert.deepEqual(Object.keys(entry.prompt[2]).sort(),['1','2','3','4']);
   assert.deepEqual(Object.keys(entry.outputs).sort(),['2','4']);
   assert.equal(entry.prompt[2]['1'].inputs.width,96);

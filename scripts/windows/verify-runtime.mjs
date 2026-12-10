@@ -5,7 +5,11 @@ import { mkdtemp, rm, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 const studioUri = "ui://agy-comfyui/studio.html";
+const cardUri = "ui://agy-comfyui/inline-card.html";
 const mimeType = "text/html;profile=mcp-app";
+const cardTools = ["comfyui_run_workflow", "comfyui_wait_job", "comfyui_watch_job"];
+const studioTools = ["comfyui_ui_state", "comfyui_ui_job_media", "comfyui_ui_job_action",
+  "comfyui_ui_workflow_action", "comfyui_ui_settings_action"];
 const integrationTools = [
   "comfyui_control",
   "comfyui_run_workflow",
@@ -31,7 +35,7 @@ export async function verifyRuntime(stage, expectedVersion) {
   if (!cfg.tools || typeof cfg.tools !== "object" || Array.isArray(cfg.tools) ||
       cfg.tools.comfyui_wait_job?.background !== "always")
     throw Error("Expected comfyui_wait_job to be configured for background execution.");
-  const expectedTools = new Set([...integrationTools, ...Object.keys(cfg.tools)]);
+  const expectedTools = new Set([...integrationTools, ...cardTools, ...studioTools, ...Object.keys(cfg.tools)]);
   const configuredEntry = cfg.args[0].replace("${PLUGIN_ROOT}", stage);
   const dir = await mkdtemp(path.join(tmpdir(), "agy-runtime-preflight-"));
   const env = {
@@ -137,7 +141,7 @@ export async function verifyRuntime(stage, expectedVersion) {
     if (!Array.isArray(tools?.tools) || tools.nextCursor)
       throw Error("Expected a complete staged MCP tool inventory in one response.");
     const names = new Set(tools.tools.map(t => t?.name));
-    if (names.has(undefined) || names.size !== tools.tools.length)
+    if ([...names].some(name => typeof name !== "string" || !name) || names.size !== tools.tools.length)
       throw Error("Staged MCP tool inventory has missing or duplicate names.");
     for (const name of expectedTools) {
       if (!names.has(name))
@@ -156,6 +160,25 @@ export async function verifyRuntime(stage, expectedVersion) {
         entries.filter(e => e?.type === "global").length !== 1 ||
         entries.filter(e => e?.type === "aux_pane").length !== 1)
       throw Error("Expected only the existing Studio as a native navigation entrypoint.");
+    // A valid, readable HTML resource is not enough. The host locates it
+    // from each tool's metadata; dangling, mismatched, or missing bindings
+    // can hide the app or accidentally expose an app-only action to the model.
+    for (const tool of tools.tools) {
+      const ui = tool._meta?.ui;
+      const uri = ui?.resourceUri;
+      const legacyUri = tool._meta?.["ui/resourceUri"];
+      const appOnly = studioTools.includes(tool.name);
+      const expected = cardTools.includes(tool.name) ? cardUri :
+        appOnly || tool.name === "comfyui_open_panel" ? studioUri : undefined;
+      if ((expected !== undefined && (uri !== expected || legacyUri !== expected)) ||
+          (uri !== undefined && uri !== cardUri && uri !== studioUri) ||
+          (legacyUri !== undefined && legacyUri !== uri))
+        throw Error("Staged MCP App binding is missing or inconsistent: " + tool.name);
+      if ((appOnly && (!Array.isArray(ui?.visibility) || ui.visibility.length !== 1 || ui.visibility[0] !== "app")) ||
+          (!appOnly && expected !== undefined && ui?.visibility !== undefined &&
+            (!Array.isArray(ui.visibility) || !ui.visibility.includes("model"))))
+        throw Error("Staged MCP App visibility does not match its role: " + tool.name);
+    }
     const resources = await call("resources/list");
     const appResources =
       resources?.resources?.filter((r) => r.mimeType === mimeType) || [];

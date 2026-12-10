@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { mock, descriptor } from './scoped/engine/mock.mjs';
+import { mock, descriptor, until } from './scoped/engine/mock.mjs';
 
 const root=process.env.AGY_BUNDLE_DIR || fileURLToPath(new URL('..',import.meta.url));
 const graph=JSON.parse(await readFile(path.join(root,'examples/01-local-smoke.api.json')));
@@ -77,4 +77,71 @@ test('an ordinary scoped HTTP rejection has no execution outputs to poll',async 
   const before=device.requests.length;
   assert.deepEqual((await call('get_outputs',{jobId:job.id})).outputs,[]);
   assert.equal(device.requests.length,before);
+});
+
+// The original device may publish an incomplete or internally inconsistent
+// record. Neither its text nor its files may become durable evidence until
+// the record is coherent. A later explicit read must remain possible.
+test('scoped history with competing terminal signals cannot publish media, text or a terminal state', async t=>{
+  const {device,call,run,restart}=await scoped(t);
+  const job=await run('mixed-history'), pid=job.promptId;
+  const expected=descriptor('verified-after-correction.png');
+  const event=kind=>[kind,{prompt_id:pid}];
+  const conflicts=[
+    {status_str:'success',completed:false,messages:[]},
+    {status_str:'error',completed:true,messages:[]},
+    {status_str:'error',completed:false,messages:[event('execution_error'),event('execution_interrupted')]},
+    {status_str:'error',completed:false,messages:[event('execution_success')]},
+  ];
+  device.finish(pid,{notify:false,outputs:{2:{images:[descriptor('unverified.png')],text:['not attributable']}}});
+  const row=device.history.get(pid);
+  const recheck=async()=>{
+    // A real WS progress observation reactivates the job. Unknown records
+    // alone deliberately do not trigger an unbounded history poll per connect.
+    device.event(pid,'executing',{node:'2'});
+    await until(async()=>(await call('get_job',{jobId:job.id})).job.status==='running');
+    const reads=device.requests.filter(x=>x==='GET /history/'+pid).length;
+    await call('connect',{url:device.base});
+    assert.ok(device.requests.filter(x=>x==='GET /history/'+pid).length>reads);
+  };
+  for(const status of conflicts){
+    row.status=status;
+    await recheck();
+    const view=(await call('get_job',{jobId:job.id})).job;
+    assert.equal(view.status,'unknown',JSON.stringify(status));
+    assert.deepEqual(view.outputs,[]);
+    assert.equal((await call('get_job',{jobId:job.id,textView:{}})).textView.total,0);
+  }
+  // Explicitly supplied empty identity values are contradictory, unlike
+  // genuinely absent optional markers in accepted older device records.
+  row.status={status_str:'success',completed:true,messages:[event('execution_success')]};
+  for(const [target,key] of [[row.prompt,1],[row.prompt[3],'client_id'],[row.prompt[3],'agy_comfyui_job_id']]){
+    const original=target[key];target[key]='';
+    await recheck();
+    assert.deepEqual((await call('get_job',{jobId:job.id})).job.outputs,[]);
+    target[key]=original;
+  }
+  row.outputs={2:{images:[expected],text:['verified']}};
+  await recheck();
+  const recovered=(await call('get_job',{jobId:job.id})).job;
+  assert.equal(recovered.status,'succeeded');assert.deepEqual(recovered.outputs.map(x=>x.filename),[expected.filename]);
+  await restart();
+  assert.equal((await call('get_job',{jobId:job.id,textView:{nodeId:'2'}})).textView.text,'verified');
+  assert.equal(device.posts.length,1);
+});
+
+test('scoped terminal enrichment does not seal a contradictory cancel/error map',async t=>{
+  const {device,call,run}=await scoped(t);
+  const job=await run('mixed-terminal-enrichment'),pid=job.promptId;
+  device.event(pid,'execution_interrupted');
+  assert.equal((await call('wait_job',{jobId:job.id,timeoutMs:2000})).job.status,'cancelled');
+  device.finish(pid,{notify:false,status:'error',outputs:{2:{images:[descriptor('unverified.png')],text:['wrong']}}});
+  const row=device.history.get(pid);
+  row.status.messages=[['execution_error',{prompt_id:pid}],['execution_interrupted',{prompt_id:pid}]];
+  const read=async()=>(await call('get_outputs',{jobId:job.id})).outputs.map(x=>x.filename);
+  assert.deepEqual(await read(),[]);
+  row.status.messages.shift();row.outputs={2:{images:[descriptor('read-later.png')],text:['earlier output']}};
+  assert.deepEqual(await read(),['read-later.png']);
+  assert.equal((await call('get_job',{jobId:job.id,textView:{nodeId:'2'}})).textView.text,'earlier output');
+  assert.equal((await call('get_job',{jobId:job.id})).job.status,'cancelled');assert.equal(device.posts.length,1);
 });

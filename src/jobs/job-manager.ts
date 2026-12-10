@@ -6,6 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import locks from "proper-lockfile";
 import { ComfyClientError, ComfyQueueIdentityError, ComfyQueueMutationError, type ComfyClient, type ComfyQueueResponse } from "../comfyui/client.js";
+import { pendingQueueOrder } from "../comfyui/queue-readback.js";
 import type { ComfyWsMonitor } from "../comfyui/ws-monitor.js";
 import { safePart, safeSub } from "../scoped/engine/transport.js";
 import {
@@ -16,6 +17,7 @@ import {
   guessMimeType,
 } from "../config/paths.js";
 import { logger } from "../shared/logger.js";
+import { terminalEvidence } from "../shared/terminal-evidence.js";
 import { captureTextOutput, isTextOutputNodeId, type CapturedTextOutput } from "../shared/text-output.js";
 import { mergeHistoryText, mergeJobText, newTextRetention } from "./text-retention.js";
 import type {
@@ -143,12 +145,6 @@ class ArchiveStage {
   }
 }
 
-// ComfyUI uses a heap for its pending queue. The raw array is not run order
-// (for example, a front-priority item can leave earlier keys later in the array).
-function pendingInExecutionOrder(queue: ComfyQueueResponse) {
-  return [...(queue.queue_pending ?? [])].sort((a, b) => Number(a[0]) - Number(b[0]));
-}
-
 export interface SubmitJobOptions {
   verifiedCatalog?: Record<string, unknown>; // internal only, bound to the live client
   studioScope?: string;
@@ -243,29 +239,14 @@ function queueIds(rows: ComfyQueueResponse["queue_pending"]) {
 }
 
 function terminalHistory(entry: any, promptId: string) {
-  const messages: unknown[] = Array.isArray(entry?.status?.messages) ? entry.status.messages : [];
-  let interrupted = false, successEvent = false, error: Record<string, unknown> | undefined;
-  for (const item of messages) {
-    if (!Array.isArray(item) ||
-        !["execution_interrupted", "execution_error", "execution_success"].includes(item[0])) continue;
-    const payload = item[1] && typeof item[1] === "object" && !Array.isArray(item[1]) ? item[1] : {};
-    if (Object.hasOwn(payload, "prompt_id") && payload.prompt_id !== promptId) return;
-    if (item[0] === "execution_interrupted") interrupted = true;
-    else if (item[0] === "execution_error") error ??= payload;
-    else successEvent = true;
-  }
-  const success = entry?.status?.completed === true || entry?.status?.status_str === "success" || successEvent;
-  const failed = entry?.status?.status_str === "error" || !!error;
-  // ComfyUI labels interruption status_str:error. Two contradictory *events*
-  // or an explicit success plus failure are not evidence of any terminal result.
-  if ((success && (interrupted || failed)) || (interrupted && error)) return;
+  const evidence = terminalEvidence(entry?.status, promptId);
+  if (!evidence) return;
   const outputs = entry?.outputs;
   const outputMap = outputs && typeof outputs === "object" && !Array.isArray(outputs) &&
     Object.values(outputs).every(value => value && typeof value === "object" && !Array.isArray(value))
     ? outputs as Record<string, unknown> : undefined;
-  const status: "canceled" | "failed" | "completed" | undefined = interrupted ? "canceled" : failed ? "failed" :
-    success || (!entry?.status && outputMap) ? "completed" : undefined;
-  return { status, error, outputMap };
+  const status = evidence.outcome ?? (!entry?.status && outputMap ? 'completed' as const : undefined);
+  return { status, error: evidence.error, outputMap };
 }
 
 function canRecoverTerminalOutputs(job: ComfyJob) {
@@ -802,16 +783,28 @@ export class JobManager extends EventEmitter {
       if (!sameTarget()) throw Error("ComfyUI endpoint changed before interrupt; no interrupt request was sent.");
     };
     let promptId: string | undefined;
+    let job: ComfyJob | undefined;
     try {
       const queue = await this.client.getQueue();
       assertBeforeDispatch();
-      promptId = queue.queue_running?.[0]?.[1];
+      const row = queue.queue_running[0];
+      if (queue.queue_running.length > 1 || (row && queue.queue_pending.some(candidate => candidate[1] === row[1])))
+        throw new ComfyQueueIdentityError();
+      promptId = row?.[1];
+      if (promptId) {
+        job = this.find(promptId);
+        if (job && (!matchesNativePrompt(job, row) || (job.pendingPromptAck && !provesNativePrompt(job, row, promptId))))
+          throw new ComfyQueueIdentityError();
+        // A previously terminal local record is not evidence for a different
+        // execution now present under the same ID.
+        if (job && isTerminal(job.status)) throw new ComfyQueueIdentityError();
+      }
     } catch (error) {
       return {error, receipt:{endpoint,requestStatus:"not_sent",verificationStatus:"not_checked",
-        reason:sameTarget()?"preflight_failed":"endpoint_changed",diagnostic:mutationDiagnostic("preflight",error)}};
+        reason:!sameTarget()?"endpoint_changed":error instanceof ComfyQueueIdentityError?"target_identity_conflict":"preflight_failed",
+        diagnostic:mutationDiagnostic("preflight",error)}};
     }
     if (!promptId) return {receipt:{endpoint,requestStatus:"not_needed",verificationStatus:"confirmed",reason:"no_running_target"}};
-    const job = this.find(promptId);
     const target = {endpoint,promptId};
     try {
       await this.client.interruptActive(promptId, assertBeforeDispatch);
@@ -830,7 +823,9 @@ export class JobManager extends EventEmitter {
       this.store.syncIfModifiedExternally();
       const observed = job ? this.store.getJob(job.id) : undefined;
       const exact = entry && (!Array.isArray(entry.prompt) || entry.prompt[1] === promptId) ? entry : undefined;
-      const status = observed?.promptId === promptId && isTerminal(observed.status) ? observed.status
+      const sameJob = observed && observed.promptId === promptId && observed.comfyUrl === job?.comfyUrl &&
+        observed.studioScope === job?.studioScope && observed.clientId === job?.clientId && observed.origin === job?.origin;
+      const status = sameJob && isTerminal(observed.status) ? observed.status
         : !job && exact?.status ? terminalHistory(exact, promptId)?.status : undefined;
       if (status) return {targetStatus:status,
         ...(status === "canceled" ? job ? {interruptedJobId:job.id} : {interruptedExternalPromptId:promptId} : {}),
@@ -1549,15 +1544,15 @@ export class JobManager extends EventEmitter {
 
     const queue = await readOnSelection(() => this.client.getQueue());
     const runningMatches = queue.queue_running.filter(row => row[1] === promptId);
-    const pending = pendingInExecutionOrder(queue);
-    const rank = pending.findIndex(row => row[1] === promptId);
-    if (runningMatches.length + pending.filter(row => row[1] === promptId).length > 1)
+    const pending = pendingQueueOrder(queue.queue_pending);
+    const rank = pending.rows.findIndex(row => row[1] === promptId);
+    if (runningMatches.length + pending.rows.filter(row => row[1] === promptId).length > 1)
       throw Error("当前设备返回了重复的 prompt_id，无法唯一关联任务。");
     const running = runningMatches[0];
     const response = running || rank >= 0 ? undefined : await readOnSelection(() => this.client.getHistory(promptId));
     const history = response && Object.hasOwn(response, promptId) ? response[promptId] : undefined;
     if (!running && rank < 0 && !history) throw Error("在当前设备队列和历史中找不到此 prompt_id。");
-    const row = running || pending[rank] || history?.prompt;
+    const row = running || pending.rows[rank] || history?.prompt;
     if (Array.isArray(row) && row[1] !== promptId) throw Error("设备未能证实该 prompt_id。");
     const meta = row?.[3] as { client_id?: unknown } | undefined;
     const clientId = typeof meta?.client_id === "string" ? meta.client_id : "";
@@ -1568,7 +1563,7 @@ export class JobManager extends EventEmitter {
       origin: "external", comfyUrl: endpoint, promptId, clientId, studioScope, status, mode: "async",
       workflowName: name || "外部 ComfyUI 任务", outputs: [], textRetention: newTextRetention(), createdAt: new Date().toISOString(),
       progress: { percent: 0, isDeterminate: false, label: "已关联外部任务",
-        queuePosition: rank >= 0 ? rank + 1 : undefined },
+        queuePosition: pending.exact && rank >= 0 ? rank + 1 : undefined },
     });
     associatedJobId = newJob.id;
     readOwned(newJob.id);
@@ -1888,7 +1883,8 @@ export class JobManager extends EventEmitter {
       const index = (row: Located["row"], position: number) =>
         located.set(row[1], located.has(row[1]) ? null : { row, position });
       for (const row of queue.queue_running) index(row, 0);
-      pendingInExecutionOrder(queue).forEach((row, idx) => index(row, idx + 1));
+      const pending = pendingQueueOrder(queue.queue_pending);
+      pending.rows.forEach((row, idx) => index(row, idx + 1));
 
       const missing: string[] = [];
       for (const before of observed) {
@@ -1921,13 +1917,13 @@ export class JobManager extends EventEmitter {
           continue;
         }
         if (entry && matchesNativePrompt(job, entry.row) && entry.position > 0) {
-          const pos = entry.position;
+          const pos = pending.exact ? entry.position : undefined;
           if (job.status !== "queued" || job.progress.queuePosition !== pos) {
             job.status = "queued";
             job.progress = {
               ...job.progress,
               queuePosition: pos,
-              label: `排队中 (第 ${pos} 位)`,
+              label: pos === undefined ? "排队中（设备排序未核实）" : `排队中 (第 ${pos} 位)`,
             };
             this.persistAndNotify(job, before);
           }
@@ -1989,15 +1985,16 @@ export class JobManager extends EventEmitter {
           const queue = await this.client.getQueue();
           if (endpoint?.aborted || epoch !== this.identityEpoch || !this.current(job)) return;
           const running = queue.queue_running.filter(row => row[1] === job.promptId);
-          const pending = pendingInExecutionOrder(queue);
-          const rank = pending.findIndex(row => row[1] === job.promptId);
-          const matches = running.length + pending.filter(row => row[1] === job.promptId).length;
-          if (matches !== 1 || !matchesNativePrompt(job, running[0] ?? pending[rank])) return;
+          const pending = pendingQueueOrder(queue.queue_pending);
+          const rank = pending.rows.findIndex(row => row[1] === job.promptId);
+          const pos = pending.exact && rank >= 0 ? rank + 1 : undefined;
+          const matches = running.length + pending.rows.filter(row => row[1] === job.promptId).length;
+          if (matches !== 1 || !matchesNativePrompt(job, running[0] ?? pending.rows[rank])) return;
           if (running.length && job.status !== "running") {
             this.persistAndNotify({...job, status:"running", startedAt:job.startedAt || new Date().toISOString(),
               progress:{...job.progress, queuePosition:0, label:"外部任务正在运行"}}, observed);
-          } else if (!running.length && rank >= 0 && (job.status !== "queued" || job.progress.queuePosition !== rank + 1)) {
-            this.persistAndNotify({...job, status:"queued", progress:{...job.progress, queuePosition:rank+1, label:"外部任务排队中"}}, observed);
+          } else if (!running.length && rank >= 0 && (job.status !== "queued" || job.progress.queuePosition !== pos)) {
+              this.persistAndNotify({...job, status:"queued", progress:{...job.progress, queuePosition:pos, label:"外部任务排队中"}}, observed);
           }
         }
         return;

@@ -1,0 +1,148 @@
+// Chromium against the built Studio and inline-card entrypoints. The mocked
+// parent orders replies without opening or logging into an AGY workspace.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { access, readFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright-core';
+import { image } from './ui/media-fixtures.mjs';
+
+const root=process.env.AGY_TEST_PLUGIN_ROOT || process.env.AGY_BUNDLE_DIR || fileURLToPath(new URL('../',import.meta.url));
+let executable;
+for (const path of [process.env.AGY_CHROMIUM,chromium.executablePath(),'/usr/bin/chromium'].filter(Boolean)) {
+  try {
+    await access(path);
+    if (process.platform==='win32' || spawnSync(path,['--version'],{timeout:4000}).status===0) {executable=path;break;}
+  } catch {}
+}
+const opts={timeout:30000,skip:executable?false:'No Chromium (set AGY_CHROMIUM)'};
+const reply=(body)=>({content:[{type:'text',text:JSON.stringify(body)}],structuredContent:body});
+const api='http://127.0.0.1:8188';
+const job=(status,revision,extra={})=>({
+  id:'studio-job-24',workflowName:'Partial output fixture',status,revision,
+  outputs:[],createdAt:'2026-06-02T01:00:00.000Z',progress:{percent:10,isDeterminate:true,label:'Progress observation'},...extra,
+});
+const state=(settings={},jobs=[])=>reply({
+  ws:{connected:true},settings:{language:'zh-CN',comfyUrl:api,notifyMode:'none',...settings},jobs,assets:[],logs:[],workflows:[],
+});
+
+async function fixture(t,{handler,initial={},file='studio.html'}) {
+  const html=await readFile(join(root,'dist/ui',file),'utf8');
+  const bridge=await readFile(new URL('./ui/pipeline-host.mjs',import.meta.url),'utf8');
+  const server=createServer((req,res)=>{
+    res.setHeader('content-type',req.url==='/bridge'?'text/javascript':'text/html;charset=utf-8');
+    res.end(req.url==='/bridge'?bridge:req.url==='/studio'?html:'<!doctype html><meta charset="utf-8"><iframe sandbox="allow-scripts" style="width:100%;height:96vh"></iframe><script type="module" src="/bridge"></script>');
+  });
+  await new Promise((resolve,reject)=>server.once('error',reject).listen(0,'127.0.0.1',resolve));
+  t.after(()=>new Promise(resolve=>{server.close(resolve);server.closeAllConnections();}));
+  const browser=await chromium.launch({headless:true,executablePath:executable});
+  t.after(()=>browser.close());
+  const page=await browser.newPage({viewport:{width:1050,height:880}});
+  page.setDefaultTimeout(6500);
+  const errors=[],calls=[];
+  page.on('pageerror',e=>errors.push(e.message));
+  await page.exposeFunction('initialScene',()=>reply(initial));
+  await page.exposeFunction('abortRelay',()=>{});
+  await page.exposeFunction('proxyTool',(_id,{name,arguments:args})=>{calls.push({name,args});return handler(name,args);});
+  await page.goto('http://127.0.0.1:'+server.address().port);
+  const notify=(method,params)=>page.evaluate(({method,params})=>document.querySelector('iframe').contentWindow.postMessage({jsonrpc:'2.0',method,params},'*'),{method,params});
+  return {page,calls,f:page.frameLocator('iframe'),notify,errors};
+}
+
+const terminal=job('failed',1,{pendingTerminalOutputs:true,error:{message:'An upstream node failed'}});
+const output={id:'recovered-output',type:'output',filename:'partial.png',kind:'image',mimeType:'image/png'};
+const recovered=job('failed',2,{error:terminal.error,outputs:[output]});
+
+test('Studio partial-output readback is explicit, pins the job and outcome, and gives the Agent truthful image context',opts,async t=>{
+  let readbacks=0;
+  const {page,f,calls,errors}=await fixture(t,{handler(name,args){
+    if(name==='comfyui_ui_state')return state({},[terminal]);
+    if(name==='comfyui_get_job'){
+      assert.equal(args.jobId,terminal.id);
+      if(!args.reconcile)return reply({job:terminal});
+      readbacks++;
+      return reply({job:readbacks===1?terminal:readbacks===2?{...recovered,status:'completed'}:recovered});
+    }
+    if(name==='comfyui_get_outputs'){
+      assert.equal(args.jobId,terminal.id);
+      return reply({jobId:terminal.id,assets:[]});
+    }
+    if(name==='comfyui_get_media'){
+      assert.equal(args.jobId,terminal.id);
+      assert.equal(args.outputId,output.id);
+      return reply({total:Buffer.from(image,'base64').length,offset:0,mime:'image/png',data:image});
+    }
+    if(name==='comfyui_create_receipt'){
+      assert.equal(args.jobId,terminal.id);
+      return reply({receipt:'1'.repeat(48)});
+    }
+    throw Error('Unexpected tool '+name);
+  }});
+  await f.getByRole('button',{name:'任务详情',exact:true}).click();
+  const details=f.getByRole('dialog',{name:'任务详情'});
+  const check=details.getByRole('button',{name:'核对原设备的部分输出'});
+  await check.waitFor();
+  assert.equal(readbacks,0);
+  await details.getByRole('button',{name:'重新读取输出及投递状态'}).click();
+  await t.waitFor(()=>assert.equal(calls.filter(c=>c.name==='comfyui_get_job').length,2));
+  assert.equal(readbacks,0);
+  await check.click();
+  await details.getByText('原设备仍未提供可核实的部分输出；未重新提交任务。',{exact:true}).waitFor();
+  await check.click();
+  await details.getByText('回读任务编号或终止状态不符；未采用该结果。',{exact:true}).waitFor();
+  assert.equal(await details.getByRole('button',{name:'查看 partial.png'}).count(),0);
+  await check.click();
+  await details.getByText('部分输出（任务未成功完成） (1)',{exact:true}).waitFor();
+  await details.locator('.pill.failed').waitFor();
+  assert.equal(await check.count(),0);
+  await details.getByRole('button',{name:'查看 partial.png'}).click();
+  await f.locator('.lightbox-stage img').evaluate(img=>img.decode());
+  await f.getByRole('button',{name:'将所选图片附到当前对话…'}).click();
+  await f.getByRole('button',{name:'确认发送所选图片'}).click();
+  await t.waitFor(async()=>assert.equal(await page.evaluate(()=>window.records.messages.length),1));
+  const [{content}]=await page.evaluate(()=>window.records.messages);
+  assert.match(content[0].text,/运行失败；附件是已取得的部分输出/);
+  assert.doesNotMatch(content[0].text,/已完成/);
+  assert.deepEqual(content[1],{type:'image',mimeType:'image/png',data:image});
+  assert.equal(readbacks,3);
+  assert.ok(calls.every(c=>!c.args.idempotencyKey), 'readback never dispatches');
+  assert.deepEqual(errors,[]);
+});
+
+test('inline card explicitly recovers one authorized partial image without marking the job successful',opts,async t=>{
+  const {f,calls,errors}=await fixture(t,{file:'inline-card.html',initial:{job:terminal},handler(name,args){
+    if(name==='comfyui_get_job'){
+      assert.deepEqual(args,{jobId:terminal.id,reconcile:true});
+      return reply({job:recovered});
+    }
+    if(name==='comfyui_ui_job_media'){
+      assert.deepEqual(args,{jobId:terminal.id,assetId:output.id,mode:'asset'});
+      return reply({dataUrl:'data:image/png;base64,'+image});
+    }
+    throw Error('Unexpected tool '+name);
+  }});
+  const check=f.getByRole('button',{name:'核对原设备的部分输出'});
+  await check.waitFor();
+  assert.deepEqual(calls,[]);
+  await check.click();
+  await f.getByText('部分输出（任务未成功完成）',{exact:true}).waitFor();
+  await f.locator('.inline-media-stage img').evaluate(img=>img.decode());
+  await f.locator('.pill.failed').waitFor();
+  assert.equal(await check.count(),0);
+  assert.deepEqual(calls.map(call=>call.name),['comfyui_get_job','comfyui_ui_job_media']);
+  assert.deepEqual(errors,[]);
+});
+
+test('a progress-only inline result does not expose a partial-output probe or image',opts,async t=>{
+  const {f,calls,errors}=await fixture(t,{file:'inline-card.html',
+    initial:{job:{...terminal,outputs:[output]},progressOnly:true},
+    handler(name){throw Error('Unexpected tool '+name);}});
+  await f.locator('.pill.failed').waitFor();
+  assert.equal(await f.getByRole('button',{name:'核对原设备的部分输出'}).count(),0);
+  assert.equal(await f.locator('.inline-media-stage').count(),0);
+  assert.deepEqual(calls,[]);
+  assert.deepEqual(errors,[]);
+});
