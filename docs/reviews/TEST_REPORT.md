@@ -1,3 +1,27 @@
+# 第四十一轮：从应用回执到两台设备上的实际输入
+
+本系列第 27 轮，基线 `8fbe4daa8b57e8cd1db21cab413eaed2ae3fa3eb`。`git ls-files` 共 489 项：`src/` 110、`tests/` 298（其中 255 个自动测试文件、31 个独立实机脚本）、`scripts/` 23、`dist/` 7、`docs/` 19、`examples/` 6、其他 26。将入口和状态边界分工审阅，在基线副本对照，最后用整合包做宿主和独立设备验证。盘点表示分区已纳入审阅，不表示每一行、每个模型或每个平台都执行过。
+
+| 分区和路径 | 具体检查、证据及限制 |
+| --- | --- |
+| MCP 与 AI 控制：`src/mcp/{server,tools,scoped-registry,call-scope,job-text-preview,submission-readback,retry-source,ui-bridge}`、目录分页、`src/merged/{context,projection,receipts,submissions}` | `tests/fresh27-mcp-job-envelope.test.mjs` 经 stdio 提交一项工作，再经同一数据根的测试写入者建立 20 份可保留的转义文本和两份带 PNG 头的图片夹具；**这不是模型生成的文本**。基线 get / wait / find / 重放 / 取消回执分别约 1,153 / 1,808 / 986 / 2,305 / 2,139 KB（十进制）；其中 find 没超过 1 MiB，但余量很小。整合修复按序列化后的回复计量，为 JSON-RPC 留余量；验证同一范围内的 ID/状态、取消和重试证据、文本续读和归档，不为读取再提单，其他范围不能读。小回复保持原结构；不是给损坏的任意本地文件或其他全部工具承诺统一上限。 |
+| 工作流和图：`src/workflows/{graph,convert,analyze,input-schema,saved-defaults,params,conditioning,seed,outputs,edge-draft,connection-view,parameter-page,node-dependencies,transfer,skillpack,reference-name}`、`src/scoped/library/*`、节点策略、模型及保存目录、五份示例 | 基线把两个相冲突的画布输出都接到同一个宽 28 的内部源，另把没有实例值的 `proxyWidgets` 一律拒绝。`fresh27-workflow-subgraph-defaults` 走验证、导入、保存图读回，测试重复名称与位置回退冲突、合法扇出、不修改原图及非空代理拒绝。读取本地 stock 的 Flux.1 Dev、Flux.1 Krea Dev 和 Unsharp Mask 蓝图：直接、无覆盖的旧代理与不含展示元数据的相同画布得到一致 API 图；带非空实例值的 Video Upscale GAN x4 仍需 API 导出。这不是这些模型已推理成功。 |
+| 原生设备和任务：`src/comfyui/{client,ws-monitor,queue-readback,system-stats,discovery}`、`src/jobs/{job-manager,managed-batches,batch-terminal,text-retention}`、`src/{store,shared}` | `fresh27-native-queue-drain` 只准全局忙→空触发定向读取；每次最多 4 个并发，首次精确历史为空最多延迟补读一次。覆盖迟到 ACK、错误作业归属、停止/重连、初始/重复空闲、同一进程提交未回时不抢先对账。现有队列控制、未知回执、批次持久派发、断线重连和归档检查另行运行。设备的全局队列长度不是这项作业的终态。若端点不给可归属历史或没有忙→空信号，仍需显式查询、重连等其他恢复路径；不能从这次测试推出服务端取消的原子性。 |
+| Sidecar、Hook 和旧工作室：`src/{sidecar,hooks}/main.ts`、`src/scoped/{engine,service,hook,configure,contracts}`、`src/merged/{directory-policy,node-policy,legacy-media,guarded-ui}`、Watcher 定义 | 基线在启动前另一进程已停用自动发现时仍访问旧设备四条路由；停止时仍等慢探测。新测试复核新设备、HTTP 中止及未重新开 socket；真实 CPU 另验自动发现、固定正确地址且不提交任务。沿旧引擎跟踪了失联时按键取原提交、重试绑定精确父任务、按可见目录分页和读取后复核、设备握手失败保留原固定地址。旧式端点的多个独立文件范围读取不等同于带内容修订号的快照。本轮在受控通道验证通知资格/交接，不验证真实通知送达。 |
+| Studio：`src/ui/{studio,inline-card,rpc,studio-modal,job-tools,job-text-output,device-queue,media,archive-thumbnails,workflow-editor,workflow-skill-editor}`、双 HTML、`tests/ui/pipeline-host.mjs` | 基线在否定/错设备回执下仍采用返回的文件名，且换机后仍允许运行原上传草稿。`tests/round26-studio-upload-intent.test.mjs` 在真正 Chromium 里覆盖错回执、访问 A→B→A、恢复/重选、排队时换机；并跟踪表单版本、预览可见性和可撤销 RPC。保留已有媒体验证/后端权限，不把手动输入文件名扩展为有来源证明的上传。没有 AGY 桌面内嵌界面或辅助技术验收。 |
+| 安装/更新/发行：`src/config/{updater,paths,bundle-update,bundle-checksums,managed-backup}`，`scripts/{windows,verify}/*`、打包布局/构建、根 PS/CMD 启动器、CI、清单/规则/技能/许可证与指南 | `tests/fresh27-update-identity.test.mjs` 用真实本地 Git 仓库作备份：旧版误报 Git 安装，并可把备份提交当版本；修复后保留受管身份，确认更新在发请求前拒绝。错插件/无效版本的查询也不写外置缓存。覆盖 Git 快进、受管收据、便携更新的目录/检查和两种 ZIP 的独立启动；把新增配置回归接入 Windows CI，不把 Linux 上读脚本/用临时 home 当作 Windows 实测。 |
+
+**宿主和设备分开验收。** 在隔离的 Linux profile 由官方 AGY CLI 1.5.28 从安装 ZIP 的管理入口安装，分别核对 `plugin list --json` 和 `manage.mjs inspect`：唯一启用项、MCP `comfyui`、Hook `comfyui-events`、规则 `AGENTS.md`、技能 `comfyui-studio`、收据完整、登记可识别；默认没有安装 Sidecar 定义。另建本地 Git 备份后由更新 CLI 确认不采用备份 HEAD、不换包，移开仅测试创建的 Git 元数据后再次核对原收据，最后卸载并查列表。没有登录，也没有通过 AGY 发起模型/工具调用。
+
+**独立 ComfyUI 0.48.0 CPU：**
+
+- `tests/real/fresh27-native-queue-drain.mjs`：实际设备正常执行，代理仅控制可见性（不转发任务终止帧、延后成功 POST 回执、仅第一次历史查询暂时返回空）。基线有真实输出但本地仍 queued；修复后一个连接、一次 POST、两次精确历史读取、零次整队列读取，后台归档了 57×43 PNG，无前台 wait。
+- `tests/real/fresh27-workflow-subgraph-defaults.mjs`：错误子图在验证和导入阶段均被拒绝；有效画布转为两路不同的执行图，验证时不提交，一次运行后从 `/view` 取得 28×16 和 36×16 两张 PNG。分开复验随包示例：01、04、05 分别有 PNG、WebM、FLAC；02、03 缺 checkpoint 权重，预检拒绝，没有冒充推理成功。
+- 另在临时设备配置中仅授权 stock 的 `PreviewAny` 节点，不改变默认信任策略。用 20 个节点各输出 8,192 个 UTF-16 单元，并用两个 SaveImage 产出 PNG；真实 CPU 上最大回包从基线重放约 2.31 MB 降到 16 KB 以内，仍可逐段取原文、按原键找回同一作业。隐藏第一张后只回第二张；设备历史仍有 22 个节点输出。没有在 AGY 内测试消息大小限制。
+- Chromium 的 sandbox iframe 通过 `resources/read` 加载真正的 Studio，测试宿主仅转发至独立 stdio MCP。A 上上传并运行后解码 17×11 PNG；切到另一真实 CPU 端点 B，没有提交旧引用，重新上传后，B 的唯一新历史项使用 B 的上传名。另用 `tests/real/selected-outputs.mjs` 复核子图、输出选择、历史、局部失败后的已产出文件及断线后的归档读取。GPU/模型推理、Windows Desktop、已登录宿主助手表现、系统通知最终送达仍未测试。
+
+**整套与交付物。** 在两个独立 Git 副本、隔离 profile 和真实回环 CPU 后端上，由 Node 22.15.0 与 Node 24.22.3 分别执行 `npm run verify`（均启用 Chromium 158.0.8127.0 和正式 CLI）：各 1057 项，1049 通过、0 失败、0 取消、8 条件跳过。跳过项要求未提供的 0.1.0/0.1.1/0.2.0 历史正式原包或相应的旧协调器；没有用重打包文件冒充。类型检查、构建、安装与源码 ZIP 的独立解包、校验和、输入与实际检出来源比对、两种布局各自的 stdio 握手均通过；CLI 安装识别与 stock 设备执行分别核对。最终从干净本地提交打包，再从源码 ZIP 在两条 Node 线上重建 7 个发布运行文件并逐字节核对。仍为 45 个工具和两份 UI 资源。未推送、打标签或发布 GitHub Release。
+
 # 第四十轮：从外部任务的一次广播到实际可交付的产物
 
 基线 `1e6ff89be6859cb51c1e6ec947dee4e341137a63`；`git ls-files` 478 项：`src/` 108、`tests/` 289、`scripts/` 23、`dist/` 7、`docs/` 19、`examples/` 6、其余 26 项（CI、清单、规则/技能、安装器、许可等）。先按实际入口划分范围，再在工作副本构造基线反例，最后在整合后的发行包上验证。这不是用总测试数代替源码覆盖，也不是给第三方模型或宿主出具兼容保证。

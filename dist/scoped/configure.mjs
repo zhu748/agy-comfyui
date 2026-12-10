@@ -3255,14 +3255,20 @@ function runGit(pluginRoot, args, timeoutMs = 25e3) {
 function detectInstallInfo(pluginRootInput, dataDir) {
   return inspectPluginRoot(resolvePluginRoot(pluginRootInput), dataDir);
 }
-function inspectPluginRoot(pluginRoot, dataDir) {
-  let currentVersion = VERSION;
+function verifiedLocalVersion(pluginRoot) {
   try {
-    let meta = JSON.parse(fs12.readFileSync(path12.join(pluginRoot, "plugin.json"), "utf8"));
-    typeof meta?.version == "string" && meta.version.trim() && (currentVersion = meta.version.trim());
+    let file2 = path12.join(pluginRoot, "plugin.json"), st = fs12.lstatSync(file2);
+    if (st.isFile() && st.size <= MAX_JSON_BYTES) {
+      let meta = JSON.parse(fs12.readFileSync(file2, "utf8"));
+      if (meta?.name === UPDATE_REPO_NAME && typeof meta.version == "string" && parseSemver(meta.version))
+        return meta.version.trim();
+    }
   } catch {
   }
-  let stored = readUpdateState(dataDir, pluginRoot), receiptFile = path12.join(pluginRoot, "agy-comfyui.install-receipt.json"), gitDir = path12.join(pluginRoot, ".git"), formal = officialCommit(currentVersion);
+  throw Error("\u5F53\u524D\u5B89\u88C5\u7684 plugin.json \u4E0D\u53EF\u6838\u9A8C\uFF0C\u8BF7\u786E\u8BA4\u63D2\u4EF6\u540D\u79F0\u3001\u7248\u672C\u548C\u76EE\u5F55\u3002");
+}
+function inspectPluginRoot(pluginRoot, dataDir) {
+  let currentVersion = verifiedLocalVersion(pluginRoot), stored = readUpdateState(dataDir, pluginRoot), receiptFile = path12.join(pluginRoot, "agy-comfyui.install-receipt.json"), gitDir = path12.join(pluginRoot, ".git"), formal = officialCommit(currentVersion);
   if (isReceiptlessHostProfile(pluginRoot)) {
     let origin2 = readBuildOrigin(pluginRoot, currentVersion);
     return {
@@ -3279,7 +3285,7 @@ function inspectPluginRoot(pluginRoot, dataDir) {
       lastUpdatedAt: stored?.lastUpdatedAt
     };
   }
-  if (fs12.existsSync(gitDir)) {
+  if (!fs12.existsSync(receiptFile) && fs12.existsSync(gitDir)) {
     let localCommitSha, localBranch, dirty;
     try {
       localCommitSha = runGit(pluginRoot, ["rev-parse", "HEAD"], 5e3), localBranch = runGit(pluginRoot, ["rev-parse", "--abbrev-ref", "HEAD"], 5e3), dirty = runGit(pluginRoot, ["status", "--porcelain"], 5e3).length > 0;
@@ -3387,8 +3393,13 @@ function isReceiptlessHostProfile(root) {
 function commandPath(value) {
   return "'" + value.replaceAll("'", process.platform === "win32" ? "''" : "'\\''") + "'";
 }
+var mixedInstallAdvice = "\u5F53\u524D\u76EE\u5F55\u540C\u65F6\u5305\u542B\u53D7\u7BA1\u5B89\u88C5\u6536\u636E\u548C Git \u5143\u6570\u636E\uFF0C\u4E0D\u80FD\u7528 Git \u5FEB\u8FDB\u6216\u53D7\u7BA1\u91CD\u88C5\u6765\u66F4\u65B0\u8FD9\u4EFD\u6DF7\u5408\u5B89\u88C5\u3002\u8BF7\u5355\u72EC\u4FDD\u7559\u5907\u4EFD\u5E76\u6838\u5BF9\u539F\u5B89\u88C5\u65B9\u5F0F\u3002";
+function hasMixedInstall(root) {
+  return !!fs12.lstatSync(path12.join(root, "agy-comfyui.install-receipt.json"), { throwIfNoEntry: !1 }) && !!fs12.lstatSync(path12.join(root, ".git"), { throwIfNoEntry: !1 });
+}
 function buildManualCommands(info, branch, commit) {
   if (info.installMode === "host-profile") return [hostProfileAdvice];
+  if (hasMixedInstall(info.pluginRoot)) return [mixedInstallAdvice];
   if (info.installMode === "managed" && !isStandardManagedPath(info.pluginRoot))
     return ["\u5F53\u524D\u76EE\u5F55\u4E0D\u662F\u672C\u673A\u914D\u7F6E\u4E2D\u7684\u6807\u51C6\u53D7\u7BA1\u5B89\u88C5\uFF1B\u8BF7\u4ECE\u5B9E\u9645\u5B89\u88C5\u76EE\u5F55\u91CD\u65B0\u68C0\u6D4B\uFF0C\u4E0D\u8981\u5728\u6B64\u526F\u672C\u6267\u884C\u53D7\u7BA1\u5378\u8F7D\u3002"];
   let configure = `node ${commandPath(path12.join(info.pluginRoot, "dist", "scoped", "configure.mjs"))}`;
@@ -3552,6 +3563,7 @@ async function applyPluginUpdate(options = {}) {
     root = path12.resolve(target);
   }
   if (root = fs12.realpathSync(root), isReceiptlessHostProfile(root)) throw Error(hostProfileAdvice);
+  if (hasMixedInstall(root)) throw Error(mixedInstallAdvice);
   if (options.dataDir) {
     let dataDir = updateStorageOutsideInstall(root, options.dataDir);
     updateStorageOutsideInstall(root, path12.join(dataDir, "updates")), updateStorageOutsideInstall(root, path12.join(dataDir, "update-state.json")), options = { ...options, dataDir };
@@ -3569,10 +3581,8 @@ async function applyPluginUpdate(options = {}) {
         throw Error("\u5BBF\u4E3B\u63D2\u4EF6\u76EE\u5F55\u5B58\u5728\u4FBF\u643A\u66F4\u65B0\u6062\u590D\u8BB0\u5F55\uFF0C\u5DF2\u4FDD\u7559\u76EE\u5F55\u4E0E\u8BB0\u5F55\uFF1B\u8BF7\u6838\u5BF9\u539F\u5B89\u88C5\u65B9\u5F0F\uFF0C\u672A\u81EA\u52A8\u6062\u590D\u3002");
     } else
       recoverBundleSwap(root, managedEntries);
-    let manifest = JSON.parse(fs12.readFileSync(path12.join(root, "plugin.json"), "utf8"));
-    if (manifest?.name !== UPDATE_REPO_NAME || typeof manifest.version != "string" || !parseSemver(manifest.version))
-      throw Error("\u5F53\u524D\u5B89\u88C5\u7684 plugin.json \u4E0D\u53EF\u6838\u9A8C\uFF0C\u672A\u66F4\u65B0\u3002");
-    return await applyCheckedUpdate(options, root);
+    if (hasMixedInstall(root)) throw Error(mixedInstallAdvice);
+    return verifiedLocalVersion(root), await applyCheckedUpdate(options, root);
   } finally {
     await release();
   }

@@ -182,11 +182,14 @@ export function readPortLocks(lockDirs = getPortLockDirs()): PortLockInfo[] {
 export async function probeComfyEndpoint(
   url: string,
   timeoutMs = 1500,
+  signal?: AbortSignal,
 ): Promise<{ reachable: boolean; latencyMs?: number; error?: string }> {
   const start = Date.now();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const probeSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
   try {
+    probeSignal.throwIfAborted();
     const cleanUrl = normalizeBaseUrl(url);
     // A random HTTP 200 (including a desktop login page) is not a Comfy endpoint.
     // GET probes are bounded; never follow a loopback redirect to another service.
@@ -197,7 +200,7 @@ export async function probeComfyEndpoint(
     let answered = false;
     const probe = async (route: string) => {
       const res = await fetch(cleanUrl + route, {
-        signal: controller.signal,
+        signal: probeSignal,
         redirect: "manual",
         credentials: "omit",
       });
@@ -231,7 +234,7 @@ export async function probeComfyEndpoint(
     const stats = Promise.any(namespaces.map(prefix => probe(prefix + "/system_stats")));
     const hedge = Promise.race([
       stats.then(() => false, () => true),
-      delay(Math.min(150, Math.floor(timeoutMs / 4)), true, { signal: controller.signal }),
+      delay(Math.min(150, Math.floor(timeoutMs / 4)), true, { signal: probeSignal }),
     ]);
     const queue = hedge.then(allowed => {
       if (allowed) return Promise.any(namespaces.map(prefix => probe(prefix + "/queue")));
@@ -262,11 +265,13 @@ export interface DiscoverOptions {
   allowRemote?: boolean;
   lockDirs?: string[];
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 export async function discoverComfyEndpoints(
   options: DiscoverOptions = {},
 ): Promise<ComfyEndpointDiscovery[]> {
+  if (options.signal?.aborted) return [];
   const timeoutMs = options.timeoutMs ?? 1200;
   const allowRemote = options.allowRemote ?? false;
   const candidates: Array<{
@@ -320,7 +325,7 @@ export async function discoverComfyEndpoints(
 
   const probed = await Promise.all(
     candidates.map(async (c): Promise<ComfyEndpointDiscovery> => {
-      const probe = await probeComfyEndpoint(c.url, timeoutMs);
+      const probe = await probeComfyEndpoint(c.url, timeoutMs, options.signal);
       const parsed = new URL(c.url);
       const port = Number(
         parsed.port || (parsed.protocol === "https:" ? 443 : 80),
@@ -341,7 +346,7 @@ export async function discoverComfyEndpoints(
     }),
   );
 
-  return probed;
+  return options.signal?.aborted ? [] : probed;
 }
 
 export async function selectBestComfyEndpoint(

@@ -369,20 +369,21 @@ export function detectInstallInfo(pluginRootInput?: string, dataDir?: string): L
   return inspectPluginRoot(resolvePluginRoot(pluginRootInput), dataDir);
 }
 
-function inspectPluginRoot(pluginRoot: string, dataDir?: string): LocalInstallInfo {
-  let currentVersion = VERSION;
+function verifiedLocalVersion(pluginRoot: string): string {
   try {
-    const meta = JSON.parse(fs.readFileSync(path.join(pluginRoot, "plugin.json"), "utf8")) as {
-      name?: string;
-      version?: string;
-    };
-    if (typeof meta?.version === "string" && meta.version.trim()) {
-      currentVersion = meta.version.trim();
+    const file = path.join(pluginRoot, "plugin.json");
+    const st = fs.lstatSync(file);
+    if (st.isFile() && st.size <= MAX_JSON_BYTES) {
+      const meta = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (meta?.name === UPDATE_REPO_NAME && typeof meta.version === "string" && parseSemver(meta.version))
+        return meta.version.trim();
     }
-  } catch {
-    // keep compiled VERSION fallback
-  }
+  } catch { /* A missing/foreign manifest is not the compiled runtime's version. */ }
+  throw Error("当前安装的 plugin.json 不可核验，请确认插件名称、版本和目录。");
+}
 
+function inspectPluginRoot(pluginRoot: string, dataDir?: string): LocalInstallInfo {
+  const currentVersion = verifiedLocalVersion(pluginRoot);
   const stored = readUpdateState(dataDir, pluginRoot);
   const receiptFile = path.join(pluginRoot, "agy-comfyui.install-receipt.json");
   const gitDir = path.join(pluginRoot, ".git");
@@ -398,7 +399,8 @@ function inspectPluginRoot(pluginRoot: string, dataDir?: string): LocalInstallIn
       buildKind:buildKind(origin.commit,formal,origin.dirty), officialCommitSha:formal,
       lastCheckedAt:stored?.lastCheckedAt, lastUpdatedAt:stored?.lastUpdatedAt};
   }
-  if (fs.existsSync(gitDir)) {
+  // A local Git backup cannot supersede the install receipt or attest what AGY installed.
+  if (!fs.existsSync(receiptFile) && fs.existsSync(gitDir)) {
     let localCommitSha: string | undefined;
     let localBranch: string | undefined;
     let dirty: boolean | undefined;
@@ -542,8 +544,15 @@ function commandPath(value: string): string {
   return "'" + value.replaceAll("'", process.platform === "win32" ? "''" : "'\\''") + "'";
 }
 
+const mixedInstallAdvice = "当前目录同时包含受管安装收据和 Git 元数据，不能用 Git 快进或受管重装来更新这份混合安装。请单独保留备份并核对原安装方式。";
+function hasMixedInstall(root: string) {
+  return !!fs.lstatSync(path.join(root,"agy-comfyui.install-receipt.json"),{throwIfNoEntry:false}) &&
+    !!fs.lstatSync(path.join(root,".git"),{throwIfNoEntry:false});
+}
+
 function buildManualCommands(info: LocalInstallInfo, branch: string, commit?: string): string[] {
   if (info.installMode === "host-profile") return [hostProfileAdvice];
+  if (hasMixedInstall(info.pluginRoot)) return [mixedInstallAdvice];
   if (info.installMode === "managed" && !isStandardManagedPath(info.pluginRoot))
     return ["当前目录不是本机配置中的标准受管安装；请从实际安装目录重新检测，不要在此副本执行受管卸载。"];
   // Point at the guarded local updater, not a bare uninstall or a recursive
@@ -818,6 +827,7 @@ export async function applyPluginUpdate(options: UpdateOptions = {}): Promise<Up
   // different locks while renaming files in the same installation.
   root = fs.realpathSync(root);
   if (isReceiptlessHostProfile(root)) throw Error(hostProfileAdvice);
+  if (hasMixedInstall(root)) throw Error(mixedInstallAdvice);
   if (options.dataDir) {
     const dataDir = updateStorageOutsideInstall(root,options.dataDir);
     updateStorageOutsideInstall(root,path.join(dataDir,"updates"));
@@ -836,9 +846,8 @@ export async function applyPluginUpdate(options: UpdateOptions = {}): Promise<Up
     } else {
       recoverBundleSwap(root, managedEntries);
     }
-    const manifest = JSON.parse(fs.readFileSync(path.join(root, "plugin.json"), "utf8"));
-    if (manifest?.name !== UPDATE_REPO_NAME || typeof manifest.version !== "string" || !parseSemver(manifest.version))
-      throw Error("当前安装的 plugin.json 不可核验，未更新。");
+    if (hasMixedInstall(root)) throw Error(mixedInstallAdvice);
+    verifiedLocalVersion(root);
     return await applyCheckedUpdate(options, root);
   } finally { await release(); }
 }

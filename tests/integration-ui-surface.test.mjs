@@ -181,7 +181,7 @@ test('one Studio: uploads block run, newest upload wins and creates selectable C
   const endpoint='http://127.0.0.1:8188';
   const {frame:f,calls,errors}=await fixture(t,'studio.html',async (n,a)=>{
     if(n==='comfyui_ui_state')return oneFlow({activeComfyUrl:endpoint});
-    if(a.action==='upload_media'){assert.equal(a.expectedComfyUrl,endpoint);await new Promise(r=>hanging.set(a.filename,r));return {comfyRef:'managed/'+a.filename};}
+    if(a.action==='upload_media'){assert.equal(a.expectedComfyUrl,endpoint);await new Promise(r=>hanging.set(a.filename,r));return {ok:true,comfyRef:'managed/'+a.filename,comfyUrl:endpoint};}
     if(a.action==='validate'){check=a;await new Promise(r=>{release=r;});return {validation:{valid:true}};}
     if(a.action==='run')return {job:{id:'native-job'}};
     throw Error('unexpected '+n);

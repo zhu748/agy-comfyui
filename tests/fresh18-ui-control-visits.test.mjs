@@ -170,7 +170,7 @@ test("a media upload queued before a verified device switch never leaves Studio"
     assert.equal(args.action,"upload_media");
     assert.equal(args.filename,"fresh.png");
     assert.equal(args.expectedComfyUrl,B);
-    return reply({comfyRef:"accepted-fresh.png"});
+    return reply({ok:true,comfyRef:"accepted-fresh.png",comfyUrl:args.expectedComfyUrl});
   },{initialTab:"workflows",focusWorkflowId:flow.id});
   const input=f.getByRole("textbox",{name:"Image input"});
   const choose=name=>f.locator('input[type=file][accept="image/*"]').setInputFiles({
@@ -189,7 +189,7 @@ test("a media upload queued before a verified device switch never leaves Studio"
   await t.waitFor(()=>assert.ok(calls.filter(x=>x.name==="comfyui_ui_state").length>prior));
   await en(f,"Auto-Detect").click();
   await choose("retired.png");
-  await en(f,"恢复原输入").waitFor();
+  await en(f,"Restore saved input").waitFor();
   refresh.resolve();
   await t.waitFor(()=>assert.equal(maintenance,3));
   // The device action dialog exposes the current verified routing target.

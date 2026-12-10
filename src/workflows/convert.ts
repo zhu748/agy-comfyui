@@ -278,14 +278,35 @@ function apiExportRequired(node: UiNode, reason: string): Error {
   return new Error(`Workflow node ${node.id} (${node.type}): ${reason}. Export Workflow (API) in ComfyUI and import that file.`);
 }
 
-/** A promoted Widget on a modern subgraph is a literal at one of its typed input ports.
- * Do not guess when an older frontend serialized opaque proxy metadata or omitted widget names. */
-function subgraphWidgets(node: UiNode, def: UiSubgraphDefinition): Map<number, string | number | boolean> {
+/** A promoted widget on a modern subgraph is a literal at one of its typed input ports. */
+function subgraphWidgets(
+  node: UiNode, def: UiSubgraphDefinition, subgraphs: ReadonlyMap<string, UiSubgraphDefinition>,
+): Map<number, string | number | boolean> {
   const promoted = new Map<number, string | number | boolean>();
   const proxy = node.properties?.proxyWidgets;
-  if (Array.isArray(proxy) && proxy.length)
-    throw apiExportRequired(node, "legacy proxy widgets require frontend migration");
   const values = node.widgets_values;
+  if (proxy !== undefined && !(Array.isArray(proxy) && proxy.length === 0)) {
+    const fail = () => apiExportRequired(node, "legacy proxy widgets require frontend migration");
+    // Stock blueprints can carry display-only proxy references and an empty
+    // host value array. No instance override can be restored in this case:
+    // keep the direct executable child's serialized widget and ordinary
+    // boundary links. Do not recreate legacy virtual/recursive widget routes,
+    // handle special preview widgets, or guess the positions of host values.
+    if (!Array.isArray(proxy) || proxy.length > 5000 || !Array.isArray(values) || values.length !== 0 ||
+      !Array.isArray(def.nodes) || def.nodes.length > 5000) throw fail();
+    const inner = new Map(def.nodes.map(n => [String(n?.id), n]));
+    const seen = new Set<string>();
+    for (const entry of proxy) {
+      if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== "string" ||
+        typeof entry[1] !== "string" || !entry[1] || entry[1].startsWith("$$")) throw fail();
+      const target = inner.get(entry[0]);
+      const address = JSON.stringify(entry);
+      if (!target || typeof target.type !== "string" || isNonExecutableUiNodeType(target.type) ||
+        subgraphs.has(target.type) || seen.has(address)) throw fail();
+      seen.add(address);
+    }
+    return promoted;
+  }
   if (!values) return promoted;
   const sockets = (node.inputs ?? []).filter(v => v.widget?.name);
   let entries: Array<[string, unknown]>;
@@ -416,7 +437,7 @@ function flattenUiSubgraphs(
 
     if (ancestry.has(node.type) || ancestry.size >= 8)
       throw apiExportRequired(node, "recursive or deeply nested subgraph");
-    const promoted = subgraphWidgets(node, sgDef);
+    const promoted = subgraphWidgets(node, sgDef, subgraphsById);
 
     // Recursively flatten nested subgraphs inside sgDef first
     const flatSg = flattenUiSubgraphs(
@@ -496,22 +517,37 @@ function flattenUiSubgraphs(
       }
     }
 
-    // A complete port-name table is stronger than a legacy position; only
-    // fall back to position when one side omitted name evidence.
-    const portIndex = (direction: "inputs" | "outputs", slot: number) => {
-      const name = node[direction]?.[slot]?.name;
+    // An exact name can find a reordered port, but each connected instance
+    // socket must still map to a distinct definition port. Multiple cables
+    // from one output socket are ordinary fanout, not a competing identity.
+    const makePortIndex = (direction: "inputs" | "outputs") => {
       const ports = sgDef[direction];
-      const matches = name === undefined ? [] : (ports ?? []).flatMap((p, i) => p.name === name ? [i] : []);
-      if (matches.length > 1) throw apiExportRequired(node, `ambiguous subgraph ${direction} port "${name}"`);
-      const completeNameTable = ports?.every(p => typeof p.name === "string" && p.name.length > 0);
-      if (ports && matches.length === 0 && (slot >= ports.length || (name !== undefined && completeNameTable)))
-        throw apiExportRequired(node, `subgraph ${direction} no longer matches the definition at port ${slot}`);
-      return matches.length === 1 ? matches[0] : slot;
+      const byName = new Map<string, number>();
+      const claimed = new Map<number, number>();
+      let completeNameTable = ports !== undefined;
+      for (const [i, port] of (ports ?? []).entries()) {
+        if (typeof port.name !== "string" || !port.name) { completeNameTable = false; continue; }
+        byName.set(port.name, byName.has(port.name) ? -1 : i);
+      }
+      return (slot: number) => {
+        const name = node[direction]?.[slot]?.name;
+        const matched = name === undefined ? undefined : byName.get(name);
+        if (matched === -1) throw apiExportRequired(node, `ambiguous subgraph ${direction} port "${name}"`);
+        if (ports && matched === undefined && (slot >= ports.length || (name !== undefined && completeNameTable)))
+          throw apiExportRequired(node, `subgraph ${direction} no longer matches the definition at port ${slot}`);
+        const index = matched ?? slot;
+        const prior = claimed.get(index);
+        if (prior !== undefined && prior !== slot)
+          throw apiExportRequired(node, `two subgraph ${direction} sockets map to the same definition port`);
+        claimed.set(index, slot);
+        return index;
+      };
     };
+    const inputIndex = makePortIndex("inputs"), outputIndex = makePortIndex("outputs");
     const incoming = new Map<number, { id: number | string; slot: number }>();
     for (const l of links) {
       if (String(l[3]) !== String(node.id) || String(l[1]) === String(node.id)) continue;
-      const input = portIndex("inputs", l[4]);
+      const input = inputIndex(l[4]);
       if (incoming.has(input)) throw apiExportRequired(node, `multiple cables feeding subgraph input ${l[4]}`);
       incoming.set(input, { id: l[1], slot: l[2] });
     }
@@ -537,7 +573,7 @@ function flattenUiSubgraphs(
     for (const l of links) {
       let [lid, origId, origSlot, tgtId, tgtSlot, lType] = l;
       if (String(origId) === String(node.id)) {
-        const mappedOut = subOutOrigin.get(portIndex("outputs", origSlot));
+        const mappedOut = subOutOrigin.get(outputIndex(origSlot));
         if (mappedOut && "inputSlot" in mappedOut) {
           const parent = incoming.get(mappedOut.inputSlot);
           if (!parent) throw apiExportRequired(node, `subgraph output ${origSlot} has no connected or promoted source`);
@@ -551,7 +587,7 @@ function flattenUiSubgraphs(
         }
       }
       if (String(tgtId) === String(node.id)) {
-        const port = portIndex("inputs", tgtSlot);
+        const port = inputIndex(tgtSlot);
         if (!subInTargets.has(port) && ![...subOutOrigin.values()].some(v => "inputSlot" in v && v.inputSlot === port))
           throw apiExportRequired(node, `subgraph input ${tgtSlot} has no resolvable target`);
         linkPort(port, { id: origId, slot: origSlot });

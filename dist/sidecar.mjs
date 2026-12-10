@@ -6849,17 +6849,19 @@ function readPortLocks(lockDirs = getPortLockDirs()) {
   results.sort((a, b) => (b.timestamp ?? 0) - (a.timestamp ?? 0));
   return results;
 }
-async function probeComfyEndpoint(url, timeoutMs = 1500) {
+async function probeComfyEndpoint(url, timeoutMs = 1500, signal) {
   const start = Date.now();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const probeSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
   try {
+    probeSignal.throwIfAborted();
     const cleanUrl = normalizeBaseUrl(url);
     const namespaces = new URL(cleanUrl).pathname.endsWith("/api") ? [""] : ["", "/api"];
     let answered = false;
     const probe = async (route) => {
       const res = await fetch(cleanUrl + route, {
-        signal: controller.signal,
+        signal: probeSignal,
         redirect: "manual",
         credentials: "omit"
       });
@@ -6892,7 +6894,7 @@ async function probeComfyEndpoint(url, timeoutMs = 1500) {
     const stats = Promise.any(namespaces.map((prefix) => probe(prefix + "/system_stats")));
     const hedge = Promise.race([
       stats.then(() => false, () => true),
-      delay(Math.min(150, Math.floor(timeoutMs / 4)), true, { signal: controller.signal })
+      delay(Math.min(150, Math.floor(timeoutMs / 4)), true, { signal: probeSignal })
     ]);
     const queue = hedge.then((allowed) => {
       if (allowed) return Promise.any(namespaces.map((prefix) => probe(prefix + "/queue")));
@@ -6916,6 +6918,7 @@ async function probeComfyEndpoint(url, timeoutMs = 1500) {
 }
 var isComfyQueueRows = (rows) => Array.isArray(rows) && rows.every((row) => Array.isArray(row) && typeof row[1] === "string" && !!row[1]);
 async function discoverComfyEndpoints(options = {}) {
+  if (options.signal?.aborted) return [];
   const timeoutMs = options.timeoutMs ?? 1200;
   const allowRemote = options.allowRemote ?? false;
   const candidates = [];
@@ -6948,7 +6951,7 @@ async function discoverComfyEndpoints(options = {}) {
   }
   const probed = await Promise.all(
     candidates.map(async (c) => {
-      const probe = await probeComfyEndpoint(c.url, timeoutMs);
+      const probe = await probeComfyEndpoint(c.url, timeoutMs, options.signal);
       const parsed = new URL(c.url);
       const port = Number(
         parsed.port || (parsed.protocol === "https:" ? 443 : 80)
@@ -6966,7 +6969,7 @@ async function discoverComfyEndpoints(options = {}) {
       };
     })
   );
-  return probed;
+  return options.signal?.aborted ? [] : probed;
 }
 async function selectBestComfyEndpoint(options = {}) {
   const candidates = await discoverComfyEndpoints(options);
@@ -9020,6 +9023,7 @@ import { createHash as createHash5, randomUUID as randomUUID2 } from "node:crypt
 import { EventEmitter as EventEmitter2 } from "node:events";
 import fs10 from "node:fs";
 import path10 from "node:path";
+import { setTimeout as pause } from "node:timers/promises";
 
 // src/comfyui/queue-readback.ts
 var QUEUE_READBACK_LIMITS = Object.freeze({ running: 20, pending: 100, classTypes: 10 });
@@ -9581,6 +9585,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
   identityEpoch = 0;
   early = /* @__PURE__ */ new Map();
   ackTimers = /* @__PURE__ */ new Map();
+  ownPendingPosts = /* @__PURE__ */ new Set();
   matching = /* @__PURE__ */ new Map();
   rememberEarly(type, ev) {
     const pid = ev?.promptId, endpoint = this.client.getBaseUrl();
@@ -9701,7 +9706,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
     this.emit("job_updated", this.store.getJob(j.id) || live);
   }
   watchMissingAck(job) {
-    if (!job.pendingPromptAck || job.pendingAckSearchStoppedAt || !this.current(job) || this.ackTimers.has(job.id) || this.matching.has(job.id))
+    if (!job.pendingPromptAck || job.pendingAckSearchStoppedAt || !this.current(job) || this.ackTimers.has(job.id) || this.ownPendingPosts.has(job.id) || this.matching.has(job.id))
       return;
     const epoch = this.identityEpoch;
     const tick = async (attempt) => {
@@ -9763,6 +9768,80 @@ var JobManager = class _JobManager extends EventEmitter2 {
   }
   queueStatusRevision = 0;
   externalRefresh;
+  queueRemaining;
+  queueDrain;
+  resetQueueDrain() {
+    this.queueDrain?.controller.abort();
+    this.queueDrain = void 0;
+    this.queueRemaining = void 0;
+  }
+  onQueueCount(remaining) {
+    const previous = this.queueRemaining;
+    if (remaining > 0) this.resetQueueDrain();
+    this.queueRemaining = remaining;
+    if (remaining !== 0 || !previous || !this.ws.getStatus().connected) return;
+    const controller = new AbortController();
+    const selection = this.client.getEndpointSignal?.();
+    const drain = {
+      controller,
+      signal: selection ? AbortSignal.any([controller.signal, selection]) : controller.signal,
+      endpoint: this.client.getBaseUrl(),
+      epoch: this.identityEpoch,
+      pending: [],
+      next: 0,
+      seen: /* @__PURE__ */ new Set(),
+      active: 0
+    };
+    this.queueDrain = drain;
+    this.store.syncIfModifiedExternally();
+    for (const job of this.store.listJobs()) this.enqueueDrainRead(drain, job);
+    this.advanceDrainReads(drain);
+  }
+  drainCurrent(drain) {
+    return drain === this.queueDrain && !drain.signal.aborted && this.ws.getStatus().connected && drain.epoch === this.identityEpoch && drain.endpoint === this.client.getBaseUrl();
+  }
+  eligibleForDrain(job, drain) {
+    return job.comfyUrl === drain.endpoint && canRecoverTerminalOutputs(job) && !job.historySignalAt && !this.recoveries.has(job.id) && (job.status === "queued" || job.status === "running");
+  }
+  enqueueDrainRead(drain, job) {
+    if (!this.eligibleForDrain(job, drain) || drain.seen.has(job.id)) return;
+    drain.seen.add(job.id);
+    drain.pending.push({ id: job.id, promptId: job.promptId, clientId: job.clientId, studioScope: job.studioScope });
+  }
+  // Queue idle is only a wakeup. A missing prompt is not proof of success,
+  // deletion, or even absence on the original device. Depend on exact
+  // client + reservation markers in terminal history, not the global count.
+  advanceDrainReads(drain) {
+    while (this.drainCurrent(drain) && drain.active < 4 && drain.next < drain.pending.length) {
+      const original = drain.pending[drain.next++];
+      drain.active++;
+      const currentJob = () => {
+        if (!this.drainCurrent(drain)) return;
+        this.store.syncIfModifiedExternally();
+        const live = this.store.getJob(original.id);
+        if (live && live.promptId === original.promptId && live.clientId === original.clientId && live.studioScope === original.studioScope && this.eligibleForDrain(live, drain)) return live;
+      };
+      const probe = async () => {
+        if (!currentJob()) return;
+        const result = await this.client.getHistory(original.promptId, void 0, drain.signal);
+        const live = currentJob();
+        if (!live) return;
+        if (!Object.hasOwn(result, original.promptId)) return true;
+        const entry = result[original.promptId];
+        if (provesNativePrompt(live, entry.prompt, live.promptId))
+          await this.reconcileHistoryEntry(live, entry);
+      };
+      void (async () => {
+        if (!await probe()) return;
+        await pause(150, void 0, { signal: drain.signal, ref: false });
+        await probe();
+      })().catch(() => {
+      }).finally(() => {
+        drain.active--;
+        this.advanceDrainReads(drain);
+      });
+    }
+  }
   refreshAdoptedJobs() {
     const selection = this.client.getEndpointSignal?.();
     const epoch = this.identityEpoch, endpoint = this.client.getBaseUrl();
@@ -10009,6 +10088,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       this.terminalReads.clear();
       this.unresolvedCursor = 0;
       this.externalRefresh = void 0;
+      this.resetQueueDrain();
       this.early.clear();
       this.externalExecution = null;
       this.identityEpoch++;
@@ -10017,6 +10097,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
     this.ws.on("endpoint_changing", stopRecoveries);
     this.ws.on("close", () => {
       this.externalExecution = null;
+      this.resetQueueDrain();
     });
     this.ws.on("initial_open", () => {
       const epoch = this.identityEpoch;
@@ -10034,6 +10115,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       });
     });
     this.ws.on("reconnected", () => {
+      this.resetQueueDrain();
       const endpoint = this.client.getEndpointSignal?.();
       const epoch = this.identityEpoch;
       void this.ws.refreshRunningIds(async () => {
@@ -10060,6 +10142,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
     });
     this.ws.on("status", ({ queueRemaining }) => {
       this.queueStatusRevision++;
+      this.onQueueCount(queueRemaining);
       this.refreshAdoptedJobs();
       if (queueRemaining === 0) {
         this.externalExecution = null;
@@ -10369,6 +10452,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       requeuedFromJobId: opts.requeuedFromJobId
     };
     let dispatched = false;
+    let drainAtDispatch;
     try {
       const res = await this.client.queuePrompt(opts.prompt, {
         clientId,
@@ -10382,6 +10466,8 @@ var JobManager = class _JobManager extends EventEmitter2 {
           opts.beforeDispatch?.();
           assertReadyToDispatch();
           this.store.reserveNewJob(job);
+          drainAtDispatch = this.queueDrain;
+          this.ownPendingPosts.add(jobId);
           dispatched = true;
           this.emit("job_updated", job);
         },
@@ -10389,12 +10475,21 @@ var JobManager = class _JobManager extends EventEmitter2 {
           agy_job_id: jobId,
           ...opts.conversationId ? { agy_conversation_id: opts.conversationId } : {}
         }
+      }).finally(() => {
+        if (dispatched) this.ownPendingPosts.delete(jobId);
       });
       const latest = this.store.acknowledgePrompt(job, res.prompt_id, promptIssues(res.node_errors));
       if (!latest)
         throw Error("\u8BBE\u5907\u8FD4\u56DE\u7684\u4EFB\u52A1 ID \u65E0\u6CD5\u552F\u4E00\u5173\u8054\uFF1B\u8BF7\u6309\u63D2\u4EF6\u4EFB\u52A1 ID \u6838\u5B9E\u3002");
       this.replayEarly(latest);
       if (res.prompt_id !== promptId) await this.reconcileSingleJob(job.id);
+      else {
+        const drain = this.queueDrain;
+        if (drain && drain !== drainAtDispatch && epoch === drain.epoch && this.drainCurrent(drain)) {
+          this.enqueueDrainRead(drain, this.store.getJob(job.id) || latest);
+          this.advanceDrainReads(drain);
+        }
+      }
       return this.store.getJob(job.id) || latest;
     } catch (err) {
       if (!dispatched) throw err;
@@ -10863,7 +10958,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       }
       this.store.syncIfModifiedExternally();
       const now = Date.now();
-      const archive2 = this.store.listJobs().filter((job) => this.current(job) && !isTerminal(job.status) && (job.pendingPromptAck && !job.pendingAckSearchStoppedAt || options.includeUnresolved && job.status === "unresolved") && !_JobManager.hasOpenAckWindow(job, now));
+      const archive2 = this.store.listJobs().filter((job) => this.current(job) && !isTerminal(job.status) && !this.ownPendingPosts.has(job.id) && (job.pendingPromptAck && !job.pendingAckSearchStoppedAt || options.includeUnresolved && job.status === "unresolved") && !_JobManager.hasOpenAckWindow(job, now));
       if (!archive2.length) return;
       const start = this.unresolvedCursor % archive2.length;
       const count = Math.min(16, archive2.length);
@@ -11971,7 +12066,7 @@ import { isDeepStrictEqual } from "node:util";
 // src/scoped/engine/index.ts
 import { EventEmitter as EventEmitter3 } from "node:events";
 import { createHash as createHash8, randomUUID as randomUUID4 } from "node:crypto";
-import { setTimeout as pause } from "node:timers/promises";
+import { setTimeout as pause2 } from "node:timers/promises";
 
 // node_modules/ws/wrapper.mjs
 var import_stream = __toESM(require_stream(), 1);
@@ -13226,7 +13321,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     const observe = async () => {
       const first = await read();
       if (first !== "absent" || !currentDrain()) return;
-      await pause(QUEUE_DRAIN_RETRY_MS, void 0, { signal });
+      await pause2(QUEUE_DRAIN_RETRY_MS, void 0, { signal });
       if (currentDrain()) await read();
     };
     void observe().catch(() => {
@@ -13350,7 +13445,7 @@ var JobEngine = class _JobEngine extends EventEmitter3 {
     rec.promise = (async () => {
       const deadline = Date.now() + 1500;
       for (const ms of [0, 70, 180, 420, 650]) {
-        if (ms) await pause(Math.min(ms, Math.max(0, deadline - Date.now())), void 0, { signal: selection }).catch(() => {
+        if (ms) await pause2(Math.min(ms, Math.max(0, deadline - Date.now())), void 0, { signal: selection }).catch(() => {
         });
         if (!current()) return;
         const remain = deadline - Date.now();
@@ -17272,11 +17367,13 @@ var ComfySidecarDaemon = class {
       this.recovering = false;
     }
     const run = this.stopSignal;
+    this.store.syncIfModifiedExternally();
     const settings = this.store.getSettings();
     if (settings.autoDetect) {
       const discovered = await selectBestComfyEndpoint({
         preferredUrl: settings.comfyUrl,
-        allowRemote: settings.allowRemote
+        allowRemote: settings.allowRemote,
+        signal: run.signal
       });
       if (run.signal.aborted) return;
       if (discovered.selected && discovered.selected.url !== settings.comfyUrl)

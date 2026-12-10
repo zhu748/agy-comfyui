@@ -163,11 +163,15 @@ export class ComfySidecarDaemon {
       this.recovering = false;
     }
     const run = this.stopSignal;
+    // Construction and start can straddle a peer's settings change. Load its
+    // choice before probing; keep the actual socket down until after discovery.
+    this.store.syncIfModifiedExternally();
     const settings = this.store.getSettings();
     if (settings.autoDetect) {
       const discovered = await selectBestComfyEndpoint({
         preferredUrl: settings.comfyUrl,
         allowRemote: settings.allowRemote,
+        signal: run.signal,
       });
       if (run.signal.aborted) return;
       if (discovered.selected && discovered.selected.url !== settings.comfyUrl)

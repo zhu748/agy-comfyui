@@ -25,7 +25,7 @@ import { waitForStudioChange } from '../merged/ui-events.js';
 import { guardedUiAction,legacyBatchKeys } from '../merged/guarded-ui.js';
 import { wholeLegacyMedia } from '../merged/legacy-media.js';
 import * as native from '../merged/receipts.js';
-import { summarizeJobForModel,compactDetailParams,submissionState,openLocalFolder,endpointMismatch,expectedComfyUrlSchema, type ToolRuntimeContext } from './tools.js';
+import { summarizeJobForModel,boundedNativeJobReply,compactDetailParams,submissionState,openLocalFolder,endpointMismatch,expectedComfyUrlSchema, type ToolRuntimeContext } from './tools.js';
 import { hasRetrySource, retrySourceFingerprint, retrySourceRevisionPattern } from './retry-source.js';
 import { localReservationEntries } from './submission-readback.js';
 import type { ComfyJob } from '../shared/types.js';
@@ -321,11 +321,11 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
             e.signal.throwIfAborted();
             if(qualify)job.workflowId='native:'+workflowId;
           }
-          return text({found:true,jobIds:r.jobIds,job,...(firstIndex>0?{jobIndex:firstIndex}:{}),...submissionState(jobs,r.jobIds.length),
+          return boundedNativeJobReply({found:true,jobIds:r.jobIds,job,...(firstIndex>0?{jobIndex:firstIndex}:{}),...submissionState(jobs,r.jobIds.length),
             ...(r.jobIds.length>1?{entries:localReservationEntries(r.jobIds,evidence),
               entryEvidence:'local_records_only',
               nextStep:'仅为本地保留记录，不是实时队列。reservation_only 或 unconfirmed 不能证明未提交；请保留原键和任务 ID，不要自动重跑。'}:{}),
-            ...partial});
+            ...partial},[],false,data=>text(data));
         }
         if(legacyUnavailable)return text({code:'SUBMISSION_LOOKUP_INCOMPLETE',...partial,
           error:'原生索引没有此键，但无法核对已关联的旧工作区；未确认是否有原提交。'},true);
@@ -505,7 +505,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
           ctx.store.syncIfModifiedExternally();
           const stored=ctx.store.getJob(jobIds[0]),j=stored&&visibleJob(stored)?stored:undefined;
           const rejected=j?.submissionStatus==='rejected';
-          return text({ok:!rejected,replayed:true,jobIds,...submissionState(j?[j]:[],1),job:j?summarizeJobForModel(j):undefined},rejected);
+          return boundedNativeJobReply({ok:!rejected,replayed:true,jobIds,...submissionState(j?[j]:[],1),job:j?summarizeJobForModel(j):undefined},[],rejected,(data,_blocks,error)=>text(data,error));
         };
         if(key){const existing=await replaySubmission(root,scope.contextId,key,request,1);if(existing)return replay(existing.jobIds);}
         // Reading a reservation awaited disk I/O; re-read the source before
@@ -549,7 +549,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
             studioScope:scope.contextId,reservedJobId:reservation?.jobIds[0],signal:e.signal,
             verifiedCatalog:info,beforeDispatch:check,verifySource,
           });
-          return text({ok:job.submissionStatus!=='rejected',job:summarizeJobForModel(job),jobIds:[job.id],...submissionState([job])},job.submissionStatus==='rejected');
+          return boundedNativeJobReply({ok:job.submissionStatus!=='rejected',job:summarizeJobForModel(job),jobIds:[job.id],...submissionState([job])},[],job.submissionStatus==='rejected',(data,_blocks,error)=>text(data,error));
         } catch (error) {
           if(error instanceof RetrySourceChanged && !e.signal.aborted)return text({ok:false,code:'RETRY_SOURCE_CHANGED',
             jobId,submitted:false,pendingConfirmation:false,error:error.message,

@@ -30,6 +30,7 @@ const choose = (f, name = "new.png") => f.locator('input[type=file][accept="imag
 const field = (f) => f.getByRole("textbox", { name: "Image input" });
 
 async function fixture(t, upload) {
+  let currentEndpoint = endpoint;
   const html = await readFile(join(root, "dist/ui/studio.html"), "utf8");
   const bridge = await readFile(new URL("./ui/pipeline-host.mjs", import.meta.url), "utf8");
   const server = createServer((req, res) => {
@@ -49,20 +50,28 @@ async function fixture(t, upload) {
   await page.exposeFunction("abortRelay", () => {});
   await page.exposeFunction("proxyTool", async (_id, { name, arguments: args }) => {
     if (name === "comfyui_ui_state") return reply({
-      ws: { connected: true }, settings: { language: "en", comfyUrl: endpoint, notifyMode: "none" },
+      ws: { connected: true }, settings: { language: "en", comfyUrl: currentEndpoint, notifyMode: "none" },
       jobs: [], assets: [], workflows: [flow], logs: [],
     });
     assert.equal(name, "comfyui_ui_workflow_action");
-    assert.equal(args.action, "upload_media");
     assert.equal(args.workflowId, flow.id);
-    assert.equal(args.expectedComfyUrl, endpoint);
+    assert.equal(args.expectedComfyUrl, currentEndpoint);
     calls.push(args);
-    return reply({ comfyRef: await upload(args) });
+    if (args.action !== "upload_media") return reply({validation:{valid:false,issues:[],executionPlan:{workflowUpdatedAt:flow.updatedAt}}});
+    const receipt = await upload(args);
+    return reply(typeof receipt === "string" ? {ok:true,comfyRef:receipt,comfyUrl:args.expectedComfyUrl} : receipt);
   });
   await page.goto("http://127.0.0.1:" + server.address().port);
   const f = page.frameLocator("iframe");
   await field(f).waitFor();
-  return { f, calls, errors };
+  const switchDevice = async url => {
+    currentEndpoint = url;
+    await page.evaluate(() => document.querySelector('iframe').contentWindow.postMessage({
+      jsonrpc:'2.0',method:'ui/notifications/tool-result',params:{content:[{type:'text',text:'{}'}]},
+    },'*'));
+    await f.locator('.endpoint-tag').filter({hasText:url}).first().waitFor();
+  };
+  return { f, calls, errors, switchDevice };
 }
 
 test("Studio retires the upload if the workflow tab is revisited while local bytes are being read", options, async t => {
@@ -112,4 +121,59 @@ test("a delayed upload receipt cannot overwrite a newer manually edited media fi
   assert.equal(await field(f).inputValue(), "manual.png");
   assert.equal(calls.length, 1);
   assert.deepEqual(errors, []);
+});
+
+
+test("native Studio does not apply an unverified upload receipt", options, async t => {
+  const {f,calls,errors} = await fixture(t, ({filename,expectedComfyUrl}) => filename === "wrong-device.png"
+    ? {ok:true,comfyRef:"not-verified.png",comfyUrl:"http://127.0.0.1:8189"}
+    : filename === "missing-ok.png" ? {comfyRef:"not-verified.png",comfyUrl:expectedComfyUrl}
+    : {ok:true,comfyRef:"verified.png",comfyUrl:expectedComfyUrl});
+  const rejected = f.getByText("The service did not verify the upload on the selected ComfyUI device. No draft value was applied.", {exact:true});
+  const validate=f.getByRole('button',{name:'Validate',exact:true});
+  for(const filename of ["wrong-device.png","missing-ok.png"]){
+    await choose(f,filename);
+    await t.waitFor(()=>assert.ok(calls.some(c=>c.filename===filename)));
+    await f.getByText("正在上传…", {exact:false}).waitFor({state:"hidden"});
+    assert.equal(await field(f).inputValue(),"original.png");
+    await rejected.waitFor();
+    assert.ok(await validate.isDisabled());
+  }
+  await choose(f,"verified.png");
+  await t.waitFor(async()=>assert.equal(await field(f).inputValue(),"verified.png"));
+  assert.ok(await validate.isEnabled());
+  assert.equal(calls.length,3);
+  assert.deepEqual(errors,[]);
+});
+
+test("an uploaded native media draft cannot be validated, saved or run after a device visit changes", options, async t => {
+  const {f,calls,errors,switchDevice} = await fixture(t, ({filename}) => "accepted-" + filename);
+  const validate=f.getByRole('button',{name:'Validate',exact:true});
+  const save=f.getByRole('button',{name:'Save Params',exact:true});
+  const run=f.getByRole('button',{name:'Run Workflow',exact:true});
+  await choose(f,"device-a.png");
+  await t.waitFor(async()=>assert.equal(await field(f).inputValue(),"accepted-device-a.png"));
+  assert.ok(await run.isEnabled());
+  const warning=f.getByText("An uploaded input belongs to an earlier ComfyUI device visit. Choose a file again, edit the input, or restore its saved value.", {exact:true});
+  const other='http://127.0.0.1:8189';
+  for(const url of [other, endpoint, other]){
+    await switchDevice(url);
+    assert.ok(await validate.isDisabled(),"an explicitly uploaded filename cannot cross device visits");
+    await warning.waitFor();
+    assert.equal(await field(f).inputValue(),"accepted-device-a.png","do not overwrite unsaved editor edits");
+    assert.ok(await save.isDisabled());
+    assert.ok(await run.isDisabled());
+  }
+  assert.deepEqual(calls.map(c=>c.action),["upload_media"]);
+  await field(f).fill("local-b.png");
+  assert.equal(await warning.count(),0);
+  await validate.click();
+  await t.waitFor(()=>assert.equal(calls.length,2));
+  assert.equal(calls[1].expectedComfyUrl,other);
+  assert.equal(calls[1].params["1.image"],"local-b.png");
+  await choose(f,"device-b.png");
+  await t.waitFor(async()=>assert.equal(await field(f).inputValue(),"accepted-device-b.png"));
+  assert.ok(await run.isEnabled());
+  assert.equal(calls[2].expectedComfyUrl,other);
+  assert.deepEqual(errors,[]);
 });

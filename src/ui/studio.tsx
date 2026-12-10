@@ -373,6 +373,9 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const [savingDefaults,setSavingDefaults]=useState(false), saveDefaultsLock=useRef(false);
   const [uploadBlocks,setUploadBlocks]=useState<Record<string,string>>({});
   const uploading=useRef(new Map<string,AbortController>());
+  // Native upload references are names in one device's input directory, not
+  // portable identities. Keep this evidence with the draft across tab visits.
+  const mediaDeviceVisits=useRef(new Map<string,number>());
   const clearUploadBlock = (key:string) => setUploadBlocks(prev => {
     if (!Object.hasOwn(prev,key)) return prev;
     const next = {...prev};
@@ -608,7 +611,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
     if(!fresh())return;
     setListFailure(null);
     if(telemetry.current && studioEndpoint(telemetry.current)!==studioEndpoint(next)){
-      deviceVisit.current++;
+      deviceVisit.current++;editEpoch.current++;
       // Device-derived hints are not portable. Keep explicitly selected output
       // IDs, rather than silently expanding an existing draft to all outputs.
       setAvailableOutputs([]);setLiveChoicesState(null);
@@ -817,7 +820,15 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const warnUnmatchedArchive = (count:number) => setArchiveGap({form:formIdentity,message:lang==="en"
     ? `${count} archived values could not be matched exactly. They have not been applied.`
     : `${count} 个归档参数未能与当前模板精确匹配，未套用。`});
-  const editingBlocked=savingDefaults || archiveBlocked || clearOutputsConfirm ||
+  const staleUpload = (key:string) => {
+    const uploadedVisit = mediaDeviceVisits.current.get(key);
+    return uploadedVisit!==undefined && uploadedVisit!==deviceVisit.current;
+  };
+  const hasStaleUpload = () => [...mediaDeviceVisits.current.keys()].some(staleUpload);
+  const staleUploadHint = lang === "en"
+    ? "An uploaded input belongs to an earlier ComfyUI device visit. Choose a file again, edit the input, or restore its saved value."
+    : "有上传输入属于之前的 ComfyUI 设备。请重新选文件、编辑输入或恢复保存值。";
+  const editingBlocked=savingDefaults || archiveBlocked || clearOutputsConfirm || hasStaleUpload() ||
     pagedWorkflow && !!editor.window && (editor.windowLoading || !!editor.windowError ||
       editor.window.kind==="outputs" && editor.outputs?.catalogState==="unavailable");
   const unresolved = selectedWf && attempt.current.get(selectedWf.id);
@@ -829,7 +840,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   }, [tab, formIdentity, scopeEpoch.current]);
   useLayoutEffect(() => {
     if (!selectedWf || !formIdentity) {setDraftIdentity('');return;}
-    uploadEpoch.current++;editEpoch.current++;setUploadBlocks({});
+    uploadEpoch.current++;editEpoch.current++;setUploadBlocks({});mediaDeviceVisits.current.clear();
     editedSpecs.current.clear();manuallyEdited.current.clear();setEditorValues(new Map());setArchiveGap(null);
     const draft: Record<string, unknown> = Object.create(null);
     for (const p of pagedWorkflow ? [] : selectedWf.params) {
@@ -1289,7 +1300,10 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   };
 
   const setFieldValue = (p:WorkflowParamSpec,value:unknown,uploaded=false) => {
-    if (!uploaded) manuallyEdited.current.add(p.key);
+    if (!uploaded) {
+      manuallyEdited.current.add(p.key);
+      mediaDeviceVisits.current.delete(p.key);
+    }
     if (!uploaded && (uploading.current.has(p.key) || uploadBlocks[p.key])) {
       retireUpload(p.key);
       editEpoch.current++;
@@ -1302,6 +1316,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   const resetFieldValue = (p:WorkflowParamSpec) => {
     editedSpecs.current.delete(p.key);
     manuallyEdited.current.delete(p.key);
+    mediaDeviceVisits.current.delete(p.key);
     if(!pagedWorkflow){setParamDraft(d=>({...d,[p.key]:p.currentValue??p.defaultValue}));return;}
     setParamDraft(d=>Object.fromEntries(Object.entries(d).filter(([key])=>key!==p.key)));
   };
@@ -1346,7 +1361,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       const bytes = new Uint8Array(await file.arrayBuffer());
       if (!fresh()) return;
       checkUploadTarget();
-      const res = await callServerJson<{ comfyRef: string }>(
+      const res = await callServerJson<{ ok?: boolean; comfyUrl?: string; comfyRef?: string }>(
         app,
         "comfyui_ui_workflow_action",
         {
@@ -1360,7 +1375,12 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
       );
       if(!fresh())return;
       if (endpoint && visit!==deviceVisit.current) throw Error("上传期间已切换 ComfyUI 设备；未将上传结果填入当前工作流。");
-      if(!res.comfyRef)throw Error("服务未返回有效的 ComfyUI 输入文件名。");
+      if (res.ok!==true || typeof res.comfyRef!=="string" || !res.comfyRef.trim() || endpoint && res.comfyUrl!==endpoint)
+        throw Error(lang==="en"
+          ? "The service did not verify the upload on the selected ComfyUI device. No draft value was applied."
+          : "未核实所选 ComfyUI 设备的上传回执，未将文件填入草稿。");
+      if (endpoint) mediaDeviceVisits.current.set(paramKey,visit);
+      editEpoch.current++;
       setFieldValue(parameter,res.comfyRef,true);
       clearUploadBlock(paramKey);
       setStatusBanner(`已上传 ${file.name} 至 ComfyUI input (${res.comfyRef})`);
@@ -1525,6 +1545,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
   };
 
   const readWorkflowDraft = (w: UiWorkflowSummary, onlyChanges = false) => {
+    if (hasStaleUpload()) throw Error(staleUploadHint);
     const params: Record<string, unknown> = Object.create(null);
     const source = pagedWorkflow || onlyChanges ? editedSpecs.current.values() : w.params;
     for (const p of source) {
@@ -3395,9 +3416,9 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                                       {lang==="en"?"Browse choices":"浏览候选"}
                                     </button>
                                   )}
-                                  {uploadBlocks[p.key] && (
+                                  {(uploadBlocks[p.key] || staleUpload(p.key)) && (
                                     <span role="status" class="muted" style={{ fontSize: "11px" }}>
-                                      {uploadBlocks[p.key]}{" "}
+                                      {uploadBlocks[p.key] || (lang==="en"?"Uploaded on a previous device visit.":"上传于之前的设备。")}{" "}
                                       <button
                                         class="btn sm"
                                         onClick={() => {
@@ -3406,7 +3427,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                                           resetFieldValue(p);
                                         }}
                                       >
-                                        恢复原输入
+                                        {lang==="en"?"Restore saved input":"恢复原输入"}
                                       </button>
                                     </span>
                                   )}
@@ -3795,6 +3816,7 @@ function StudioApp({bridge,onResume}:{bridge:ReturnType<typeof createStudioApp>;
                       </div>
                     )}
 
+                    {hasStaleUpload() && <p class="muted" role="status">{staleUploadHint}</p>}
                     <div class="run-dock">
                       <div class="toolbar-group">
                         <button

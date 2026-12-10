@@ -43604,17 +43604,19 @@ function readPortLocks(lockDirs = getPortLockDirs()) {
   results.sort((a, b) => (b.timestamp ?? 0) - (a.timestamp ?? 0));
   return results;
 }
-async function probeComfyEndpoint(url2, timeoutMs = 1500) {
+async function probeComfyEndpoint(url2, timeoutMs = 1500, signal) {
   const start = Date.now();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const probeSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
   try {
+    probeSignal.throwIfAborted();
     const cleanUrl = normalizeBaseUrl(url2);
     const namespaces = new URL(cleanUrl).pathname.endsWith("/api") ? [""] : ["", "/api"];
     let answered = false;
     const probe = async (route) => {
       const res = await fetch(cleanUrl + route, {
-        signal: controller.signal,
+        signal: probeSignal,
         redirect: "manual",
         credentials: "omit"
       });
@@ -43647,7 +43649,7 @@ async function probeComfyEndpoint(url2, timeoutMs = 1500) {
     const stats = Promise.any(namespaces.map((prefix) => probe(prefix + "/system_stats")));
     const hedge = Promise.race([
       stats.then(() => false, () => true),
-      delay(Math.min(150, Math.floor(timeoutMs / 4)), true, { signal: controller.signal })
+      delay(Math.min(150, Math.floor(timeoutMs / 4)), true, { signal: probeSignal })
     ]);
     const queue = hedge.then((allowed) => {
       if (allowed) return Promise.any(namespaces.map((prefix) => probe(prefix + "/queue")));
@@ -43671,6 +43673,7 @@ async function probeComfyEndpoint(url2, timeoutMs = 1500) {
 }
 var isComfyQueueRows = (rows) => Array.isArray(rows) && rows.every((row) => Array.isArray(row) && typeof row[1] === "string" && !!row[1]);
 async function discoverComfyEndpoints(options2 = {}) {
+  if (options2.signal?.aborted) return [];
   const timeoutMs = options2.timeoutMs ?? 1200;
   const allowRemote = options2.allowRemote ?? false;
   const candidates = [];
@@ -43703,7 +43706,7 @@ async function discoverComfyEndpoints(options2 = {}) {
   }
   const probed = await Promise.all(
     candidates.map(async (c) => {
-      const probe = await probeComfyEndpoint(c.url, timeoutMs);
+      const probe = await probeComfyEndpoint(c.url, timeoutMs, options2.signal);
       const parsed = new URL(c.url);
       const port = Number(
         parsed.port || (parsed.protocol === "https:" ? 443 : 80)
@@ -43721,7 +43724,7 @@ async function discoverComfyEndpoints(options2 = {}) {
       };
     })
   );
-  return probed;
+  return options2.signal?.aborted ? [] : probed;
 }
 async function selectBestComfyEndpoint(options2 = {}) {
   const candidates = await discoverComfyEndpoints(options2);
@@ -46825,6 +46828,7 @@ import { createHash as createHash5, randomUUID as randomUUID3 } from "node:crypt
 import { EventEmitter as EventEmitter3 } from "node:events";
 import fs10 from "node:fs";
 import path10 from "node:path";
+import { setTimeout as pause } from "node:timers/promises";
 
 // src/comfyui/queue-readback.ts
 var QUEUE_READBACK_LIMITS = Object.freeze({ running: 20, pending: 100, classTypes: 10 });
@@ -47346,6 +47350,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
   identityEpoch = 0;
   early = /* @__PURE__ */ new Map();
   ackTimers = /* @__PURE__ */ new Map();
+  ownPendingPosts = /* @__PURE__ */ new Set();
   matching = /* @__PURE__ */ new Map();
   rememberEarly(type, ev) {
     const pid = ev?.promptId, endpoint = this.client.getBaseUrl();
@@ -47466,7 +47471,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
     this.emit("job_updated", this.store.getJob(j.id) || live);
   }
   watchMissingAck(job2) {
-    if (!job2.pendingPromptAck || job2.pendingAckSearchStoppedAt || !this.current(job2) || this.ackTimers.has(job2.id) || this.matching.has(job2.id))
+    if (!job2.pendingPromptAck || job2.pendingAckSearchStoppedAt || !this.current(job2) || this.ackTimers.has(job2.id) || this.ownPendingPosts.has(job2.id) || this.matching.has(job2.id))
       return;
     const epoch = this.identityEpoch;
     const tick = async (attempt) => {
@@ -47528,6 +47533,80 @@ var JobManager = class _JobManager extends EventEmitter3 {
   }
   queueStatusRevision = 0;
   externalRefresh;
+  queueRemaining;
+  queueDrain;
+  resetQueueDrain() {
+    this.queueDrain?.controller.abort();
+    this.queueDrain = void 0;
+    this.queueRemaining = void 0;
+  }
+  onQueueCount(remaining) {
+    const previous = this.queueRemaining;
+    if (remaining > 0) this.resetQueueDrain();
+    this.queueRemaining = remaining;
+    if (remaining !== 0 || !previous || !this.ws.getStatus().connected) return;
+    const controller = new AbortController();
+    const selection = this.client.getEndpointSignal?.();
+    const drain = {
+      controller,
+      signal: selection ? AbortSignal.any([controller.signal, selection]) : controller.signal,
+      endpoint: this.client.getBaseUrl(),
+      epoch: this.identityEpoch,
+      pending: [],
+      next: 0,
+      seen: /* @__PURE__ */ new Set(),
+      active: 0
+    };
+    this.queueDrain = drain;
+    this.store.syncIfModifiedExternally();
+    for (const job2 of this.store.listJobs()) this.enqueueDrainRead(drain, job2);
+    this.advanceDrainReads(drain);
+  }
+  drainCurrent(drain) {
+    return drain === this.queueDrain && !drain.signal.aborted && this.ws.getStatus().connected && drain.epoch === this.identityEpoch && drain.endpoint === this.client.getBaseUrl();
+  }
+  eligibleForDrain(job2, drain) {
+    return job2.comfyUrl === drain.endpoint && canRecoverTerminalOutputs(job2) && !job2.historySignalAt && !this.recoveries.has(job2.id) && (job2.status === "queued" || job2.status === "running");
+  }
+  enqueueDrainRead(drain, job2) {
+    if (!this.eligibleForDrain(job2, drain) || drain.seen.has(job2.id)) return;
+    drain.seen.add(job2.id);
+    drain.pending.push({ id: job2.id, promptId: job2.promptId, clientId: job2.clientId, studioScope: job2.studioScope });
+  }
+  // Queue idle is only a wakeup. A missing prompt is not proof of success,
+  // deletion, or even absence on the original device. Depend on exact
+  // client + reservation markers in terminal history, not the global count.
+  advanceDrainReads(drain) {
+    while (this.drainCurrent(drain) && drain.active < 4 && drain.next < drain.pending.length) {
+      const original = drain.pending[drain.next++];
+      drain.active++;
+      const currentJob = () => {
+        if (!this.drainCurrent(drain)) return;
+        this.store.syncIfModifiedExternally();
+        const live = this.store.getJob(original.id);
+        if (live && live.promptId === original.promptId && live.clientId === original.clientId && live.studioScope === original.studioScope && this.eligibleForDrain(live, drain)) return live;
+      };
+      const probe = async () => {
+        if (!currentJob()) return;
+        const result3 = await this.client.getHistory(original.promptId, void 0, drain.signal);
+        const live = currentJob();
+        if (!live) return;
+        if (!Object.hasOwn(result3, original.promptId)) return true;
+        const entry = result3[original.promptId];
+        if (provesNativePrompt(live, entry.prompt, live.promptId))
+          await this.reconcileHistoryEntry(live, entry);
+      };
+      void (async () => {
+        if (!await probe()) return;
+        await pause(150, void 0, { signal: drain.signal, ref: false });
+        await probe();
+      })().catch(() => {
+      }).finally(() => {
+        drain.active--;
+        this.advanceDrainReads(drain);
+      });
+    }
+  }
   refreshAdoptedJobs() {
     const selection = this.client.getEndpointSignal?.();
     const epoch = this.identityEpoch, endpoint = this.client.getBaseUrl();
@@ -47774,6 +47853,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
       this.terminalReads.clear();
       this.unresolvedCursor = 0;
       this.externalRefresh = void 0;
+      this.resetQueueDrain();
       this.early.clear();
       this.externalExecution = null;
       this.identityEpoch++;
@@ -47782,6 +47862,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
     this.ws.on("endpoint_changing", stopRecoveries);
     this.ws.on("close", () => {
       this.externalExecution = null;
+      this.resetQueueDrain();
     });
     this.ws.on("initial_open", () => {
       const epoch = this.identityEpoch;
@@ -47799,6 +47880,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
       });
     });
     this.ws.on("reconnected", () => {
+      this.resetQueueDrain();
       const endpoint = this.client.getEndpointSignal?.();
       const epoch = this.identityEpoch;
       void this.ws.refreshRunningIds(async () => {
@@ -47825,6 +47907,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
     });
     this.ws.on("status", ({ queueRemaining }) => {
       this.queueStatusRevision++;
+      this.onQueueCount(queueRemaining);
       this.refreshAdoptedJobs();
       if (queueRemaining === 0) {
         this.externalExecution = null;
@@ -48134,6 +48217,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
       requeuedFromJobId: opts.requeuedFromJobId
     };
     let dispatched = false;
+    let drainAtDispatch;
     try {
       const res = await this.client.queuePrompt(opts.prompt, {
         clientId,
@@ -48147,6 +48231,8 @@ var JobManager = class _JobManager extends EventEmitter3 {
           opts.beforeDispatch?.();
           assertReadyToDispatch();
           this.store.reserveNewJob(job2);
+          drainAtDispatch = this.queueDrain;
+          this.ownPendingPosts.add(jobId);
           dispatched = true;
           this.emit("job_updated", job2);
         },
@@ -48154,12 +48240,21 @@ var JobManager = class _JobManager extends EventEmitter3 {
           agy_job_id: jobId,
           ...opts.conversationId ? { agy_conversation_id: opts.conversationId } : {}
         }
+      }).finally(() => {
+        if (dispatched) this.ownPendingPosts.delete(jobId);
       });
       const latest = this.store.acknowledgePrompt(job2, res.prompt_id, promptIssues(res.node_errors));
       if (!latest)
         throw Error("\u8BBE\u5907\u8FD4\u56DE\u7684\u4EFB\u52A1 ID \u65E0\u6CD5\u552F\u4E00\u5173\u8054\uFF1B\u8BF7\u6309\u63D2\u4EF6\u4EFB\u52A1 ID \u6838\u5B9E\u3002");
       this.replayEarly(latest);
       if (res.prompt_id !== promptId) await this.reconcileSingleJob(job2.id);
+      else {
+        const drain = this.queueDrain;
+        if (drain && drain !== drainAtDispatch && epoch === drain.epoch && this.drainCurrent(drain)) {
+          this.enqueueDrainRead(drain, this.store.getJob(job2.id) || latest);
+          this.advanceDrainReads(drain);
+        }
+      }
       return this.store.getJob(job2.id) || latest;
     } catch (err2) {
       if (!dispatched) throw err2;
@@ -48628,7 +48723,7 @@ var JobManager = class _JobManager extends EventEmitter3 {
       }
       this.store.syncIfModifiedExternally();
       const now = Date.now();
-      const archive2 = this.store.listJobs().filter((job2) => this.current(job2) && !isTerminal2(job2.status) && (job2.pendingPromptAck && !job2.pendingAckSearchStoppedAt || options2.includeUnresolved && job2.status === "unresolved") && !_JobManager.hasOpenAckWindow(job2, now));
+      const archive2 = this.store.listJobs().filter((job2) => this.current(job2) && !isTerminal2(job2.status) && !this.ownPendingPosts.has(job2.id) && (job2.pendingPromptAck && !job2.pendingAckSearchStoppedAt || options2.includeUnresolved && job2.status === "unresolved") && !_JobManager.hasOpenAckWindow(job2, now));
       if (!archive2.length) return;
       const start = this.unresolvedCursor % archive2.length;
       const count = Math.min(16, archive2.length);
@@ -50626,7 +50721,7 @@ import { isDeepStrictEqual } from "node:util";
 // src/scoped/engine/index.ts
 import { EventEmitter as EventEmitter4 } from "node:events";
 import { createHash as createHash7, randomUUID as randomUUID6 } from "node:crypto";
-import { setTimeout as pause } from "node:timers/promises";
+import { setTimeout as pause2 } from "node:timers/promises";
 
 // src/scoped/engine/store.ts
 import { mkdir, readFile, readdir, rename, open as open2, unlink, lstat } from "node:fs/promises";
@@ -51870,7 +51965,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
     const observe = async () => {
       const first = await read2();
       if (first !== "absent" || !currentDrain()) return;
-      await pause(QUEUE_DRAIN_RETRY_MS, void 0, { signal });
+      await pause2(QUEUE_DRAIN_RETRY_MS, void 0, { signal });
       if (currentDrain()) await read2();
     };
     void observe().catch(() => {
@@ -51994,7 +52089,7 @@ var JobEngine = class _JobEngine extends EventEmitter4 {
     rec.promise = (async () => {
       const deadline = Date.now() + 1500;
       for (const ms of [0, 70, 180, 420, 650]) {
-        if (ms) await pause(Math.min(ms, Math.max(0, deadline - Date.now())), void 0, { signal: selection }).catch(() => {
+        if (ms) await pause2(Math.min(ms, Math.max(0, deadline - Date.now())), void 0, { signal: selection }).catch(() => {
         });
         if (!current()) return;
         const remain = deadline - Date.now();
@@ -57780,12 +57875,24 @@ function isWidgetInputSpec(spec) {
 function apiExportRequired(node2, reason) {
   return new Error(`Workflow node ${node2.id} (${node2.type}): ${reason}. Export Workflow (API) in ComfyUI and import that file.`);
 }
-function subgraphWidgets(node2, def) {
+function subgraphWidgets(node2, def, subgraphs) {
   const promoted = /* @__PURE__ */ new Map();
   const proxy = node2.properties?.proxyWidgets;
-  if (Array.isArray(proxy) && proxy.length)
-    throw apiExportRequired(node2, "legacy proxy widgets require frontend migration");
   const values = node2.widgets_values;
+  if (proxy !== void 0 && !(Array.isArray(proxy) && proxy.length === 0)) {
+    const fail2 = () => apiExportRequired(node2, "legacy proxy widgets require frontend migration");
+    if (!Array.isArray(proxy) || proxy.length > 5e3 || !Array.isArray(values) || values.length !== 0 || !Array.isArray(def.nodes) || def.nodes.length > 5e3) throw fail2();
+    const inner = new Map(def.nodes.map((n) => [String(n?.id), n]));
+    const seen = /* @__PURE__ */ new Set();
+    for (const entry of proxy) {
+      if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== "string" || typeof entry[1] !== "string" || !entry[1] || entry[1].startsWith("$$")) throw fail2();
+      const target = inner.get(entry[0]);
+      const address = JSON.stringify(entry);
+      if (!target || typeof target.type !== "string" || isNonExecutableUiNodeType(target.type) || subgraphs.has(target.type) || seen.has(address)) throw fail2();
+      seen.add(address);
+    }
+    return promoted;
+  }
   if (!values) return promoted;
   const sockets = (node2.inputs ?? []).filter((v) => v.widget?.name);
   let entries;
@@ -57891,7 +57998,7 @@ function flattenUiSubgraphs(rootGraph, subgraphsById, scopes, scope, counters = 
     }
     if (ancestry.has(node2.type) || ancestry.size >= 8)
       throw apiExportRequired(node2, "recursive or deeply nested subgraph");
-    const promoted = subgraphWidgets(node2, sgDef);
+    const promoted = subgraphWidgets(node2, sgDef, subgraphsById);
     const flatSg = flattenUiSubgraphs(
       {
         nodes: (sgDef.nodes || []).map((inner) => ({ ...inner })),
@@ -57959,20 +58066,37 @@ function flattenUiSubgraphs(rootGraph, subgraphsById, scopes, scope, counters = 
         tgtNode.inputs[tgtSlot].link = freshLinkId;
       }
     }
-    const portIndex = (direction, slot) => {
-      const name = node2[direction]?.[slot]?.name;
+    const makePortIndex = (direction) => {
       const ports = sgDef[direction];
-      const matches = name === void 0 ? [] : (ports ?? []).flatMap((p, i) => p.name === name ? [i] : []);
-      if (matches.length > 1) throw apiExportRequired(node2, `ambiguous subgraph ${direction} port "${name}"`);
-      const completeNameTable = ports?.every((p) => typeof p.name === "string" && p.name.length > 0);
-      if (ports && matches.length === 0 && (slot >= ports.length || name !== void 0 && completeNameTable))
-        throw apiExportRequired(node2, `subgraph ${direction} no longer matches the definition at port ${slot}`);
-      return matches.length === 1 ? matches[0] : slot;
+      const byName = /* @__PURE__ */ new Map();
+      const claimed = /* @__PURE__ */ new Map();
+      let completeNameTable = ports !== void 0;
+      for (const [i, port] of (ports ?? []).entries()) {
+        if (typeof port.name !== "string" || !port.name) {
+          completeNameTable = false;
+          continue;
+        }
+        byName.set(port.name, byName.has(port.name) ? -1 : i);
+      }
+      return (slot) => {
+        const name = node2[direction]?.[slot]?.name;
+        const matched = name === void 0 ? void 0 : byName.get(name);
+        if (matched === -1) throw apiExportRequired(node2, `ambiguous subgraph ${direction} port "${name}"`);
+        if (ports && matched === void 0 && (slot >= ports.length || name !== void 0 && completeNameTable))
+          throw apiExportRequired(node2, `subgraph ${direction} no longer matches the definition at port ${slot}`);
+        const index = matched ?? slot;
+        const prior = claimed.get(index);
+        if (prior !== void 0 && prior !== slot)
+          throw apiExportRequired(node2, `two subgraph ${direction} sockets map to the same definition port`);
+        claimed.set(index, slot);
+        return index;
+      };
     };
+    const inputIndex = makePortIndex("inputs"), outputIndex = makePortIndex("outputs");
     const incoming = /* @__PURE__ */ new Map();
     for (const l of links) {
       if (String(l[3]) !== String(node2.id) || String(l[1]) === String(node2.id)) continue;
-      const input2 = portIndex("inputs", l[4]);
+      const input2 = inputIndex(l[4]);
       if (incoming.has(input2)) throw apiExportRequired(node2, `multiple cables feeding subgraph input ${l[4]}`);
       incoming.set(input2, { id: l[1], slot: l[2] });
     }
@@ -57996,7 +58120,7 @@ function flattenUiSubgraphs(rootGraph, subgraphsById, scopes, scope, counters = 
     for (const l of links) {
       let [lid, origId, origSlot, tgtId, tgtSlot, lType] = l;
       if (String(origId) === String(node2.id)) {
-        const mappedOut = subOutOrigin.get(portIndex("outputs", origSlot));
+        const mappedOut = subOutOrigin.get(outputIndex(origSlot));
         if (mappedOut && "inputSlot" in mappedOut) {
           const parent = incoming.get(mappedOut.inputSlot);
           if (!parent) throw apiExportRequired(node2, `subgraph output ${origSlot} has no connected or promoted source`);
@@ -58010,7 +58134,7 @@ function flattenUiSubgraphs(rootGraph, subgraphsById, scopes, scope, counters = 
         }
       }
       if (String(tgtId) === String(node2.id)) {
-        const port = portIndex("inputs", tgtSlot);
+        const port = inputIndex(tgtSlot);
         if (!subInTargets.has(port) && ![...subOutOrigin.values()].some((v) => "inputSlot" in v && v.inputSlot === port))
           throw apiExportRequired(node2, `subgraph input ${tgtSlot} has no resolvable target`);
         linkPort(port, { id: origId, slot: origSlot });
@@ -61040,15 +61164,21 @@ function runGit(pluginRoot, args, timeoutMs = 25e3) {
 function detectInstallInfo(pluginRootInput, dataDir) {
   return inspectPluginRoot(resolvePluginRoot(pluginRootInput), dataDir);
 }
-function inspectPluginRoot(pluginRoot, dataDir) {
-  let currentVersion = VERSION;
+function verifiedLocalVersion(pluginRoot) {
   try {
-    const meta3 = JSON.parse(fs23.readFileSync(path25.join(pluginRoot, "plugin.json"), "utf8"));
-    if (typeof meta3?.version === "string" && meta3.version.trim()) {
-      currentVersion = meta3.version.trim();
+    const file3 = path25.join(pluginRoot, "plugin.json");
+    const st = fs23.lstatSync(file3);
+    if (st.isFile() && st.size <= MAX_JSON_BYTES) {
+      const meta3 = JSON.parse(fs23.readFileSync(file3, "utf8"));
+      if (meta3?.name === UPDATE_REPO_NAME && typeof meta3.version === "string" && parseSemver(meta3.version))
+        return meta3.version.trim();
     }
   } catch {
   }
+  throw Error("\u5F53\u524D\u5B89\u88C5\u7684 plugin.json \u4E0D\u53EF\u6838\u9A8C\uFF0C\u8BF7\u786E\u8BA4\u63D2\u4EF6\u540D\u79F0\u3001\u7248\u672C\u548C\u76EE\u5F55\u3002");
+}
+function inspectPluginRoot(pluginRoot, dataDir) {
+  const currentVersion = verifiedLocalVersion(pluginRoot);
   const stored = readUpdateState(dataDir, pluginRoot);
   const receiptFile = path25.join(pluginRoot, "agy-comfyui.install-receipt.json");
   const gitDir = path25.join(pluginRoot, ".git");
@@ -61069,7 +61199,7 @@ function inspectPluginRoot(pluginRoot, dataDir) {
       lastUpdatedAt: stored?.lastUpdatedAt
     };
   }
-  if (fs23.existsSync(gitDir)) {
+  if (!fs23.existsSync(receiptFile) && fs23.existsSync(gitDir)) {
     let localCommitSha;
     let localBranch;
     let dirty;
@@ -61199,8 +61329,13 @@ function isReceiptlessHostProfile(root) {
 function commandPath(value) {
   return "'" + value.replaceAll("'", process.platform === "win32" ? "''" : "'\\''") + "'";
 }
+var mixedInstallAdvice = "\u5F53\u524D\u76EE\u5F55\u540C\u65F6\u5305\u542B\u53D7\u7BA1\u5B89\u88C5\u6536\u636E\u548C Git \u5143\u6570\u636E\uFF0C\u4E0D\u80FD\u7528 Git \u5FEB\u8FDB\u6216\u53D7\u7BA1\u91CD\u88C5\u6765\u66F4\u65B0\u8FD9\u4EFD\u6DF7\u5408\u5B89\u88C5\u3002\u8BF7\u5355\u72EC\u4FDD\u7559\u5907\u4EFD\u5E76\u6838\u5BF9\u539F\u5B89\u88C5\u65B9\u5F0F\u3002";
+function hasMixedInstall(root) {
+  return !!fs23.lstatSync(path25.join(root, "agy-comfyui.install-receipt.json"), { throwIfNoEntry: false }) && !!fs23.lstatSync(path25.join(root, ".git"), { throwIfNoEntry: false });
+}
 function buildManualCommands(info, branch, commit) {
   if (info.installMode === "host-profile") return [hostProfileAdvice];
+  if (hasMixedInstall(info.pluginRoot)) return [mixedInstallAdvice];
   if (info.installMode === "managed" && !isStandardManagedPath(info.pluginRoot))
     return ["\u5F53\u524D\u76EE\u5F55\u4E0D\u662F\u672C\u673A\u914D\u7F6E\u4E2D\u7684\u6807\u51C6\u53D7\u7BA1\u5B89\u88C5\uFF1B\u8BF7\u4ECE\u5B9E\u9645\u5B89\u88C5\u76EE\u5F55\u91CD\u65B0\u68C0\u6D4B\uFF0C\u4E0D\u8981\u5728\u6B64\u526F\u672C\u6267\u884C\u53D7\u7BA1\u5378\u8F7D\u3002"];
   const configure = `node ${commandPath(path25.join(info.pluginRoot, "dist", "scoped", "configure.mjs"))}`;
@@ -61426,6 +61561,7 @@ async function applyPluginUpdate(options2 = {}) {
   }
   root = fs23.realpathSync(root);
   if (isReceiptlessHostProfile(root)) throw Error(hostProfileAdvice);
+  if (hasMixedInstall(root)) throw Error(mixedInstallAdvice);
   if (options2.dataDir) {
     const dataDir = updateStorageOutsideInstall(root, options2.dataDir);
     updateStorageOutsideInstall(root, path25.join(dataDir, "updates"));
@@ -61446,9 +61582,8 @@ async function applyPluginUpdate(options2 = {}) {
     } else {
       recoverBundleSwap(root, managedEntries);
     }
-    const manifest = JSON.parse(fs23.readFileSync(path25.join(root, "plugin.json"), "utf8"));
-    if (manifest?.name !== UPDATE_REPO_NAME || typeof manifest.version !== "string" || !parseSemver(manifest.version))
-      throw Error("\u5F53\u524D\u5B89\u88C5\u7684 plugin.json \u4E0D\u53EF\u6838\u9A8C\uFF0C\u672A\u66F4\u65B0\u3002");
+    if (hasMixedInstall(root)) throw Error(mixedInstallAdvice);
+    verifiedLocalVersion(root);
     return await applyCheckedUpdate(options2, root);
   } finally {
     await release();
@@ -62130,7 +62265,7 @@ async function foregroundJobReply(store, job2, fields2, signal) {
       error: "\u539F\u4EFB\u52A1\u8BB0\u5F55\u5DF2\u53D8\u5316\uFF1B\u672A\u8FD4\u56DE\u65E7\u7ED3\u679C\u3002\u8BF7\u7528\u540C\u4E00 jobId \u6838\u5BF9\uFF0C\u4E0D\u8981\u91CD\u65B0\u63D0\u4EA4\u3002"
     }, [], true);
   const imageBlocks = candidates.filter(({ output: output2 }) => sameVisibleOutput(store, job2, output2, current)).map(({ block }) => block);
-  const reply = jsonTextResult({ ...fields2, job: summarizeJobForModel(current) }, imageBlocks, current.status === "failed");
+  const reply = boundedNativeJobReply({ ...fields2, job: summarizeJobForModel(current) }, imageBlocks, current.status === "failed");
   if (isTerminal2(current.status)) {
     try {
       store.saveJob({ ...current, notifiedAgent: true }, {
@@ -62155,6 +62290,71 @@ function jsonTextResult(payload, extraBlocks = [], isError = false) {
     ...isError ? { isError: true } : {}
   };
 }
+var NATIVE_JOB_REPLY_BUDGET = 900 * 1024;
+var fitsJobReply = (reply) => Buffer.byteLength(JSON.stringify(reply), "utf8") <= NATIVE_JOB_REPLY_BUDGET;
+function boundedNativeJobReply(fields2, blocks = [], isError = false, serialize = jsonTextResult) {
+  const full = serialize(fields2, blocks, isError);
+  if (fitsJobReply(full)) return full;
+  const cap = (value, max2 = 256) => value?.slice(0, max2);
+  const payload = (project) => ({
+    ...fields2,
+    ...fields2.job ? { job: project(fields2.job) } : {},
+    ...fields2.jobs ? { jobs: fields2.jobs.map(project) } : {},
+    jobDetailsTruncated: true,
+    textViewTool: "comfyui_get_job",
+    outputsTool: "comfyui_get_outputs",
+    jobDetailsNextStep: "\u7528\u539F jobId \u8BFB\u53D6 textView \u6587\u5B57\u5206\u9875\u548C\u5F52\u6863\u8F93\u51FA\uFF1B\u4E0D\u8981\u91CD\u65B0\u63D0\u4EA4\u3002"
+  });
+  const compact = payload((job2) => {
+    const { textOutputs, outputs: outputs2, progress, error: error62, submissionIssues, ...rest } = job2;
+    const { nodeStates, ...meter } = progress;
+    return {
+      ...rest,
+      workflowName: cap(rest.workflowName),
+      ...studioTextPreview(textOutputs),
+      outputCount: outputs2.length,
+      progress: { ...meter, label: cap(meter.label), currentNodeTitle: cap(meter.currentNodeTitle) },
+      outputs: outputs2.slice(0, 8).map(({ localPath, ...descriptor }) => descriptor),
+      ...error62 ? { error: { message: cap(error62.message, 1024), nodeId: error62.nodeId, exceptionType: cap(error62.exceptionType) } } : {},
+      ...submissionIssues ? { submissionIssueCount: submissionIssues.length } : {}
+    };
+  });
+  const identity2 = () => payload((job2) => ({
+    id: job2.id,
+    promptId: job2.promptId,
+    workflowId: job2.workflowId,
+    workflowName: cap(job2.workflowName),
+    mode: job2.mode,
+    status: job2.status,
+    submissionStatus: job2.submissionStatus,
+    origin: job2.origin,
+    evidence: job2.evidence,
+    resolution: job2.resolution,
+    nextStep: job2.nextStep,
+    pendingTerminalOutputs: job2.pendingTerminalOutputs,
+    notificationDelivery: job2.notificationDelivery,
+    progress: {
+      label: job2.status,
+      percent: job2.progress.percent,
+      isDeterminate: job2.progress.isDeterminate,
+      step: job2.progress.step,
+      maxSteps: job2.progress.maxSteps
+    },
+    outputCount: job2.outputs.length,
+    textOutputCount: job2.textOutputs?.length ?? 0,
+    createdAt: job2.createdAt,
+    startedAt: job2.startedAt,
+    completedAt: job2.completedAt,
+    durationMs: job2.durationMs
+  }));
+  const render = (data, count) => serialize(count === blocks.length ? data : { ...data, inlineImagesOmitted: blocks.length - count, inlineImagesTool: "comfyui_get_outputs" }, blocks.slice(0, count), isError);
+  const body = fitsJobReply(render(compact, 0)) ? compact : identity2();
+  for (let count = blocks.length; count > 0; count--) {
+    const reply = render(body, count);
+    if (fitsJobReply(reply)) return reply;
+  }
+  return render(body, 0);
+}
 function queueControlResult(fields2, receipt) {
   const { requestStatus, verificationStatus, diagnostic, ...detail } = receipt;
   const refused = requestStatus === "not_sent" || requestStatus === "rejected";
@@ -62173,7 +62373,8 @@ function queueControlResult(fields2, receipt) {
     message,
     ...refused ? { error: message } : {}
   };
-  return { ...jsonTextResult(payload, [], refused), structuredContent: payload };
+  const format = (data, _blocks, error62) => ({ ...jsonTextResult(data, [], error62), structuredContent: data });
+  return fields2.job ? boundedNativeJobReply(payload, [], refused, format) : format(payload, [], refused);
 }
 function parseWorkflowInput(input2) {
   if (typeof input2 === "string") {
@@ -64286,7 +64487,7 @@ function registerComfyTools(server, ctx) {
           const records = evidence.filter((job2) => !!job2);
           const state = submissionState(records, jobIds.length);
           const rejected = !state.submitted && !state.pendingConfirmation && records.some((j) => j.submissionStatus === "rejected");
-          return jsonTextResult({
+          return boundedNativeJobReply({
             replayed: true,
             ...state,
             jobIds,
@@ -64411,7 +64612,7 @@ function registerComfyTools(server, ctx) {
           (/* @__PURE__ */ new Date()).toISOString(),
           context.contextId
         ) : void 0;
-        const interruptedBatch = (knownJobs, index, stopReason, error62) => jsonTextResult({
+        const interruptedBatch = (knownJobs, index, stopReason, error62) => boundedNativeJobReply({
           ...submissionState(knownJobs),
           ...revisionEvidence,
           code: "BATCH_DISPATCH_INTERRUPTED",
@@ -64480,7 +64681,7 @@ function registerComfyTools(server, ctx) {
         if (mode === "async" || count > 1) {
           const anyRejected = submittedJobs.some((j) => j.submissionStatus === "rejected");
           const { submitted, pendingConfirmation } = submissionState(submittedJobs);
-          return jsonTextResult({
+          return boundedNativeJobReply({
             submitted,
             pendingConfirmation,
             ...revisionEvidence,
@@ -64507,7 +64708,7 @@ function registerComfyTools(server, ctx) {
           const timedOut = error62 instanceof JobWaitTimeoutError;
           if (isTerminal2(latest.status))
             return foregroundJobReply(ctx.store, latest, { mode: "sync", timedOut, ...revisionEvidence }, extra.signal);
-          return jsonTextResult({
+          return boundedNativeJobReply({
             mode: latest.status === "unresolved" ? "sync_status_unconfirmed" : timedOut ? "sync_timed_out_still_running" : "sync_wait_unavailable",
             timedOut,
             ...revisionEvidence,
@@ -64588,7 +64789,7 @@ function registerComfyTools(server, ctx) {
         const latest = ctx.store.getJob(jobId);
         if (!latest || !visibleJob(latest)) throw error62;
         if (isTerminal2(latest.status)) return foregroundJobReply(ctx.store, latest, { timedOut: true }, extra.signal);
-        return jsonTextResult({ timedOut: true, job: summarizeJobForModel(latest), nextStep: "\u4FDD\u7559\u539F\u4EFB\u52A1 ID\uFF0C\u7EE7\u7EED\u7B49\u5019\u6216\u6838\u5BF9\uFF1B\u4E0D\u8981\u518D\u6B21\u63D0\u4EA4\u3002" });
+        return boundedNativeJobReply({ timedOut: true, job: summarizeJobForModel(latest), nextStep: "\u4FDD\u7559\u539F\u4EFB\u52A1 ID\uFF0C\u7EE7\u7EED\u7B49\u5019\u6216\u6838\u5BF9\uFF1B\u4E0D\u8981\u518D\u6B21\u63D0\u4EA4\u3002" });
       }
       return foregroundJobReply(ctx.store, done2, { timedOut: false }, extra.signal);
     }
@@ -64642,7 +64843,7 @@ function registerComfyTools(server, ctx) {
       }
       const job2 = read2(), revision = job2.revision ?? 0;
       const fields2 = { ws: ctx.ws.getStatus(), revision, changed: revision !== last };
-      const fits = (reply) => Buffer.byteLength(JSON.stringify(reply), "utf8") <= 900 * 1024;
+      const fits = fitsJobReply;
       const full = jsonTextResult({ job: summarizeJobForModel(job2, includePreview), ...fields2 });
       if (fits(full)) return full;
       const omitted = includePreview && job2.preview ? { previewUnavailable: true, previewTool: "comfyui_get_preview", previewReason: "output_budget" } : {};
@@ -64706,7 +64907,7 @@ function registerComfyTools(server, ctx) {
       const presented = { ...summarizeJobForModel(job2), paramsUsed: compactDetailParams(job2.paramsUsed) };
       const issuer = callScope()?.retrySourceRevision;
       const retrySourceRevision = issuer && hasRetrySource(job2) ? await issuer(job2).catch(() => void 0) : void 0;
-      return jsonTextResult({ job: presented, ...readback ? { readback } : {}, ...retrySourceRevision ? { retrySourceRevision } : {} });
+      return boundedNativeJobReply({ job: presented, ...readback ? { readback } : {}, ...retrySourceRevision ? { retrySourceRevision } : {} });
     }
   );
   server.registerTool(
@@ -64871,7 +65072,7 @@ function registerComfyTools(server, ctx) {
           { signal: extra.signal, stillSelected }
         );
         if (!stillSelected()) throw new ExternalAttachSelectionError(job2.id);
-        return jsonTextResult({ job: summarizeJobForModel(job2) });
+        return boundedNativeJobReply({ job: summarizeJobForModel(job2) });
       } catch (error62) {
         if (error62 instanceof ExternalAttachSelectionError) {
           if (error62.associatedJobId) return jsonTextResult({
@@ -66185,7 +66386,7 @@ function combinedRegistry(server, broker, ctx) {
             e.signal.throwIfAborted();
             if (qualify) job2.workflowId = "native:" + workflowId;
           }
-          return text2({
+          return boundedNativeJobReply({
             found: true,
             jobIds: r.jobIds,
             job: job2,
@@ -66197,7 +66398,7 @@ function combinedRegistry(server, broker, ctx) {
               nextStep: "\u4EC5\u4E3A\u672C\u5730\u4FDD\u7559\u8BB0\u5F55\uFF0C\u4E0D\u662F\u5B9E\u65F6\u961F\u5217\u3002reservation_only \u6216 unconfirmed \u4E0D\u80FD\u8BC1\u660E\u672A\u63D0\u4EA4\uFF1B\u8BF7\u4FDD\u7559\u539F\u952E\u548C\u4EFB\u52A1 ID\uFF0C\u4E0D\u8981\u81EA\u52A8\u91CD\u8DD1\u3002"
             } : {},
             ...partial2
-          });
+          }, [], false, (data) => text2(data));
         }
         if (legacyUnavailable) return text2({
           code: "SUBMISSION_LOOKUP_INCOMPLETE",
@@ -66397,7 +66598,7 @@ function combinedRegistry(server, broker, ctx) {
             ctx.store.syncIfModifiedExternally();
             const stored = ctx.store.getJob(jobIds[0]), j = stored && visibleJob(stored) ? stored : void 0;
             const rejected = j?.submissionStatus === "rejected";
-            return text2({ ok: !rejected, replayed: true, jobIds, ...submissionState(j ? [j] : [], 1), job: j ? summarizeJobForModel(j) : void 0 }, rejected);
+            return boundedNativeJobReply({ ok: !rejected, replayed: true, jobIds, ...submissionState(j ? [j] : [], 1), job: j ? summarizeJobForModel(j) : void 0 }, [], rejected, (data, _blocks, error62) => text2(data, error62));
           };
           if (key3) {
             const existing = await replaySubmission(root, scope.contextId, key3, request, 1);
@@ -66458,7 +66659,7 @@ function combinedRegistry(server, broker, ctx) {
               beforeDispatch: check2,
               verifySource
             });
-            return text2({ ok: job2.submissionStatus !== "rejected", job: summarizeJobForModel(job2), jobIds: [job2.id], ...submissionState([job2]) }, job2.submissionStatus === "rejected");
+            return boundedNativeJobReply({ ok: job2.submissionStatus !== "rejected", job: summarizeJobForModel(job2), jobIds: [job2.id], ...submissionState([job2]) }, [], job2.submissionStatus === "rejected", (data, _blocks, error62) => text2(data, error62));
           } catch (error62) {
             if (error62 instanceof RetrySourceChanged && !e.signal.aborted) return text2({
               ok: false,

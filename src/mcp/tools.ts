@@ -11,6 +11,7 @@ import {
   RESOURCE_URI_META_KEY,
 } from "@modelcontextprotocol/ext-apps/server";
 import type { McpServer, ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { CallToolResult, ImageContent } from "@modelcontextprotocol/sdk/types.js";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -480,7 +481,7 @@ async function foregroundJobReply(store:PluginStore, job:ComfyJob, fields:Record
     return jsonTextResult({...fields,jobId:job.id,code:"JOB_READBACK_CHANGED",
       error:"原任务记录已变化；未返回旧结果。请用同一 jobId 核对，不要重新提交。"},[],true);
   const imageBlocks=candidates.filter(({output})=>sameVisibleOutput(store,job,output,current)).map(({block})=>block);
-  const reply=jsonTextResult({...fields,job:summarizeJobForModel(current)},imageBlocks,current.status==="failed");
+  const reply=boundedNativeJobReply({...fields,job:summarizeJobForModel(current)},imageBlocks,current.status==="failed");
   // A canceled caller cannot receive this output. Leave its separate Sidecar
   // notice eligible if the caller vanished during optional media readback.
   if(isTerminal(current.status)){
@@ -508,9 +509,61 @@ function jsonTextResult(payload: unknown, extraBlocks: Array<any> = [], isError 
   };
 }
 
+type ModelJob = ReturnType<typeof summarizeJobForModel> & { paramsUsed?: Record<string,unknown> };
+const NATIVE_JOB_REPLY_BUDGET = 900 * 1024; // Leave room for the host's JSON-RPC envelope.
+const fitsJobReply=(reply:CallToolResult) => Buffer.byteLength(JSON.stringify(reply),"utf8")<=NATIVE_JOB_REPLY_BUDGET;
+
+/** Completion and lost-reply recovery are control receipts. Never let the
+ * optional embedded artifacts crowd out job IDs or dispatch/status evidence. */
+export function boundedNativeJobReply(
+  fields: Record<string,unknown> & { job?: ModelJob; jobs?: ModelJob[] },
+  blocks: ImageContent[] = [], isError = false,
+  serialize: (payload:Record<string,unknown>,blocks:ImageContent[],isError:boolean)=>CallToolResult = jsonTextResult,
+) {
+  const full=serialize(fields,blocks,isError);
+  if(fitsJobReply(full))return full;
+  const cap=(value?:string,max=256)=>value?.slice(0,max);
+  const payload=(project:(job:ModelJob)=>Record<string,unknown>)=>({
+    ...fields,
+    ...(fields.job ? {job:project(fields.job)} : {}),
+    ...(fields.jobs ? {jobs:fields.jobs.map(project)} : {}),
+    jobDetailsTruncated:true,textViewTool:"comfyui_get_job",outputsTool:"comfyui_get_outputs",
+    jobDetailsNextStep:"用原 jobId 读取 textView 文字分页和归档输出；不要重新提交。",
+  });
+  const compact=payload(job=>{
+    const {textOutputs,outputs,progress,error,submissionIssues,...rest}=job;
+    const {nodeStates,...meter}=progress;
+    return {...rest,
+      workflowName:cap(rest.workflowName), ...studioTextPreview(textOutputs), outputCount:outputs.length,
+      progress:{...meter,label:cap(meter.label),currentNodeTitle:cap(meter.currentNodeTitle)},
+      outputs:outputs.slice(0,8).map(({localPath,...descriptor})=>descriptor),
+      ...(error ? {error:{message:cap(error.message,1024),nodeId:error.nodeId,exceptionType:cap(error.exceptionType)}} : {}),
+      ...(submissionIssues ? {submissionIssueCount:submissionIssues.length} : {}),
+    };
+  });
+  const identity=()=>payload(job=>({
+    id:job.id,promptId:job.promptId,workflowId:job.workflowId,workflowName:cap(job.workflowName),
+    mode:job.mode,status:job.status,submissionStatus:job.submissionStatus,origin:job.origin,
+    evidence:job.evidence,resolution:job.resolution,nextStep:job.nextStep,
+    pendingTerminalOutputs:job.pendingTerminalOutputs,notificationDelivery:job.notificationDelivery,
+    progress:{label:job.status,percent:job.progress.percent,isDeterminate:job.progress.isDeterminate,
+      step:job.progress.step,maxSteps:job.progress.maxSteps},
+    outputCount:job.outputs.length,textOutputCount:job.textOutputs?.length??0,
+    createdAt:job.createdAt,startedAt:job.startedAt,completedAt:job.completedAt,durationMs:job.durationMs,
+  }));
+  const render=(data:Record<string,unknown>,count:number)=>serialize(count===blocks.length?data:
+    {...data,inlineImagesOmitted:blocks.length-count,inlineImagesTool:"comfyui_get_outputs"},blocks.slice(0,count),isError);
+  const body=fitsJobReply(render(compact,0))?compact:identity();
+  for(let count=blocks.length;count>0;count--){
+    const reply=render(body,count);
+    if(fitsJobReply(reply))return reply;
+  }
+  return render(body,0);
+}
+
 // An accepted write with a lost readback must not look like permission to resend.
 // Machine callers can distinguish acknowledgment from an independently observed outcome.
-function queueControlResult(fields: Record<string, unknown>, receipt: {
+function queueControlResult(fields: Record<string, unknown> & {job?:ModelJob}, receipt: {
   requestStatus: string; verificationStatus: string; reason: string;
   diagnostic?: { phase: string; httpStatus?: number; message?: string };
 }) {
@@ -526,7 +579,8 @@ function queueControlResult(fields: Record<string, unknown>, receipt: {
   const payload = { ...fields, ok, receipt: { ...detail, requestStatus, verificationStatus,
     ...(diagnostic ? { diagnostic: { phase: diagnostic.phase, ...(diagnostic.httpStatus === undefined ? {} : {httpStatus:diagnostic.httpStatus}) } } : {}) },
     message, ...(refused ? { error:message } : {}) };
-  return { ...jsonTextResult(payload, [], refused), structuredContent: payload };
+  const format=(data:Record<string,unknown>,_blocks:ImageContent[],error:boolean)=>({ ...jsonTextResult(data, [], error), structuredContent: data });
+  return fields.job ? boundedNativeJobReply(payload,[],refused,format) : format(payload,[],refused);
 }
 
 function parseWorkflowInput(input: string | Record<string, unknown>): Record<string, any> {
@@ -2612,7 +2666,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           const records = evidence.filter((job): job is ComfyJob => !!job);
           const state = submissionState(records, jobIds.length);
           const rejected = !state.submitted && !state.pendingConfirmation && records.some(j => j.submissionStatus === "rejected");
-          return jsonTextResult({replayed:true,...state,jobIds,...revisionEvidence,
+          return boundedNativeJobReply({replayed:true,...state,jobIds,...revisionEvidence,
             job:evidence[0] ? summarizeJobForModel(evidence[0]):undefined,jobs:records.map(j=>summarizeJobForModel(j)),
             ...(jobIds.length > 1 ? { batchCount:jobIds.length,entries:localReservationEntries(jobIds,evidence),entryEvidence:"local_records_only" } : {}),
             nextStep:rejected ? "未重新提交；请查看原任务的节点错误。" :
@@ -2738,7 +2792,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           ctx.store.getNotificationEpoch(), conversationId, new Date().toISOString(), context.contextId) : undefined;
 
         const interruptedBatch = (knownJobs: ComfyJob[], index: number,
-          stopReason: "dispatch_interrupted" | "prompt_rejected" | "prompt_unconfirmed", error: string) => jsonTextResult({
+          stopReason: "dispatch_interrupted" | "prompt_rejected" | "prompt_unconfirmed", error: string) => boundedNativeJobReply({
           ...submissionState(knownJobs), ...revisionEvidence,
           code: "BATCH_DISPATCH_INTERRUPTED", stopReason, batchCount: count,
           failedBatchIndex: index, remainingUnattempted: count - index - 1,
@@ -2798,7 +2852,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         if (mode === "async" || count > 1) {
           const anyRejected = submittedJobs.some(j => j.submissionStatus === "rejected");
           const {submitted,pendingConfirmation} = submissionState(submittedJobs);
-          return jsonTextResult({
+          return boundedNativeJobReply({
             submitted, pendingConfirmation,...revisionEvidence,
             mode: count > 1 ? "async_batch" : "async",
             batchCount: count,
@@ -2826,7 +2880,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           const timedOut=error instanceof JobWaitTimeoutError;
           if(isTerminal(latest.status))
             return foregroundJobReply(ctx.store,latest,{mode:"sync",timedOut,...revisionEvidence},extra.signal);
-          return jsonTextResult({
+          return boundedNativeJobReply({
             mode: latest.status === "unresolved" ? "sync_status_unconfirmed"
               : timedOut ? "sync_timed_out_still_running" : "sync_wait_unavailable",
             timedOut,...revisionEvidence,
@@ -2897,7 +2951,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         ctx.store.syncIfModifiedExternally();const latest=ctx.store.getJob(jobId);
         if(!latest||!visibleJob(latest))throw error;
         if(isTerminal(latest.status))return foregroundJobReply(ctx.store,latest,{timedOut:true},extra.signal);
-        return jsonTextResult({timedOut:true,job:summarizeJobForModel(latest),nextStep:"保留原任务 ID，继续等候或核对；不要再次提交。"});
+        return boundedNativeJobReply({timedOut:true,job:summarizeJobForModel(latest),nextStep:"保留原任务 ID，继续等候或核对；不要再次提交。"});
       }
       return foregroundJobReply(ctx.store,done,{timedOut:false},extra.signal);
     },
@@ -2936,7 +2990,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       }
       const job=read(),revision=job.revision??0;
       const fields={ws:ctx.ws.getStatus(),revision,changed:revision!==last};
-      const fits=(reply:ReturnType<typeof jsonTextResult>)=>Buffer.byteLength(JSON.stringify(reply),'utf8')<=900*1024;
+      const fits=fitsJobReply;
       const full=jsonTextResult({job:summarizeJobForModel(job,includePreview),...fields});
       if(fits(full))return full;
       const omitted=includePreview&&job.preview ? {previewUnavailable:true,previewTool:"comfyui_get_preview",previewReason:"output_budget"} : {};
@@ -2989,7 +3043,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       // a failure (for example if its local signing seed is unavailable).
       const issuer=callScope()?.retrySourceRevision;
       const retrySourceRevision=issuer&&hasRetrySource(job)?await issuer(job).catch(()=>undefined):undefined;
-      return jsonTextResult({job:presented,...(readback?{readback}:{}),...(retrySourceRevision?{retrySourceRevision}:{})});
+      return boundedNativeJobReply({job:presented,...(readback?{readback}:{}),...(retrySourceRevision?{retrySourceRevision}:{})});
     },
   );
 
@@ -3132,7 +3186,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         const job = await ctx.jobManager.attachExternalJob(promptId, scope.contextId, name,
           {signal:extra.signal,stillSelected});
         if(!stillSelected())throw new ExternalAttachSelectionError(job.id);
-        return jsonTextResult({ job: summarizeJobForModel(job) });
+        return boundedNativeJobReply({ job: summarizeJobForModel(job) });
       } catch(error) {
         if(error instanceof ExternalAttachSelectionError) {
           if(error.associatedJobId)return jsonTextResult({code:"QUEUE_ATTACH_READBACK_CHANGED",attached:true,
