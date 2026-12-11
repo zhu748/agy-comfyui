@@ -137,10 +137,10 @@ function evaluateHookPayload(input, dataDir = resolveDataDir()) {
   const event = input.hookEventName;
   if (event === "PreToolUse") {
     const text = JSON.stringify(input.toolCall?.args || input.toolInput || {});
-    if (/127\.0\.0\.1|localhost|\[::1\]/i.test(text) && /\/(history|queue|prompt)/i.test(text) && /sleep|curl|Invoke-RestMethod|wget|requests\.get/i.test(text)) {
+    if (/127\.0\.0\.1|localhost|\[::1\]/i.test(text) && /\/(history|queue|prompt)/i.test(text) && /sleep|curl|Invoke-RestMethod|wget|requests\.get|urlopen/i.test(text)) {
       return {
         decision: "allow",
-        reason: "[ComfyUI Studio] \u6B64\u7EC8\u7AEF\u68C0\u67E5\u4E0D\u4F1A\u88AB\u963B\u6B62\uFF0C\u4F46\u8BF7\u6539\u7528 comfyui_wait_job \u63A5\u6536 WebSocket \u8FDB\u5EA6\uFF0C\u65E0\u9700\u5FAA\u73AF\u8F6E\u8BE2\u3002"
+        reason: "[ComfyUI Studio] \u8981\u5728\u5BF9\u8BDD\u67E5\u770B\u8FDB\u5EA6\uFF0C\u8BF7\u5BF9\u5DF2\u6709 jobId \u8C03\u7528 comfyui_wait_job\u3002\u65B0\u7684\u751F\u6210\u8BF7\u7528 comfyui_run_workflow(mode: 'async') \u63D0\u4EA4\u4E00\u6B21\uFF0C\u7EC8\u7AEF\u8F6E\u8BE2\u4E0D\u4F1A\u521B\u5EFA\u63D2\u4EF6\u8FDB\u5EA6\u5361\u3002"
       };
     }
     return { decision: "allow" };

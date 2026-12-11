@@ -1,0 +1,16 @@
+{
+  "1": {"class_type":"LoadImage","inputs":{"image":"SELECT_SOURCE_IMAGE.png"}},
+  "2": {"class_type":"ImageCrop","inputs":{"image":["14",0],"x":0,"y":0,"width":384,"height":384}},
+  "3": {"class_type":"ImageScale","inputs":{"image":["2",0],"upscale_method":"lanczos","width":768,"height":768,"crop":"disabled"}},
+  "4": {"class_type":"CheckpointLoaderSimple","inputs":{"ckpt_name":"SELECT_YOUR_LOCAL_CHECKPOINT.safetensors"}},
+  "5": {"class_type":"CLIPTextEncode","inputs":{"clip":["4",1],"text":"restore natural detail, preserve the identity, lighting and colors of the source image"}},
+  "6": {"class_type":"CLIPTextEncode","inputs":{"clip":["4",1],"text":"distorted features, harsh seams, oversharpened texture"}},
+  "7": {"class_type":"VAEEncode","inputs":{"pixels":["3",0],"vae":["4",2]}},
+  "8": {"class_type":"KSampler","inputs":{"model":["4",0],"seed":42,"steps":20,"cfg":5.5,"sampler_name":"euler","scheduler":"normal","positive":["5",0],"negative":["6",0],"latent_image":["7",0],"denoise":0.32}},
+  "9": {"class_type":"VAEDecode","inputs":{"samples":["8",0],"vae":["4",2]}},
+  "10": {"class_type":"ImageScale","inputs":{"image":["9",0],"upscale_method":"lanczos","width":384,"height":384,"crop":"disabled"}},
+  "11": {"class_type":"LoadImageMask","inputs":{"image":"06-region-mask.png","channel":"red"}},
+  "12": {"class_type":"ImageCompositeMasked","inputs":{"destination":["14",0],"source":["10",0],"mask":["11",0],"x":0,"y":0,"resize_source":false}},
+  "13": {"class_type":"SaveImage","inputs":{"images":["12",0],"filename_prefix":"agy-studio/region-repair"}},
+  "14": {"class_type":"ImageScaleBy","inputs":{"image":["1",0],"upscale_method":"lanczos","scale_by":1.0}}
+}

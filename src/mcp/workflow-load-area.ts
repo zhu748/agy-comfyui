@@ -12,6 +12,12 @@ export type LocalMedia = { relativePath: string; mime: string };
 type LocalFile = { path: string; stamp: string; media: LocalMedia };
 type LoadPlan = { key: string; value: string; file?: LocalFile };
 
+export class LoadAreaReferenceConflict extends Error {
+  constructor() {
+    super("设备给不同的媒体来源返回了相同的输入引用。未提交工作流，请为来源使用不同的文件名。");
+  }
+}
+
 export function planLoadArea(
   store: PluginStore, base: Record<string, any>, specs: readonly WorkflowParamSpec[],
   requested?: Record<string, string>, retained?: Record<string, unknown>,
@@ -70,6 +76,13 @@ export async function uploadLoadArea(
   check: () => void, beforeUpload: () => void, signal: AbortSignal,
 ) {
   const uploadedFiles = new Map<LocalFile, string>();
+  // Windows can resolve case aliases and both path separators to the same
+  // input. One receipt must never bind two different sources in this run.
+  const inputIdentity = (name: string) => {
+    const normalized = name.replaceAll("\\", "/");
+    return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+  };
+  const references = new Set(plan.items.filter(item => !item.file).map(item => inputIdentity(item.value)));
   const mapped: Record<string, string> = Object.create(null);
   for (const { key, value, file } of plan.items) {
     if (!file) {
@@ -79,12 +92,15 @@ export async function uploadLoadArea(
     let reference = uploadedFiles.get(file);
     if (reference === undefined) {
       check();
-      const { bytes } = readNativeUpload(store, file.path, MAX_LOCAL_LOAD_BYTES, file.stamp);
+      const { bytes } = await readNativeUpload(store, file.path, MAX_LOCAL_LOAD_BYTES, {expectedStamp:file.stamp,signal});
       check();
       const uploaded = await client.uploadMedia(bytes, file.media.relativePath, {
         type: "input", overwrite: false, studioScope: scope, signal, beforeDispatch: beforeUpload,
       });
       reference = uploaded.subfolder ? uploaded.subfolder + "/" + uploaded.name : uploaded.name;
+      const identity = inputIdentity(reference);
+      if (references.has(identity)) throw new LoadAreaReferenceConflict();
+      references.add(identity);
       uploadedFiles.set(file, reference);
     }
     mapped[key] = reference;

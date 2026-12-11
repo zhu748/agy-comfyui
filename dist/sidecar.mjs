@@ -57,54 +57,54 @@ var require_polyfills = __commonJS({
     }
     var chdir;
     module.exports = patch;
-    function patch(fs16) {
+    function patch(fs17) {
       if (constants3.hasOwnProperty("O_SYMLINK") && process.version.match(/^v0\.6\.[0-2]|^v0\.5\./)) {
-        patchLchmod(fs16);
+        patchLchmod(fs17);
       }
-      if (!fs16.lutimes) {
-        patchLutimes(fs16);
+      if (!fs17.lutimes) {
+        patchLutimes(fs17);
       }
-      fs16.chown = chownFix(fs16.chown);
-      fs16.fchown = chownFix(fs16.fchown);
-      fs16.lchown = chownFix(fs16.lchown);
-      fs16.chmod = chmodFix(fs16.chmod);
-      fs16.fchmod = chmodFix(fs16.fchmod);
-      fs16.lchmod = chmodFix(fs16.lchmod);
-      fs16.chownSync = chownFixSync(fs16.chownSync);
-      fs16.fchownSync = chownFixSync(fs16.fchownSync);
-      fs16.lchownSync = chownFixSync(fs16.lchownSync);
-      fs16.chmodSync = chmodFixSync(fs16.chmodSync);
-      fs16.fchmodSync = chmodFixSync(fs16.fchmodSync);
-      fs16.lchmodSync = chmodFixSync(fs16.lchmodSync);
-      fs16.stat = statFix(fs16.stat);
-      fs16.fstat = statFix(fs16.fstat);
-      fs16.lstat = statFix(fs16.lstat);
-      fs16.statSync = statFixSync(fs16.statSync);
-      fs16.fstatSync = statFixSync(fs16.fstatSync);
-      fs16.lstatSync = statFixSync(fs16.lstatSync);
-      if (fs16.chmod && !fs16.lchmod) {
-        fs16.lchmod = function(path16, mode, cb) {
+      fs17.chown = chownFix(fs17.chown);
+      fs17.fchown = chownFix(fs17.fchown);
+      fs17.lchown = chownFix(fs17.lchown);
+      fs17.chmod = chmodFix(fs17.chmod);
+      fs17.fchmod = chmodFix(fs17.fchmod);
+      fs17.lchmod = chmodFix(fs17.lchmod);
+      fs17.chownSync = chownFixSync(fs17.chownSync);
+      fs17.fchownSync = chownFixSync(fs17.fchownSync);
+      fs17.lchownSync = chownFixSync(fs17.lchownSync);
+      fs17.chmodSync = chmodFixSync(fs17.chmodSync);
+      fs17.fchmodSync = chmodFixSync(fs17.fchmodSync);
+      fs17.lchmodSync = chmodFixSync(fs17.lchmodSync);
+      fs17.stat = statFix(fs17.stat);
+      fs17.fstat = statFix(fs17.fstat);
+      fs17.lstat = statFix(fs17.lstat);
+      fs17.statSync = statFixSync(fs17.statSync);
+      fs17.fstatSync = statFixSync(fs17.fstatSync);
+      fs17.lstatSync = statFixSync(fs17.lstatSync);
+      if (fs17.chmod && !fs17.lchmod) {
+        fs17.lchmod = function(path16, mode, cb) {
           if (cb) process.nextTick(cb);
         };
-        fs16.lchmodSync = function() {
+        fs17.lchmodSync = function() {
         };
       }
-      if (fs16.chown && !fs16.lchown) {
-        fs16.lchown = function(path16, uid, gid, cb) {
+      if (fs17.chown && !fs17.lchown) {
+        fs17.lchown = function(path16, uid, gid, cb) {
           if (cb) process.nextTick(cb);
         };
-        fs16.lchownSync = function() {
+        fs17.lchownSync = function() {
         };
       }
       if (platform === "win32") {
-        fs16.rename = typeof fs16.rename !== "function" ? fs16.rename : (function(fs$rename) {
+        fs17.rename = typeof fs17.rename !== "function" ? fs17.rename : (function(fs$rename) {
           function rename2(from, to, cb) {
             var start = Date.now();
             var backoff = 0;
             fs$rename(from, to, function CB(er) {
               if (er && (er.code === "EACCES" || er.code === "EPERM" || er.code === "EBUSY") && Date.now() - start < 6e4) {
                 setTimeout(function() {
-                  fs16.stat(to, function(stater, st) {
+                  fs17.stat(to, function(stater, st) {
                     if (stater && stater.code === "ENOENT")
                       fs$rename(from, to, CB);
                     else
@@ -120,9 +120,9 @@ var require_polyfills = __commonJS({
           }
           if (Object.setPrototypeOf) Object.setPrototypeOf(rename2, fs$rename);
           return rename2;
-        })(fs16.rename);
+        })(fs17.rename);
       }
-      fs16.read = typeof fs16.read !== "function" ? fs16.read : (function(fs$read) {
+      fs17.read = typeof fs17.read !== "function" ? fs17.read : (function(fs$read) {
         function read(fd, buffer, offset, length, position, callback_) {
           var callback;
           if (callback_ && typeof callback_ === "function") {
@@ -130,22 +130,22 @@ var require_polyfills = __commonJS({
             callback = function(er, _, __) {
               if (er && er.code === "EAGAIN" && eagCounter < 10) {
                 eagCounter++;
-                return fs$read.call(fs16, fd, buffer, offset, length, position, callback);
+                return fs$read.call(fs17, fd, buffer, offset, length, position, callback);
               }
               callback_.apply(this, arguments);
             };
           }
-          return fs$read.call(fs16, fd, buffer, offset, length, position, callback);
+          return fs$read.call(fs17, fd, buffer, offset, length, position, callback);
         }
         if (Object.setPrototypeOf) Object.setPrototypeOf(read, fs$read);
         return read;
-      })(fs16.read);
-      fs16.readSync = typeof fs16.readSync !== "function" ? fs16.readSync : /* @__PURE__ */ (function(fs$readSync) {
+      })(fs17.read);
+      fs17.readSync = typeof fs17.readSync !== "function" ? fs17.readSync : /* @__PURE__ */ (function(fs$readSync) {
         return function(fd, buffer, offset, length, position) {
           var eagCounter = 0;
           while (true) {
             try {
-              return fs$readSync.call(fs16, fd, buffer, offset, length, position);
+              return fs$readSync.call(fs17, fd, buffer, offset, length, position);
             } catch (er) {
               if (er.code === "EAGAIN" && eagCounter < 10) {
                 eagCounter++;
@@ -155,10 +155,10 @@ var require_polyfills = __commonJS({
             }
           }
         };
-      })(fs16.readSync);
-      function patchLchmod(fs17) {
-        fs17.lchmod = function(path16, mode, callback) {
-          fs17.open(
+      })(fs17.readSync);
+      function patchLchmod(fs18) {
+        fs18.lchmod = function(path16, mode, callback) {
+          fs18.open(
             path16,
             constants3.O_WRONLY | constants3.O_SYMLINK,
             mode,
@@ -167,80 +167,80 @@ var require_polyfills = __commonJS({
                 if (callback) callback(err);
                 return;
               }
-              fs17.fchmod(fd, mode, function(err2) {
-                fs17.close(fd, function(err22) {
+              fs18.fchmod(fd, mode, function(err2) {
+                fs18.close(fd, function(err22) {
                   if (callback) callback(err2 || err22);
                 });
               });
             }
           );
         };
-        fs17.lchmodSync = function(path16, mode) {
-          var fd = fs17.openSync(path16, constants3.O_WRONLY | constants3.O_SYMLINK, mode);
+        fs18.lchmodSync = function(path16, mode) {
+          var fd = fs18.openSync(path16, constants3.O_WRONLY | constants3.O_SYMLINK, mode);
           var threw = true;
           var ret;
           try {
-            ret = fs17.fchmodSync(fd, mode);
+            ret = fs18.fchmodSync(fd, mode);
             threw = false;
           } finally {
             if (threw) {
               try {
-                fs17.closeSync(fd);
+                fs18.closeSync(fd);
               } catch (er) {
               }
             } else {
-              fs17.closeSync(fd);
+              fs18.closeSync(fd);
             }
           }
           return ret;
         };
       }
-      function patchLutimes(fs17) {
-        if (constants3.hasOwnProperty("O_SYMLINK") && fs17.futimes) {
-          fs17.lutimes = function(path16, at, mt, cb) {
-            fs17.open(path16, constants3.O_SYMLINK, function(er, fd) {
+      function patchLutimes(fs18) {
+        if (constants3.hasOwnProperty("O_SYMLINK") && fs18.futimes) {
+          fs18.lutimes = function(path16, at, mt, cb) {
+            fs18.open(path16, constants3.O_SYMLINK, function(er, fd) {
               if (er) {
                 if (cb) cb(er);
                 return;
               }
-              fs17.futimes(fd, at, mt, function(er2) {
-                fs17.close(fd, function(er22) {
+              fs18.futimes(fd, at, mt, function(er2) {
+                fs18.close(fd, function(er22) {
                   if (cb) cb(er2 || er22);
                 });
               });
             });
           };
-          fs17.lutimesSync = function(path16, at, mt) {
-            var fd = fs17.openSync(path16, constants3.O_SYMLINK);
+          fs18.lutimesSync = function(path16, at, mt) {
+            var fd = fs18.openSync(path16, constants3.O_SYMLINK);
             var ret;
             var threw = true;
             try {
-              ret = fs17.futimesSync(fd, at, mt);
+              ret = fs18.futimesSync(fd, at, mt);
               threw = false;
             } finally {
               if (threw) {
                 try {
-                  fs17.closeSync(fd);
+                  fs18.closeSync(fd);
                 } catch (er) {
                 }
               } else {
-                fs17.closeSync(fd);
+                fs18.closeSync(fd);
               }
             }
             return ret;
           };
-        } else if (fs17.futimes) {
-          fs17.lutimes = function(_a, _b, _c, cb) {
+        } else if (fs18.futimes) {
+          fs18.lutimes = function(_a, _b, _c, cb) {
             if (cb) process.nextTick(cb);
           };
-          fs17.lutimesSync = function() {
+          fs18.lutimesSync = function() {
           };
         }
       }
       function chmodFix(orig) {
         if (!orig) return orig;
         return function(target, mode, cb) {
-          return orig.call(fs16, target, mode, function(er) {
+          return orig.call(fs17, target, mode, function(er) {
             if (chownErOk(er)) er = null;
             if (cb) cb.apply(this, arguments);
           });
@@ -250,7 +250,7 @@ var require_polyfills = __commonJS({
         if (!orig) return orig;
         return function(target, mode) {
           try {
-            return orig.call(fs16, target, mode);
+            return orig.call(fs17, target, mode);
           } catch (er) {
             if (!chownErOk(er)) throw er;
           }
@@ -259,7 +259,7 @@ var require_polyfills = __commonJS({
       function chownFix(orig) {
         if (!orig) return orig;
         return function(target, uid, gid, cb) {
-          return orig.call(fs16, target, uid, gid, function(er) {
+          return orig.call(fs17, target, uid, gid, function(er) {
             if (chownErOk(er)) er = null;
             if (cb) cb.apply(this, arguments);
           });
@@ -269,7 +269,7 @@ var require_polyfills = __commonJS({
         if (!orig) return orig;
         return function(target, uid, gid) {
           try {
-            return orig.call(fs16, target, uid, gid);
+            return orig.call(fs17, target, uid, gid);
           } catch (er) {
             if (!chownErOk(er)) throw er;
           }
@@ -289,13 +289,13 @@ var require_polyfills = __commonJS({
             }
             if (cb) cb.apply(this, arguments);
           }
-          return options ? orig.call(fs16, target, options, callback) : orig.call(fs16, target, callback);
+          return options ? orig.call(fs17, target, options, callback) : orig.call(fs17, target, callback);
         };
       }
       function statFixSync(orig) {
         if (!orig) return orig;
         return function(target, options) {
-          var stats = options ? orig.call(fs16, target, options) : orig.call(fs16, target);
+          var stats = options ? orig.call(fs17, target, options) : orig.call(fs17, target);
           if (stats) {
             if (stats.uid < 0) stats.uid += 4294967296;
             if (stats.gid < 0) stats.gid += 4294967296;
@@ -324,7 +324,7 @@ var require_legacy_streams = __commonJS({
   "node_modules/graceful-fs/legacy-streams.js"(exports, module) {
     var Stream = __require("stream").Stream;
     module.exports = legacy;
-    function legacy(fs16) {
+    function legacy(fs17) {
       return {
         ReadStream,
         WriteStream
@@ -367,7 +367,7 @@ var require_legacy_streams = __commonJS({
           });
           return;
         }
-        fs16.open(this.path, this.flags, this.mode, function(err, fd) {
+        fs17.open(this.path, this.flags, this.mode, function(err, fd) {
           if (err) {
             self.emit("error", err);
             self.readable = false;
@@ -406,7 +406,7 @@ var require_legacy_streams = __commonJS({
         this.busy = false;
         this._queue = [];
         if (this.fd === null) {
-          this._open = fs16.open;
+          this._open = fs17.open;
           this._queue.push([this._open, this.path, this.flags, this.mode, void 0]);
           this.flush();
         }
@@ -441,7 +441,7 @@ var require_clone = __commonJS({
 // node_modules/graceful-fs/graceful-fs.js
 var require_graceful_fs = __commonJS({
   "node_modules/graceful-fs/graceful-fs.js"(exports, module) {
-    var fs16 = __require("fs");
+    var fs17 = __require("fs");
     var polyfills = require_polyfills();
     var legacy = require_legacy_streams();
     var clone2 = require_clone();
@@ -473,12 +473,12 @@ var require_graceful_fs = __commonJS({
         m = "GFS4: " + m.split(/\n/).join("\nGFS4: ");
         console.error(m);
       };
-    if (!fs16[gracefulQueue]) {
+    if (!fs17[gracefulQueue]) {
       queue = global[gracefulQueue] || [];
-      publishQueue(fs16, queue);
-      fs16.close = (function(fs$close) {
+      publishQueue(fs17, queue);
+      fs17.close = (function(fs$close) {
         function close(fd, cb) {
-          return fs$close.call(fs16, fd, function(err) {
+          return fs$close.call(fs17, fd, function(err) {
             if (!err) {
               resetQueue();
             }
@@ -490,40 +490,40 @@ var require_graceful_fs = __commonJS({
           value: fs$close
         });
         return close;
-      })(fs16.close);
-      fs16.closeSync = (function(fs$closeSync) {
+      })(fs17.close);
+      fs17.closeSync = (function(fs$closeSync) {
         function closeSync2(fd) {
-          fs$closeSync.apply(fs16, arguments);
+          fs$closeSync.apply(fs17, arguments);
           resetQueue();
         }
         Object.defineProperty(closeSync2, previousSymbol, {
           value: fs$closeSync
         });
         return closeSync2;
-      })(fs16.closeSync);
+      })(fs17.closeSync);
       if (/\bgfs4\b/i.test(process.env.NODE_DEBUG || "")) {
         process.on("exit", function() {
-          debug(fs16[gracefulQueue]);
-          __require("assert").equal(fs16[gracefulQueue].length, 0);
+          debug(fs17[gracefulQueue]);
+          __require("assert").equal(fs17[gracefulQueue].length, 0);
         });
       }
     }
     var queue;
     if (!global[gracefulQueue]) {
-      publishQueue(global, fs16[gracefulQueue]);
+      publishQueue(global, fs17[gracefulQueue]);
     }
-    module.exports = patch(clone2(fs16));
-    if (process.env.TEST_GRACEFUL_FS_GLOBAL_PATCH && !fs16.__patched) {
-      module.exports = patch(fs16);
-      fs16.__patched = true;
+    module.exports = patch(clone2(fs17));
+    if (process.env.TEST_GRACEFUL_FS_GLOBAL_PATCH && !fs17.__patched) {
+      module.exports = patch(fs17);
+      fs17.__patched = true;
     }
-    function patch(fs17) {
-      polyfills(fs17);
-      fs17.gracefulify = patch;
-      fs17.createReadStream = createReadStream;
-      fs17.createWriteStream = createWriteStream;
-      var fs$readFile = fs17.readFile;
-      fs17.readFile = readFile2;
+    function patch(fs18) {
+      polyfills(fs18);
+      fs18.gracefulify = patch;
+      fs18.createReadStream = createReadStream;
+      fs18.createWriteStream = createWriteStream;
+      var fs$readFile = fs18.readFile;
+      fs18.readFile = readFile2;
       function readFile2(path16, options, cb) {
         if (typeof options === "function")
           cb = options, options = null;
@@ -539,8 +539,8 @@ var require_graceful_fs = __commonJS({
           });
         }
       }
-      var fs$writeFile = fs17.writeFile;
-      fs17.writeFile = writeFile2;
+      var fs$writeFile = fs18.writeFile;
+      fs18.writeFile = writeFile2;
       function writeFile2(path16, data, options, cb) {
         if (typeof options === "function")
           cb = options, options = null;
@@ -556,9 +556,9 @@ var require_graceful_fs = __commonJS({
           });
         }
       }
-      var fs$appendFile = fs17.appendFile;
+      var fs$appendFile = fs18.appendFile;
       if (fs$appendFile)
-        fs17.appendFile = appendFile;
+        fs18.appendFile = appendFile;
       function appendFile(path16, data, options, cb) {
         if (typeof options === "function")
           cb = options, options = null;
@@ -574,9 +574,9 @@ var require_graceful_fs = __commonJS({
           });
         }
       }
-      var fs$copyFile = fs17.copyFile;
+      var fs$copyFile = fs18.copyFile;
       if (fs$copyFile)
-        fs17.copyFile = copyFile;
+        fs18.copyFile = copyFile;
       function copyFile(src, dest, flags, cb) {
         if (typeof flags === "function") {
           cb = flags;
@@ -594,8 +594,8 @@ var require_graceful_fs = __commonJS({
           });
         }
       }
-      var fs$readdir = fs17.readdir;
-      fs17.readdir = readdir3;
+      var fs$readdir = fs18.readdir;
+      fs18.readdir = readdir3;
       var noReaddirOptionVersions = /^v[0-5]\./;
       function readdir3(path16, options, cb) {
         if (typeof options === "function")
@@ -636,21 +636,21 @@ var require_graceful_fs = __commonJS({
         }
       }
       if (process.version.substr(0, 4) === "v0.8") {
-        var legStreams = legacy(fs17);
+        var legStreams = legacy(fs18);
         ReadStream = legStreams.ReadStream;
         WriteStream = legStreams.WriteStream;
       }
-      var fs$ReadStream = fs17.ReadStream;
+      var fs$ReadStream = fs18.ReadStream;
       if (fs$ReadStream) {
         ReadStream.prototype = Object.create(fs$ReadStream.prototype);
         ReadStream.prototype.open = ReadStream$open;
       }
-      var fs$WriteStream = fs17.WriteStream;
+      var fs$WriteStream = fs18.WriteStream;
       if (fs$WriteStream) {
         WriteStream.prototype = Object.create(fs$WriteStream.prototype);
         WriteStream.prototype.open = WriteStream$open;
       }
-      Object.defineProperty(fs17, "ReadStream", {
+      Object.defineProperty(fs18, "ReadStream", {
         get: function() {
           return ReadStream;
         },
@@ -660,7 +660,7 @@ var require_graceful_fs = __commonJS({
         enumerable: true,
         configurable: true
       });
-      Object.defineProperty(fs17, "WriteStream", {
+      Object.defineProperty(fs18, "WriteStream", {
         get: function() {
           return WriteStream;
         },
@@ -671,7 +671,7 @@ var require_graceful_fs = __commonJS({
         configurable: true
       });
       var FileReadStream = ReadStream;
-      Object.defineProperty(fs17, "FileReadStream", {
+      Object.defineProperty(fs18, "FileReadStream", {
         get: function() {
           return FileReadStream;
         },
@@ -682,7 +682,7 @@ var require_graceful_fs = __commonJS({
         configurable: true
       });
       var FileWriteStream = WriteStream;
-      Object.defineProperty(fs17, "FileWriteStream", {
+      Object.defineProperty(fs18, "FileWriteStream", {
         get: function() {
           return FileWriteStream;
         },
@@ -731,13 +731,13 @@ var require_graceful_fs = __commonJS({
         });
       }
       function createReadStream(path16, options) {
-        return new fs17.ReadStream(path16, options);
+        return new fs18.ReadStream(path16, options);
       }
       function createWriteStream(path16, options) {
-        return new fs17.WriteStream(path16, options);
+        return new fs18.WriteStream(path16, options);
       }
-      var fs$open = fs17.open;
-      fs17.open = open2;
+      var fs$open = fs18.open;
+      fs18.open = open2;
       function open2(path16, flags, mode, cb) {
         if (typeof mode === "function")
           cb = mode, mode = null;
@@ -753,20 +753,20 @@ var require_graceful_fs = __commonJS({
           });
         }
       }
-      return fs17;
+      return fs18;
     }
     function enqueue(elem) {
       debug("ENQUEUE", elem[0].name, elem[1]);
-      fs16[gracefulQueue].push(elem);
+      fs17[gracefulQueue].push(elem);
       retry();
     }
     var retryTimer;
     function resetQueue() {
       var now = Date.now();
-      for (var i = 0; i < fs16[gracefulQueue].length; ++i) {
-        if (fs16[gracefulQueue][i].length > 2) {
-          fs16[gracefulQueue][i][3] = now;
-          fs16[gracefulQueue][i][4] = now;
+      for (var i = 0; i < fs17[gracefulQueue].length; ++i) {
+        if (fs17[gracefulQueue][i].length > 2) {
+          fs17[gracefulQueue][i][3] = now;
+          fs17[gracefulQueue][i][4] = now;
         }
       }
       retry();
@@ -774,9 +774,9 @@ var require_graceful_fs = __commonJS({
     function retry() {
       clearTimeout(retryTimer);
       retryTimer = void 0;
-      if (fs16[gracefulQueue].length === 0)
+      if (fs17[gracefulQueue].length === 0)
         return;
-      var elem = fs16[gracefulQueue].shift();
+      var elem = fs17[gracefulQueue].shift();
       var fn = elem[0];
       var args = elem[1];
       var err = elem[2];
@@ -798,7 +798,7 @@ var require_graceful_fs = __commonJS({
           debug("RETRY", fn.name, args);
           fn.apply(null, args.concat([startTime]));
         } else {
-          fs16[gracefulQueue].push(elem);
+          fs17[gracefulQueue].push(elem);
         }
       }
       if (retryTimer === void 0) {
@@ -1233,10 +1233,10 @@ var require_mtime_precision = __commonJS({
   "node_modules/proper-lockfile/lib/mtime-precision.js"(exports, module) {
     "use strict";
     var cacheSymbol = Symbol();
-    function probe(file2, fs16, callback) {
-      const cachedPrecision = fs16[cacheSymbol];
+    function probe(file2, fs17, callback) {
+      const cachedPrecision = fs17[cacheSymbol];
       if (cachedPrecision) {
-        return fs16.stat(file2, (err, stat) => {
+        return fs17.stat(file2, (err, stat) => {
           if (err) {
             return callback(err);
           }
@@ -1244,16 +1244,16 @@ var require_mtime_precision = __commonJS({
         });
       }
       const mtime = new Date(Math.ceil(Date.now() / 1e3) * 1e3 + 5);
-      fs16.utimes(file2, mtime, mtime, (err) => {
+      fs17.utimes(file2, mtime, mtime, (err) => {
         if (err) {
           return callback(err);
         }
-        fs16.stat(file2, (err2, stat) => {
+        fs17.stat(file2, (err2, stat) => {
           if (err2) {
             return callback(err2);
           }
           const precision = stat.mtime.getTime() % 1e3 === 0 ? "s" : "ms";
-          Object.defineProperty(fs16, cacheSymbol, { value: precision });
+          Object.defineProperty(fs17, cacheSymbol, { value: precision });
           callback(null, stat.mtime, precision);
         });
       });
@@ -1275,7 +1275,7 @@ var require_lockfile = __commonJS({
   "node_modules/proper-lockfile/lib/lockfile.js"(exports, module) {
     "use strict";
     var path16 = __require("path");
-    var fs16 = require_graceful_fs();
+    var fs17 = require_graceful_fs();
     var retry = require_retry2();
     var onExit = require_signal_exit();
     var mtimePrecision = require_mtime_precision();
@@ -1406,7 +1406,7 @@ var require_lockfile = __commonJS({
         update: null,
         realpath: true,
         retries: 0,
-        fs: fs16,
+        fs: fs17,
         onCompromised: (err) => {
           throw err;
         },
@@ -1450,7 +1450,7 @@ var require_lockfile = __commonJS({
     }
     function unlock(file2, options, callback) {
       options = {
-        fs: fs16,
+        fs: fs17,
         realpath: true,
         ...options
       };
@@ -1472,7 +1472,7 @@ var require_lockfile = __commonJS({
       options = {
         stale: 1e4,
         realpath: true,
-        fs: fs16,
+        fs: fs17,
         ...options
       };
       options.stale = Math.max(options.stale || 0, 2e3);
@@ -1511,16 +1511,16 @@ var require_lockfile = __commonJS({
 var require_adapter = __commonJS({
   "node_modules/proper-lockfile/lib/adapter.js"(exports, module) {
     "use strict";
-    var fs16 = require_graceful_fs();
-    function createSyncFs(fs17) {
+    var fs17 = require_graceful_fs();
+    function createSyncFs(fs18) {
       const methods = ["mkdir", "realpath", "stat", "rmdir", "utimes"];
-      const newFs = { ...fs17 };
+      const newFs = { ...fs18 };
       methods.forEach((method) => {
         newFs[method] = (...args) => {
           const callback = args.pop();
           let ret;
           try {
-            ret = fs17[`${method}Sync`](...args);
+            ret = fs18[`${method}Sync`](...args);
           } catch (err) {
             return callback(err);
           }
@@ -1558,7 +1558,7 @@ var require_adapter = __commonJS({
     }
     function toSyncOptions(options) {
       options = { ...options };
-      options.fs = createSyncFs(options.fs || fs16);
+      options.fs = createSyncFs(options.fs || fs17);
       if (typeof options.retries === "number" && options.retries > 0 || options.retries && typeof options.retries.retries === "number" && options.retries.retries > 0) {
         throw Object.assign(new Error("Cannot use retries with the sync api"), { code: "ESYNC" });
       }
@@ -9113,7 +9113,7 @@ async function assertNativeNodePolicy(graph, objectInfo, endpoint, options = {})
 var import_proper_lockfile6 = __toESM(require_proper_lockfile(), 1);
 import { createHash as createHash6, randomUUID as randomUUID2 } from "node:crypto";
 import { EventEmitter as EventEmitter2 } from "node:events";
-import fs10 from "node:fs";
+import fs11 from "node:fs";
 import path10 from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 
@@ -9287,6 +9287,24 @@ function workflowModelProblem(node, inputName, value, evidence) {
     ...issue("MISSING_MODEL", `Model "${value}" for ${nodeType}.${inputName} not found in ComfyUI (${folders.join("/")}).`),
     missing: { nodeId, inputName, value, modelType: folders[0] }
   };
+}
+
+// src/shared/watch-directory.ts
+import fs10 from "node:fs";
+function watchDirectory(scope, dir, onChange) {
+  let watcher;
+  const close = () => watcher?.close();
+  const unavailable = (error) => {
+    logger.warn(scope, "Directory watcher unavailable: " + String(error));
+    close();
+  };
+  try {
+    watcher = fs10.watch(dir, { persistent: false }, (_event, file2) => onChange(file2));
+    watcher.on("error", unavailable);
+  } catch (error) {
+    unavailable(error);
+  }
+  return close;
 }
 
 // src/shared/terminal-evidence.ts
@@ -9535,7 +9553,7 @@ var MAX_ARCHIVE_JOB_BYTES = 768 * 1024 * 1024;
 var MAX_ARCHIVE_FILE_BYTES = 256 * 1024 * 1024;
 var MAX_TERMINAL_OUTPUT_REFERENCES = 256;
 function checkedArchiveDir(dir, root) {
-  const st = fs10.lstatSync(dir);
+  const st = fs11.lstatSync(dir);
   if (!st.isDirectory() || st.isSymbolicLink() || assertPathAuthorized(dir, [root]) !== dir)
     throw Error("Archive directory no longer belongs to this job.");
   return st;
@@ -9544,7 +9562,7 @@ function sameFile(a, b) {
   return a.dev === b.dev && a.ino === b.ino;
 }
 function checkArchiveFile(file2, expected) {
-  const named = fs10.lstatSync(file2);
+  const named = fs11.lstatSync(file2);
   if (!named.isFile() || !sameFile(named, expected) || named.size !== expected.size)
     throw Error("Archive file was replaced during transfer.");
 }
@@ -9552,13 +9570,13 @@ var ArchiveStage = class {
   constructor(root) {
     this.root = root;
     checkedArchiveDir(root, root);
-    this.work = fs10.mkdtempSync(path10.join(root, ".archive-"));
+    this.work = fs11.mkdtempSync(path10.join(root, ".archive-"));
     this.identity = checkedArchiveDir(this.work, root);
     this.ready = path10.join(this.work, "ready");
     this.pending = path10.join(this.work, "pending");
     try {
-      fs10.mkdirSync(this.ready, { mode: 448 });
-      fs10.mkdirSync(this.pending, { mode: 448 });
+      fs11.mkdirSync(this.ready, { mode: 448 });
+      fs11.mkdirSync(this.pending, { mode: 448 });
       this.readyIdentity = checkedArchiveDir(this.ready, this.work);
       this.pendingIdentity = checkedArchiveDir(this.pending, this.work);
     } catch (error) {
@@ -9584,8 +9602,8 @@ var ArchiveStage = class {
     if (assertPathAuthorized(jobDir, [this.root]) !== jobDir)
       throw Error("Archive job path was redirected.");
     for (const { name, stat } of files) checkArchiveFile(path10.join(this.ready, name), stat);
-    if (!fs10.existsSync(jobDir)) {
-      fs10.renameSync(this.ready, jobDir);
+    if (!fs11.existsSync(jobDir)) {
+      fs11.renameSync(this.ready, jobDir);
       for (const { name, stat } of files) {
         const file2 = path10.join(jobDir, name);
         this.published.push({ file: file2, stat });
@@ -9599,11 +9617,11 @@ var ArchiveStage = class {
       const source = path10.join(this.ready, name);
       let file2 = path10.join(jobDir, name);
       try {
-        fs10.linkSync(source, file2);
+        fs11.linkSync(source, file2);
       } catch (error) {
         if (error.code !== "EEXIST") throw error;
         file2 = path10.join(jobDir, tag + name);
-        fs10.linkSync(source, file2);
+        fs11.linkSync(source, file2);
       }
       this.published.push({ file: file2, stat });
       checkArchiveFile(file2, stat);
@@ -9615,15 +9633,15 @@ var ArchiveStage = class {
     if (!keepPublished) {
       for (const { file: file2, stat } of this.published) {
         try {
-          if (assertPathAuthorized(file2, [this.root]) === file2 && sameFile(stat, fs10.lstatSync(file2)))
-            fs10.unlinkSync(file2);
+          if (assertPathAuthorized(file2, [this.root]) === file2 && sameFile(stat, fs11.lstatSync(file2)))
+            fs11.unlinkSync(file2);
         } catch {
         }
       }
     }
     try {
       if (sameFile(this.identity, checkedArchiveDir(this.work, this.root)))
-        fs10.rmSync(this.work, { recursive: true, force: true });
+        fs11.rmSync(this.work, { recursive: true, force: true });
     } catch {
     }
   }
@@ -9903,7 +9921,8 @@ var JobManager = class _JobManager extends EventEmitter2 {
     const matches = (row, pid) => provesNativePrompt(j, row, pid);
     const epoch = this.identityEpoch;
     const selection = this.client.getEndpointSignal?.();
-    const signal = request ? selection ? AbortSignal.any([request, selection]) : request : this.observationSignal(selection);
+    const lifetime = this.observationSignal(selection);
+    const signal = request ? AbortSignal.any([request, lifetime]) : lifetime;
     const sameTarget = () => !signal.aborted && epoch === this.identityEpoch && this.current(j);
     const candidates = /* @__PURE__ */ new Set();
     try {
@@ -9955,9 +9974,14 @@ var JobManager = class _JobManager extends EventEmitter2 {
       const live = this.store.getJob(job.id);
       if (!live?.pendingPromptAck || isTerminal(live.status) || !this.current(live))
         return;
-      await this.verifyAck(live);
-      if (epoch !== this.identityEpoch || !this.current(live)) return;
-      await this.reconcileSingleJob(job.id, true);
+      try {
+        await this.verifyAck(live);
+        if (epoch !== this.identityEpoch || !this.current(live)) return;
+        await this.reconcileSingleJob(job.id, true);
+      } catch (error) {
+        if (epoch !== this.identityEpoch || !this.current(live)) return;
+        logger.warn("job-manager", "Acknowledgement recovery could not persist evidence: " + String(error));
+      }
       const last = this.store.getJob(job.id);
       if (!last || !this.current(last) || epoch !== this.identityEpoch || !last.pendingPromptAck || last.pendingAckSearchStoppedAt || isTerminal(last.status))
         return;
@@ -10307,6 +10331,15 @@ var JobManager = class _JobManager extends EventEmitter2 {
   bindWsEvents() {
     if (this.boundHandlers) return;
     this.boundHandlers = true;
+    const observe = (name, handler) => {
+      this.ws.on(name, (...args) => {
+        try {
+          handler(...args);
+        } catch (error) {
+          logger.warn("job-manager", `Could not apply WebSocket ${name}: ${String(error)}`);
+        }
+      });
+    };
     for (const name of [
       "execution_start",
       "executing",
@@ -10317,7 +10350,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       "executed",
       "text_output"
     ])
-      this.ws.on(name, (ev) => this.rememberEarly(name, ev));
+      observe(name, (ev) => this.rememberEarly(name, ev));
     const stopRecoveries = () => {
       for (const archive of this.archiving.values())
         archive.abort(new Error("ComfyUI archive endpoint changed or monitor stopped."));
@@ -10339,11 +10372,11 @@ var JobManager = class _JobManager extends EventEmitter2 {
     };
     this.ws.on("stopped", stopRecoveries);
     this.ws.on("endpoint_changing", stopRecoveries);
-    this.ws.on("close", () => {
+    observe("close", () => {
       this.externalExecution = null;
       this.resetQueueDrain();
     });
-    this.ws.on("initial_open", () => {
+    observe("initial_open", () => {
       const epoch = this.identityEpoch;
       const url = this.client.getBaseUrl();
       const endpoint = this.client.getEndpointSignal?.();
@@ -10358,7 +10391,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
         logger.warn("job-manager", "Reconcile on initial connection failed: " + String(error));
       });
     });
-    this.ws.on("reconnected", () => {
+    observe("reconnected", () => {
       this.resetQueueDrain();
       const endpoint = this.observationSignal();
       const epoch = this.identityEpoch;
@@ -10384,7 +10417,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
         );
       });
     });
-    this.ws.on("status", ({ queueRemaining }) => {
+    observe("status", ({ queueRemaining }) => {
       this.queueStatusRevision++;
       this.onQueueCount(queueRemaining);
       this.refreshAdoptedJobs();
@@ -10393,7 +10426,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       }
       this.emit("ws_status", { queueRemaining });
     });
-    this.ws.on("execution_start", ({ promptId }) => {
+    observe("execution_start", ({ promptId }) => {
       const job = this.find(promptId);
       if (!job) {
         const now = (/* @__PURE__ */ new Date()).toISOString();
@@ -10417,7 +10450,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
         this.persistAndNotify(job);
       }
     });
-    this.ws.on("execution_cached", ({ promptId, nodes }) => {
+    observe("execution_cached", ({ promptId, nodes }) => {
       const job = this.find(promptId);
       if (!job || isTerminal(job.status)) return;
       const graph = job.promptGraph;
@@ -10428,7 +10461,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       };
       this.persistAndNotify(job);
     });
-    this.ws.on("executing", ({ promptId, nodeId, displayNodeId }) => {
+    observe("executing", ({ promptId, nodeId, displayNodeId }) => {
       if (!promptId) return;
       const job = this.find(promptId);
       if (!job) {
@@ -10476,7 +10509,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       };
       this.persistAndNotify(job);
     });
-    this.ws.on("progress", ({ promptId, nodeId, value, max }) => {
+    observe("progress", ({ promptId, nodeId, value, max }) => {
       if (!promptId) return;
       const job = this.find(promptId);
       if (!job) {
@@ -10518,7 +10551,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       };
       this.persistAndNotify(job);
     });
-    this.ws.on("progress_state", ({ promptId, nodes }) => {
+    observe("progress_state", ({ promptId, nodes }) => {
       const job = this.find(promptId);
       if (!job || isTerminal(job.status)) return;
       const mapped = /* @__PURE__ */ Object.create(null);
@@ -10554,7 +10587,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       };
       this.persistAndNotify(job);
     });
-    this.ws.on("executed", ({ promptId, nodeId, output }) => {
+    observe("executed", ({ promptId, nodeId, output }) => {
       const job = this.find(promptId);
       if (!job || isTerminal(job.status)) return;
       if (isTextOutputNodeId(nodeId)) {
@@ -10564,12 +10597,12 @@ var JobManager = class _JobManager extends EventEmitter2 {
       const captured = captureTextOutput(output?.text);
       if (captured) this.recordLiveText(promptId, nodeId, captured);
     });
-    this.ws.on("text_output", ({ promptId, nodeId, text, sourceTruncated }) => {
+    observe("text_output", ({ promptId, nodeId, text, sourceTruncated }) => {
       if (!promptId) return;
       const captured = captureTextOutput(text, { sourceTruncated });
       if (captured) this.recordLiveText(promptId, nodeId, captured);
     });
-    this.ws.on("preview", ({ promptId, nodeId, mimeType, data }) => {
+    observe("preview", ({ promptId, nodeId, mimeType, data }) => {
       if (!promptId || data.length === 0 || data.length > MAX_STEP_PREVIEW_BYTES)
         return;
       const job = this.find(promptId);
@@ -10595,14 +10628,14 @@ var JobManager = class _JobManager extends EventEmitter2 {
       }
       this.persistAndNotify(job);
     });
-    this.ws.on("execution_success", ({ promptId }) => {
+    observe("execution_success", ({ promptId }) => {
       if (this.externalExecution?.promptId === promptId) {
         this.externalExecution = null;
       }
       const job = this.find(promptId);
       if (job) this.recoverEnd(job);
     });
-    this.ws.on("execution_error", (ev) => {
+    observe("execution_error", (ev) => {
       if (this.externalExecution?.promptId === ev.promptId) {
         this.externalExecution = null;
       }
@@ -10616,7 +10649,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
         traceback: ev.traceback
       });
     });
-    this.ws.on("execution_interrupted", (ev) => {
+    observe("execution_interrupted", (ev) => {
       if (this.externalExecution?.promptId === ev.promptId) {
         this.externalExecution = null;
       }
@@ -10764,20 +10797,22 @@ var JobManager = class _JobManager extends EventEmitter2 {
       this.store.syncIfModifiedExternally();
       const live = this.store.getJob(job.id) || job;
       if (isTerminal(live.status) || !live.pendingPromptAck) return live;
-      if ([400, 401, 403, 404, 405, 413, 415, 422].includes(err?.status)) {
-        this.finalizeError(
-          { ...live, submissionStatus: "rejected", submissionIssues: promptIssues(err?.body?.node_errors) },
-          { message: String(err.message).slice(0, 1600) },
-          void 0,
-          (current) => current.pendingPromptAck === true
-        );
-        return this.store.getJob(job.id) || live;
-      }
-      if (live.status === "queued") {
-        this.persistAndNotify({ ...live, status: "unresolved", progress: {
-          ...live.progress,
-          label: "\u63D0\u4EA4\u56DE\u6267\u4E0D\u786E\u5B9A\uFF0C\u6B63\u5728\u6838\u5BF9\u8BBE\u5907\u4EFB\u52A1 ID\uFF1B\u8BF7\u52FF\u91CD\u65B0\u63D0\u4EA4\u3002"
-        } }, observation(live));
+      try {
+        if ([400, 401, 403, 404, 405, 413, 415, 422].includes(err?.status)) {
+          this.finalizeError(
+            { ...live, submissionStatus: "rejected", submissionIssues: promptIssues(err?.body?.node_errors) },
+            { message: String(err.message).slice(0, 1600) },
+            void 0,
+            (current) => current.pendingPromptAck === true
+          );
+        } else if (live.status === "queued") {
+          this.persistAndNotify({ ...live, status: "unresolved", progress: {
+            ...live.progress,
+            label: "\u63D0\u4EA4\u56DE\u6267\u4E0D\u786E\u5B9A\uFF0C\u6B63\u5728\u6838\u5BF9\u8BBE\u5907\u4EFB\u52A1 ID\uFF1B\u8BF7\u52FF\u91CD\u65B0\u63D0\u4EA4\u3002"
+          } }, observation(live));
+        }
+      } catch (writeError) {
+        logger.warn("job-manager", "Could not record dispatch outcome for " + job.id + ": " + String(writeError));
       }
       const latest = this.store.getJob(job.id) || live;
       this.watchMissingAck(latest);
@@ -10798,9 +10833,9 @@ var JobManager = class _JobManager extends EventEmitter2 {
     return new Promise((resolve2, reject) => {
       let settled = false;
       let timer = null;
-      let watch;
+      let closeWatch;
       const cleanup = () => {
-        watch?.close();
+        closeWatch?.();
         if (timer) clearTimeout(timer);
         const set = this.waiters.get(jobId);
         if (set) {
@@ -10810,6 +10845,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
             const check = this.waitChecks.get(jobId);
             clearTimeout(check?.timer);
             this.waitChecks.delete(jobId);
+            check?.controller.abort();
           }
         }
         options.signal?.removeEventListener("abort", onAbort);
@@ -10857,15 +10893,9 @@ var JobManager = class _JobManager extends EventEmitter2 {
           reject(new JobWaitTimeoutError(jobId, timeoutMs));
         }, timeoutMs);
       }
-      try {
-        watch = fs10.watch(this.store.paths.dataDir, (_event, file2) => {
-          if (file2 && String(file2) !== path10.basename(this.store.paths.storeFile))
-            return;
-          readSharedResult();
-        });
-        watch.on("error", () => watch?.close());
-      } catch {
-      }
+      closeWatch = watchDirectory("job-manager", this.store.paths.dataDir, (file2) => {
+        if (!file2 || file2 === path10.basename(this.store.paths.storeFile)) readSharedResult();
+      });
       readSharedResult();
       if (settled) return;
       const latest = this.store.getJob(jobId);
@@ -10883,7 +10913,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       if (verifyUnresolved) previous.advance?.();
       return;
     }
-    const check = { verifyUnresolved };
+    const check = { verifyUnresolved, controller: new AbortController() };
     this.waitChecks.set(jobId, check);
     const delays = [150, 1e3, 2e3, 4e3, 8e3];
     let next = 0;
@@ -10902,7 +10932,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
         if (current?.status === "unresolved" && check.verifyUnresolved && this.current(current)) {
           check.verifyUnresolved = false;
           probed = true;
-          await this.reconcileSingleJob(jobId, false, false);
+          await this.reconcileSingleJob(jobId, false, false, check.controller.signal);
           if (this.waitChecks.get(jobId) !== check) return;
           this.store.syncIfModifiedExternally();
           current = this.store.getJob(jobId);
@@ -10912,9 +10942,9 @@ var JobManager = class _JobManager extends EventEmitter2 {
           return;
         }
         if (!probed && current && this.current(current) && !this.recoveries.has(jobId))
-          await this.reconcileSingleJob(jobId, false, false);
+          await this.reconcileSingleJob(jobId, false, false, check.controller.signal);
       } catch (error) {
-        logger.warn("job-manager", "Job wait history check failed: " + String(error));
+        if (!check.controller.signal.aborted) logger.warn("job-manager", "Job wait history check failed: " + String(error));
       }
       if (this.waitChecks.get(jobId) === check) schedule();
     };
@@ -11336,7 +11366,8 @@ var JobManager = class _JobManager extends EventEmitter2 {
     const before = this.store.getJob(jobId);
     const epoch = this.identityEpoch, endpoint = this.client.getBaseUrl();
     const selection = this.client.getEndpointSignal?.();
-    const signal = request ? selection ? AbortSignal.any([request, selection]) : request : this.observationSignal(selection);
+    const lifetime = this.observationSignal(selection);
+    const signal = request ? AbortSignal.any([request, lifetime]) : lifetime;
     const sameTarget = () => !signal.aborted && epoch === this.identityEpoch && this.client.getBaseUrl() === endpoint;
     const changed = { status: "unavailable", reason: "endpoint_changed", endpoint };
     const missing = { status: "not_checked", reason: "job_not_found", endpoint };
@@ -11604,7 +11635,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
       const root = this.store.paths.outputsDir;
       const jobOutputDir = path10.join(root, job.id);
       let staged = [];
-      if (refs.length && safePart(job.id)) {
+      if (this.store.getSettings().archiveOutputs !== false && refs.length && safePart(job.id)) {
         try {
           checkedArchiveDir(root, root);
           unlock = await import_proper_lockfile6.default.lock(jobOutputDir, {
@@ -11722,7 +11753,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
           const maxBytes = Math.min(fileLimit, jobLimit - reserved);
           if (maxBytes < 1) continue;
           stage.assertIntact();
-          const handle = await fs10.promises.open(temp, "wx", 384);
+          const handle = await fs11.promises.open(temp, "wx", 384);
           partCreated = true;
           let downloaded;
           let stat;
@@ -11755,7 +11786,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
           const ext = path10.extname(clean);
           const name = (refs.length > 1 ? `${String(idx + 1).padStart(2, "0")}_` : "") + (clean.length <= 210 ? clean : clean.slice(0, 195) + ext.slice(0, 15));
           checkArchiveFile(temp, stat);
-          fs10.renameSync(temp, path10.join(stage.ready, name));
+          fs11.renameSync(temp, path10.join(stage.ready, name));
           archived[idx] = { ...downloaded, name, stat };
         } catch (error) {
           reserved -= bytesWritten;
@@ -11764,7 +11795,7 @@ var JobManager = class _JobManager extends EventEmitter2 {
           if (partCreated) {
             try {
               stage.assertIntact();
-              fs10.unlinkSync(temp);
+              fs11.unlinkSync(temp);
             } catch {
             }
           }
@@ -11996,7 +12027,7 @@ function inferModelSummary(promptGraph) {
 
 // src/merged/receipts.ts
 import { createHash as createHash7, randomBytes as randomBytes3 } from "node:crypto";
-import { constants, promises as fs11 } from "node:fs";
+import { constants, promises as fs12 } from "node:fs";
 import path11 from "node:path";
 var MAX_CHUNK = 384 * 1024;
 var INLINE = 320 * 1024;
@@ -12032,7 +12063,7 @@ function location(store) {
   );
 }
 async function checkPrivateDir(dir) {
-  if (path11.resolve(await fs11.realpath(dir)) !== path11.resolve(dir))
+  if (path11.resolve(await fs12.realpath(dir)) !== path11.resolve(dir))
     throw Error("\u672C\u673A\u56DE\u6267\u76EE\u5F55\u5DF2\u79FB\u4F4D\u3002");
 }
 var nextSweep = /* @__PURE__ */ new Map();
@@ -12040,17 +12071,17 @@ async function reap(dir, now) {
   if ((nextSweep.get(dir) ?? 0) > now) return;
   nextSweep.set(dir, now + 36e5);
   if (nextSweep.size > 32) nextSweep.delete(nextSweep.keys().next().value);
-  const handle = await fs11.opendir(dir);
+  const handle = await fs12.opendir(dir);
   let inspected = 0;
   for await (const ent of handle) {
     if (++inspected > 1e3) break;
     if (!ent.isFile() || !/^r-[a-f0-9]{64}\.json$/.test(ent.name)) continue;
-    const file2 = path11.join(dir, ent.name), st = await fs11.lstat(file2);
+    const file2 = path11.join(dir, ent.name), st = await fs12.lstat(file2);
     if (!st.isFile() || st.size > 1024 || st.mtimeMs > now - LIFETIME) continue;
     try {
-      const r = JSON.parse(await fs11.readFile(file2, "utf8"));
+      const r = JSON.parse(await fs12.readFile(file2, "utf8"));
       if (r.v === 1 && idOK(r.id) && /^[a-f0-9]{64}$/.test(r.fingerprint) && Number.isSafeInteger(r.expiresAt) && r.expiresAt <= now)
-        await fs11.unlink(file2);
+        await fs12.unlink(file2);
     } catch {
     }
   }
@@ -12059,7 +12090,7 @@ async function issueNativeReceipt(store, jobId, scope) {
   const j = ownJob(store, jobId, scope);
   if (!terminal2(j)) throw Error("\u4EC5\u53EF\u4E3A\u5DF2\u786E\u8BA4\u7EC8\u6001\u7684\u4EFB\u52A1\u7B7E\u53D1\u56DE\u6267\u3002");
   const now = Date.now(), expiresAt = now + LIFETIME, dir = location(store), receipt = randomBytes3(24).toString("hex");
-  await fs11.mkdir(dir, { recursive: true, mode: 448 });
+  await fs12.mkdir(dir, { recursive: true, mode: 448 });
   await checkPrivateDir(dir);
   const record4 = {
     v: 1,
@@ -12068,7 +12099,7 @@ async function issueNativeReceipt(store, jobId, scope) {
     expiresAt
   };
   if (!store.retainForReceipt(j, expiresAt)) return denied();
-  await fs11.writeFile(
+  await fs12.writeFile(
     path11.join(dir, "r-" + hex(receipt) + ".json"),
     JSON.stringify(record4),
     { flag: "wx", mode: 384 }
@@ -12115,7 +12146,7 @@ function invokeAgentApi(bin, args, signal, timeoutMs) {
 var import_proper_lockfile7 = __toESM(require_proper_lockfile(), 1);
 import http from "node:http";
 import { timingSafeEqual, randomBytes as randomBytes5 } from "node:crypto";
-import { promises as fs13 } from "node:fs";
+import { promises as fs14 } from "node:fs";
 import path13 from "node:path";
 import { setTimeout as delay3 } from "node:timers/promises";
 
@@ -12321,7 +12352,7 @@ function studioMediaUploadIssue(encoded, maxBytes) {
 }
 
 // src/scoped/service/runtime.ts
-import { promises as fs12 } from "node:fs";
+import { promises as fs13 } from "node:fs";
 import path12 from "node:path";
 
 // src/scoped/service/gate.ts
@@ -14781,10 +14812,10 @@ var Runtime = class {
   async create() {
     if (this.closing) fail("\u6B63\u5728\u9000\u51FA\u3002");
     const k = fresh(), dir = this.dir(k);
-    await fs12.mkdir(path12.dirname(dir), { recursive: true, mode: 448 });
-    const dirs = await fs12.readdir(path12.dirname(dir));
+    await fs13.mkdir(path12.dirname(dir), { recursive: true, mode: 448 });
+    const dirs = await fs13.readdir(path12.dirname(dir));
     if (dirs.length >= 256) fail("\u5DF2\u8FBE\u5230\u5DE5\u4F5C\u5BA4\u4E0A\u9650\u3002\u8BF7\u4F7F\u7528\u5DF2\u6709\u4F1A\u8BDD\u952E\uFF0C\u6216\u7531\u672C\u673A\u64CD\u4F5C\u4EBA\u5907\u4EFD\u5E76\u6E05\u7406\u65E7\u5DE5\u4F5C\u5BA4\u3002");
-    await fs12.mkdir(dir, { mode: 448 });
+    await fs13.mkdir(dir, { mode: 448 });
     try {
       await atomic(path12.join(dir, "state.json"), {
         settings: { ...defaults },
@@ -14793,7 +14824,7 @@ var Runtime = class {
         delivered: {}
       });
     } catch (e) {
-      await fs12.rmdir(dir).catch(() => {
+      await fs13.rmdir(dir).catch(() => {
       });
       throw e;
     }
@@ -15005,11 +15036,11 @@ var Runtime = class {
   async issue(s, id) {
     if (!terminal(s.engine.status(s.key, id))) fail("\u53EA\u5BF9\u7EC8\u6001\u4EFB\u52A1\u7B7E\u53D1\u53EA\u8BFB\u56DE\u6267\u3002");
     const dir = path12.join(this.base, "receipts");
-    await fs12.mkdir(dir, { recursive: true, mode: 448 });
+    await fs13.mkdir(dir, { recursive: true, mode: 448 });
     this.receiptSecret ??= (async () => {
       const f = path12.join(this.base, "receipt-key-v1");
       try {
-        const key = await fs12.readFile(f);
+        const key = await fs13.readFile(f);
         if (key.length !== 32) fail("\u672C\u5730\u56DE\u6267\u5BC6\u94A5\u65E0\u6548\u3002");
         return key;
       } catch (e) {
@@ -15017,11 +15048,11 @@ var Runtime = class {
       }
       const data = randomBytes4(32), tmp = f + "." + fresh() + ".tmp";
       try {
-        await fs12.writeFile(tmp, data, { flag: "wx", mode: 384 });
-        await fs12.rename(tmp, f);
+        await fs13.writeFile(tmp, data, { flag: "wx", mode: 384 });
+        await fs13.rename(tmp, f);
         return data;
       } finally {
-        await fs12.rm(tmp, { force: true }).catch(() => {
+        await fs13.rm(tmp, { force: true }).catch(() => {
         });
       }
     })().catch((e) => {
@@ -15033,12 +15064,12 @@ var Runtime = class {
     await atomic(path12.join(dir, h(receipt) + ".json"), { key: s.key, id, expiresAt });
     if (now - this.pruneAt > 36e5) {
       this.pruneAt = now;
-      for (const name of (await fs12.readdir(dir).catch(() => [])).slice(0, 5e3)) {
+      for (const name of (await fs13.readdir(dir).catch(() => [])).slice(0, 5e3)) {
         if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
         const file2 = path12.join(dir, name);
-        const existing = await fs12.lstat(file2).catch(() => null);
+        const existing = await fs13.lstat(file2).catch(() => null);
         if (existing?.isFile() && now - existing.mtimeMs > 3 * 864e5)
-          await fs12.rm(file2, { force: true }).catch(() => {
+          await fs13.rm(file2, { force: true }).catch(() => {
           });
       }
     }
@@ -15100,7 +15131,7 @@ var Runtime = class {
     this.lastSidecar = Date.now();
     if (Date.now() - this.scanAt > 6e4) {
       this.scanAt = Date.now();
-      for (const k of await fs12.readdir(path12.join(this.base, "studios")).catch(() => [])) {
+      for (const k of await fs13.readdir(path12.join(this.base, "studios")).catch(() => [])) {
         if (KEY.test(k)) await this.open(k).catch(() => {
         });
       }
@@ -15619,7 +15650,7 @@ var Runtime = class {
           path12.join(p.outputDirectory, uriSafeRelative(o.subfolder, o.filename))
         );
         const dest = await authorizedDir(root, fromComfy);
-        if (!(await fs12.stat(dest)).isFile()) fail("\u8F93\u51FA\u6587\u4EF6\u4E0D\u5B58\u5728");
+        if (!(await fs13.stat(dest)).isFile()) fail("\u8F93\u51FA\u6587\u4EF6\u4E0D\u5B58\u5728");
         const current = await policyFor(s.dir);
         if (current.outputDirectory !== p.outputDirectory || s.state.settings.outputDirectory !== selection)
           fail("\u8F93\u51FA\u76EE\u5F55\u6388\u6743\u6216\u9009\u62E9\u5DF2\u66F4\u6539\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4\u540E\u518D\u8BFB\u53D6\u3002");
@@ -15658,7 +15689,7 @@ var Runtime = class {
             }
             if (!p[k]) fail("\u8BF7\u7528\u672C\u673A configure \u547D\u4EE4\u6388\u6743\u76EE\u5F55\u540E\u518D\u9009\u53D6\u5B50\u76EE\u5F55\u3002");
             const d = await authorizedDir(p[k], a[k]);
-            if (!(await fs12.stat(d)).isDirectory()) fail("\u8BE5\u8DEF\u5F84\u4E0D\u662F\u76EE\u5F55");
+            if (!(await fs13.stat(d)).isDirectory()) fail("\u8BE5\u8DEF\u5F84\u4E0D\u662F\u76EE\u5F55");
             cfg[k] = d;
           }
         }
@@ -15797,7 +15828,7 @@ var Broker = class {
     });
   }
   async elect() {
-    await fs13.mkdir(this.base, { recursive: true, mode: 448 });
+    await fs14.mkdir(this.base, { recursive: true, mode: 448 });
     const end = Date.now() + 21e3;
     while (!this.closed && Date.now() < end) {
       const existing = await this.descriptor();
@@ -15986,7 +16017,7 @@ var Broker = class {
       await runtime?.close();
       if (ep) {
         const current = await this.descriptor();
-        if (current?.token === ep.token) await fs13.rm(this.desc(), { force: true });
+        if (current?.token === ep.token) await fs14.rm(this.desc(), { force: true });
       }
     } finally {
       await unlock?.().catch(() => {
@@ -16059,7 +16090,7 @@ async function runScopedWatcher(signal) {
 }
 
 // src/sidecar/main.ts
-import fs15 from "node:fs";
+import fs16 from "node:fs";
 import path15 from "node:path";
 
 // scripts/windows/entrypoint.mjs
@@ -16676,7 +16707,7 @@ var ComfyWsMonitor = class extends EventEmitter5 {
 
 // src/store/store.ts
 var import_proper_lockfile8 = __toESM(require_proper_lockfile(), 1);
-import fs14 from "node:fs";
+import fs15 from "node:fs";
 import { randomUUID as randomUUID8 } from "node:crypto";
 import { performance as performance2 } from "node:perf_hooks";
 import path14 from "node:path";
@@ -16708,6 +16739,7 @@ function createDefaultSettings(paths) {
     allowRemote: false,
     extraAllowedDirs: [],
     outputArchiveDir: paths.outputsDir,
+    archiveOutputs: true,
     defaultTimeoutSec: 300,
     language: "zh-CN",
     notifyMode: "none",
@@ -16751,7 +16783,7 @@ var PluginStore = class {
     }
   }
   fileStamp() {
-    const st = fs14.statSync(this.paths.storeFile, { bigint: true });
+    const st = fs15.statSync(this.paths.storeFile, { bigint: true });
     return [st.ino, st.size, st.mtimeNs, st.ctimeNs].join(":");
   }
   constructor(dataDir = resolveDataDir()) {
@@ -16767,7 +16799,7 @@ var PluginStore = class {
       pendingWakeups: []
     };
     this.change(() => {
-      if (!fs14.existsSync(this.paths.storeFile)) this.save();
+      if (!fs15.existsSync(this.paths.storeFile)) this.save();
     });
     this.initialized = true;
   }
@@ -16775,14 +16807,14 @@ var PluginStore = class {
     this.reload();
   }
   reload(required = false) {
-    if (!fs14.existsSync(this.paths.storeFile)) {
+    if (!fs15.existsSync(this.paths.storeFile)) {
       if (required) throw Error("Shared store is unavailable; restore the index before changing saved data.");
       return;
     }
     try {
       const stamp = this.fileStamp();
       const raw = JSON.parse(
-        fs14.readFileSync(this.paths.storeFile, "utf8")
+        fs15.readFileSync(this.paths.storeFile, "utf8")
       );
       const isMap = (v) => v != null && typeof v === "object" && !Array.isArray(v);
       if (!raw || raw.version !== 1 || !isMap(raw.settings) || !isMap(raw.jobs) || !isMap(raw.workflows) || !isMap(raw.assets))
@@ -16825,7 +16857,7 @@ var PluginStore = class {
   }
   syncIfModifiedExternally() {
     try {
-      if (!fs14.existsSync(this.paths.storeFile)) return false;
+      if (!fs15.existsSync(this.paths.storeFile)) return false;
       if (this.fileStamp() !== this.stamp) {
         this.load();
         return true;
@@ -16938,10 +16970,10 @@ var PluginStore = class {
    * Never assign those references to a new import with the same display name. */
   occupiedWorkflowIds() {
     const occupied = new Set(Object.keys(this.state.workflows).map(variantIdKey));
-    for (const file2 of fs14.readdirSync(this.paths.workflowsDir)) {
+    for (const file2 of fs15.readdirSync(this.paths.workflowsDir)) {
       if (/\.json$/i.test(file2)) occupied.add(variantIdKey(file2.slice(0, -5)));
     }
-    for (const name of fs14.readdirSync(this.paths.skillsDir)) occupied.add(variantIdKey(name));
+    for (const name of fs15.readdirSync(this.paths.skillsDir)) occupied.add(variantIdKey(name));
     return occupied;
   }
   resolveUniqueWorkflowId(desiredName, occupied = this.occupiedWorkflowIds()) {
@@ -17003,10 +17035,10 @@ var PluginStore = class {
     const exists = () => new WorkflowVariantStoreError("DESTINATION_EXISTS", "\u6307\u5B9A\u7684\u5DE5\u4F5C\u6D41 ID\u3001\u539F\u59CB\u6587\u4EF6\u6216\u6280\u80FD\u5305\u5DF2\u5B58\u5728\uFF1B\u672A\u8986\u76D6\u3002");
     const requireLocalDirectory = (directory, allowMissing = false) => {
       try {
-        const stat = fs14.lstatSync(directory);
+        const stat = fs15.lstatSync(directory);
         if (!stat.isDirectory())
           throw new WorkflowVariantStoreError("INVALID_DESTINATION", "\u53D8\u4F53\u5FC5\u987B\u4FDD\u5B58\u5230\u5F53\u524D\u5DE5\u4F5C\u5BA4\u7684\u672C\u673A\u5DE5\u4F5C\u6D41\u76EE\u5F55\u3002");
-        const real = fs14.realpathSync(directory);
+        const real = fs15.realpathSync(directory);
         const same = process.platform === "win32" ? real.toLowerCase() === directory.toLowerCase() : real === directory;
         if (!same)
           throw new WorkflowVariantStoreError("INVALID_DESTINATION", "\u53D8\u4F53\u5FC5\u987B\u4FDD\u5B58\u5230\u5F53\u524D\u5DE5\u4F5C\u5BA4\u7684\u672C\u673A\u5DE5\u4F5C\u6D41\u76EE\u5F55\u3002");
@@ -17021,7 +17053,7 @@ var PluginStore = class {
       if (!requireLocalDirectory(directory, allowMissing)) return;
       try {
         const key = variantIdKey(basename);
-        if (fs14.readdirSync(directory).some((e) => variantIdKey(e) === key) || fs14.lstatSync(path14.join(directory, basename), { throwIfNoEntry: false })) throw exists();
+        if (fs15.readdirSync(directory).some((e) => variantIdKey(e) === key) || fs15.lstatSync(path14.join(directory, basename), { throwIfNoEntry: false })) throw exists();
       } catch (cause) {
         if (cause instanceof WorkflowVariantStoreError) throw cause;
         throw new WorkflowVariantStoreError("DESTINATION_CHECK_FAILED", "\u65E0\u6CD5\u6838\u5BF9\u6307\u5B9A\u7684\u65B0\u5DE5\u4F5C\u6D41\u6587\u4EF6\u6216\u6280\u80FD\u5305\uFF1B\u672A\u4FDD\u5B58\u53D8\u4F53\u3002", { cause });
@@ -17062,13 +17094,13 @@ var PluginStore = class {
       try {
         try {
           const content = JSON.stringify(saved.rawWorkflow, null, 2);
-          const fd = fs14.openSync(temp, "wx", 384);
+          const fd = fs15.openSync(temp, "wx", 384);
           try {
-            tempIdentity = fs14.fstatSync(fd);
-            fs14.writeFileSync(fd, content);
-            fs14.fsyncSync(fd);
+            tempIdentity = fs15.fstatSync(fd);
+            fs15.writeFileSync(fd, content);
+            fs15.fsyncSync(fd);
           } finally {
-            fs14.closeSync(fd);
+            fs15.closeSync(fd);
           }
         } catch (cause) {
           throw new WorkflowVariantStoreError("WRITE_FAILED", "\u65E0\u6CD5\u51C6\u5907\u53D8\u4F53\u6587\u4EF6\uFF1B\u672A\u6539\u52A8\u539F\u5DE5\u4F5C\u6D41\u3002", { cause });
@@ -17076,7 +17108,7 @@ var PluginStore = class {
         checkFiles();
         beforeCommit?.();
         try {
-          fs14.linkSync(temp, file2);
+          fs15.linkSync(temp, file2);
         } catch (cause) {
           if (cause.code === "EEXIST") throw exists();
           throw new WorkflowVariantStoreError("WRITE_FAILED", "\u65E0\u6CD5\u5B89\u5168\u521B\u5EFA\u53D8\u4F53\u6587\u4EF6\uFF1B\u672A\u6539\u52A8\u539F\u5DE5\u4F5C\u6D41\u3002", { cause });
@@ -17084,8 +17116,8 @@ var PluginStore = class {
       } finally {
         if (tempIdentity) {
           try {
-            const named = fs14.lstatSync(temp);
-            if (named.isFile() && named.ino === tempIdentity.ino && named.dev === tempIdentity.dev) fs14.unlinkSync(temp);
+            const named = fs15.lstatSync(temp);
+            if (named.isFile() && named.ino === tempIdentity.ino && named.dev === tempIdentity.dev) fs15.unlinkSync(temp);
           } catch {
           }
         }
@@ -17135,7 +17167,7 @@ var PluginStore = class {
         this.state.workflowUpdatedAtFloor = floor;
         this.save();
       };
-      const original = fs14.lstatSync(wfFile, { bigint: true, throwIfNoEntry: false });
+      const original = fs15.lstatSync(wfFile, { bigint: true, throwIfNoEntry: false });
       if (!original) {
         commitIndex();
         return true;
@@ -17144,21 +17176,21 @@ var PluginStore = class {
       const recovery = path14.join(this.paths.workflowsDir, `.workflow-delete-${randomUUID8()}.bak`);
       const preserveCopy = (from, to) => {
         try {
-          fs14.linkSync(from, to);
+          fs15.linkSync(from, to);
         } catch (cause) {
           if (!["EPERM", "ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EXDEV"].includes(cause.code ?? ""))
             throw cause;
-          fs14.copyFileSync(from, to, fs14.constants.COPYFILE_EXCL);
+          fs15.copyFileSync(from, to, fs15.constants.COPYFILE_EXCL);
         }
       };
       let backedUp = false, removed = false, keepRecovery = false;
       try {
         preserveCopy(wfFile, recovery);
         backedUp = true;
-        const current = fs14.lstatSync(wfFile, { bigint: true, throwIfNoEntry: false });
+        const current = fs15.lstatSync(wfFile, { bigint: true, throwIfNoEntry: false });
         if (!current?.isFile() || current.dev !== original.dev || current.ino !== original.ino || current.size !== original.size || current.mtimeNs !== original.mtimeNs)
           throw Error("\u539F\u59CB\u5DE5\u4F5C\u6D41\u6587\u4EF6\u5DF2\u66F4\u6539\uFF1B\u672A\u5220\u9664\u3002");
-        fs14.rmSync(wfFile);
+        fs15.rmSync(wfFile);
         removed = true;
         commitIndex();
       } catch (cause) {
@@ -17174,7 +17206,7 @@ var PluginStore = class {
       } finally {
         if (backedUp && !keepRecovery) {
           try {
-            fs14.rmSync(recovery, { force: true });
+            fs15.rmSync(recovery, { force: true });
           } catch {
             logger.warn("store", "Unable to clean up workflow delete recovery file.", { id });
           }
@@ -17474,11 +17506,11 @@ var PluginStore = class {
       const existing = this.state.assets[assetId];
       if (!existing) return false;
       if (options.deleteLocalFile && existing.localPath) {
-        if (isWithinDir(this.paths.outputsDir, existing.localPath) && fs14.existsSync(existing.localPath)) {
+        if (isWithinDir(this.paths.outputsDir, existing.localPath) && fs15.existsSync(existing.localPath)) {
           const allowed = assertPathAuthorized(existing.localPath, [
             this.paths.outputsDir
           ]);
-          fs14.rmSync(allowed, { force: true });
+          fs15.rmSync(allowed, { force: true });
         }
       }
       delete this.state.assets[assetId];
@@ -17709,7 +17741,7 @@ var ComfySidecarDaemon = class {
       }, 30);
     };
     try {
-      const w = fs15.watch(this.store.paths.dataDir, changed);
+      const w = fs16.watch(this.store.paths.dataDir, changed);
       this.watcher = w;
       w.on("error", () => {
         w.close();
@@ -17893,7 +17925,7 @@ var ComfySidecarDaemon = class {
   writeHeartbeat(running = true) {
     try {
       const target = this.store.paths.sidecarStateFile;
-      fs15.mkdirSync(path15.dirname(target), { recursive: true });
+      fs16.mkdirSync(path15.dirname(target), { recursive: true });
       atomicWriteJson(target, {
         running,
         pid: process.pid,

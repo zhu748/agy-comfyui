@@ -22,6 +22,7 @@ import { jobCatalogStamp, mergeCatalogPage, newestFirst, type CatalogPage } from
 import { assertNativeNodePolicy } from '../merged/node-policy.js';
 import { findSubmission,replaySubmission,reserveSubmission,withLinkedSubmissionKeys } from '../merged/submissions.js';
 import { waitForStudioChange } from '../merged/ui-events.js';
+import { watchDirectory } from '../shared/watch-directory.js';
 import { guardedUiAction,legacyBatchKeys } from '../merged/guarded-ui.js';
 import { wholeLegacyMedia } from '../merged/legacy-media.js';
 import * as native from '../merged/receipts.js';
@@ -196,6 +197,11 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       return text({code:'WORKFLOW_OPTION_UNSUPPORTED',submitted:false,error:'执行计划凭据仅用于运行；未执行。'},true);
     if(k==='get_job' && raw.textView!==undefined && raw.reconcile===true)
       return text({code:'JOB_TEXT_READ_ONLY',error:'textView 仅读取已保存的本地文字；不能同时要求联网核对。'},true);
+    if(k==='wait_job' && raw.jobIds!==undefined){
+      if(raw.jobId!==undefined) return text({error:'请只传 jobId 或 jobIds。'},true);
+      if(explicit || raw.jobIds.some(legacyJob))
+        return text({code:'BATCH_WAIT_NATIVE_ONLY',error:'批量等待接受原生任务 ID；旧工作区请按原 jobId 分别等待。'},true);
+    }
     if(k==='get_media' && raw.mediaRevision!==undefined && (explicit || legacyJob(raw.jobId)))
       return text({code:'MEDIA_REVISION_UNSUPPORTED',error:'旧工作区不提供归档媒体版本。'},true);
     if(k==='upload_media' && explicit && raw.expectedComfyUrl!==undefined)
@@ -286,7 +292,13 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     ].includes(k) || (k==='ui_workflow_action'&&['run','quick_run','upload_media'].includes(raw.action)) ||
       (k==='ui_job_action'&&['retry','cancel','delete_asset','open_dir'].includes(raw.action)) ||
       (k==='ui_job_media') || (k==='get_outputs'&&!!raw.jobId));
-    if(scope.ownerAvailable===false && actionNeedsOwner)throw Error('宿主没有提供可恢复的所属会话；未提交或修改任务。请在本对话打开 Studio，或用本机配置程序生成并保管视图恢复码，每次调用在 _meta 中传 agy-comfyui/view-capability。');
+    if(scope.ownerAvailable===false && actionNeedsOwner){
+      if(k==='watch_job'||k==='wait_job')
+        return text({code:'JOB_VIEW_UNAVAILABLE',error:'宿主没有传递此任务的会话身份，当前卡片无法读取进度。请在原对话或原 Studio 查看任务。'},true);
+      const error='宿主没有提供可恢复的所属会话。请在本对话打开 Studio 并在面板内运行，或由本机程序在 _meta 中传入视图恢复码（agy-comfyui/view-capability）。';
+      if(k==='run_workflow')return text({code:'JOB_OWNER_REQUIRED',submitted:false,error},true);
+      throw Error(error);
+    }
     return callScopes.run({...scope,conversationId:trustedConversation,
       ...(k==='get_job'?{retrySourceRevision:(job:ComfyJob)=>
         contexts.retrySourceRevision(retrySourceFingerprint(job),scope.contextId)}:{})},async()=>{
@@ -694,11 +706,13 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
         : await dispatch();
       if(!result)return text({code:'SUBMISSION_KEY_IN_FLIGHT',submitted:false,
         error:'当前已关联视图正在处理此提交键；本次没有再次提交。请等原请求结束后使用 find_submission 核对原键。'},true);
-      if((k==='run_workflow'||k==='wait_job')&&!result.isError){
+      if((k==='run_workflow'||k==='wait_job'||k==='watch_job')&&!result.isError){
         try{
-          const id=unpack(result)?.job?.id;
-          const job=typeof id==='string'?ctx.store.getJob(id):undefined;
-          if(job?.studioScope===scope.contextId && (job.status==='queued'||job.status==='running')){
+          const snapshot=unpack(result)?.job;
+          const job=typeof snapshot?.id==='string'?ctx.store.getJob(snapshot.id):undefined;
+          // The returned snapshot can still be active after the stored job has
+          // finished. Its card needs the grant to observe that transition too.
+          if(job?.studioScope===scope.contextId && (snapshot.status==='queued'||snapshot.status==='running')){
             const inlineWatch=await contexts.issueInlineWatch(job.id,scope.contextId);
             // Result metadata is for the host/iframe, never text or structured
             // content sent to the model. No token is stored with the job.
@@ -767,11 +781,10 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       const before=old;
       await waitForStudioChange({previousRevision:afterRevision,watchMs,signal:e.signal,
         readRevision:async()=>hash(old),onNativeChange:wake=>{
-          const watcher=fs.watch(ctx.store.paths.dataDir,{persistent:false},(_event,file)=>{if(!file||String(file)==='store.json'||String(file)==='managed-batches')wake();});
-          let batchWatcher: fs.FSWatcher | undefined;
-          try{if(fs.existsSync(batchesDir))batchWatcher=fs.watch(batchesDir,{persistent:false},()=>wake());}catch{}
+          const closeStoreWatch=watchDirectory("studio-watch",ctx.store.paths.dataDir,file=>{if(!file||file==='store.json'||file==='managed-batches')wake();});
+          const closeBatchWatch=fs.existsSync(batchesDir)?watchDirectory("studio-watch",batchesDir,wake):undefined;
           const events=['open','close','status'];events.forEach(n=>ctx.ws.on(n,wake));ctx.jobManager.on('job_updated',wake);ctx.batches?.on('changed',wake);
-          return ()=>{watcher.close();batchWatcher?.close();ctx.batches?.off('changed',wake);ctx.jobManager.off('job_updated',wake);events.forEach(n=>ctx.ws.off(n,wake));};
+          return ()=>{closeStoreWatch();closeBatchWatch?.();ctx.batches?.off('changed',wake);ctx.jobManager.off('job_updated',wake);events.forEach(n=>ctx.ws.off(n,wake));};
         }, watchGuarded:key?async(signal)=>{old=await broker.call('watch_job',{sessionKey:key,internalRevisionOnly:true,after:before?.revision,serverInstanceId:before?.serverInstanceId,timeoutMs:watchMs},signal);}:undefined});
       old=await guardSnapshot();
     }
@@ -993,13 +1006,19 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
         }));
         const result=text(s);
         let remaining=525*1024, attemptedInline=false;
+        const explicitImages=(a.includeImage??a.includeImageBlocks)===true;
+        const deviceSelection=explicitImages&&a.jobId?ctx.client.getEndpointSignal():undefined;
+        const deviceReadSignal=deviceSelection?AbortSignal.any([deviceSelection,e.signal,AbortSignal.timeout(4500)]):undefined;
+        let deviceReads=0;
+        const deviceBlocks=new Set<CallToolResult['content'][number]>();
         if(a.includeImage??a.includeImageBlocks??true)for(const o of light){
           if(o.kind!=='image'||result.content.length>=3)continue;
           try{
             let media:Obj;
+            let fromDevice=false;
+            const limit=Math.min(remaining,320*1024);
+            if(limit<1)break;
             if(o.guarded){
-              const limit=Math.min(remaining,320*1024);
-              if(limit<1)break;
               attemptedInline=true;
               const response=await broker.call('get_media',{sessionKey:key,jobId:o.jobId,outputId:o.outputId,limit},e.signal);
               const checked=wholeLegacyMedia(response,limit);
@@ -1009,13 +1028,20 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
             else{
               const job=ctx.store.getJob(o.jobId);
               if(!job||!visibleJob(job))continue;
+              fromDevice=!o.localPath;
+              if(fromDevice&&(!deviceReadSignal||deviceReadSignal.aborted||deviceReads>=3))continue;
               attemptedInline=true;
-              const verified=await native.readNativeCatalogImage(ctx.store,job,o.outputId??o.id,Math.min(remaining,320*1024),e.signal);
+              if(fromDevice)deviceReads++;
+              const verified=fromDevice
+                ? await native.readNativeDeviceImage(ctx.store,job,o.outputId??o.id,ctx.client,limit,deviceReadSignal)
+                : await native.readNativeCatalogImage(ctx.store,job,o.outputId??o.id,limit,e.signal);
               if(!verified)continue;
               media=verified;
             }
             if(media.nextOffset===undefined&&media.total>0&&media.total<=remaining&&typeof media.data==='string'&&String(media.mime).startsWith('image/')){
-              result.content.push({type:'image',mimeType:media.mime,data:media.data});remaining-=media.total;
+              const block={type:'image' as const,mimeType:media.mime,data:media.data};
+              result.content.push(block);remaining-=media.total;
+              if(fromDevice)deviceBlocks.add(block);
             }
           }catch{/* The final page check below handles a concurrent hide. */e.signal.throwIfAborted();}
         }
@@ -1041,6 +1067,9 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
             }
           }catch{e.signal.throwIfAborted();return outputCatalogChanged();}
         }
+        if(deviceSelection?.aborted)result.content=result.content.filter(block=>!deviceBlocks.has(block));
+        if(explicitImages&&light.some(row=>row.kind==='image')&&result.content.length===1)
+          return text({...s,inlineImageUnavailable:true,mediaTool:'comfyui_get_media'});
         return result;
       }
     }

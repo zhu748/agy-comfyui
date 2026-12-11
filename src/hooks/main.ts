@@ -21,12 +21,12 @@ export function evaluateHookPayload(input: HookInput, dataDir = resolveDataDir()
     if (
       /127\.0\.0\.1|localhost|\[::1\]/i.test(text) &&
       /\/(history|queue|prompt)/i.test(text) &&
-      /sleep|curl|Invoke-RestMethod|wget|requests\.get/i.test(text)
+      /sleep|curl|Invoke-RestMethod|wget|requests\.get|urlopen/i.test(text)
     ) {
       return {
         decision: "allow",
         reason:
-          "[ComfyUI Studio] 此终端检查不会被阻止，但请改用 comfyui_wait_job 接收 WebSocket 进度，无需循环轮询。",
+          "[ComfyUI Studio] 要在对话查看进度，请对已有 jobId 调用 comfyui_wait_job。新的生成请用 comfyui_run_workflow(mode: 'async') 提交一次，终端轮询不会创建插件进度卡。",
       };
     }
     return { decision: "allow" };

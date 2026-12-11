@@ -319,6 +319,7 @@ export interface PluginSettings {
   allowRemote: boolean; // security boundary: default false (loopback only)
   extraAllowedDirs: string[]; // user-approved extra local folders for reading/writing media
   outputArchiveDir: string; // managed local archive inside PLUGIN_DATA
+  archiveOutputs: boolean; // keep a local media copy in addition to the device output
   comfyOutputDir?: string; // optional explicit ComfyUI output dir for local open/cleanup
   comfyModelsDir?: string;
   comfyWorkflowsDir?: string;

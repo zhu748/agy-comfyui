@@ -144,14 +144,22 @@ agy plugin install .
    - `03-local-variation.api.json`：基于输入图的图生图局部微调
    - `04-local-video-check.api.json`：无模型 VP9 WebM 视频输出通路自检
    - `05-local-audio-check.api.json`：无模型 FLAC 音频输出通路自检
+   - `06-local-region-repair.api.json`：裁切、768×768 局部重绘、椭圆羽化合成。随包附带灰度遮罩。 [示例参数说明](examples/README.zh-CN.md)
 
 ---
 
 ## 对话卡片实时进度与排障
 
-- 从对话发起生成时用异步模式（`comfyui_run_workflow` 的 `mode: "async"`），这样原任务卡能先显示排队状态，再随 ComfyUI 的 WebSocket 事件刷新。同一张卡只跟踪此次调用返回的任务。没有可量化的节点进度时显示等待或执行状态，不估算百分比。
+- Antigravity App 的对话卡需要 v2.34.0+ 和 MCP Apps 支持。CLI、IDE 等客户端通过 MCP 工具接收文本结果。 [Antigravity MCP Apps 文档](https://antigravity.google/docs/mcp-apps/)
+- 在 Antigravity 对话中，单张图也默认异步生成（`comfyui_run_workflow` 的 `mode: "async"`）。先返回任务卡，再对原任务 ID 调用 `comfyui_wait_job`。卡片随 WebSocket 事件刷新，显示当前节点的采样步数和进度。没有可量化进度时显示等待或执行状态。显式使用 `mode: "sync"` 时，提交卡在调用返回后显示。
 - 如果宿主转发了原调用的界面元数据，但没有给卡片回调传会话身份，卡片可以凭原调用随附的短期凭据读取同一任务的进度；该凭据不开放预览、输出、重跑或取消，也不会恢复整个 Studio 会话。
 - 如果卡片提示 `MCP_SERVER_STATUS_ERROR` / `not ready`，表示 Antigravity 未能把刷新请求交给插件，并不代表出图失败。卡片会有限速地重试同一任务；看到已完成就不要重提。若一直未恢复，检查 Antigravity 的 MCP 服务启动日志，并在没有其他生成任务需要照看时重载插件。可从原对话或 ComfyUI 历史核对原任务。
+- 如果对话历史只显示终端命令，终端提交或轮询不会创建插件卡片。对插件已有的任务可用原 ID 调用 `comfyui_watch_job` 查看。若提交返回 `JOB_OWNER_REQUIRED`，可打开 Studio 从面板内运行。
+- 原生即时批次可用一次 `comfyui_wait_job({jobIds:[...]})` 等待最多八个已记录的任务。返回的 `jobs` 按请求顺序排列，共用一个等待超时。以各项状态和 `allCompleted` 判断成败，`allTerminal` 也包括失败和取消。托管批次仍可用 `comfyui_batch_control` 读取未派发项目。
+- 如果提交期间收到 `EOF`，重启 AGY 的 ComfyUI MCP 服务后先用原 `idempotencyKey` 调 `comfyui_find_submission`。找到原任务就继续等待，避免把传输中断误报为任务未提交。
+- 若运行回执给出 `pendingConfirmation:true` 和 `job.id`，保留该 ID 等待或用 `comfyui_get_job` 核对。提交后的本机写入错误可能暂时延迟设备确认。
+- 临时 `workflowJson` 也可直接传入本机媒体。先用 `comfyui_validate_workflow({includePlan:true})` 查看 `executionPlan.mediaSlots`，在 `loadArea` 用 `1.image` 这类精确输入键填入工作区内的本机绝对路径。校验只检查路径和槽位，提交时才上传。同一个本机文件可以供多个槽位复用；不同来源收到相同设备引用时，流程会停止在上传阶段。
+- 要把产物直接写入 ComfyUI 输出目录的指定子目录，在 `SaveImage.filename_prefix` 使用 `project/final/piece` 这样的相对前缀。可按原 `jobId` 和 `outputId` 调用 `comfyui_output_path` 定位产物。直接定位设备路径需要本机已授权 ComfyUI 输出目录。
 
 ---
 
@@ -177,7 +185,14 @@ node dist/scoped/configure.mjs \
 # 4. 绑定当前对话或新对话接收后台完成通知（需配合 Sidecar）
 node dist/scoped/configure.mjs --bind-current
 node dist/scoped/configure.mjs --disable-notifications
+
+# 5. 只保留 ComfyUI 落盘的输出文件，插件仍保留任务与产物索引
+node dist/scoped/configure.mjs --archive-outputs device
+# 恢复默认的本机插件归档副本
+node dist/scoped/configure.mjs --archive-outputs copy
 ```
+
+仅设备模式下，在线预览或按 ID 下载依赖原 ComfyUI 设备和对应历史，已有归档文件仍可读取。需要在对话读取小图时，可用 `comfyui_get_outputs({jobId,includeImageBlocks:true})` 显式读取指定任务。如果返回 `inlineImageUnavailable`，仍可用输出 ID 调用 `comfyui_get_media`。切换模式作用于之后开始归档的任务。
 
 ---
 

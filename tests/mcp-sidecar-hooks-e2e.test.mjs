@@ -322,6 +322,12 @@ describe("MCP Stdio Server, MCP Apps Resources, Sidecar AgentAPI & Hooks E2E", (
     });
     assert.equal(preTool.decision, "allow");
     assert.ok(preTool.reason.includes("comfyui_wait_job"));
+    const pythonPoll = await runHook({
+      hookEventName: "PreToolUse",
+      toolCall: { name: "run_command", args: { CommandLine: "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8188/queue')\"" } },
+    });
+    assert.equal(pythonPoll.decision, "allow");
+    assert.match(pythonPoll.reason, /comfyui_run_workflow.*mode: 'async'/);
 
     const sessionStart = await runHook({ hookEventName: "SessionStart", conversationId: "conv-h" });
     assert.equal(sessionStart.injectSteps.length, 1);

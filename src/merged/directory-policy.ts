@@ -64,6 +64,7 @@ function checkedChild(root:string,candidate:string):string{
   return p;
 }
 export function nativeUploadPath(store:PluginStore,candidate:string) {
+  store.syncIfModifiedExternally();
   const p=assertPathAuthorized(candidate,store.getAuthorizedDirs());
   if(guessMediaKind(p)==="unknown") throw Error("本机上传源必须是支持的图片、视频或音频文件，不读取模型或其他资料。");
   if(withinNamedRoot(store,p))throw Error("用途限定目录不能用作任意媒体上传源。");
@@ -73,11 +74,15 @@ export function nativeUploadStamp(stat: fs.BigIntStats): string {
   return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
 }
 
-export function readNativeUpload(store:PluginStore,candidate:string,maximum:number,expectedStamp?:string) {
+export async function readNativeUpload(store:PluginStore,candidate:string,maximum:number,
+  {expectedStamp,signal}: {expectedStamp?:string;signal?:AbortSignal} = {},
+) {
+  signal?.throwIfAborted();
   const file=nativeUploadPath(store,candidate);
-  const fd=fs.openSync(file,fs.constants.O_RDONLY|(fs.constants.O_NOFOLLOW??0)|(fs.constants.O_NONBLOCK??0));
+  const handle=await fs.promises.open(file,fs.constants.O_RDONLY|(fs.constants.O_NOFOLLOW??0)|(fs.constants.O_NONBLOCK??0));
   try {
-    const first=fs.fstatSync(fd,{bigint:true}),named=fs.lstatSync(file,{bigint:true});
+    const [first,named]=await Promise.all([handle.stat({bigint:true}),fs.promises.lstat(file,{bigint:true})]);
+    signal?.throwIfAborted();
     const stamp=nativeUploadStamp(first);
     if(!first.isFile()||!named.isFile()||nativeUploadStamp(named)!==stamp||
        first.size<1n||first.size>BigInt(maximum)||nativeUploadPath(store,candidate)!==file)
@@ -85,15 +90,18 @@ export function readNativeUpload(store:PluginStore,candidate:string,maximum:numb
     if(expectedStamp!==undefined&&stamp!==expectedStamp)throw Error("选定媒体已变更，请重新选择。");
     const bytes=Buffer.alloc(Number(first.size));
     for(let offset=0;offset<bytes.length;){
-      const count=fs.readSync(fd,bytes,offset,bytes.length-offset,offset);
-      if(!count)throw Error("媒体在读取期间发生变化，未上传。");
-      offset+=count;
+      const {bytesRead}=await handle.read(bytes,offset,Math.min(bytes.length-offset,8*1024*1024),offset);
+      signal?.throwIfAborted();
+      if(!bytesRead)throw Error("媒体在读取期间发生变化，未上传。");
+      offset+=bytesRead;
     }
-    const last=fs.fstatSync(fd,{bigint:true}),current=fs.lstatSync(file,{bigint:true});
-    if(!current.isFile()||nativeUploadStamp(current)!==stamp||nativeUploadStamp(last)!==stamp)
+    const [last,current]=await Promise.all([handle.stat({bigint:true}),fs.promises.lstat(file,{bigint:true})]);
+    signal?.throwIfAborted();
+    if(!current.isFile()||nativeUploadStamp(current)!==stamp||nativeUploadStamp(last)!==stamp||
+       nativeUploadPath(store,candidate)!==file)
       throw Error("媒体在读取期间发生变化，未上传。");
     return {file,bytes};
-  }finally{fs.closeSync(fd);}
+  }finally{await handle.close();}
 }
 export function readWorkflowFile(store:PluginStore,file:string):string {
   if(!/\.json$/i.test(file))throw Error("工作流文件必须是 JSON。");

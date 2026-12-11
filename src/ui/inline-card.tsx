@@ -13,6 +13,8 @@ import "./styles.css";
 
 const jobIdOk = (value: unknown): value is string =>
   typeof value === "string" && value.length > 0 && value.length <= 256;
+const isFinalJobStatus = (status: ComfyJob["status"]) =>
+  status === "completed" || status === "failed" || status === "canceled";
 function isJobSnapshot(value: unknown): value is ComfyJob {
   if (!value || typeof value !== "object") return false;
   const job = value as Partial<ComfyJob>;
@@ -20,6 +22,13 @@ function isJobSnapshot(value: unknown): value is ComfyJob {
     ["running", "queued", "completed", "failed", "canceled", "unresolved"].includes(job.status ?? "") &&
     !!job.progress && typeof job.progress === "object" &&
     (job.outputs === undefined || Array.isArray(job.outputs));
+}
+function resultFields(value: unknown): Record<string, unknown> | undefined {
+  if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
+}
+function batchIds(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length > 0 && value.length <= 8 &&
+    value.every(jobIdOk) && new Set(value).size === value.length;
 }
 function displayableOutput(job?: ComfyJob | null) {
   if (job?.status !== "completed" && !partialTerminal(job)) return;
@@ -30,6 +39,7 @@ function displayableOutput(job?: ComfyJob | null) {
 
 function InlineJobCard() {
   const [job, setJob] = useState<ComfyJob | null>(null);
+  const [batch, setBatch] = useState<{ ids: string[]; jobs?: ComfyJob[]; timedOut?: boolean } | null>(null);
   const [ws, setWs] = useState<WsStatusSnapshot | null>(null);
   const [outputMedia, setOutputMedia] = useState<{ dataUrl: string; kind: MediaKind; outputId: string } | null>(null);
   const [progressOnly, setProgressOnly] = useState(false);
@@ -65,6 +75,7 @@ function InlineJobCard() {
     let revision: number | undefined;
     let failures = 0;
     let explicitHostTarget: string | undefined;
+    let explicitBatch: string[] | undefined;
     let followingLocalRerun = false;
     let observedByWatch = false;
     const setWatchAccess = (limited: boolean) => {
@@ -110,7 +121,7 @@ function InlineJobCard() {
       };
       // The invocation can already have delivered a verified terminal result.
       // No progress call is needed and a callback error must not imply it failed.
-      if (current?.id === id && ["completed", "failed", "canceled"].includes(current.status)) {
+      if (current?.id === id && isFinalJobStatus(current.status)) {
         if (!access.current.progressOnly) void loadMedia(current);
         return;
       }
@@ -144,7 +155,7 @@ function InlineJobCard() {
           setJob(current);
           setErrorMsg(null);
           if (res.ws) setWs(res.ws);
-          if (["completed", "failed", "canceled", "unresolved"].includes(current.status)) {
+          if (isFinalJobStatus(current.status) || current.status === "unresolved") {
             if (!res.progressOnly) await loadMedia(current);
             return;
           }
@@ -158,11 +169,12 @@ function InlineJobCard() {
             // starts/restarts. Retry the same read on the same route, no bypass.
             setErrorMsg("Antigravity 的 ComfyUI MCP 服务未就绪，暂时无法刷新此卡片。生成可能仍在继续；请勿重复提交。");
             timer = window.setTimeout(() => void watch(true), Math.min(8000, 750 * 2 ** Math.min(failures++, 4)));
+          } else if (/permission_denied|当前(?:卡片无权刷新|上下文没有)此任务|宿主没有(?:提供可恢复|传递此任务)/i.test(message)) {
+            setWatchAccess(true);
+            setErrorMsg("当前卡片无法读取此任务的实时进度。可在原对话或原 Studio 核对任务。");
           } else {
             setErrorMsg(message);
-            if (!/permission_denied|当前(?:卡片无权刷新|上下文没有)此任务|宿主没有提供可恢复/i.test(message)) {
-              timer = window.setTimeout(() => void watch(true), Math.min(8000, 1500 * 2 ** Math.min(failures++, 3)));
-            }
+            timer = window.setTimeout(() => void watch(true), Math.min(8000, 1500 * 2 ** Math.min(failures++, 3)));
           }
         }
       };
@@ -199,36 +211,85 @@ function InlineJobCard() {
     };
     selectRef.current = select;
     app.ontoolinput = ({ arguments: args }) => {
-      if (!closed && jobIdOk(args?.jobId)) {
+      if (closed) return;
+      if (args?.jobId === undefined && batchIds(args?.jobIds)) {
+        followingLocalRerun = false;
+        explicitBatch = args.jobIds;
+        explicitHostTarget = undefined;
+        targetRef.current = "";
+        targetVisit.current++;
+        observedByWatch = false;
+        stopWatch();
+        setErrorMsg(null);
+        setBatch({ ids: explicitBatch });
+      } else if (jobIdOk(args?.jobId)) {
+        setBatch(null);
+        explicitBatch = undefined;
         explicitHostTarget = args.jobId;
         followingLocalRerun = false;
         select(args.jobId);
       }
     };
     app.ontoolresult = (params) => {
-      try {
-        const text = params.content?.find((c) => c.type === "text")?.text;
-        const data = params.structuredContent || JSON.parse(text || "{}");
-        const watchProof = params._meta?.["agy-comfyui/inline-watch"];
-        if (!isJobSnapshot(data?.job)) return;
-        // Submission cards can launch from a result alone, without jobId input.
-        // After an explicit local rerun only our watch or a newer exact host
-        // tool input can update the target, not a late original launch result.
-        if (followingLocalRerun) return;
-        // Tool-input provides an exact job for wait/watch.
-        if (explicitHostTarget && (data.job.id !== explicitHostTarget || data.job.id !== targetRef.current)) return;
-        const nextProof = typeof watchProof === "string" && /^[1-9][0-9]{12}\.[a-f0-9]{64}$/.test(watchProof)
-          ? watchProof : undefined;
-        // Once our own watch has observed this job, an invocation result is
-        // only a possible source of a watch proof, not fresher job/access data.
-        if (data.job.id === targetRef.current && observedByWatch) {
-          if (nextProof) proof = nextProof;
-          return;
-        }
-        select(data.job.id, data.job, nextProof, data.progressOnly === true);
-      } catch {
-        /* No verified job to display yet. */
+      // After a local rerun, only its watch or a newer exact input may update the view.
+      if (closed || followingLocalRerun) return;
+      const text = params.content?.find((c) => c.type === "text")?.text;
+      let data = resultFields(params.structuredContent);
+      if (!isJobSnapshot(data?.job) && !(typeof data?.allTerminal === "boolean" && batchIds(data.jobIds)) &&
+          typeof data?.error !== "string" && text) {
+        try { data = resultFields(JSON.parse(text)) ?? data; } catch { /* Plain-text tool errors are valid. */ }
       }
+      if (!explicitHostTarget && typeof data?.allTerminal === "boolean" && batchIds(data.jobIds) && Array.isArray(data.jobs)) {
+        const ids = data.jobIds;
+        if ((!explicitBatch || explicitBatch.length === ids.length && explicitBatch.every((id,index) => id === ids[index])) &&
+          data.jobs.length === ids.length && data.jobs.every((item,index) => isJobSnapshot(item) && item.id === ids[index])) {
+          targetRef.current = "";
+          targetVisit.current++;
+          stopWatch();
+          setErrorMsg(null);
+          setBatch({ ids, jobs: data.jobs, timedOut: data.timedOut === true });
+        }
+        return;
+      }
+      const incoming = data?.job;
+      if (!isJobSnapshot(incoming)) {
+        if (params.isError && !observedByWatch) {
+          const message = typeof data?.error === "string" ? data.error : text;
+          setErrorMsg(message?.slice(0, 600) || "插件调用未返回可显示的任务。");
+        }
+        return;
+      }
+      if (explicitBatch) return;
+      if (explicitHostTarget && (incoming.id !== explicitHostTarget || incoming.id !== targetRef.current)) return;
+      const watchProof = params._meta?.["agy-comfyui/inline-watch"];
+      const nextProof = typeof watchProof === "string" && /^[1-9][0-9]{12}\.[a-f0-9]{64}$/.test(watchProof)
+        ? watchProof : undefined;
+      if (incoming.id === targetRef.current && observedByWatch) {
+        // Keep an existing terminal readback. If a watch stopped at
+        // unresolved, an exact host reply can finish the meter without
+        // granting the progress-only card access to media or actions.
+        if (current && !isFinalJobStatus(current.status) && isFinalJobStatus(incoming.status)) {
+          const limited = access.current.progressOnly || data?.progressOnly === true;
+          const completed = incoming.status === "completed";
+          const snapshot = limited ? {
+            ...current, status: incoming.status,
+            durationMs: incoming.durationMs,
+            progress: {
+              isDeterminate: completed, percent: completed ? 100 : null,
+              label: statusText(incoming.status),
+            },
+          } : incoming;
+          setErrorMsg(null);
+          select(incoming.id, snapshot, undefined, limited);
+        } else if (nextProof && nextProof !== proof) {
+          proof = nextProof;
+          if (current?.status === "queued" || current?.status === "running") start();
+        }
+        return;
+      }
+      setErrorMsg(null);
+      setBatch(null);
+      select(incoming.id, incoming, nextProof, data?.progressOnly === true);
     };
     const close = () => {
       retireStudioApp(app);
@@ -345,6 +406,23 @@ function InlineJobCard() {
     outputMedia.kind === expectedOutput.kind ? outputMedia : null;
   const imgSrc = progressOnly ? null : (visibleMedia?.kind === "image" ? visibleMedia.dataUrl : null) || inlineMediaDataUrl(job?.preview?.dataUrl,"image");
 
+  if (batch) return (
+    <div class="inline-wrap" data-mcp-content="">
+      <div class="card inline-card">
+        <div class="job-card-name">ComfyUI 批量任务 · {batch.ids.length} 项</div>
+        {errorMsg && <div class="error-callout">{errorMsg}</div>}
+        {!batch.jobs && !errorMsg && <p class="muted" role="status">正在等待各项结果…</p>}
+        {batch.timedOut && <p class="muted" role="status">等待已超时，未完成的任务可能仍在运行。</p>}
+        {batch.jobs?.map(item => (
+          <div class="job-metrics" key={item.id}>
+            <span class="job-card-id">{item.id}</span>
+            <span class={`pill ${item.status}`}>{statusText(item.status)}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+
   return (
     <div class="inline-wrap" data-mcp-content="">
       <div class="card inline-card">
@@ -369,8 +447,11 @@ function InlineJobCard() {
           </div>
         </div>
 
-        {job?.status !== "unresolved" && (
-          <div class="progress-track">
+        {job?.status !== "unresolved" && (job || !errorMsg) && (
+          <div class="progress-track" role="progressbar"
+            aria-label={job?.status === "running" ? "当前节点进度" : "生成任务进度"}
+            aria-valuenow={job?.status === "completed" ? 100 : job?.progress.isDeterminate ? pct ?? undefined : undefined}
+          >
             <div
               class={`progress-fill ${
                 job?.status === "completed"
@@ -385,7 +466,7 @@ function InlineJobCard() {
         )}
 
         <div class="job-metrics" style={{ marginTop: "4px" }}>
-          <span class="muted">{job?.progress.label || "初始化中..."}</span>
+          <span class="muted">{job?.progress.label || (errorMsg ? "" : "初始化中...")}</span>
           <span class="mono muted" style={{ fontSize: "11px" }}>
             {job?.progress.totalNodes && job?.progress.executedNodeCount !== undefined ? (
               <span>

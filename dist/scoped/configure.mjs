@@ -1388,6 +1388,7 @@ function createDefaultSettings(paths) {
     allowRemote: !1,
     extraAllowedDirs: [],
     outputArchiveDir: paths.outputsDir,
+    archiveOutputs: !0,
     defaultTimeoutSec: 300,
     language: "zh-CN",
     notifyMode: "none",
@@ -3945,6 +3946,13 @@ async function applyCheckedUpdate(options, root) {
 var usage = "node dist/scoped/configure.mjs --session <\u4F1A\u8BDD\u952E> [--bind-current | --new-project <\u5BBF\u4E3B\u914D\u7F6E\u7684\u9879\u76EEID> | --disable-notifications] [--output-dir <\u672C\u5730\u76EE\u5F55>] [--models-dir <\u672C\u5730\u76EE\u5F55>] [--workflows-dir <\u672C\u5730\u76EE\u5F55>] [--trust-node <\u5BA1\u6838\u8FC7\u7684\u672C\u673A\u81EA\u5B9A\u4E49\u8282\u70B9\u7C7B> | --untrust-node <\u7C7B\u540D>] [--revoke-output-dir] [--revoke-models-dir] [--revoke-workflows-dir]\uFF1B\u672C\u673A\u81EA\u5B9A\u4E49\u8282\u70B9\uFF1A--list-device-nodes | --trust-device-node <\u7C7B\u540D>... | --untrust-device-node <\u7C7B\u540D>... [--device-url <\u672C\u673A\u7AEF\u70B9>]\uFF1B\u68C0\u6D4B/\u66F4\u65B0\u4E3B\u5206\u652F\uFF1A--check-update | --update\uFF1B\u521B\u5EFA\u672C\u673A\u89C6\u56FE\u6062\u590D\u7801\uFF1A--new-view-code\uFF1B\u9ED8\u8BA4 Studio \u672C\u673A\u7528\u9014\u76EE\u5F55\uFF1A\u4E0D\u52A0 --session\uFF0C\u4F7F\u7528\u76F8\u540C\u7684 --output-dir / --models-dir / --workflows-dir \u6216 --revoke-*-dir\u3002\u9ED8\u8BA4 Studio \u901A\u77E5\uFF1A\u4E0D\u52A0 --session\uFF0C\u4F7F\u7528 --bind-current | --new-project <\u9879\u76EEID> | --disable-notifications", updateUsage = "node dist/scoped/configure.mjs --check-update [--branch <\u5206\u652F>] | --update [--branch <\u5206\u652F>] [--expected-commit <\u5B8C\u6574\u63D0\u4EA4 SHA>]";
 async function main() {
   let argv = process.argv.slice(2);
+  if (argv[0] === "--archive-outputs") {
+    if (argv.length !== 2 || !["copy", "device"].includes(argv[1]))
+      throw Error("\u7528\u6CD5\uFF1Anode dist/scoped/configure.mjs --archive-outputs copy|device");
+    let settings = new PluginStore().updateSettings({ archiveOutputs: argv[1] === "copy" });
+    console.log(JSON.stringify({ ok: !0, archiveOutputs: settings.archiveOutputs }));
+    return;
+  }
   if (argv.length === 1 && argv[0] === "--new-view-code") {
     console.log(
       JSON.stringify({ viewCode: fresh(), hint: "\u53EF\u9009\u7684\u672C\u673A\u89C6\u56FE\u6062\u590D\u7801\u3002\u59A5\u5584\u4FDD\u7BA1\uFF1B\u4E0D\u8981\u516C\u5F00\u6216\u8BB0\u5F55\u5230\u65E5\u5FD7\u3002" })
@@ -4017,7 +4025,8 @@ async function main() {
   }
   if (!argv.length || argv.includes("--help")) {
     console.log(usage + `
-` + updateUsage);
+` + updateUsage + `
+\u539F\u751F\u8F93\u51FA\u526F\u672C\uFF1A--archive-outputs copy|device`);
     return;
   }
   if (!argv.includes("--session") && ["--bind-current", "--new-project", "--disable-notifications"].includes(argv[0])) {

@@ -13,6 +13,13 @@ const usage =
 const updateUsage = "node dist/scoped/configure.mjs --check-update [--branch <分支>] | --update [--branch <分支>] [--expected-commit <完整提交 SHA>]";
 async function main() {
   const argv = process.argv.slice(2);
+  if (argv[0] === "--archive-outputs") {
+    if (argv.length !== 2 || !["copy", "device"].includes(argv[1]))
+      throw Error("用法：node dist/scoped/configure.mjs --archive-outputs copy|device");
+    const settings = new PluginStore().updateSettings({ archiveOutputs: argv[1] === "copy" });
+    console.log(JSON.stringify({ ok: true, archiveOutputs: settings.archiveOutputs }));
+    return;
+  }
   if (argv.length === 1 && argv[0] === "--new-view-code") {
     console.log(
       JSON.stringify({ viewCode: fresh(), hint: "可选的本机视图恢复码。妥善保管；不要公开或记录到日志。" }),
@@ -92,7 +99,7 @@ async function main() {
     return;
   }
   if (!argv.length || argv.includes("--help")) {
-    console.log(usage + "\n" + updateUsage);
+    console.log(usage + "\n" + updateUsage + "\n原生输出副本：--archive-outputs copy|device");
     return;
   }
   if (

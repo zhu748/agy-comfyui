@@ -43,7 +43,7 @@ export function createComfyMcpRuntime(options: { dataDir?: string } = {}): Comfy
       version: VERSION,
     },
     {
-      instructions: "用 comfyui_connect 和 comfyui_list_workflows 选设备及工作流。将实际参数、媒体、输出分支和批次设置传给 comfyui_validate_workflow({includePlan:true})。原生计划通过后，运行时带 expectedPlanRevision、expectedComfyUrl、expectedWorkflowUpdatedAt 和稳定的 idempotencyKey。异步提交后用 comfyui_wait_job 等待原任务。回执不明时用 comfyui_find_submission 查原键。旧数据仅在用户明确提供既有密钥时恢复。",
+      instructions: "在 Antigravity 对话用 comfyui_run_workflow(mode:'async') 生成并显示实时卡片。提交一次，用 comfyui_wait_job 传原 jobId 或本次原生即时批次的已记录 jobIds，逐项核对结果。用 comfyui_connect 和 comfyui_list_workflows 选设备及工作流，将实际设置传给 comfyui_validate_workflow({includePlan:true})。运行时带 expectedPlanRevision、expectedComfyUrl、expectedWorkflowUpdatedAt 和稳定的 idempotencyKey。遇到 EOF 或回执不明，恢复 MCP 后先用 comfyui_find_submission 查原键。若 JOB_OWNER_REQUIRED，可在 Studio 内运行。旧数据仅在用户明确提供既有密钥时恢复。",
       capabilities: {
         tools: {},
         resources: {},
@@ -63,6 +63,7 @@ export function createComfyMcpRuntime(options: { dataDir?: string } = {}): Comfy
   let stopping = false;
   const start = async () => {
     const transport = new StdioServerTransport(process.stdin, process.stdout, { maxBufferSize: 16 * 1024 * 1024 });
+    server.server.onerror = error => logger.warn("mcp-stdio", String(error).slice(0, 500));
     await server.connect(transport);
     logger.info("mcp-server", "agy-comfyui MCP server initialized on stdio", {
       dataDir: store.paths.dataDir,
@@ -118,19 +119,28 @@ export function createComfyMcpRuntime(options: { dataDir?: string } = {}): Comfy
   return { server, store, client, ws, jobManager, start, shutdown };
 }
 
-if (isMainModule(import.meta)) {
+async function runCli() {
   const runtime = createComfyMcpRuntime();
   let exiting = false;
   const handleExit = () => {
     if (exiting) return;
     exiting = true;
-    void runtime.shutdown().finally(() => process.exit(0));
+    void runtime.shutdown()
+      .catch(error => logger.warn("mcp-server", "Shutdown cleanup failed: " + String(error)))
+      .finally(() => process.exit(0));
   };
   process.on("SIGINT", handleExit);
   process.on("SIGTERM", handleExit);
+  process.stdout.on("error", error => {
+    logger.warn("mcp-stdio", "Host output pipe closed: " + String(error));
+    handleExit();
+  });
   process.stdin.once("end", handleExit);
   process.stdin.once("close", handleExit);
-  void runtime.start().catch((err) => {
+  await runtime.start();
+}
+if (isMainModule(import.meta)) {
+  void runCli().catch((err) => {
     logger.error("mcp-server", `Fatal startup error: ${err?.stack || err}`);
     process.exit(1);
   });

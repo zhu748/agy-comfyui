@@ -54,13 +54,21 @@ test('original inline card progresses with stripped callback metadata, but its p
  const ok=r=>{assert.ok(!r.isError,r.content[0]?.text);return r.structuredContent??JSON.parse(r.content[0].text);};
  ok(await call('connect',{url:m.base,autoDetect:false},owner));
  const wf=ok(await call('import_workflow',{name:'inline progress',workflowJson:graph,autoValidate:false},owner)).workflow;
- const submitted=await call('run_workflow',{workflowId:wf.id,mode:'async'},owner);
- const initial=ok(submitted).job,jobId=initial.id,inlineWatch=submitted._meta?.['agy-comfyui/inline-watch'];
+ const noOwner=await call('run_workflow',{workflowId:wf.id});
+ assert.equal(noOwner.structuredContent?.code,'JOB_OWNER_REQUIRED');
+ assert.equal(noOwner.structuredContent?.submitted,false);
+ assert.equal(m.posts.length,0);
+ const submitted=await call('run_workflow',{workflowId:wf.id},owner);
+ const receipt=ok(submitted),initial=receipt.job,jobId=initial.id,inlineWatch=submitted._meta?.['agy-comfyui/inline-watch'];
+ assert.equal(receipt.mode,'async');
+ assert.equal(initial.status,'queued','the normal Antigravity call returns before generation begins');
  assert.match(inlineWatch,/^\d{13}\.[a-f\d]{64}$/);
  assert.equal(JSON.stringify(submitted.content).includes(inlineWatch),false);
  assert.equal(JSON.stringify(submitted.structuredContent??{}).includes(inlineWatch),false);
  const tools=(await server.listTools()).tools;
  assert.equal('inlineWatch' in tools.find(t=>t.name==='comfyui_watch_job').inputSchema.properties,false);
+ const reopened=await call('watch_job',{jobId,waitMs:0},owner);
+ assert.match(reopened._meta?.['agy-comfyui/inline-watch'],/^\d{13}\.[a-f\d]{64}$/);
  const reader=await make(); // A separate host-side MCP connection must verify the same scoped proof.
  const watch=(args={},meta)=>call('watch_job',{jobId,inlineWatch,waitMs:0,...args},meta,reader);
  assert.equal((await watch({inlineWatch:undefined})).isError,true);
@@ -82,7 +90,7 @@ test('original inline card progresses with stripped callback metadata, but its p
  let mid;
  await until(async()=>{mid=ok(await watch());return mid.job.status==='running'&&mid.job.progress.step===2;},4000);
  assert.equal(mid.job.progress.maxSteps,5);
- assert.ok(mid.job.progress.percent===null || mid.job.progress.percent<100);
+ assert.equal(mid.job.progress.percent,40);
  assert.equal(mid.job.preview,undefined);
  assert.equal(mid.job.outputs,undefined);
  assert.equal(mid.job.workflowName,undefined);

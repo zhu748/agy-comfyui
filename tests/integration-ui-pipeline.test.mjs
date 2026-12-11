@@ -158,7 +158,8 @@ test('release 单工作台真实链路：显式恢复旧档、与 GitHub 工作�
     assert.match(recovery,/^AGY-VIEW-1:[0-9a-f]{32}$/);
     un(await client.callTool({name:'comfyui_connect',arguments:{url:sim.base,autoDetect:false}}));
     const paneMeta={ 'agy-comfyui/view-capability':recovery.split(':')[1] };
-    const pending=un(await client.callTool({name:'comfyui_run_workflow',arguments:{workflowId:'GitHub 本地工作流',mode:'async',idempotencyKey:'ui-recovery-fixture'},_meta:paneMeta})).job;
+    const submission=await client.callTool({name:'comfyui_run_workflow',arguments:{workflowId:'GitHub 本地工作流',mode:'async',idempotencyKey:'ui-recovery-fixture'},_meta:paneMeta});
+    const pending=un(submission).job;
     assert.ok(pending.id);
     await page.reload();
     await until(()=>observations.some(o=>typeof o.cap==='string' && o.cap!==paneMeta['agy-comfyui/view-capability']),6500);
@@ -172,6 +173,45 @@ test('release 单工作台真实链路：显式恢复旧档、与 GitHub 工作�
     await f.getByText(pending.id,{exact:true}).waitFor(); // in retained native queue
     assert.equal(sim.posts.length,2,'restoring a pane cannot regenerate a job');
     assert.equal(await f.getByText('恢复的产品摄影',{exact:true}).count(),0,'new frame needs its own old-data authorization');
+
+    const { tools } = await client.listTools();
+    const run = tools.find(tool => tool.name === 'comfyui_run_workflow');
+    const cardUri = run._meta.ui.resourceUri;
+    assert.equal(cardUri, 'ui://agy-comfyui/inline-card.html');
+    const cardHtml = (await client.readResource({ uri: cardUri })).contents[0].text;
+    const reader = await makeClient();
+    cleanups.push(() => reader.close());
+    const inline = await browser.newPage();
+    inline.setDefaultTimeout(7000);
+    inline.on('pageerror', e => errors.push(e.message));
+    await inline.route('**/studio', route => route.fulfill({ contentType: 'text/html; charset=utf-8', body: cardHtml }));
+    await inline.exposeFunction('initialScene', () => submission);
+    await inline.exposeFunction('abortRelay', () => {});
+    await inline.exposeFunction('proxyTool', async (_id, { name, arguments: args }) => {
+      assert.equal(name, 'comfyui_watch_job');
+      assert.equal(args.jobId, pending.id);
+      // Some Antigravity hosts don't forward the chat or iframe owner metadata.
+      return reader.callTool({ name, arguments: args }, undefined, { timeout: 20000 });
+    });
+    await inline.goto('http://127.0.0.1:' + server.address().port);
+    const inlineCard = inline.frameLocator('iframe');
+    await inlineCard.locator('.pill.queued').waitFor();
+    const nativePost = sim.posts[1];
+    await until(() => sim.sockets.get(nativePost.client_id)?.readyState === 1, 5000);
+    sim.event(nativePost.id, 'execution_start', {});
+    sim.event(nativePost.id, 'executing', { node: '5' });
+    sim.event(nativePost.id, 'progress', { node: '5', value: 7, max: 28 });
+    await t.waitFor(async () => assert.equal(await inlineCard.getByRole('progressbar').getAttribute('aria-valuenow'), '25'));
+    sim.event(nativePost.id, 'progress', { node: '5', value: 21, max: 28 });
+    await t.waitFor(async () => assert.equal(await inlineCard.getByRole('progressbar').getAttribute('aria-valuenow'), '75'));
+    await inlineCard.getByText(/21\/28 步/).waitFor();
+    assert.equal(await inlineCard.locator('.pill.completed').count(), 0);
+    assert.equal(await inlineCard.getByRole('button', { name: '取消任务' }).count(), 0);
+    sim.finish(nativePost.id);
+    await inlineCard.locator('.pill.completed').waitFor();
+    assert.equal(await inlineCard.getByRole('progressbar').getAttribute('aria-valuenow'), '100');
+    assert.equal(sim.posts.length, 2, 'inline watch never submits a new generation');
+
     assert.deepEqual(errors,[]);
     t.diagnostic('真实 Chromium '+browser.version()+' + 发布 stdio + 旧档 + Mock ComfyUI WS：采样到 DOM '+progressMs+' ms，完成到 DOM '+finishMs+' ms；非 Antigravity/Windows GPU 实机。');
   }catch(e){t.diagnostic('App errors: '+JSON.stringify(errors)+'; recent calls: '+JSON.stringify(calls.slice(-12)));throw e;}

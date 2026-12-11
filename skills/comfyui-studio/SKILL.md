@@ -34,16 +34,14 @@ description: 使用 agy-comfyui 插件操作本地 Windows ComfyUI Desktop 生�
    - 读取专属技能经验请调用 `comfyui_workflow_skill(action="read", workflowId=...)`；验证节点、模型及 `CLIPVision` 槽位请调用 `comfyui_validate_workflow`，并传入实际运行会用到的 `loadArea`。该工具只检查授权文件及计划中的输入槽位，实际运行才上传。若返回 `untrustedNodes`，应由用户使用本机 CLI `node dist/scoped/configure.mjs --list-device-nodes` / `--trust-device-node ...` 核准。
    - 导出当前执行图及保存后的参数时，使用 `comfyui_control({action:"save_userdata_workflow", workflowId, expectedWorkflowUpdatedAt, format:"api", confirm:true})`。保留原始画布时，使用 `format:"original"`。
 
-3. **选择运行模式（同步 vs 异步 vs 批量/插队/扫参）**
-   - **快速单张图片**：调用 `comfyui_run_workflow({ workflowId, params, idempotencyKey, mode: "sync" })`。收到任务终态后读取输出；如果工具先超时，按同一任务 ID 核对，不另发生成。紧急任务可设 `front: true` 排入队列前端。
-   - **批量与参数扫描**：传 `batchCount: 2..8` 或 `paramOverrides: [...]` 逐项覆盖多组参数；多采样器工作流可传 `seedKey: "__ALL__"` 统一协调所有采样种子。
-   - **耗时任务（Wan/Hunyuan 视频、高分辨率精绘）**：
-     1. 调用 `comfyui_run_workflow({ workflowId, params, idempotencyKey, mode: "async" })`，立即获得 `jobId`。
-     2. 接着调用 `comfyui_wait_job({ jobId })` —— 该工具配置了 `background: "always"`，Antigravity 会将其转为后台任务托管；等待期间可通过 `nodeStates` 查看各节点实时状态，无需模型轮询。
+3. **在对话中生成并跟踪**
+   - 单图和耗时任务都用 `comfyui_run_workflow({ workflowId, params, idempotencyKey, mode: "async" })`。收到任务 ID 后，对同一 ID 调用一次 `comfyui_wait_job({ jobId })`。提交卡随 WebSocket 事件刷新，等待由 Antigravity 在后台处理。只有明确需要同步结果时才用 `mode:"sync"`，此模式的提交卡在调用返回后显示。紧急任务可设 `front: true` 排入队列前端。
+   - **批量与参数扫描**：传 `batchCount: 2..8` 或 `paramOverrides: [...]` 逐项覆盖多组参数。对原生即时批次用一次 `comfyui_wait_job({ jobIds })` 等待最多八个已记录任务，按请求顺序读 `jobs` 和各自状态。只有 `allCompleted:true` 才表示全部成功。多采样器工作流可传 `seedKey: "__ALL__"` 统一协调所有采样种子。
+   - 宿主缺少会话身份并返回 `JOB_OWNER_REQUIRED` 时，可在 Studio 面板内运行。已有任务按原 ID 核对，终端轮询无法创建对话进度卡。
    - 引导用户点击 Antigravity 左侧栏 **Plugins > ComfyUI Studio**（或调用 `comfyui_open_panel()`）随时打开全屏/侧边栏实时面板。
 
 4. **输入媒体上传与结果排查**
-   - 直接在 `comfyui_run_workflow` 的 `loadArea` 传入受信任路径，或先调用 `comfyui_upload_media`（上传回执已持久化，跨重启仍可在受限模式复核）。
+   - 已保存工作流和临时 `workflowJson` 都支持 `loadArea`。先用 `comfyui_validate_workflow({includePlan:true})` 查看 `executionPlan.mediaSlots`，再按具体槽位（如 `1.image`）传入获准的本机绝对路径。实际派发时才上传，同样的图、参数和路径用于校验和提交。局部裁切、重绘和椭圆羽化贴回可用 `examples/06-local-region-repair.api.json`。
    - 完成后调用 `comfyui_get_outputs({jobId})` 列出该任务的媒体；用返回的 `{jobId, outputId}` 调用 `comfyui_get_media`，同名文件不要混用。节点文本（若有）、耗时与执行参数看 `comfyui_get_job({jobId})` 的任务记录。
    - **失败不等于没有产物**：原生任务显示 `pendingTerminalOutputs:true` 时，用 `comfyui_get_job({jobId,reconcile:true})` 核对原设备，之后按原任务读输出。交付时说明“任务失败／中断，以下是先前节点已经保存的结果”，不要报告整项成功，也不要为取图重跑。
    - 遇到参数选型、缺失节点/模型、显存不足等问题，请参阅：

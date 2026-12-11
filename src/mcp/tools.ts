@@ -23,7 +23,7 @@ import { studioWorkflowRow } from "./studio-workflow-summary.js";
 import { studioTextPreview } from "./job-text-preview.js";
 import { savedWorkflowCatalogRevisionPattern, userDataCatalogChanged, userDataWorkflowPage, workflowCatalogRow } from "./workflow-catalog.js";
 import { workflowParameterRevision } from "./workflow-parameter-revision.js";
-import { MAX_LOCAL_LOAD_BYTES, planLoadArea, uploadLoadArea, type LocalMedia } from "./workflow-load-area.js";
+import { LoadAreaReferenceConflict, MAX_LOCAL_LOAD_BYTES, planLoadArea, uploadLoadArea, type LocalMedia } from "./workflow-load-area.js";
 import { dispatchOptions, planRevisionPattern, workflowPlanRevision, type PlanOptions } from "./workflow-plan-revision.js";
 import { queueAttachPromptId, queueAttachReceipts } from "./queue-attach-receipt.js";
 import { edgeSaveProofs, isEdgeSaveProof } from "./edge-save-proof.js";
@@ -43,6 +43,7 @@ import { assertPathAuthorized, guessMimeType } from "../config/paths.js";
 import type { JobManager } from "../jobs/job-manager.js";
 import { ExternalAttachSelectionError, JobWaitTimeoutError, extractMediaRefsFromOutputMap, isTerminal } from "../jobs/job-manager.js";
 import { logger } from "../shared/logger.js";
+import { watchDirectory } from "../shared/watch-directory.js";
 import { formatJobTextView } from "../shared/job-text-view.js";
 import { nodeChoicePage, projectNodeSchema } from "./node-choice-page.js";
 import { projectDiagnosticFeatures, projectDiagnosticLogs, projectDiagnosticNames } from "./system-diagnostics.js";
@@ -479,21 +480,25 @@ async function foregroundJobReply(store:PluginStore, job:ComfyJob, fields:Record
       error:"原任务记录已变化；未返回旧结果。请用同一 jobId 核对，不要重新提交。"},[],true);
   const imageBlocks=candidates.filter(({output})=>sameVisibleOutput(store,job,output,current)).map(({block})=>block);
   const reply=boundedNativeJobReply({...fields,job:summarizeJobForModel(current)},imageBlocks,current.status==="failed");
+  recordForegroundCompletion(store,current);
+  return reply;
+}
+
+function recordForegroundCompletion(store: PluginStore, job: ComfyJob) {
   // A canceled caller cannot receive this output. Leave its separate Sidecar
   // notice eligible if the caller vanished during optional media readback.
-  if(isTerminal(current.status)){
+  if(isTerminal(job.status)){
     try {
-      store.saveJob({...current,notifiedAgent:true}, {
-        revision: current.revision ?? 0, promptId: current.promptId, comfyUrl: current.comfyUrl,
+      store.saveJob({...job,notifiedAgent:true}, {
+        revision: job.revision ?? 0, promptId: job.promptId, comfyUrl: job.comfyUrl,
       });
-      const updated=store.getJob(current.id);
-      if(updated?.notifiedAgent && sameNativeJobForMedia(current,updated))store.consumeWakeup(current.id);
+      const updated=store.getJob(job.id);
+      if(updated?.notifiedAgent && sameNativeJobForMedia(job,updated))store.consumeWakeup(job.id);
     } catch (error) {
       // Bookkeeping failure is not a wait timeout or a failed generation.
       logger.warn("wait-job","Could not record foreground completion", {jobId:job.id,error:String(error)});
     }
   }
-  return reply;
 }
 
 function jsonTextResult(payload: unknown, extraBlocks: Array<any> = [], isError = false) {
@@ -777,14 +782,23 @@ function retainedForMedia(base: Record<string, any>, catalog?: Record<string, an
 
 /** One sequence per MCP request. Node-local percentages can reset when the next sampler starts;
  * never advertise those as a global total. The message retains the real node and step counts. */
-function progressReporter(extra: { _meta?: Record<string, unknown>; sendNotification?: (n: any) => Promise<void> }) {
+function progressReporter(extra: { _meta?: Record<string, unknown>; sendNotification?: (n: any) => Promise<void> },
+  prefix?: (job: ComfyJob) => string,
+) {
   const token=extra._meta?.progressToken;
   if((typeof token!=="string"&&typeof token!=="number")||!extra.sendNotification)return undefined;
-  let seq=0,last="";
+  let seq=0;
+  const last = new Map<string,string>();
   return (job:ComfyJob) => {
-    const msg=job.progress.label||job.status, change=JSON.stringify([job.status,job.progress.currentNodeId,job.progress.step,job.progress.maxSteps,msg]);
-    if(change===last)return;last=change;
-    void extra.sendNotification!({method:"notifications/progress",params:{progressToken:token,progress:++seq,message:msg}}).catch(()=>{});
+    const msg=(prefix?.(job) ?? "") + (job.progress.label||job.status);
+    const change=JSON.stringify([job.status,job.progress.currentNodeId,job.progress.step,job.progress.maxSteps,msg]);
+    if(change===last.get(job.id))return;
+    last.set(job.id,change);
+    try {
+      void extra.sendNotification!({method:"notifications/progress",params:{progressToken:token,progress:++seq,message:msg}}).catch(()=>{});
+    } catch {
+      // A progress notification is advisory. A closed host must not interrupt work.
+    }
   };
 }
 
@@ -1312,8 +1326,10 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       else {const converted=convertWorkflowToApi(raw,catalog);base=converted.apiPrompt;format=converted.format;}
     } catch(error) { return{valid:false,staticValid:false,liveValidated:false,issues:[variantIssue('INVALID_WORKFLOW',error)]}; }
     const specs=saved?.params??extractWorkflowParams(base,catalog).params;
+    const mediaSlots=includePlan ? specs.filter(spec=>spec.loadAreaSlot) : [];
+    const dependenciesForMedia=(args.loadArea || mediaSlots.length) && retainedForMedia(base,catalog,outputNodes);
     let mediaPlan: ReturnType<typeof planLoadArea>;
-    try { mediaPlan=planLoadArea(ctx.store,base,specs,args.loadArea,args.loadArea&&retainedForMedia(base,catalog,outputNodes)); }
+    try { mediaPlan=planLoadArea(ctx.store,base,specs,args.loadArea,dependenciesForMedia || undefined); }
     catch(error) { return{valid:false,staticValid:false,liveValidated:false,issues:[variantIssue('INVALID_LOAD_AREA',error)]}; }
     const prepared=prepareWorkflowVariants(base,specs,args,catalog,mediaPlan.overrides);
     const rows=await (async () => {
@@ -1381,6 +1397,13 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       ...(planRevision?{planRevision}:{}),
       ...(dispatch.front||dispatch.managedBatch?{dispatch}:{}),
       ...(args.loadArea!==undefined?{loadArea:{overrideCount:mediaPlan.items.length,uploadsRequired:mediaPlan.inputs.length}}:{}),
+      ...(mediaSlots.length ? {
+        mediaSlots: mediaSlots.slice(0,PLAN_ID_LIMIT).map(spec=>({
+          slotId:spec.loadAreaSlot, input:`${spec.nodeId}.${spec.inputName}`, mediaType:spec.kind,
+          ...(dependenciesForMedia ? {inOutputBranch:Object.hasOwn(dependenciesForMedia,spec.nodeId)} : {}),
+        })),
+        mediaSlotCount:mediaSlots.length,
+      } : {}),
       ...(revision && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(revision)?{workflowUpdatedAt:revision}:{}),
       catalogState:catalog?'available':checkRemoteServer?'unavailable':'not_requested',
       outputSelection:{mode:outputNodes?'explicit':'all',status:first.issue?.code==='INVALID_OUTPUT'?'invalid':!firstEffective?'not_checked':outputs?'verified':'unverified',
@@ -2368,7 +2391,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         includePlan: z.boolean().optional().describe("Native workflows only. Return a bounded read-only execution summary without input values."),
         includeNodeCandidates:z.boolean().optional().describe("Opt-in candidate hints for exact missing node classes, from a locally provisioned Manager snapshot. Never install, fetch a database, or grant trust."),
         params:z.record(z.string(),z.union([z.string(),z.number(),z.boolean()])).optional(),
-        loadArea: loadAreaSchema.describe("Media overrides by Load Area slot ID. Authorized local files are checked without uploading."),
+        loadArea: loadAreaSchema.describe("Saved or raw graphs: map a media slot ID or nodeId.inputName to a ComfyUI filename or authorized absolute local path. Validation does not upload."),
         outputNodes: outputNodesSchema,
         batchCount:variantCountSchema.describe("Requested run count (1–8); a provided paramOverrides array determines the count instead."),
         paramOverrides:variantOverridesSchema.describe("Per-entry scalar overrides. Later layers replace global parameters targeting the same input."),
@@ -2586,7 +2609,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Run ComfyUI Workflow",
       description:
-        "Execute a saved workflow (recommended) or raw workflow JSON. Repeat the validated inputs and pass executionPlan.planRevision, comfyUrl and workflowUpdatedAt as expectedPlanRevision, expectedComfyUrl and expectedWorkflowUpdatedAt. Use a stable idempotencyKey and comfyui_find_submission if a reply is lost. mode='async' returns a job ID for comfyui_wait_job. An immediate batch stops at its first rejected or unconfirmed prompt.",
+        "Execute a saved workflow or raw workflow JSON. In Antigravity use mode='async' for the live chat card, even for a single image. Submit once, then call comfyui_wait_job on the returned job ID. Repeat the validated inputs and pass executionPlan.planRevision, comfyUrl and workflowUpdatedAt as expectedPlanRevision, expectedComfyUrl and expectedWorkflowUpdatedAt. Use a stable idempotencyKey and comfyui_find_submission if a reply is lost. An immediate batch stops at its first rejected or unconfirmed prompt.",
       inputSchema: z.strictObject({
         workflowId: z.string().optional().describe("ID or name of registered workflow to execute"),
         expectedWorkflowUpdatedAt:workflowRevisionSchema,
@@ -2603,7 +2626,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           .optional()
           .describe("Parameter overrides e.g. { positive_prompt, negative_prompt, seed: -1, steps, cfg, width, height } or '<nodeId>.<inputName>'"),
         loadArea: loadAreaSchema
-          .describe("Media overrides mapped by slotId e.g. { image_1: '/path/to/photo.png' }"),
+          .describe("Saved or raw graphs: map a slot ID or nodeId.inputName (e.g. 1.image) to a ComfyUI filename or authorized absolute local path. See validate_workflow(includePlan:true)."),
         batchCount: variantCountSchema.default(1)
           .describe("Submit 1..8 runs in queue (randomizes the primary seed per run unless explicitly overridden or a seedStrategy is provided)."),
         paramOverrides: variantOverridesSchema
@@ -2611,8 +2634,8 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         front: z.boolean().optional().describe("Insert queued task(s) at the front of ComfyUI's pending queue."),
         outputNodes: outputNodesSchema,
         ...batchRunFields,
-        mode: z.enum(["sync", "async"]).optional().default("sync"),
-        waitTimeoutSec: z.number().min(0.02).max(3600).optional().describe("Default: Studio wait timeout in settings."),
+        mode: z.enum(["sync", "async"]).optional().describe("Antigravity defaults to async for a live card. Standalone clients default to sync."),
+        waitTimeoutSec: z.number().min(0.02).max(3600).optional().describe("Sync wait only. If mode is omitted, providing a wait timeout selects sync."),
       }),
       _meta: {
         ui: {
@@ -2620,7 +2643,8 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         },
       },
     },
-    async ({ workflowId, workflowJson, workflowName, params, loadArea, batchCount, paramOverrides, front, mode, waitTimeoutSec, idempotencyKey, outputNodes, managedBatch, startPaused, seedStrategy, seedKey, expectedWorkflowUpdatedAt, expectedComfyUrl, expectedPlanRevision }, extra) => {
+    async ({ workflowId, workflowJson, workflowName, params, loadArea, batchCount, paramOverrides, front, mode: requestedMode, waitTimeoutSec, idempotencyKey, outputNodes, managedBatch, startPaused, seedStrategy, seedKey, expectedWorkflowUpdatedAt, expectedComfyUrl, expectedPlanRevision }, extra) => {
+      const mode = requestedMode ?? (process.env.AGY_COMFYUI_NATIVE_HOST === "1" && waitTimeoutSec === undefined ? "async" : "sync");
       const target=readbackSelection(), pinnedUrl=target.endpoint;
       let reservedJobIds:string[]|undefined,mediaUploadAttempted=false,preflightComplete=false;
       try {
@@ -2792,7 +2816,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         checkBeforeFirstPrompt();
         const resolvedLoadArea = await uploadLoadArea(ctx.store,ctx.client,uploadPlan,context.contextId,checkBeforeWrite,()=>{
           checkBeforeFirstPrompt();verifyObservedPlan();mediaUploadAttempted=true;
-        },extra.signal);
+        },readSignal);
         checkBeforeWrite();
         const renamedMedia=Object.fromEntries(Object.entries(resolvedLoadArea).filter(([slot,value])=>value!==uploadPlan.overrides[slot]));
         const dispatchRows=Object.keys(renamedMedia).length ? prepared.rows.map(row=>{
@@ -2888,7 +2912,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
             } : {}),
             nextStep:
               pendingConfirmation ? "保留原任务 ID，核对同一次提交。" : anyRejected ? "查看失败任务的节点错误。" :
-              "打开 Studio 或对原任务调用 comfyui_wait_job。",
+              "对原任务 ID 调用 comfyui_wait_job；进度卡会跟踪生成状态。",
           }, [], anyRejected && !submitted && !pendingConfirmation);
         }
 
@@ -2931,6 +2955,10 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
             ...(mediaUploadAttempted?{mediaUploadAttempted:true}:{}),
           },[],true);
         }
+        if (error instanceof LoadAreaReferenceConflict) return jsonTextResult({
+          code:"LOAD_AREA_REFERENCE_CONFLICT",submitted:false,error:error.message,mediaUploadAttempted,
+          ...(reservedJobIds?{reservationRetained:true,jobIds:reservedJobIds}:{}),
+        },[],true);
         if (!(error instanceof WorkflowRevisionError)) {
           if (extra.signal.aborted || (!reservedJobIds && !mediaUploadAttempted)) throw error;
           return jsonTextResult({
@@ -2954,9 +2982,11 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Wait for ComfyUI Job Completion (WebSocket)",
       description:
-        "Wait on the original job ID via WebSocket; MCP progress and outputs are returned when confirmed. If status is unresolved, a completion signal could not yet be verified against history: keep the ID and check again, never resubmit merely to recover status.",
+        "Wait for one original jobId or up to eight native jobIds from a submission in a single call. Batch results preserve request order and report each status separately under one deadline. Pass only recorded jobs, not reservation-only IDs. On timeout or unresolved status keep the IDs and check again; waiting never resubmits or cancels.",
       inputSchema: z.strictObject({
-        jobId: z.string().describe("Job ID returned by comfyui_run_workflow or comfyui_list_jobs"),
+        jobId: z.string().optional().describe("Single original job ID. Omit when using jobIds."),
+        jobIds: z.array(z.string().min(1).max(128)).min(1).max(8).optional()
+          .describe("Distinct recorded native job IDs in the desired output order. Omit when using jobId."),
         timeoutSec: z.number().min(0.02).max(3600).optional().describe("Default: Studio wait timeout in settings. Timeout ends waiting only, never resubmits or cancels."),
       }),
       _meta: {
@@ -2965,18 +2995,68 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         },
       },
     },
-    async ({ jobId, timeoutSec }, extra) => {
+    async ({ jobId, jobIds, timeoutSec }, extra) => {
+      if ((jobId === undefined) === (jobIds === undefined) || jobId === "")
+        throw Error("请只传 jobId 或 jobIds。");
       ctx.store.syncIfModifiedExternally();
+      if (jobIds) {
+        const positions = new Map(jobIds.map((id,index) => [id,index+1]));
+        if (positions.size !== jobIds.length) throw Error("jobIds 不能包含重复任务。");
+        const owned = (id: string) => {
+          const job = ctx.store.getJob(id);
+          if (!job || !visibleJob(job)) throw Error("至少一项任务在当前上下文中不可用；请检查原始提交回执。");
+          return job;
+        };
+        // Check every ID before installing any waiters or probing device history.
+        const initial = jobIds.map(owned);
+        if (initial.some(job => !isTerminal(job.status)) && !ctx.ws.getStatus().connected) ctx.ws.start();
+        const deadline = performance.now() + (timeoutSec ?? ctx.store.getSettings().defaultTimeoutSec) * 1000;
+        const controller = new AbortController();
+        const signal = AbortSignal.any([extra.signal, controller.signal]);
+        const report = progressReporter(extra, job => `[${positions.get(job.id)}/${jobIds.length} ${job.id}] `);
+        const expired = new Set<string>();
+        try {
+          await Promise.all(initial.map(async job => {
+            if (isTerminal(job.status)) return;
+            try {
+              const result = await ctx.jobManager.waitForJob(job.id, {
+                timeoutMs: Math.max(1, deadline - performance.now()), signal, onProgress: report,
+              });
+              report?.(result);
+            } catch (error) {
+              signal.throwIfAborted();
+              if (!(error instanceof JobWaitTimeoutError)) throw error;
+              expired.add(job.id);
+            }
+          }));
+        } finally {
+          controller.abort();
+        }
+        extra.signal.throwIfAborted();
+        // Re-read together so a pending item that completed while a peer was
+        // awaited uses its latest durable status. Unresolved remains explicit.
+        ctx.store.syncIfModifiedExternally();
+        const jobs = jobIds.map(owned);
+        const allTerminal = jobs.every(job => isTerminal(job.status));
+        const allCompleted = jobs.every(job => job.status === "completed");
+        const timedOut = jobs.some(job => expired.has(job.id) && !isTerminal(job.status));
+        const reply = boundedNativeJobReply({
+          jobIds, jobs: jobs.map(job => summarizeJobForModel(job)), allTerminal, allCompleted, timedOut,
+          nextStep: allTerminal ? "用各任务的 jobId 读取对应输出。" : "保留原任务 ID，继续等待或核对未确认项。",
+        });
+        for (const job of jobs) recordForegroundCompletion(ctx.store, job);
+        return reply;
+      }
       if (!ctx.ws.getStatus().connected) {
         ctx.ws.start();
       }
       let done:ComfyJob;
-      try{done=await ctx.jobManager.waitForJob(jobId,{
+      try{done=await ctx.jobManager.waitForJob(jobId!,{
         timeoutMs:(timeoutSec??ctx.store.getSettings().defaultTimeoutSec)*1000,
         signal:extra.signal,onProgress:progressReporter(extra),
       });}catch(error){
         if(extra.signal.aborted||!(error instanceof JobWaitTimeoutError))throw error;
-        ctx.store.syncIfModifiedExternally();const latest=ctx.store.getJob(jobId);
+        ctx.store.syncIfModifiedExternally();const latest=ctx.store.getJob(jobId!);
         if(!latest||!visibleJob(latest))throw error;
         if(isTerminal(latest.status))return foregroundJobReply(ctx.store,latest,{timedOut:true},extra.signal);
         return boundedNativeJobReply({timedOut:true,job:summarizeJobForModel(latest),nextStep:"保留原任务 ID，继续等候或核对；不要再次提交。"});
@@ -3011,9 +3091,9 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         await waitForStudioChange({previousRevision:String(last),watchMs:waitMs,signal:extra.signal,
           readRevision:()=>String(read().revision??0),
           onNativeChange:wake=>{
-            const watcher=fs.watch(ctx.store.paths.dataDir,{persistent:false},(_ev,file)=>{if(!file||String(file)==='store.json')wake();});
+            const closeWatch=watchDirectory("job-watch",ctx.store.paths.dataDir,file=>{if(!file||file==='store.json')wake();});
             const listener=(j:ComfyJob)=>{if(j.id===jobId)wake();};ctx.jobManager.on('job_updated',listener);
-            return ()=>{watcher.close();ctx.jobManager.off('job_updated',listener);};
+            return ()=>{closeWatch();ctx.jobManager.off('job_updated',listener);};
           }});
       }
       const job=read(),revision=job.revision??0;
@@ -3261,7 +3341,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Get Generated Assets & Previews",
       description:
-        "Retrieve archived images, videos and audio by jobId or filter. Each compact output gives the exact jobId and outputId for comfyui_get_media. Use includeImageBlocks:false for metadata only. Continue with nextOffset and copy outputRevision as expectedOutputRevision with the same jobId, kind and search. This pins archived membership/order, not media bytes; use get_media for that.",
+        "Retrieve output metadata by jobId or filter. Each output gives the exact jobId and outputId for comfyui_get_media. For a specific job, explicitly pass includeImageBlocks:true to also try small images retained only on the original local device. Use false for metadata only. Continue with nextOffset and outputRevision as expectedOutputRevision with the same filters. This pins catalog membership and order; use get_media to pin media bytes.",
       inputSchema: z.strictObject({
         jobId: z.string().optional(),
         kind: z.enum(["image", "video", "audio"]).optional(),
@@ -3329,7 +3409,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       if(filePath!==undefined&&base64!==undefined)throw Error("Provide exactly one of filePath or base64.");
 
       if (filePath) {
-        const local=readNativeUpload(ctx.store,filePath,MAX_LOCAL_LOAD_BYTES);
+        const local=await readNativeUpload(ctx.store,filePath,MAX_LOCAL_LOAD_BYTES,{signal:route.signal(extra.signal)});
         buffer = local.bytes;
         targetName = filename || path.basename(local.file);
       } else if (base64 && filename) {

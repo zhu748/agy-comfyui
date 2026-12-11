@@ -19,6 +19,7 @@ import {
   guessMimeType,
 } from "../config/paths.js";
 import { logger } from "../shared/logger.js";
+import { watchDirectory } from "../shared/watch-directory.js";
 import { terminalEvidence } from "../shared/terminal-evidence.js";
 import { captureTextOutput, isTextOutputNodeId, type CapturedTextOutput } from "../shared/text-output.js";
 import { mergeHistoryText, mergeJobText, newTextRetention } from "./text-retention.js";
@@ -309,6 +310,7 @@ interface JobWaiter {
 }
 
 interface JobWaitCheck {
+  controller: AbortController;
   timer?: NodeJS.Timeout;
   verifyUnresolved: boolean;
   advance?: () => void;
@@ -583,8 +585,8 @@ export class JobManager extends EventEmitter {
     const matches = (row: unknown, pid: string) => provesNativePrompt(j, row, pid);
     const epoch = this.identityEpoch;
     const selection = this.client.getEndpointSignal?.();
-    const signal = request ? (selection ? AbortSignal.any([request, selection]) : request)
-      : this.observationSignal(selection);
+    const lifetime = this.observationSignal(selection);
+    const signal = request ? AbortSignal.any([request, lifetime]) : lifetime;
     const sameTarget = () => !signal.aborted && epoch === this.identityEpoch && this.current(j);
     const candidates = new Set<string>();
     try {
@@ -656,11 +658,16 @@ export class JobManager extends EventEmitter {
         !this.current(live)
       )
         return;
-      await this.verifyAck(live);
-      if (epoch !== this.identityEpoch || !this.current(live)) return;
-      // The original client-minted UUID may have completed while this process was
-      // closed. Probe only that exact record; never scan the device's history.
-      await this.reconcileSingleJob(job.id, true);
+      try {
+        await this.verifyAck(live);
+        if (epoch !== this.identityEpoch || !this.current(live)) return;
+        // The original client-minted UUID may have completed while this process was
+        // closed. Probe only that exact record; never scan the device's history.
+        await this.reconcileSingleJob(job.id, true);
+      } catch (error) {
+        if (epoch !== this.identityEpoch || !this.current(live)) return;
+        logger.warn("job-manager", "Acknowledgement recovery could not persist evidence: " + String(error));
+      }
       const last = this.store.getJob(job.id);
       if (
         !last ||
@@ -1047,6 +1054,17 @@ export class JobManager extends EventEmitter {
   private bindWsEvents(): void {
     if (this.boundHandlers) return;
     this.boundHandlers = true;
+    // These callbacks run outside the MCP request. A failed store write
+    // must not escape through EventEmitter and kill the server after /prompt.
+    const observe = <K extends keyof ComfyWsEventMap>(name: K, handler: (...args: ComfyWsEventMap[K]) => void) => {
+      this.ws.on(name, (...args: ComfyWsEventMap[K]) => {
+        try {
+          handler(...args);
+        } catch (error) {
+          logger.warn("job-manager", `Could not apply WebSocket ${name}: ${String(error)}`);
+        }
+      });
+    };
     for (const name of [
       "execution_start",
       "executing",
@@ -1056,8 +1074,8 @@ export class JobManager extends EventEmitter {
       "execution_interrupted",
       "executed",
       "text_output",
-    ])
-      this.ws.on(name, (ev) => this.rememberEarly(name, ev));
+    ] as const)
+      observe(name, (ev) => this.rememberEarly(name, ev));
     const stopRecoveries = () => {
       for (const archive of this.archiving.values())
         archive.abort(new Error("ComfyUI archive endpoint changed or monitor stopped."));
@@ -1079,12 +1097,12 @@ export class JobManager extends EventEmitter {
     };
     this.ws.on("stopped", stopRecoveries);
     this.ws.on("endpoint_changing", stopRecoveries);
-    this.ws.on("close", () => {
+    observe("close", () => {
       this.externalExecution = null;
       this.resetQueueDrain();
     });
 
-    this.ws.on("initial_open", () => {
+    observe("initial_open", () => {
       const epoch = this.identityEpoch;
       const url = this.client.getBaseUrl();
       const endpoint = this.client.getEndpointSignal?.();
@@ -1102,7 +1120,7 @@ export class JobManager extends EventEmitter {
       });
     });
 
-    this.ws.on("reconnected", () => {
+    observe("reconnected", () => {
       this.resetQueueDrain();
       const endpoint = this.observationSignal();
       const epoch = this.identityEpoch;
@@ -1137,7 +1155,7 @@ export class JobManager extends EventEmitter {
         });
     });
 
-    this.ws.on("status", ({ queueRemaining }) => {
+    observe("status", ({ queueRemaining }) => {
       this.queueStatusRevision++;
       this.onQueueCount(queueRemaining);
       this.refreshAdoptedJobs();
@@ -1147,7 +1165,7 @@ export class JobManager extends EventEmitter {
       this.emit("ws_status", { queueRemaining });
     });
 
-    this.ws.on("execution_start", ({ promptId }) => {
+    observe("execution_start", ({ promptId }) => {
       const job = this.find(promptId);
       if (!job) {
         const now = new Date().toISOString();
@@ -1172,7 +1190,7 @@ export class JobManager extends EventEmitter {
       }
     });
 
-    this.ws.on("execution_cached", ({ promptId, nodes }: ComfyWsEventMap["execution_cached"][0]) => {
+    observe("execution_cached", ({ promptId, nodes }: ComfyWsEventMap["execution_cached"][0]) => {
       const job = this.find(promptId);
       if (!job || isTerminal(job.status)) return;
       const graph = job.promptGraph;
@@ -1184,7 +1202,7 @@ export class JobManager extends EventEmitter {
       this.persistAndNotify(job);
     });
 
-    this.ws.on("executing", ({ promptId, nodeId, displayNodeId }) => {
+    observe("executing", ({ promptId, nodeId, displayNodeId }) => {
       if (!promptId) return;
       const job = this.find(promptId);
       if (!job) {
@@ -1249,7 +1267,7 @@ export class JobManager extends EventEmitter {
       this.persistAndNotify(job);
     });
 
-    this.ws.on("progress", ({ promptId, nodeId, value, max }) => {
+    observe("progress", ({ promptId, nodeId, value, max }) => {
       if (!promptId) return;
       const job = this.find(promptId);
       if (!job) {
@@ -1311,7 +1329,7 @@ export class JobManager extends EventEmitter {
       this.persistAndNotify(job);
     });
 
-    this.ws.on("progress_state", ({ promptId, nodes }: ComfyWsEventMap["progress_state"][0]) => {
+    observe("progress_state", ({ promptId, nodes }: ComfyWsEventMap["progress_state"][0]) => {
       const job = this.find(promptId);
       if (!job || isTerminal(job.status)) return;
       const mapped: NonNullable<ComfyJob["progress"]["nodeStates"]> = Object.create(null);
@@ -1348,7 +1366,7 @@ export class JobManager extends EventEmitter {
       this.persistAndNotify(job);
     });
 
-    this.ws.on("executed", ({ promptId, nodeId, output }) => {
+    observe("executed", ({ promptId, nodeId, output }) => {
       const job = this.find(promptId);
       if (!job || isTerminal(job.status)) return;
       if (isTextOutputNodeId(nodeId)) {
@@ -1359,13 +1377,13 @@ export class JobManager extends EventEmitter {
       if (captured) this.recordLiveText(promptId, nodeId, captured);
     });
 
-    this.ws.on("text_output", ({ promptId, nodeId, text, sourceTruncated }) => {
+    observe("text_output", ({ promptId, nodeId, text, sourceTruncated }) => {
       if (!promptId) return;
       const captured = captureTextOutput(text, { sourceTruncated });
       if (captured) this.recordLiveText(promptId, nodeId, captured);
     });
 
-    this.ws.on("preview", ({ promptId, nodeId, mimeType, data }) => {
+    observe("preview", ({ promptId, nodeId, mimeType, data }) => {
       if (
         !promptId ||
         data.length === 0 ||
@@ -1399,7 +1417,7 @@ export class JobManager extends EventEmitter {
       this.persistAndNotify(job);
     });
 
-    this.ws.on("execution_success", ({ promptId }) => {
+    observe("execution_success", ({ promptId }) => {
       if (this.externalExecution?.promptId === promptId) {
         this.externalExecution = null;
       }
@@ -1407,7 +1425,7 @@ export class JobManager extends EventEmitter {
       if (job) this.recoverEnd(job);
     });
 
-    this.ws.on("execution_error", (ev) => {
+    observe("execution_error", (ev) => {
       if (this.externalExecution?.promptId === ev.promptId) {
         this.externalExecution = null;
       }
@@ -1422,7 +1440,7 @@ export class JobManager extends EventEmitter {
       });
     });
 
-    this.ws.on("execution_interrupted", (ev) => {
+    observe("execution_interrupted", (ev) => {
       if (this.externalExecution?.promptId === ev.promptId) {
         this.externalExecution = null;
       }
@@ -1583,19 +1601,21 @@ export class JobManager extends EventEmitter {
       this.store.syncIfModifiedExternally();
       const live = this.store.getJob(job.id) || job;
       if (isTerminal(live.status) || !live.pendingPromptAck) return live;
-      if ([400, 401, 403, 404, 405, 413, 415, 422].includes(err?.status)) {
-        // A peer's verified acceptance wins even if it committed between the
-        // refresh above and the terminal write's lock acquisition.
-        this.finalizeError({ ...live, submissionStatus: "rejected", submissionIssues: promptIssues(err?.body?.node_errors) },
-          { message: String(err.message).slice(0, 1600) }, undefined, current => current.pendingPromptAck === true);
-        return this.store.getJob(job.id) || live;
-      }
-      // Network failures can happen after a successful POST. Preserve the ID for
-      // recovery/wait and never re-submit automatically or report definite failure.
-      if (live.status === "queued") {
-        this.persistAndNotify({ ...live, status: "unresolved", progress: {
-          ...live.progress, label: "提交回执不确定，正在核对设备任务 ID；请勿重新提交。",
-        } }, observation(live));
+      try {
+        if ([400, 401, 403, 404, 405, 413, 415, 422].includes(err?.status)) {
+          // A peer's verified acceptance wins even if it committed between the
+          // refresh above and the terminal write's lock acquisition.
+          this.finalizeError({ ...live, submissionStatus: "rejected", submissionIssues: promptIssues(err?.body?.node_errors) },
+            { message: String(err.message).slice(0, 1600) }, undefined, current => current.pendingPromptAck === true);
+        } else if (live.status === "queued") {
+          this.persistAndNotify({ ...live, status: "unresolved", progress: {
+            ...live.progress, label: "提交回执不确定，正在核对设备任务 ID；请勿重新提交。",
+          } }, observation(live));
+        }
+      } catch (writeError) {
+        // The job ID was committed before POST. Returning that receipt is
+        // still possible when both acknowledgement writes fail temporarily.
+        logger.warn("job-manager", "Could not record dispatch outcome for " + job.id + ": " + String(writeError));
       }
       const latest = this.store.getJob(job.id) || live;
       this.watchMissingAck(latest);
@@ -1623,9 +1643,9 @@ export class JobManager extends EventEmitter {
     return new Promise<ComfyJob>((resolve, reject) => {
       let settled = false;
       let timer: NodeJS.Timeout | null = null;
-      let watch: fs.FSWatcher | undefined;
+      let closeWatch: (() => void) | undefined;
       const cleanup = () => {
-        watch?.close();
+        closeWatch?.();
         if (timer) clearTimeout(timer);
         const set = this.waiters.get(jobId);
         if (set) {
@@ -1635,6 +1655,7 @@ export class JobManager extends EventEmitter {
             const check = this.waitChecks.get(jobId);
             clearTimeout(check?.timer);
             this.waitChecks.delete(jobId);
+            check?.controller.abort();
           }
         }
         options.signal?.removeEventListener("abort", onAbort);
@@ -1692,19 +1713,9 @@ export class JobManager extends EventEmitter {
         }, timeoutMs);
       }
 
-      try {
-        watch = fs.watch(this.store.paths.dataDir, (_event, file) => {
-          if (
-            file &&
-            String(file) !== path.basename(this.store.paths.storeFile)
-          )
-            return;
-          readSharedResult();
-        });
-        watch.on("error", () => watch?.close());
-      } catch {
-        /* WS and bounded history reconciliation remain available */
-      }
+      closeWatch = watchDirectory("job-manager", this.store.paths.dataDir, file => {
+        if (!file || file === path.basename(this.store.paths.storeFile)) readSharedResult();
+      });
 
       // Cover a peer rename after the initial snapshot but before fs.watch
       // became active. The watcher and this read together leave no gap.
@@ -1728,7 +1739,7 @@ export class JobManager extends EventEmitter {
       if (verifyUnresolved) previous.advance?.();
       return;
     }
-    const check: JobWaitCheck = { verifyUnresolved };
+    const check: JobWaitCheck = { verifyUnresolved, controller: new AbortController() };
     this.waitChecks.set(jobId, check);
     const delays = [150, 1000, 2000, 4000, 8000];
     let next = 0;
@@ -1749,7 +1760,7 @@ export class JobManager extends EventEmitter {
         if (current?.status === "unresolved" && check.verifyUnresolved && this.current(current)) {
           check.verifyUnresolved = false;
           probed = true;
-          await this.reconcileSingleJob(jobId, false, false);
+          await this.reconcileSingleJob(jobId, false, false, check.controller.signal);
           if (this.waitChecks.get(jobId) !== check) return;
           this.store.syncIfModifiedExternally();
           current = this.store.getJob(jobId);
@@ -1759,9 +1770,9 @@ export class JobManager extends EventEmitter {
           return;
         }
         if (!probed && current && this.current(current) && !this.recoveries.has(jobId))
-          await this.reconcileSingleJob(jobId, false, false);
+          await this.reconcileSingleJob(jobId, false, false, check.controller.signal);
       } catch (error) {
-        logger.warn("job-manager", "Job wait history check failed: " + String(error));
+        if (!check.controller.signal.aborted) logger.warn("job-manager", "Job wait history check failed: " + String(error));
       }
       if (this.waitChecks.get(jobId) === check) schedule();
     };
@@ -2252,16 +2263,16 @@ export class JobManager extends EventEmitter {
     const before = this.store.getJob(jobId);
     const epoch = this.identityEpoch, endpoint = this.client.getBaseUrl();
     const selection = this.client.getEndpointSignal?.();
-    const signal = request ? (selection ? AbortSignal.any([request, selection]) : request)
-      : this.observationSignal(selection);
+    const lifetime = this.observationSignal(selection);
+    const signal = request ? AbortSignal.any([request, lifetime]) : lifetime;
     const sameTarget = () => !signal.aborted && epoch === this.identityEpoch && this.client.getBaseUrl() === endpoint;
     const changed = {status:"unavailable", reason:"endpoint_changed", endpoint} as const;
     const missing = {status:"not_checked", reason:"job_not_found", endpoint} as const;
     if (!before) return missing;
     if (!this.current(before)) return {status:"not_checked", reason:"original_device_not_selected", endpoint};
     if (!ackAlreadyChecked && before.pendingPromptAck && !isTerminal(before.status)) {
-      // The explicit read owns its caller-cancellable probes; a normal
-      // waiter still shares the existing background acknowledgement check.
+      // A caller or wait group can withdraw its own observation without
+      // interrupting the independent background acknowledgement recovery.
       await (request ? this.matchAck(before, request) : this.verifyAck(before));
     }
     request?.throwIfAborted();
@@ -2548,7 +2559,7 @@ export class JobManager extends EventEmitter {
       const root = this.store.paths.outputsDir;
       const jobOutputDir = path.join(root, job.id);
       let staged: Array<StagedOutput | undefined> = [];
-      if (refs.length && safePart(job.id)) {
+      if (this.store.getSettings().archiveOutputs !== false && refs.length && safePart(job.id)) {
         try {
           // Competing native processes must not race a successful transfer
           // against an early remote-only terminal commit. This lock is per

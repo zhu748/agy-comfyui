@@ -566,6 +566,84 @@ test('inline card resumes the original meter after AGY not-ready, renders interm
   assert.deepEqual(errors,[]);
 });
 
+test('a late watch grant restarts a denied subscription without reverting a live card to queued',opts,async t=>{
+  const id='late-grant',proof='1234567891234.'+'b'.repeat(64);
+  const running=sharedJob(id,'running');
+  const {page,frame:f,calls,errors}=await fixture(t,'inline-card.html',async(name,args)=>{
+    assert.equal(name,'comfyui_watch_job');
+    assert.equal(args.jobId,id);
+    if(args.inlineWatch){
+      assert.equal(args.inlineWatch,proof);
+      return {progressOnly:true,revision:2,job:{...running,status:'completed',progress:{percent:100,isDeterminate:true,label:'完成回执'}}};
+    }
+    if(args.waitMs>0)throw Error('宿主没有传递此任务的会话身份');
+    return {job:running,revision:1};
+  });
+  const notify=(method,params)=>page.evaluate(({method,params})=>{
+    document.querySelector('iframe').contentWindow.postMessage({jsonrpc:'2.0',method,params},'*');
+  },{method,params});
+  await f.getByText('ComfyUI 生成任务',{exact:true}).waitFor();
+  await notify('ui/notifications/tool-input',{arguments:{jobId:id}});
+  await f.getByText('40%',{exact:true}).waitFor();
+  await f.getByText(/当前卡片无法读取/).waitFor();
+  assert.equal(await f.getByRole('button',{name:'取消任务',exact:true}).count(),0);
+  await notify('ui/notifications/tool-result',{content:[],structuredContent:{job:sharedJob(id,'queued')},
+    _meta:{'agy-comfyui/inline-watch':proof}});
+  await f.getByText('完成回执',{exact:true}).waitFor();
+  assert.equal(await f.getByText(/当前卡片无法读取/).count(),0);
+  assert.deepEqual(calls.map(c=>c.arguments.inlineWatch),[undefined,undefined,proof]);
+  assert.deepEqual(errors,[]);
+});
+
+test('a late terminal receipt finishes the restricted card without exposing media or controls',opts,async t=>{
+  const id='result-recovered';
+  const unresolved=sharedJob(id,'unresolved');
+  const {page,frame:f,calls,errors}=await fixture(t,'inline-card.html',async(name,args)=>{
+    assert.equal(name,'comfyui_watch_job');
+    assert.equal(args.jobId,id);
+    return {progressOnly:true,revision:1,job:unresolved};
+  });
+  const notify=(method,params)=>page.evaluate(({method,params})=>{
+    document.querySelector('iframe').contentWindow.postMessage({jsonrpc:'2.0',method,params},'*');
+  },{method,params});
+  await f.getByText('ComfyUI 生成任务',{exact:true}).waitFor();
+  await notify('ui/notifications/tool-input',{arguments:{jobId:id}});
+  await f.locator('.pill.unresolved').waitFor();
+  const job={...sharedJob(id,'completed'),outputs:[{id:'exact-image',kind:'image'}]};
+  await notify('ui/notifications/tool-result',{content:[],structuredContent:{job}});
+  await f.locator('.pill.completed').waitFor();
+  assert.equal(await f.getByRole('progressbar').getAttribute('aria-valuenow'),'100');
+  assert.equal(await f.getByRole('button',{name:'重新运行',exact:true}).count(),0);
+  assert.equal(await f.locator('.inline-media-stage').count(),0);
+  assert.deepEqual(calls.map(c=>c.name),['comfyui_watch_job']);
+  assert.deepEqual(errors,[]);
+});
+
+test('batch wait card shows only the selected jobs with their individual outcomes',opts,async t=>{
+  const {page,frame:f,calls,errors}=await fixture(t,'inline-card.html',()=>{throw Error('Unexpected tool');});
+  const notify=(method,params)=>page.evaluate(({method,params})=>{
+    document.querySelector('iframe').contentWindow.postMessage({jsonrpc:'2.0',method,params},'*');
+  },{method,params});
+  await f.getByText('ComfyUI 生成任务',{exact:true}).waitFor();
+  const jobIds=['A','B','C'];
+  await notify('ui/notifications/tool-input',{arguments:{jobIds}});
+  await f.getByText('正在等待各项结果…').waitFor();
+  const result=jobs=>({content:[],structuredContent:{jobIds,allTerminal:true,allCompleted:false,jobs}});
+  await notify('ui/notifications/tool-result',result(jobIds.map(id=>sharedJob(id==='B'?'foreign':id,'completed'))));
+  const partial=result(jobIds.map(id=>sharedJob(id,id==='B'?'running':'completed')));
+  Object.assign(partial.structuredContent,{allTerminal:false,timedOut:true});
+  await notify('ui/notifications/tool-result',partial);
+  await f.getByText('等待已超时，未完成的任务可能仍在运行。').waitFor();
+  await notify('ui/notifications/tool-result',result(jobIds.map(id=>sharedJob(id,id==='B'?'failed':'completed'))));
+  await f.getByText('已失败',{exact:true}).waitFor();
+  assert.equal(await f.getByText('已完成',{exact:true}).count(),2);
+  assert.equal(await f.getByText('foreign',{exact:true}).count(),0);
+  assert.equal(await f.getByText(/等待已超时/).count(),0);
+  assert.equal(await f.getByRole('progressbar').count(),0);
+  assert.deepEqual(calls,[]);
+  assert.deepEqual(errors,[]);
+});
+
 test('compact Antigravity aux_pane sizing prevents horizontal overflow, bounds inline card width, and surfaces pending reload in Settings', opts, async t => {
   const {page,frame:f,errors}=await fixture(t,'studio.html',async name=>{
     assert.equal(name,'comfyui_ui_state');

@@ -325,6 +325,15 @@ export async function readNativeDeviceInlineMedia(
     (client,selected)=>client.viewMedia(output,maxBytes,selected));
 }
 
+export async function readNativeDeviceImage(
+  store: PluginStore, job: ComfyJob, outputId: string, device: ComfyClient, limit: number, signal?: AbortSignal,
+) {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > INLINE) return;
+  const { buffer, mimeType } = await readNativeDeviceInlineMedia(store, job, outputId, device, limit, signal);
+  if (!raster(buffer, mimeType)) return;
+  return { data: buffer.toString("base64"), mime: mimeType, total: buffer.length };
+}
+
 async function withVerifiedNativeDeviceOutput<T>(
   store:PluginStore, j:ComfyJob, o:JobOutputMedia,
   opts:{device?:ComfyClient;signal?:AbortSignal},

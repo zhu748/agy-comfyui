@@ -64,6 +64,7 @@ export function createDefaultSettings(paths: RuntimePaths): PluginSettings {
     allowRemote: false,
     extraAllowedDirs: [],
     outputArchiveDir: paths.outputsDir,
+    archiveOutputs: true,
     defaultTimeoutSec: 300,
     language: "zh-CN",
     notifyMode: "none",
