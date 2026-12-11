@@ -151,9 +151,9 @@ agy plugin install .
 ## 对话卡片实时进度与排障
 
 - Antigravity App 的对话卡需要 v2.34.0+ 和 MCP Apps 支持。CLI、IDE 等客户端通过 MCP 工具接收文本结果。 [Antigravity MCP Apps 文档](https://antigravity.google/docs/mcp-apps/)
-- 在 Antigravity 对话中，单张图也默认异步生成（`comfyui_run_workflow` 的 `mode: "async"`）。提交卡随 WebSocket 刷新；即时批次在同一卡片显示每一项的采样步数和阶段。已有任务可用 `comfyui_watch_job({jobIds,waitMs:0})` 重新打开批量实时卡。再用 `comfyui_wait_job` 等待终态。显式使用 `mode: "sync"` 时，提交卡在调用返回后显示。
+- 在 Antigravity 对话中，单张图也默认异步生成（`comfyui_run_workflow` 的 `mode: "async"`）。即时批次的提交卡显示每一项的采样步数、当前阶段和最终状态。`comfyui_wait_job` 在后台等待并返回逐项结果，终态在原进度卡上更新。已有任务可用 `comfyui_watch_job({jobIds,waitMs:0})` 重新打开批量实时卡。显式使用 `mode: "sync"` 时，提交卡在调用返回后显示。
 - 如果宿主丢失界面元数据和回调会话身份，卡片仍可凭原结果里的限时 `progressView` 读取对应任务的状态和计数。该字段仅供卡片使用，保持在原对话。媒体、任务控制和 Studio 恢复沿用原会话权限。
-- 如果卡片提示 `MCP_SERVER_STATUS_ERROR` / `not ready`，表示 Antigravity 未能把刷新请求交给插件，并不代表出图失败。卡片会有限速地重试同一任务；看到已完成就不要重提。若一直未恢复，检查 Antigravity 的 MCP 服务启动日志，并在没有其他生成任务需要照看时重载插件。可从原对话或 ComfyUI 历史核对原任务。
+- 批量卡片提示“正在重连”时会保留上次确认的各项进度，并自动重试原批次。切回对话时会刷新最新状态。凭证过期后可从原对话重新打开卡片，也可按原任务 ID 核对结果。
 - 如果对话历史只显示终端命令，终端提交或轮询不会创建插件卡片。对插件已有的任务可用原 ID 调用 `comfyui_watch_job` 查看。若提交返回 `JOB_OWNER_REQUIRED`，可打开 Studio 从面板内运行。
 - 原生即时批次可用一次 `comfyui_wait_job({jobIds:[...]})` 等待最多八个已记录的任务。返回的 `jobs` 按请求顺序排列，共用一个等待超时。以各项状态和 `allCompleted` 判断成败，`allTerminal` 也包括失败和取消。托管批次仍可用 `comfyui_batch_control` 读取未派发项目。
 - 如果提交期间收到 `EOF`，重启 AGY 的 ComfyUI MCP 服务后先用原 `idempotencyKey` 调 `comfyui_find_submission`。找到原任务就继续等待，避免把传输中断误报为任务未提交。
@@ -197,7 +197,7 @@ node dist/scoped/configure.mjs --archive-outputs copy
 
 ---
 
-## 常用 MCP 工具速览（共 45 个）
+## 常用 MCP 工具速览
 
 完整清单与入口说明见 [docs/MCP-INVENTORY.json](docs/MCP-INVENTORY.json)。
 

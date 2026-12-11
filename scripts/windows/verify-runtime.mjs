@@ -7,7 +7,8 @@ import path from "node:path";
 const studioUri = "ui://agy-comfyui/studio.html";
 const cardUri = "ui://agy-comfyui/inline-card.html";
 const mimeType = "text/html;profile=mcp-app";
-const cardTools = ["comfyui_run_workflow", "comfyui_wait_job", "comfyui_watch_job"];
+const batchProgressTool = "comfyui_ui_batch_progress";
+const cardTools = ["comfyui_run_workflow", "comfyui_watch_job", batchProgressTool];
 const studioTools = ["comfyui_ui_state", "comfyui_ui_job_media", "comfyui_ui_job_action",
   "comfyui_ui_workflow_action", "comfyui_ui_settings_action"];
 // This is the published control contract, independent of both the candidate
@@ -106,6 +107,7 @@ export async function verifyRuntime(stage, expectedVersion) {
   const errors = comfyMcpBindingErrors(config);
   if (errors.length) throw Error(errors.join(" "));
   const cfg = config.mcpServers.comfyui;
+  const hasBatchProgress = Object.hasOwn(cfg.tools, batchProgressTool);
   const expectedTools = new Set([...modelTools, ...studioTools, ...Object.keys(cfg.tools)]);
   const configuredEntry = cfg.args[0].replace("${PLUGIN_ROOT}", stage);
   const dir = await mkdtemp(path.join(tmpdir(), "agy-runtime-preflight-"));
@@ -245,10 +247,12 @@ export async function verifyRuntime(stage, expectedVersion) {
       const ui = tool._meta?.ui;
       const uri = ui?.resourceUri;
       const legacyUri = tool._meta?.["ui/resourceUri"];
-      const appOnly = studioTools.includes(tool.name);
-      const expected = cardTools.includes(tool.name) ? cardUri :
+      const backgroundWait = tool.name === "comfyui_wait_job";
+      const appOnly = studioTools.includes(tool.name) || tool.name === batchProgressTool;
+      const expected = cardTools.includes(tool.name) || (backgroundWait && !hasBatchProgress) ? cardUri :
         appOnly || tool.name === "comfyui_open_panel" ? studioUri : undefined;
       if ((expected !== undefined && (uri !== expected || legacyUri !== expected)) ||
+          (backgroundWait && hasBatchProgress && (uri !== undefined || legacyUri !== undefined)) ||
           (uri !== undefined && uri !== cardUri && uri !== studioUri) ||
           (legacyUri !== undefined && legacyUri !== uri))
         throw Error("Staged MCP App binding is missing or inconsistent: " + tool.name);

@@ -334,6 +334,17 @@ describe("MCP Stdio Server, MCP Apps Resources, Sidecar AgentAPI & Hooks E2E", (
     assert.ok(sessionStart.injectSteps[0].systemMessage.systemMessage.includes("job-done-9"));
 
     assert.deepEqual(await runHook({hookEventName:"PreInvocation",conversationId:"conv-h"}),{}); // no duplicate hook injection
+    const active={id:"job-new-10",promptId:"p-10",conversationId:"conv-h",workflowName:"new work",
+      mode:"async",status:"queued",createdAt:new Date().toISOString(),outputs:[],progress:{isDeterminate:false,percent:0,label:"queued"}};
+    store.saveJob(active);
+    const changed=await runHook({hookEventName:"PreInvocation",conversationId:"conv-h"});
+    assert.match(changed.injectSteps[0].systemMessage.systemMessage,/job-new-10/);
+    assert.doesNotMatch(changed.injectSteps[0].systemMessage.systemMessage,/job-done-9/);
+    store.finishJob({...active,status:"completed"});
+    const completed=await runHook({hookEventName:"PreInvocation",conversationId:"conv-h"});
+    assert.match(completed.injectSteps[0].systemMessage.systemMessage,/job-new-10\(completed\)/);
+    assert.doesNotMatch(completed.injectSteps[0].systemMessage.systemMessage,/job-done-9/);
+    assert.deepEqual(await runHook({hookEventName:"PreInvocation",conversationId:"conv-h"}),{});
     assert.deepEqual(await runHook({hookEventName:"SessionStart",conversationId:"different-conversation"}),{});
     assert.deepEqual(await runHook({hookEventName:"SessionStart"}),{});
     // Fail-open check on malformed stdin

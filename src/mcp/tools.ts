@@ -11,7 +11,7 @@ import {
   RESOURCE_URI_META_KEY,
 } from "@modelcontextprotocol/ext-apps/server";
 import type { McpServer, ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { CallToolResult, ImageContent } from "@modelcontextprotocol/sdk/types.js";
+import type { CallToolResult, ImageContent, ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -52,7 +52,7 @@ import { jobTextViewSchema } from "./job-text-schema.js";
 import type { ComfyJob, JobOutputMedia, PluginSettings, WorkflowRecord } from "../shared/types.js";
 import { WorkflowRevisionConflictError, WorkflowVariantStoreError, type PluginStore } from "../store/store.js";
 import { alignInstalledModelOptions, gatherAnalyzeContext, gatherAnalyzeContextForWorkflow, validateWorkflow, type AnalyzeContext } from "../workflows/analyze.js";
-import { neededModelFoldersForGraph, planCatalogStamp, planNodeClasses, readModelFolders } from "../workflows/device-evidence.js";
+import { matchesPlanCatalogStamp, neededModelFoldersForGraph, planCatalogStamp, readModelFolders } from "../workflows/device-evidence.js";
 import { convertWorkflowToApi } from "../workflows/convert.js";
 import { findApiConnectedComponents, findApiWorkflowCycle } from "../workflows/graph.js";
 import { buildWorkflowEdgeDraft, isWorkflowEdgeDraftId, isWorkflowEdgeDraftName } from "../workflows/edge-draft.js";
@@ -489,24 +489,16 @@ async function foregroundJobReply(store:PluginStore, job:ComfyJob, fields:Record
       error:"原任务记录已变化；未返回旧结果。请用同一 jobId 核对，不要重新提交。"},[],true);
   const imageBlocks=candidates.filter(({output})=>sameVisibleOutput(store,job,output,current)).map(({block})=>block);
   const reply=boundedNativeJobReply({...fields,job:summarizeJobForModel(current)},imageBlocks,current.status==="failed");
-  recordForegroundCompletion(store,current);
+  recordForegroundCompletion(store,[current]);
   return reply;
 }
 
-function recordForegroundCompletion(store: PluginStore, job: ComfyJob) {
-  // A canceled caller cannot receive this output. Leave its separate Sidecar
-  // notice eligible if the caller vanished during optional media readback.
-  if(isTerminal(job.status)){
-    try {
-      store.saveJob({...job,notifiedAgent:true}, {
-        revision: job.revision ?? 0, promptId: job.promptId, comfyUrl: job.comfyUrl,
-      });
-      const updated=store.getJob(job.id);
-      if(updated?.notifiedAgent && sameNativeJobForMedia(job,updated))store.consumeWakeup(job.id);
-    } catch (error) {
-      // Bookkeeping failure is not a wait timeout or a failed generation.
-      logger.warn("wait-job","Could not record foreground completion", {jobId:job.id,error:String(error)});
-    }
+export function recordForegroundCompletion(store: PluginStore, jobs: readonly ComfyJob[]) {
+  try {
+    store.acknowledgeJobCompletions(jobs);
+  } catch (error) {
+    // Optional reminder bookkeeping must not hide a valid result.
+    logger.warn("job-readback", "Could not record foreground completion", { jobIds: jobs.map(job => job.id), error: String(error) });
   }
 }
 
@@ -664,8 +656,11 @@ export function configuredPrompt(base:Record<string,any>,specs:WorkflowRecord['p
         const inputs=base[dot[1]]?.inputs;
         if(!inputs||!Object.hasOwn(inputs,dot[2])||!['string','number','boolean'].includes(typeof inputs[dot[2]]))
           throw Error('只能覆盖图中已有的标量输入：'+key);
-      }else if(!isWorkflowPromptAlias(key)&&!specs.some(s=>s.key===key||s.loadAreaSlot===key||s.inputName===key))
+      }else if(!isWorkflowPromptAlias(key)&&!specs.some(s=>s.key===key||s.loadAreaSlot===key||s.inputName===key)) {
+        if (/^\\?"[^"\\]+\.[^"\\]+\\?"$/.test(key))
+          throw Error('节点参数键不能再包装一层引号。请按 get_workflow 返回的原键传入，例如 {"12.x":64}。');
         throw Error('未知工作流参数：'+key+'。请用 get_workflow 查看可用参数。');
+      }
     }
     return values;
   };
@@ -782,7 +777,9 @@ function prepareWorkflowVariants(base: Record<string, any>, specs: WorkflowRecor
 }
 
 const loadAreaSchema = z.record(z.string(), z.string()).optional();
-const loadAreaHelp="核对媒体槽位。使用已有插件产物、ComfyUI input 内的相对文件名，或从 Studio 选择本地文件上传后复用返回的输入引用。";
+const loadAreaHelp = "已保存的模板用 get_workflow 核对槽位，临时 workflowJson 使用节点 ID 加输入名（如 11.image）。" +
+  "插件归档可传 outputs/<jobId>/ 下的文件绝对路径。设备已有文件请传 ComfyUI input 内的相对文件名（如 mask.png）。" +
+  "工作区文件可在 Studio 选择，或用 comfyui_upload_media 上传已授权的路径（也可传 base64 和 filename），再用返回的 name 或 subfolder/name。";
 
 function retainedForMedia(base: Record<string, any>, catalog?: Record<string, any>, targets?: string[]) {
   if (!catalog || !targets) return;
@@ -835,6 +832,7 @@ function registerAppTool<TInput extends z.ZodType>(
     description?: string;
     inputSchema: TInput;
     _meta: Record<string, any>;
+    annotations?: ToolAnnotations;
   },
   cb: ToolCallback<TInput>,
 ) {
@@ -1399,7 +1397,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     const scope=callScope();
     const planRevision=includePlan && valid && catalog && scope && scope.ownerAvailable!==false
       ? executionPlanRevision(target,scope.contextId,base,saved,specs,args,mediaPlan,
-          planCatalogStamp(planNodeClasses(rows.map(row=>row.effective)),catalog))
+          planCatalogStamp(rows.map(row=>row.effective),catalog,mediaPlan.pendingImageNodes))
       : undefined;
     const dispatch=dispatchOptions(args);
     const plan=includePlan?{executionPlan:{
@@ -2814,12 +2812,12 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
             error: "执行计划已变化或无法在当前上下文复核，未派发此项。",
             nextStep: "请重新校验同一设备及实际参数。若已有批次条目或媒体上传，先核对原幂等键与已有回执。",
           });
-          const classes=planNodeClasses(prepared.rows.map(row=>row.effective));
-          const stamp=planCatalogStamp(classes,catalog);
+          const graphs=prepared.rows.map(row=>row.effective);
+          const stamp=planCatalogStamp(graphs,catalog,uploadPlan.pendingImageNodes);
           if (executionPlanRevision(target,context.contextId,basePrompt,wf,paramSpecs,input,uploadPlan,stamp)!==expectedPlanRevision)
             throw changedPlan();
           verifyCatalog = current => {
-            if (current!==catalog && planCatalogStamp(classes,current)!==stamp) throw changedPlan();
+            if (current!==catalog && planCatalogStamp(graphs,current,uploadPlan.pendingImageNodes)!==stamp) throw changedPlan();
           };
         }
         const verifyObservedPlan = () => verifyCatalog?.(ctx.client.latestObservedCatalog(catalog));
@@ -2843,6 +2841,12 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         // The upload server can rename an input. Check that exact reference in
         // every already-prepared item before permitting the first prompt POST.
         if (dispatchRows!==prepared.rows)await ensureAdmitted(dispatchRows);
+        // A managed plan persists the actual references after upload. Observe
+        // any new input names before pinning entries for later dispatch.
+        const batchCatalog = managed && verifyCatalog && uploadPlan.inputs.length
+          ? await ctx.client.catalogForSubmit(undefined, readSignal) : catalog;
+        checkBeforeFirstPrompt();
+        verifyObservedPlan();
         const submittedJobs: ComfyJob[] = [];
         const plans: SubmitJobOptions[] = [];
         const noticePlan = managed ? await captureNativeNoticePlan(ctx.store.getSettings().notifyMode,
@@ -2884,7 +2888,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           if (managed) {
             delete plan.verifiedCatalog;
             if (expectedPlanRevision !== undefined)
-              plan.expectedCatalogStamp = planCatalogStamp(planNodeClasses([row.effective]),catalog);
+              plan.expectedCatalogStamp = planCatalogStamp([row.effective],batchCatalog);
             plan.noticePlan = noticePlan || null;
             plans.push(plan);
           } else {
@@ -3004,24 +3008,18 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     },
   );
 
-  registerAppTool(
-    server,
+  server.registerTool(
     "comfyui_wait_job",
     {
       title: "Wait for ComfyUI Job Completion (WebSocket)",
       description:
-        "Wait for one original jobId or up to eight native jobIds from a submission in a single call. Batch results preserve request order and report each status separately under one deadline. Pass only recorded jobs, not reservation-only IDs. On timeout or unresolved status keep the IDs and check again; waiting never resubmits or cancels.",
+        "Wait for one original jobId or up to eight native jobIds in the background. The existing submission card tracks progress. Results preserve request order and report each status separately under one deadline. Pass only recorded jobs, not reservation-only IDs. On timeout or unresolved status keep the IDs and check again; waiting never resubmits or cancels.",
       inputSchema: z.strictObject({
         jobId: z.string().optional().describe("Single original job ID. Omit when using jobIds."),
         jobIds: z.array(z.string().min(1).max(128)).min(1).max(8).optional()
           .describe("Distinct recorded native job IDs in the desired output order. Omit when using jobId."),
         timeoutSec: z.number().min(0.02).max(3600).optional().describe("Default: Studio wait timeout in settings. Timeout ends waiting only, never resubmits or cancels."),
       }),
-      _meta: {
-        ui: {
-          resourceUri: INLINE_CARD_RESOURCE_URI,
-        },
-      },
     },
     async ({ jobId, jobIds, timeoutSec }, extra) => {
       if ((jobId === undefined) === (jobIds === undefined) || jobId === "")
@@ -3072,7 +3070,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           jobIds, jobs: jobs.map(job => summarizeJobForModel(job)), allTerminal, allCompleted, timedOut,
           nextStep: allTerminal ? "用各任务的 jobId 读取对应输出。" : "保留原任务 ID，继续等待或核对未确认项。",
         });
-        for (const job of jobs) recordForegroundCompletion(ctx.store, job);
+        recordForegroundCompletion(ctx.store, jobs);
         return reply;
       }
       if (!ctx.ws.getStatus().connected) {
@@ -3093,11 +3091,38 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     },
   );
 
+  const readProgressJobs = (ids: readonly string[]) => {
+    ctx.store.syncIfModifiedExternally();
+    return ids.map(id => {
+      const job = ctx.store.getJob(id);
+      if (!job || !visibleJob(job)) throw Error("当前上下文没有此任务");
+      return job;
+    });
+  };
+
+  registerAppTool(
+    server,
+    "comfyui_ui_batch_progress",
+    {
+      title: "Read Inline Batch Progress",
+      description: "Read the latest status and counters for the exact jobs displayed in an inline batch card.",
+      inputSchema: z.strictObject({
+        jobIds: z.array(z.string().min(1).max(128)).min(1).max(8)
+          .refine(ids => new Set(ids).size === ids.length, "jobIds 不能包含重复任务。"),
+        progressView: z.string().regex(/^[1-9][0-9]{12}\.[a-f0-9]{64}$/).optional(),
+      }),
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      _meta: { ui: { resourceUri: INLINE_CARD_RESOURCE_URI, visibility: ["app"] } },
+    },
+    ({ jobIds }) => jsonTextResult({ jobs: readProgressJobs(jobIds).map(readOnlyJobProgress) }),
+  );
+
   registerAppTool(
     server,
     "comfyui_watch_job",
     {
       title: "Watch Job Live Progress Snapshot",
+      annotations: { readOnlyHint: true, openWorldHint: false },
       description:
         "Read live WebSocket progress for jobId or an ordered set of up to eight native jobIds. Set waitMs:0 for an immediate snapshot and live card. For subsequent reads use afterRevision for a single job or afterBatchRevision for the same ordered jobIds. includePreview is available for one authorized native job.",
       inputSchema: z.strictObject({
@@ -3122,14 +3147,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       if (!ids.length || (jobId!==undefined&&jobIds!==undefined) || selected.size!==ids.length ||
           (jobIds ? afterRevision!==undefined || includePreview : afterBatchRevision!==undefined))
         throw Error("请传一个 jobId 或一组互不重复的 jobIds，并使用对应的版本参数。");
-      const read=()=>{
-        ctx.store.syncIfModifiedExternally();
-        return ids.map(id=>{
-          const job=ctx.store.getJob(id);
-          if(!job||!visibleJob(job))throw Error('当前上下文没有此任务');
-          return job;
-        });
-      };
+      const read=()=>readProgressJobs(ids);
       const stamp=(jobs:ComfyJob[])=> jobIds
         ? createHash("sha256").update(JSON.stringify(jobs.map(j=>[j.id,j.revision??0]))).digest("hex")
         : String(jobs[0].revision??0);
@@ -3204,7 +3222,10 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
       // a failure (for example if its local signing seed is unavailable).
       const issuer=callScope()?.retrySourceRevision;
       const retrySourceRevision=issuer&&hasRetrySource(job)?await issuer(job).catch(()=>undefined):undefined;
-      return boundedNativeJobReply({job:presented,...(readback?{readback}:{}),...(retrySourceRevision?{retrySourceRevision}:{})});
+      const reply = boundedNativeJobReply({job:presented,...(readback?{readback}:{}),...(retrySourceRevision?{retrySourceRevision}:{})});
+      extra.signal.throwIfAborted();
+      recordForegroundCompletion(ctx.store, [job]);
+      return reply;
     },
   );
 
@@ -3305,7 +3326,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         const read = await ctx.client.getObjectInfo(undefined,AbortSignal.any([extra.signal,selection])).catch(() => undefined);
         check();
         const catalog = read && ctx.client.latestObservedCatalog(read);
-        if (!catalog || pinned.some(({plan}) => planCatalogStamp(planNodeClasses([plan.prompt]),catalog) !== plan.expectedCatalogStamp))
+        if (!catalog || pinned.some(({plan}) => !matchesPlanCatalogStamp(plan.prompt,catalog,plan.expectedCatalogStamp!)))
           return jsonTextResult({code:"BATCH_RETRY_CATALOG_CHANGED",batchId,submitted:false,
             error:"批次项的节点声明已变化或无法核对。本次未登记重跑。",
             nextStep:"请在原设备重新校验需要运行的工作流，再创建新的执行计划。"},[],true);

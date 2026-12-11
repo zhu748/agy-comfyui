@@ -29,6 +29,7 @@ description: 使用 agy-comfyui 插件操作本地 Windows ComfyUI Desktop 生�
    - 先调用 `comfyui_list_workflows` 查找已注册工作流（含同步自 ComfyUI `userdata` 子目录的图）；支持 `comfyui_import_workflow`（含 `definitions.subgraphs` 展开）、`comfyui_update_workflow`、`comfyui_delete_workflow({ workflowId, expectedWorkflowUpdatedAt, confirm: true })` 与 `save_userdata_workflow` 推回 ComfyUI。
    - 若要找设备上尚未导入的文件，加 `includeComfyUserData:true`。这个**文件名目录**与已注册列表分别翻页：下一页用 `comfyUserDataOffset:comfyUserDataNextOffset`，同时传原页的 `comfyUserDataRevision` 作为 `comfyUserDataExpectedRevision`、`comfyUserDataUrl` 作为 `expectedComfyUrl`。目录变了就从第 0 项重查；暂时读不到不能说设备没有文件。目录版本只核对文件名，不核对同名文件里的图。
    - 选定原生工作流后，调用 `comfyui_get_workflow({ workflowId, liveChoices: true, includeTopology: true })` 查看基础参数、`nodeId.inputName` 节点直覆路径与拓扑。原生工作流的 `liveCatalogAvailable: false` 表示只拿到已保存的参数，不能据此断言模型已安装；先恢复 HTTP 连接，再做实时校验。节点搜索返回 `nextOffset` 时，把它作为下一次 `comfyui_list_nodes` 的 `offset`，无需读取整个节点目录。
+   - 覆盖带点号的节点参数时，直接使用工具返回的原键，例如 `params: {"2.x":64,"12.x":64}`。不要给键再加一层转义引号。已保存模板和临时 `workflowJson` 使用相同格式。
    - 分页查看原生拓扑或随后展开原图/输出时，使用精确 `workflowId`，将已读的 `updatedAt` 作为 `expectedWorkflowUpdatedAt`；设备相关读取再带上 `expectedComfyUrl`。版本变化就重新选图，不拼接旧页。
    - 关联的旧工作流可用 `{workflowId, includeTopology:true}` 读已存拓扑；不要为旧档要求实时选项或输出节点清单。普通导入以返回的 ID 为准：若原名已占用，含以前留下的原图或技能包，系统会另分配 ID，不会接管旧参考。
    - 读取专属技能经验请调用 `comfyui_workflow_skill(action="read", workflowId=...)`；验证节点、模型及 `CLIPVision` 槽位请调用 `comfyui_validate_workflow`，并传入实际运行会用到的 `loadArea`。该工具只检查授权文件及计划中的输入槽位，实际运行才上传。若返回 `untrustedNodes`，应由用户使用本机 CLI `node dist/scoped/configure.mjs --list-device-nodes` / `--trust-device-node ...` 核准。
@@ -36,12 +37,13 @@ description: 使用 agy-comfyui 插件操作本地 Windows ComfyUI Desktop 生�
 
 3. **在对话中生成并跟踪**
    - 单图和耗时任务都用 `comfyui_run_workflow({ workflowId, params, idempotencyKey, mode: "async" })`。收到任务 ID 后，对同一 ID 调用一次 `comfyui_wait_job({ jobId })`。提交卡随 WebSocket 事件刷新，等待由 Antigravity 在后台处理。只有明确需要同步结果时才用 `mode:"sync"`，此模式的提交卡在调用返回后显示。紧急任务可设 `front: true` 排入队列前端。
-   - **批量与参数扫描**：传 `batchCount: 2..8` 或 `paramOverrides: [...]` 逐项覆盖多组参数。原生即时批次的提交卡同时跟踪各项；可用 `comfyui_watch_job({jobIds,waitMs:0})` 重新打开实时卡。用一次 `comfyui_wait_job({ jobIds })` 等待最多八个已记录任务，按请求顺序读 `jobs` 和各自状态。只有 `allCompleted:true` 才表示全部成功。多采样器工作流可传 `seedKey: "__ALL__"` 统一协调所有采样种子。
+   - **批量与参数扫描**：传 `batchCount: 2..8` 或 `paramOverrides: [...]` 逐项覆盖。原生即时批次的提交卡显示各项进度并在原位显示终态。用一次 `comfyui_wait_job({ jobIds })` 在后台等待最多八个已记录任务，按请求顺序读 `jobs` 和状态。只有 `allCompleted:true` 表示全部成功。用户需要重新打开卡片时，用 `comfyui_watch_job({jobIds,waitMs:0})`。多采样器工作流可用 `seedKey: "__ALL__"` 协调采样种子。
    - 宿主缺少会话身份并返回 `JOB_OWNER_REQUIRED` 时，可在 Studio 面板内运行。已有任务按原 ID 核对，终端轮询无法创建对话进度卡。
    - 引导用户点击 Antigravity 左侧栏 **Plugins > ComfyUI Studio**（或调用 `comfyui_open_panel()`）随时打开全屏/侧边栏实时面板。
 
 4. **输入媒体上传与结果排查**
-   - 已保存工作流和临时 `workflowJson` 都支持 `loadArea`。先用 `comfyui_validate_workflow({includePlan:true})` 查看 `executionPlan.mediaSlots`，再按具体槽位（如 `1.image`）传入获准的本机绝对路径。实际派发时才上传，同样的图、参数和路径用于校验和提交。局部裁切、重绘和椭圆羽化贴回可用 `examples/06-local-region-repair.api.json`。
+   - 已保存工作流和临时 `workflowJson` 都支持 `loadArea`。从 `executionPlan.mediaSlots` 找到具体槽位（如 `1.image`）。可传插件 `outputs/<jobId>/` 下的归档绝对路径，也可传 ComfyUI `input` 里的相对文件名，如 `mask.png`。用 Studio 上传或调用 `comfyui_upload_media` 后，从返回的 `uploaded.name`（有 `subfolder` 时拼成 `subfolder/name`）取得输入引用。校验和提交复用同样的图、参数和路径。
+   - 局部修补示例 `examples/06-local-region-repair.api.json` 使用裁切坐标系的遮罩 PNG，宽高和 `2.width`、`2.height` 一致（默认 384×384）。`LoadImageMask` 设为 `red`，白色贴回、黑色保留、灰色羽化。遮罩需写入 RGB 红色通道，仅含 Alpha 的黑底遮罩不会贴回。
    - 完成后调用 `comfyui_get_outputs({jobId})` 列出该任务的媒体；用返回的 `{jobId, outputId}` 调用 `comfyui_get_media`，同名文件不要混用。节点文本（若有）、耗时与执行参数看 `comfyui_get_job({jobId})` 的任务记录。
    - **失败不等于没有产物**：原生任务显示 `pendingTerminalOutputs:true` 时，用 `comfyui_get_job({jobId,reconcile:true})` 核对原设备，之后按原任务读输出。交付时说明“任务失败／中断，以下是先前节点已经保存的结果”，不要报告整项成功，也不要为取图重跑。
    - 遇到参数选型、缺失节点/模型、显存不足等问题，请参阅：

@@ -9221,18 +9221,50 @@ function modelInput(classType, input, def, values) {
   }
   return { folders, choices: Array.isArray(options) ? options : void 0 };
 }
-function planNodeClasses(graphs) {
-  const classes = /* @__PURE__ */ new Set();
-  for (const graph of graphs) {
-    for (const node of Object.values(graph ?? {})) classes.add(node.class_type);
-  }
-  return [...classes].sort();
+function selectedImageDefinition(name, def, selected) {
+  if (!record2(def) || !record2(def.input) || !record2(def.input.required)) return def;
+  const { custom, cloud } = nodeTrustMetadata(def, name);
+  if (custom || cloud) return def;
+  const spec = def.input.required.image;
+  if (!Array.isArray(spec)) return def;
+  const options = record2(spec[1]) ? spec[1] : {};
+  if (options.remote || options.image_folder !== void 0 && options.image_folder !== "input") return def;
+  const choices = spec[0] === "COMBO" ? options.options : spec[0];
+  if (!Array.isArray(choices) || !choices.every((choice) => typeof choice === "string")) return def;
+  const files = [...new Set(choices.filter((choice) => selected.has(choice)))].sort();
+  const image = spec[0] === "COMBO" ? ["COMBO", { ...options, options: files }, ...spec.slice(2)] : [files, ...spec.slice(1)];
+  return { ...def, input: { ...def.input, required: { ...def.input.required, image } } };
 }
-function planCatalogStamp(classes, catalog) {
+function catalogStamp(classes, catalog, imageReferences) {
   const hash = createHash4("sha256");
-  for (const name of classes)
-    hash.update(JSON.stringify([name, Object.hasOwn(catalog, name) ? catalog[name] : null])).update("\n");
+  for (const name of classes) {
+    const def = Object.hasOwn(catalog, name) ? catalog[name] : null;
+    const selected = imageReferences?.get(name);
+    hash.update(JSON.stringify([name, selected ? selectedImageDefinition(name, def, selected) : def])).update("\n");
+  }
   return hash.digest("hex");
+}
+function planCatalogStamp(graphs, catalog, pendingImageNodes) {
+  const classes = /* @__PURE__ */ new Set();
+  const references = /* @__PURE__ */ new Map();
+  for (const graph of graphs) {
+    for (const [id, { class_type: name, inputs }] of Object.entries(graph ?? {})) {
+      classes.add(name);
+      if (name !== "LoadImage" && name !== "LoadImageMask") continue;
+      let files = references.get(name);
+      if (!files) {
+        files = /* @__PURE__ */ new Set();
+        references.set(name, files);
+      }
+      if (typeof inputs.image === "string" && !pendingImageNodes?.has(id)) files.add(inputs.image);
+    }
+  }
+  return catalogStamp([...classes].sort(), catalog, references);
+}
+function matchesPlanCatalogStamp(graph, catalog, expected) {
+  if (planCatalogStamp([graph], catalog) === expected) return true;
+  const classes = [...new Set(Object.values(graph).map((node) => node.class_type))].sort();
+  return catalogStamp(classes, catalog) === expected;
 }
 function neededModelFoldersForGraph(apiPrompt, objectInfo) {
   const folders = /* @__PURE__ */ new Set();
@@ -10685,11 +10717,10 @@ var JobManager = class _JobManager extends EventEmitter2 {
     if (opts.endpoint && comfyUrl !== opts.endpoint) throw Error("\u8BF7\u5148\u8FDE\u63A5\u539F\u4EFB\u52A1\u6240\u7528\u7684 ComfyUI \u7AEF\u70B9\u3002");
     const catalog = await this.client.catalogForSubmit(opts.verifiedCatalog, signal);
     signal?.throwIfAborted();
-    const classes = opts.expectedCatalogStamp === void 0 ? void 0 : planNodeClasses([opts.prompt]);
     const verifyObservedCatalog = () => {
-      if (!classes && !opts.verifyCatalog) return;
+      if (opts.expectedCatalogStamp === void 0 && !opts.verifyCatalog) return;
       const current = this.client.latestObservedCatalog(catalog);
-      if (classes && planCatalogStamp(classes, current) !== opts.expectedCatalogStamp)
+      if (opts.expectedCatalogStamp !== void 0 && !matchesPlanCatalogStamp(opts.prompt, current, opts.expectedCatalogStamp))
         throw Error("\u6279\u6B21\u9879\u7684\u8282\u70B9\u58F0\u660E\u5DF2\u53D8\u5316\uFF0C\u672A\u63D0\u4EA4\u3002\u8BF7\u91CD\u65B0\u6821\u9A8C\u8BE5\u9879\u7684\u5DE5\u4F5C\u6D41\u3002");
       opts.verifyCatalog?.(current);
     };
@@ -17692,6 +17723,33 @@ var PluginStore = class {
       const next = this.state.pendingWakeups.filter((w) => w.jobId !== jobId);
       if (next.length !== this.state.pendingWakeups.length) {
         this.state.pendingWakeups = next;
+        this.save();
+      }
+    });
+  }
+  /** A foreground read has delivered these exact terminal outcomes. Commit the
+   * flag and remove their reminders together so another writer sees both. */
+  acknowledgeJobCompletions(jobs) {
+    const finished = jobs.filter((job) => ["completed", "failed", "canceled"].includes(job.status));
+    if (!finished.some((job) => !job.notifiedAgent || this.state.pendingWakeups.some((w) => w.jobId === job.id))) return;
+    this.change(() => {
+      const acknowledged = /* @__PURE__ */ new Map();
+      let changed = false;
+      for (const job of finished) {
+        const live = this.getJob(job.id);
+        if (!live || live.status !== job.status || live.promptId !== job.promptId || live.clientId !== job.clientId || live.comfyUrl !== job.comfyUrl || live.studioScope !== job.studioScope || live.conversationId !== job.conversationId || live.createdAt !== job.createdAt || live.completedAt !== job.completedAt) continue;
+        acknowledged.set(job.id, live);
+        if (!live.notifiedAgent) {
+          live.notifiedAgent = true;
+          changed = true;
+        }
+      }
+      const pending = this.state.pendingWakeups.filter((w) => {
+        const job = acknowledged.get(w.jobId);
+        return !job || w.promptId !== job.promptId || w.conversationId !== job.conversationId || w.status !== job.status;
+      });
+      if (changed || pending.length !== this.state.pendingWakeups.length) {
+        this.state.pendingWakeups = pending;
         this.save();
       }
     });

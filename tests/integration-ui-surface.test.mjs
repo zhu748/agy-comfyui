@@ -619,13 +619,13 @@ test('a late terminal receipt finishes the restricted card without exposing medi
   assert.deepEqual(errors,[]);
 });
 
-test('batch wait card shows only the selected jobs with their individual outcomes',opts,async t=>{
+test('a batch card merges exact launch receipts without losing the individual outcomes',opts,async t=>{
   const jobIds=['A','B','C'];
   const jobs=jobIds.map(id=>sharedJob(id,id==='B'?'running':'completed'));
   const {page,frame:f,calls,errors}=await fixture(t,'inline-card.html',(name,args)=>{
-    assert.equal(name,'comfyui_watch_job');
+    assert.equal(name,'comfyui_ui_batch_progress');
     assert.deepEqual(args.jobIds,jobIds);
-    return {jobs,batchRevision:'a'.repeat(64)};
+    return {jobs};
   });
   const notify=(method,params)=>page.evaluate(({method,params})=>{
     document.querySelector('iframe').contentWindow.postMessage({jsonrpc:'2.0',method,params},'*');
@@ -646,7 +646,7 @@ test('batch wait card shows only the selected jobs with their individual outcome
   assert.equal(await f.getByText('foreign',{exact:true}).count(),0);
   assert.equal(await f.getByText(/等待已超时/).count(),0);
   assert.equal(await f.getByRole('progressbar').count(),3);
-  assert.ok(calls.every(call=>call.name==='comfyui_watch_job'));
+  assert.ok(calls.every(call=>call.name==='comfyui_ui_batch_progress'));
   assert.deepEqual(errors,[]);
 });
 

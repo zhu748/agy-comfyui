@@ -1182,4 +1182,34 @@ export class PluginStore {
       }
     });
   }
+
+  /** A foreground read has delivered these exact terminal outcomes. Commit the
+   * flag and remove their reminders together so another writer sees both. */
+  acknowledgeJobCompletions(jobs: readonly ComfyJob[]): void {
+    const finished = jobs.filter(job => ["completed", "failed", "canceled"].includes(job.status));
+    if (!finished.some(job => !job.notifiedAgent || this.state.pendingWakeups.some(w => w.jobId === job.id))) return;
+    this.change(() => {
+      const acknowledged = new Map<string, ComfyJob>();
+      let changed = false;
+      for (const job of finished) {
+        const live = this.getJob(job.id);
+        if (!live || live.status !== job.status || live.promptId !== job.promptId || live.clientId !== job.clientId ||
+            live.comfyUrl !== job.comfyUrl || live.studioScope !== job.studioScope || live.conversationId !== job.conversationId ||
+            live.createdAt !== job.createdAt || live.completedAt !== job.completedAt) continue;
+        acknowledged.set(job.id, live);
+        if (!live.notifiedAgent) {
+          live.notifiedAgent = true;
+          changed = true;
+        }
+      }
+      const pending = this.state.pendingWakeups.filter(w => {
+        const job = acknowledged.get(w.jobId);
+        return !job || w.promptId !== job.promptId || w.conversationId !== job.conversationId || w.status !== job.status;
+      });
+      if (changed || pending.length !== this.state.pendingWakeups.length) {
+        this.state.pendingWakeups = pending;
+        this.save();
+      }
+    });
+  }
 }

@@ -9,11 +9,11 @@
 
 ### 局部修补
 
-把源图、示例 JSON 和遮罩 PNG 放进当前工作区。可导入模板，也可直接把 JSON 作为 `workflowJson`。将同样的 `params` 和 `loadArea` 用于校验和提交。
+可导入模板，也可直接传 `workflowJson`。源图和遮罩可先放进 ComfyUI 的 `input` 目录，再用文件名填媒体槽位。使用 `loadArea` 传绝对路径时，文件需要位于已授权的目录，例如插件的 `outputs/<jobId>/`。同一组 `params` 和 `loadArea` 用于校验和提交。
 
 | 参数 | 示例 |
 | --- | --- |
-| `loadArea` | `{"1.image":"D:/project/source.png","11.image":"D:/project/06-region-mask.png"}` |
+| `loadArea` | `{"1.image":"source.png","11.image":"06-region-mask.png"}` |
 | `4.ckpt_name` | 本机实际 checkpoint 文件名 |
 | `14.scale_by` | 全图缩放倍数，默认 1。例如传 2 时，下面的位置与尺寸以放大后的图为准 |
 | `2.x`、`2.y` | 缩放后的图上的像素坐标，框左上角 |
@@ -23,6 +23,8 @@
 | `5.text`、`6.text`、`8.denoise` | 局部目标、负向词和重绘强度 |
 | `13.filename_prefix` | 例如 `project/final/repair`，相对于 ComfyUI 输出目录 |
 
-遮罩读取红色通道，亮色区域采用新图，边缘渐变混合。也可以用相同方向的自定义灰度遮罩。先调用 `comfyui_validate_workflow({includePlan:true})` 核对实际节点、模型和两个输入槽位，再带计划凭证用 `comfyui_run_workflow({mode:"async"})` 提交。
+遮罩使用与裁切框同宽高的 PNG，默认 384×384。先把全图遮罩按相同的 `x`、`y` 和宽高裁下来。示例的 `LoadImageMask` 读取红色通道，白色采用修补结果，黑色保留原图，灰色混合。请把遮罩画进 RGB 像素，只有 Alpha 有内容的黑底图片在此模板中会得到全黑遮罩。
+
+点号键可直接用在 `params` 中，如 `{"2.x":64,"2.y":96,"12.x":64,"12.y":96}`。键名本身不含引号。先用 `comfyui_validate_workflow({includePlan:true})` 核对实际节点、模型和两个媒体槽位，再持计划凭证提交。
 
 面板导入时给工作流起名并可选分类/标签；同名再导入会产生新的工作流 ID，不会覆盖旧图。复用工作流时仅提交想改的参数，如 `{"2.text":"淡蓝色磨砂杯，浅灰背景","5.seed":71,"5.steps":18}`。工作流目录的参考文档按需读取，不作为额外的可执行脚本。

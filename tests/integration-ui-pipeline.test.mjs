@@ -216,36 +216,73 @@ test('release 单工作台真实链路：显式恢复旧档、与 GitHub 工作�
       arguments:{workflowId:'GitHub 本地工作流',mode:'async',paramOverrides:[71,72,73,74].map(seed=>({seed}))},_meta:paneMeta});
     const {jobIds}=un(sweep);
     assert.equal(jobIds.length,4);
+    const wait = client.callTool({name:'comfyui_wait_job',arguments:{jobIds,timeoutSec:30},_meta:paneMeta});
+    void wait.catch(()=>{});
+    assert.equal(tools.find(tool=>tool.name==='comfyui_wait_job')._meta?.ui?.resourceUri,undefined);
     const batchPage=await browser.newPage();
     batchPage.setDefaultTimeout(7000);
     batchPage.on('pageerror',e=>errors.push(e.message));
     await batchPage.route('**/studio',route=>route.fulfill({contentType:'text/html; charset=utf-8',body:cardHtml}));
     await batchPage.exposeFunction('initialScene',()=>({content:sweep.content}));
     await batchPage.exposeFunction('abortRelay',()=>{});
+    let denyNextRead=false;
+    let batchReads=0;
     await batchPage.exposeFunction('proxyTool',async(_id,{name,arguments:args})=>{
-      assert.equal(name,'comfyui_watch_job');
+      assert.equal(name,'comfyui_ui_batch_progress');
       assert.deepEqual(args.jobIds,jobIds);
       assert.match(args.progressView,/^\d{13}\.[a-f0-9]{64}$/);
+      assert.equal(args.waitMs,undefined);
+      batchReads++;
+      if(denyNextRead){
+        denyNextRead=false;
+        throw Error('[permission_denied] the host temporarily refused a card callback');
+      }
       return reader.callTool({name,arguments:args},undefined,{timeout:20000});
     });
     await batchPage.goto('http://127.0.0.1:'+server.address().port);
     const group=batchPage.frameLocator('iframe');
-    await t.waitFor(async()=>assert.equal(await group.locator('.pill.queued').count(),4));
+    const waitForBatch=check=>t.waitFor(check,{timeout:6000});
+    await waitForBatch(async()=>assert.equal(await group.locator('.pill.queued').count(),4));
     const posts=sim.posts.slice(2);
     const tick=(index,value)=>sim.event(posts[index].id,'progress',{node:'5',value,max:28});
     const bar=index=>group.getByRole('progressbar',{name:`任务 ${index} 进度`});
     tick(0,7);
-    await t.waitFor(async()=>assert.equal(await bar(1).getAttribute('aria-valuenow'),'25'));
+    await waitForBatch(async()=>assert.equal(await bar(1).getAttribute('aria-valuenow'),'25'));
     tick(0,21);
-    await t.waitFor(async()=>assert.equal(await bar(1).getAttribute('aria-valuenow'),'75'));
+    await waitForBatch(async()=>assert.equal(await bar(1).getAttribute('aria-valuenow'),'75'));
     await group.getByText('75%', {exact:true}).waitFor();
+    denyNextRead=true;
+    await group.getByRole('status').filter({hasText:'正在重连'}).waitFor();
+    assert.equal(await bar(1).getAttribute('aria-valuenow'),'75');
     sim.finish(posts[0].id,{outputs:{}});
-    await t.waitFor(async()=>assert.equal(await group.locator('.pill.completed').count(),1));
+    await waitForBatch(async()=>assert.equal(await group.locator('.pill.completed').count(),1));
+    assert.equal(await group.getByText(/正在重连/).count(),0);
+
+    const cardFrame=batchPage.frames().find(frame=>frame.url().endsWith('/studio'));
+    assert.ok(cardFrame);
+    const setHidden=hidden=>cardFrame.evaluate(hidden=>{
+      Object.defineProperty(document,'hidden',{configurable:true,value:hidden});
+      document.dispatchEvent(new Event('visibilitychange'));
+    },hidden);
+    await setHidden(true);
+    const beforeHidden=batchReads;
     tick(1,14);
-    await t.waitFor(async()=>assert.equal(await bar(2).getAttribute('aria-valuenow'),'50'));
+    await until(async()=>un(await client.callTool({name:'comfyui_watch_job',
+      arguments:{jobId:jobIds[1],waitMs:0},_meta:paneMeta})).job.progress.step===14);
+    assert.equal(batchReads,beforeHidden);
+    await setHidden(false);
+    await waitForBatch(async()=>assert.equal(await bar(2).getAttribute('aria-valuenow'),'50'));
     await group.getByText('50%', {exact:true}).waitFor();
+    // Reopening a detached card replays the original submission result and catches up.
+    await batchPage.reload();
+    await waitForBatch(async()=>assert.equal(await bar(2).getAttribute('aria-valuenow'),'50'));
+    assert.equal(await group.locator('.pill.completed').count(),1);
     for(const post of posts.slice(1))sim.finish(post.id,{outputs:{}});
-    await t.waitFor(async()=>assert.equal(await group.locator('.pill.completed').count(),4));
+    await waitForBatch(async()=>assert.equal(await group.locator('.pill.completed').count(),4));
+    const waited=un(await wait);
+    assert.equal(waited.allCompleted,true);
+    assert.deepEqual(waited.jobs.map(job=>job.id),jobIds);
+    assert.equal(await group.locator('.inline-card').count(),1);
     assert.equal(sim.posts.length,6);
 
     assert.deepEqual(errors,[]);

@@ -27,7 +27,8 @@ import { watchDirectory } from '../shared/watch-directory.js';
 import { guardedUiAction,legacyBatchKeys } from '../merged/guarded-ui.js';
 import { wholeLegacyMedia } from '../merged/legacy-media.js';
 import * as native from '../merged/receipts.js';
-import { summarizeJobForModel,boundedNativeJobReply,compactDetailParams,submissionState,openLocalFolder,endpointMismatch,expectedComfyUrlSchema, type ToolRuntimeContext } from './tools.js';
+import { summarizeJobForModel,boundedNativeJobReply,compactDetailParams,submissionState,openLocalFolder,endpointMismatch,expectedComfyUrlSchema,
+  recordForegroundCompletion, type ToolRuntimeContext } from './tools.js';
 import { hasRetrySource, retrySourceFingerprint, retrySourceRevisionPattern } from './retry-source.js';
 import { localReservationEntries } from './submission-readback.js';
 import type { ComfyJob } from '../shared/types.js';
@@ -270,25 +271,28 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     if(edgeVariantImport&&scope.ownerAvailable===false)
       return edgeVariantRefusal('WORKFLOW_EDGE_VARIANT_OWNER_REQUIRED',
         '当前匿名窗口没有可信工作室身份；请在原会话或已授权窗口重新核对连线。未保存或提交。');
-    const cardProgressCall=k==='watch_job' && (raw.inlineWatch!==undefined || raw.progressView!==undefined);
+    const inlineBatch=k==='ui_batch_progress';
+    const cardProgressCall=(k==='watch_job'||inlineBatch) && (raw.inlineWatch!==undefined || raw.progressView!==undefined);
     if(cardProgressCall){
       const {inlineWatch,progressView,...watch}=raw;
       raw=watch;
       ctx.store.syncIfModifiedExternally();
       const ids:string[]=watch.jobIds??(watch.jobId?[watch.jobId]:[]);
       const jobs=ids.map(id=>ctx.store.getJob(id));
-      const owner=jobs[0]?.studioScope;
+      const owner=jobs.find(job=>job?.studioScope)?.studioScope;
       // A trusted but different chat must never receive another chat's state.
       // Without a trusted chat, exact possession of the originating UI result
       // grants only counters/status for its native job, not preview or outputs.
       if(!trustedConversation && owner && owner!==scope.contextId){
         const target=progressView!==undefined?ids:watch.jobId;
-        if(!target || jobs.some(job=>job?.studioScope!==owner) ||
-            !(await contexts.verifyInlineWatch(progressView??inlineWatch,target,owner)))
-          throw Error('当前卡片无权刷新此任务。');
+        if(!target || !(await contexts.verifyInlineWatch(progressView??inlineWatch,target,owner))) {
+          return text({code:'JOB_PROGRESS_GRANT_INVALID',error:'当前卡片无权刷新此任务。请从原对话重新打开进度。'},true);
+        }
+        if(jobs.some(job=>job?.studioScope!==owner))
+          return text({code:'JOB_VIEW_UNAVAILABLE',error:'当前无法核对卡片中的全部任务。'},true);
         return callScopes.run({contextId:owner},async()=>{
-          const reply=await callback('watch_job',{...watch,includePreview:false},e);
-          if(watch.jobIds)return reply;
+          const reply=await callback(k,inlineBatch?watch:{...watch,includePreview:false},e);
+          if(inlineBatch||watch.jobIds||reply.isError)return reply;
           const result=unpack(reply);
           return text({progressOnly:true,revision:result.revision,job:readOnlyJobProgress(result.job)});
         });
@@ -297,11 +301,11 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     const actionNeedsOwner=([
       'run_workflow','retry_job','create_receipt','find_submission','forget_asset','get_media','get_preview',
       'output_path','cancel_job','attach_job','batch_control','wait_job','get_job','watch_job','upload_media',
-    ].includes(k) || (k==='ui_workflow_action'&&['run','quick_run','upload_media'].includes(raw.action)) ||
+    ].includes(k) || inlineBatch || (k==='ui_workflow_action'&&['run','quick_run','upload_media'].includes(raw.action)) ||
       (k==='ui_job_action'&&['retry','cancel','delete_asset','open_dir'].includes(raw.action)) ||
       (k==='ui_job_media') || (k==='get_outputs'&&!!raw.jobId));
     if(scope.ownerAvailable===false && actionNeedsOwner){
-      if(k==='watch_job'||k==='wait_job')
+      if(k==='watch_job'||k==='wait_job'||inlineBatch)
         return text({code:'JOB_VIEW_UNAVAILABLE',error:'宿主没有传递此任务的会话身份，当前卡片无法读取进度。请在原对话或原 Studio 查看任务。'},true);
       const error='宿主没有提供可恢复的所属会话。请在本对话打开 Studio 并在面板内运行，或由本机程序在 _meta 中传入视图恢复码（agy-comfyui/view-capability）。';
       if(k==='run_workflow')return text({code:'JOB_OWNER_REQUIRED',submitted:false,error},true);
@@ -723,7 +727,8 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
           // The returned snapshot can still be active after the stored job has
           // finished. Its card needs the grant to observe that transition too.
           if(ids.length<=8 && new Set(ids).size===ids.length &&
-             snapshots.some(job=>job?.status==='queued'||job?.status==='running') &&
+             snapshots.some(job=>job?.status==='queued'||job?.status==='running'||
+               (Array.isArray(data.jobs)&&job?.status==='unresolved')) &&
              ids.every(id=>typeof id==='string'&&ctx.store.getJob(id)?.studioScope===scope.contextId)){
             // Some AGY versions rehydrate the tool's ordinary result and
             // discard _meta. This fallback grants only exact job counters.
@@ -969,6 +974,8 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
         ...(isOutputs?{includeCatalogStamp:true}:{})})):undefined;
       const loadAssetPage=async()=>{
         const candidates=nativeAssets();
+        const targetJob=isOutputs&&a.jobId&&!legacyJob(a.jobId)?ctx.store.getJob(a.jobId):undefined;
+        const job=visibleJob(targetJob)?targetJob:undefined;
         const p=await mergeCatalogPage(candidates,reader,offset,limit);
         if(!isOutputs)return {p,changed:false};
         // mergeCatalogPage sorts the in-memory native candidates in place. Use
@@ -984,7 +991,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
         const changed=!!reader&&((await contexts.resolve(e)).sessionKey!==key ||
           nativeOutputStamp(nativeAssets().sort(newestFirst))!==nativeStamp);
         e.signal.throwIfAborted();
-        return {p,changed,outputRevision};
+        return {p,changed,outputRevision,job};
       };
       let page:Awaited<ReturnType<typeof loadAssetPage>>;
       try{page=await loadAssetPage();}
@@ -993,7 +1000,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
         if(isOutputs&&a.expectedOutputRevision!==undefined)return outputCatalogUnavailable();
         throw error;
       }
-      const {p,changed,outputRevision}=page;
+      const {p,changed,outputRevision,job}=page;
       if(changed)return outputCatalogChanged();
       if(isOutputs&&a.expectedOutputRevision!==undefined){
         if(outputRevision===undefined)return outputCatalogUnavailable();
@@ -1002,6 +1009,7 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       s.assets=p.rows;s.assetTotal=p.total;s.assetOffset=offset;
       if(isOutputs){
         s.total=p.total;s.offset=offset;
+        if(job){s.jobId=job.id;s.jobStatus=job.status;if(job.pendingTerminalOutputs)s.pendingTerminalOutputs=true;}
         if(outputRevision!==undefined)s.outputRevision=outputRevision;
         const compactAssets=(rows:Obj[])=>{
           let metadataBytes=0;
@@ -1086,6 +1094,8 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
           }catch{e.signal.throwIfAborted();return outputCatalogChanged();}
         }
         if(deviceSelection?.aborted)result.content=result.content.filter(block=>!deviceBlocks.has(block));
+        e.signal.throwIfAborted();
+        if(job)recordForegroundCompletion(ctx.store,[job]);
         if(explicitImages&&light.some(row=>row.kind==='image')&&result.content.length===1)
           return text({...s,inlineImageUnavailable:true,mediaTool:'comfyui_get_media'});
         return result;

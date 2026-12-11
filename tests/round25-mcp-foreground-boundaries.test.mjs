@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -159,16 +160,21 @@ test('confirmed foreground completion is returned even if optional wake bookkeep
   const f=await fixture(t),pending=await f.submit();
   f.device.finish(pending.promptId,{outputs:{}});
   await until(()=>f.runtime.store.getJob(pending.id)?.status==='completed');
-  const save=f.runtime.store.saveJob.bind(f.runtime.store);
+  const rename=fs.renameSync;
   let attempted=false;
-  f.runtime.store.saveJob=(job,...opts)=>{
-    if(job.notifiedAgent){attempted=true;throw Error('injected notification bookkeeping failure');}
-    return save(job,...opts);
-  };
+  t.mock.method(fs,'renameSync',(from,to)=>{
+    if(!attempted&&to===f.runtime.store.paths.storeFile){
+      attempted=true;
+      throw Object.assign(Error('injected completion acknowledgment write failure'),{code:'EIO'});
+    }
+    return rename(from,to);
+  });
   const done=await f.ok('wait_job',{jobId:pending.id,timeoutSec:1});
   assert.equal(attempted,true);
   assert.equal(done.timedOut,false);
   assert.equal(done.job.status,'completed');
   assert.equal(done.job.id,pending.id);
+  assert.notEqual(f.runtime.store.getJob(pending.id).notifiedAgent,true);
+  assert.deepEqual(f.runtime.store.listPendingWakeups().map(wakeup=>wakeup.jobId),[pending.id]);
   assert.equal(f.device.posts.length,1);
 });

@@ -24,6 +24,7 @@ export function planLoadArea(
 ) {
   const files = new Map<string, LocalFile>();
   const slots = new Set<string>();
+  const pendingImageNodes = new Set<string>();
   const items: LoadPlan[] = [];
   for (const [key, value] of Object.entries(requested ?? {})) {
     const exact = specs.find(spec => spec.key === key);
@@ -62,11 +63,13 @@ export function planLoadArea(
     }
     if (!entry.media.mime.startsWith(spec.kind + "/") && !(spec.kind === "audio" && entry.media.mime.startsWith("video/")))
       throw Error(`文件类型与媒体槽位 ${spec.loadAreaSlot} 不匹配。`);
+    if (spec.kind === "image" && spec.inputName === "image") pendingImageNodes.add(spec.nodeId);
     items.push({ key: spec.key, value: entry.media.relativePath, file: entry });
   }
   return {
     items,
     inputs: [...files.values()].map(file => file.media),
+    pendingImageNodes,
     overrides: Object.fromEntries(items.map(item => [item.key, item.value])),
   };
 }

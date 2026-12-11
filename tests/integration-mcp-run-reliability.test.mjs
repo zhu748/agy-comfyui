@@ -263,7 +263,36 @@ test('three overrides, filesystem watcher failure, and one ordered wait with mix
   assert.equal(result.allTerminal,true);
   assert.equal(result.allCompleted,false);
   assert.deepEqual(result.jobs.map(({id,status})=>[id,status]),jobIds.map((id,i)=>[id,i===1?'failed':'completed']));
+  const store=JSON.parse(await readFile(join(f.data,'store.json'),'utf8'));
+  assert.equal(store.pendingWakeups.length,0);
+  assert.ok(jobIds.every(id=>store.jobs[id].notifiedAgent));
   assert.equal(f.sim.posts.length,3);
+});
+
+test('exact foreground reads acknowledge terminal tasks without consuming unrelated reminders', {timeout:15000}, async t => {
+  const f=await fixture(t,baseCatalog);
+  const {jobIds}=ok(await f.call('run_workflow',{workflowJson:sample,mode:'async',batchCount:3}));
+  const [statusJob,outputJob,remainingJob]=jobIds;
+  for(const post of f.sim.posts) f.sim.finish(post.id,{outputs:{}});
+  const snapshot=async()=>JSON.parse(await readFile(join(f.data,'store.json'),'utf8'));
+  await until(async()=> (await snapshot()).pendingWakeups.length===3);
+  const pending=async()=> (await snapshot()).pendingWakeups.map(wakeup=>wakeup.jobId).sort();
+  ok(await f.call('watch_job',{jobIds,waitMs:0}));
+  ok(await f.call('get_outputs',{includeImageBlocks:false}));
+  assert.equal((await f.call('get_job',{jobId:statusJob},undefined,
+    {'antigravity.google/root_conversation_id':'other-owner'})).isError,true);
+  assert.deepEqual(await pending(),[...jobIds].sort());
+
+  const status=ok(await f.call('get_job',{jobId:statusJob}));
+  const outputs=ok(await f.call('get_outputs',{jobId:outputJob,includeImageBlocks:false}));
+  assert.equal(status.job.status,'completed');
+  assert.equal(outputs.jobId,outputJob);
+  assert.equal(outputs.jobStatus,'completed');
+  assert.deepEqual(await pending(),[remainingJob]);
+  const store=await snapshot();
+  assert.equal(store.jobs[statusJob].notifiedAgent,true);
+  assert.equal(store.jobs[outputJob].notifiedAgent,true);
+  assert.notEqual(store.jobs[remainingJob].notifiedAgent,true);
 });
 
 test('raw region-repair template discovers and uploads both local inputs, with device-only storage and exact output path', {timeout:25000}, async t => {
@@ -318,6 +347,33 @@ test('raw region-repair template discovers and uploads both local inputs, with d
   const denied=ok(await f.call('validate_workflow',{...requested,loadArea:{...loadArea,'1.image':outside},includePlan:true}));
   assert.equal(denied.issues[0].code,'INVALID_LOAD_AREA');
   assert.match(denied.nextStep,/ComfyUI input.*Studio/);
+  assert.match(denied.nextStep,/outputs\/<jobId>\/.*mask\.png.*comfyui_upload_media/);
+  const quoted=ok(await f.call('validate_workflow',{...requested,params:{...params,'"12.x"':64}}));
+  assert.equal(quoted.issues[0].code,'INVALID_OVERRIDE');
+  assert.match(quoted.issues[0].message,/\{"12.x":64\}/);
+
+  const direct={workflowJson:installed,params,outputNodes:['13']};
+  const before=ok(await f.call('validate_workflow',{...direct,includePlan:true}));
+  assert.ok(before.executionPlan.planRevision);
+  namedInputs.reverse();
+  namedInputs.push('unrelated.png');
+  const after=ok(await f.call('validate_workflow',{...direct,includePlan:true}));
+  assert.equal(after.executionPlan.planRevision,before.executionPlan.planRevision);
+  const reviewed={...direct,expectedPlanRevision:before.executionPlan.planRevision,mode:'async'};
+  const selectedMask=installed['11'].inputs.image;
+  namedInputs.splice(namedInputs.indexOf(selectedMask),1);
+  const missingMask=await f.call('run_workflow',reviewed);
+  assert.equal(missingMask.isError,true);
+  assert.match(missingMask.content[0].text,/11.*image/);
+  namedInputs.push(selectedMask);
+  const channels=catalog.LoadImageMask.input.required.channel[0];
+  channels.push('alpha');
+  const changedChannel=await f.call('run_workflow',reviewed);
+  assert.equal(changedChannel.isError,true);
+  assert.match(changedChannel.content[0].text,/WORKFLOW_PLAN_CHANGED/);
+  channels.pop();
+  assert.equal(f.sim.posts.length,0);
+
   const plan = ok(await f.call('validate_workflow',{...requested,includePlan:true,outputNodes:['13']}));
   assert.equal(plan.valid,true,JSON.stringify(plan.issues));
   assert.deepEqual(plan.executionPlan.mediaSlots.map(slot=>[slot.input,slot.inOutputBranch]),[['1.image',true],['11.image',true]]);
@@ -367,6 +423,35 @@ test('raw region-repair template discovers and uploads both local inputs, with d
   f.sim.history.set(post.id,history);
   const imageReply = ok(await f.call('get_media',{jobId:done.job.id,outputId:output.id}));
   assert.ok(Buffer.from(imageReply.data,'base64').equals(PNG));
+  const directRun=ok(await f.call('run_workflow',reviewed));
+  assert.equal(directRun.submitted,true);
+  assert.equal(f.sim.posts[1].prompt['11'].inputs.image,selectedMask);
+  assert.equal(f.sim.uploads.length,2);
+});
+
+test('a staged image plan survives unrelated input additions after its upload', {timeout:15000}, async t => {
+  const files=['already-present.png'];
+  const uploadedName='device-renamed.png';
+  const f=await fixture(t,{...baseCatalog,LoadImage:node({image:[files]},image)},false,{
+    uploadName:uploadedName,onUpload:()=>{files.push(uploadedName);},
+  });
+  const source=join(f.data,'local-source.png');
+  await writeFile(source,PNG);
+  const options={workflowJson:{
+    '1':{class_type:'LoadImage',inputs:{image:'placeholder.png'}},
+    '2':{class_type:'SaveImage',inputs:{images:['1',0],filename_prefix:'staged-input'}},
+  },loadArea:{'1.image':source},startPaused:true};
+  const checked=ok(await f.call('validate_workflow',{...options,includePlan:true}));
+  assert.ok(checked.executionPlan.planRevision);
+  const {batch}=ok(await f.call('run_workflow',{...options,mode:'async',idempotencyKey:'staged-image',
+    expectedPlanRevision:checked.executionPlan.planRevision}));
+  assert.equal(batch.entries[0].status,'staged');
+  assert.equal(f.sim.uploads.length,1);
+  assert.equal(f.sim.posts.length,0);
+  files.unshift('new-unrelated.png');
+  ok(await f.call('batch_control',{action:'resume',batchId:batch.id}));
+  await until(()=>f.sim.posts.length===1,6000);
+  assert.equal(f.sim.posts[0].prompt['1'].inputs.image,uploadedName);
 });
 
 test('the same local file uploads once and conflicting upload references never submit a prompt', {timeout:15000}, async t => {

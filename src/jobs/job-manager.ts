@@ -10,7 +10,7 @@ import { ComfyClientError, ComfyQueueIdentityError, ComfyQueueMutationError, typ
 import { pendingQueueOrder } from "../comfyui/queue-readback.js";
 import type { ComfyWsEventMap, ComfyWsMonitor } from "../comfyui/ws-monitor.js";
 import { coherentMediaFields, isObj, safePart, safeSub, STANDARD_MEDIA_COLLECTIONS } from "../scoped/engine/transport.js";
-import { neededModelFoldersForGraph, planCatalogStamp, planNodeClasses, readModelFolders, workflowModelProblem } from "../workflows/device-evidence.js";
+import { matchesPlanCatalogStamp, neededModelFoldersForGraph, readModelFolders, workflowModelProblem } from "../workflows/device-evidence.js";
 import {
   atomicWriteFile,
   assertPathAuthorized,
@@ -1465,11 +1465,10 @@ export class JobManager extends EventEmitter {
     if (opts.endpoint && comfyUrl !== opts.endpoint) throw Error("请先连接原任务所用的 ComfyUI 端点。");
     const catalog = await this.client.catalogForSubmit(opts.verifiedCatalog, signal);
     signal?.throwIfAborted();
-    const classes = opts.expectedCatalogStamp === undefined ? undefined : planNodeClasses([opts.prompt]);
     const verifyObservedCatalog = () => {
-      if (!classes && !opts.verifyCatalog) return;
+      if (opts.expectedCatalogStamp === undefined && !opts.verifyCatalog) return;
       const current = this.client.latestObservedCatalog(catalog);
-      if (classes && planCatalogStamp(classes,current) !== opts.expectedCatalogStamp)
+      if (opts.expectedCatalogStamp !== undefined && !matchesPlanCatalogStamp(opts.prompt,current,opts.expectedCatalogStamp))
         throw Error("批次项的节点声明已变化，未提交。请重新校验该项的工作流。");
       opts.verifyCatalog?.(current);
     };

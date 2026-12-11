@@ -3,7 +3,7 @@
     "name": "agy-comfyui",
     "version": "0.0.2"
   },
-  "normalToolCount": 45,
+  "normalToolCount": 46,
   "tools": [
     "comfyui_attach_job",
     "comfyui_batch_control",
@@ -37,6 +37,7 @@
     "comfyui_run_workflow",
     "comfyui_snapshot",
     "comfyui_system_info",
+    "comfyui_ui_batch_progress",
     "comfyui_ui_job_action",
     "comfyui_ui_job_media",
     "comfyui_ui_settings_action",
@@ -61,8 +62,8 @@
     {
       "uri": "ui://agy-comfyui/inline-card.html",
       "mime": "text/html;profile=mcp-app",
-      "bytes": 676402,
-      "sha256": "198c839dfc4dea64e8dde6f993baf814cb9b2594cfb8e71487a21edf1494fdc5"
+      "bytes": 676622,
+      "sha256": "f4676936e2aa4e4a58d9cb505239c0ac96ed4fe4a190e0e48a207a03c462d363"
     }
   ],
   "entrypoints": [

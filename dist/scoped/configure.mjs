@@ -2185,6 +2185,23 @@ var PluginStore = class {
       next.length !== this.state.pendingWakeups.length && (this.state.pendingWakeups = next, this.save());
     });
   }
+  /** A foreground read has delivered these exact terminal outcomes. Commit the
+   * flag and remove their reminders together so another writer sees both. */
+  acknowledgeJobCompletions(jobs) {
+    let finished = jobs.filter((job) => ["completed", "failed", "canceled"].includes(job.status));
+    finished.some((job) => !job.notifiedAgent || this.state.pendingWakeups.some((w) => w.jobId === job.id)) && this.change(() => {
+      let acknowledged = /* @__PURE__ */ new Map(), changed = !1;
+      for (let job of finished) {
+        let live = this.getJob(job.id);
+        !live || live.status !== job.status || live.promptId !== job.promptId || live.clientId !== job.clientId || live.comfyUrl !== job.comfyUrl || live.studioScope !== job.studioScope || live.conversationId !== job.conversationId || live.createdAt !== job.createdAt || live.completedAt !== job.completedAt || (acknowledged.set(job.id, live), live.notifiedAgent || (live.notifiedAgent = !0, changed = !0));
+      }
+      let pending = this.state.pendingWakeups.filter((w) => {
+        let job = acknowledged.get(w.jobId);
+        return !job || w.promptId !== job.promptId || w.conversationId !== job.conversationId || w.status !== job.status;
+      });
+      (changed || pending.length !== this.state.pendingWakeups.length) && (this.state.pendingWakeups = pending, this.save());
+    });
+  }
 };
 
 // src/merged/directory-policy.ts

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { ComfyClient } from "../comfyui/client.js";
 import type { WorkflowValidationIssue, WorkflowValidationResult } from "../shared/types.js";
-import { resolveInstalledModelName, safeComfyName } from "../scoped/library/graph.js";
+import { nodeTrustMetadata, record, resolveInstalledModelName, safeComfyName } from "../scoped/library/graph.js";
 import { resolveWorkflowInputSpec } from "./input-schema.js";
 
 const MODEL_INPUT_TO_FOLDER: Record<string, string[]> = {
@@ -77,19 +77,61 @@ export interface ModelEvidence {
   requireModelEvidence?: boolean;
 }
 
-export function planNodeClasses(graphs: ReadonlyArray<Record<string, any> | undefined>): string[] {
-  const classes = new Set<string>();
-  for (const graph of graphs) {
-    for (const node of Object.values(graph ?? {})) classes.add(node.class_type);
-  }
-  return [...classes].sort();
+type PlanGraph = Readonly<Record<string, { class_type: string; inputs: Record<string, unknown> }>>;
+
+function selectedImageDefinition(name: string, def: unknown, selected: ReadonlySet<string>) {
+  if (!record(def) || !record(def.input) || !record(def.input.required)) return def;
+  const { custom, cloud } = nodeTrustMetadata(def, name);
+  if (custom || cloud) return def;
+  const spec = def.input.required.image;
+  if (!Array.isArray(spec)) return def;
+  const options = record(spec[1]) ? spec[1] : {};
+  if (options.remote || (options.image_folder !== undefined && options.image_folder !== "input")) return def;
+  const choices = spec[0] === "COMBO" ? options.options : spec[0];
+  if (!Array.isArray(choices) || !choices.every(choice => typeof choice === "string")) return def;
+  const files = [...new Set(choices.filter(choice => selected.has(choice)))].sort();
+  const image = spec[0] === "COMBO" ? ["COMBO", { ...options, options: files }, ...spec.slice(2)] : [files, ...spec.slice(1)];
+  return { ...def, input: { ...def.input, required: { ...def.input.required, image } } };
 }
 
-export function planCatalogStamp(classes: readonly string[], catalog: Record<string, unknown>) {
+function catalogStamp(classes: readonly string[], catalog: Record<string, unknown>, imageReferences?: Map<string, Set<string>>) {
   const hash = createHash("sha256");
-  for (const name of classes)
-    hash.update(JSON.stringify([name, Object.hasOwn(catalog, name) ? catalog[name] : null])).update("\n");
+  for (const name of classes) {
+    const def = Object.hasOwn(catalog, name) ? catalog[name] : null;
+    const selected = imageReferences?.get(name);
+    hash.update(JSON.stringify([name, selected ? selectedImageDefinition(name, def, selected) : def])).update("\n");
+  }
   return hash.digest("hex");
+}
+
+export function planCatalogStamp(graphs: ReadonlyArray<PlanGraph | undefined>, catalog: Record<string, unknown>,
+  pendingImageNodes?: ReadonlySet<string>,
+) {
+  // Only a prepared local upload supplies its own evidence before ComfyUI
+  // assigns a filename. Direct references still depend on exact membership.
+  const classes = new Set<string>();
+  const references = new Map<string, Set<string>>();
+  for (const graph of graphs) {
+    for (const [id, { class_type: name, inputs }] of Object.entries(graph ?? {})) {
+      classes.add(name);
+      if (name !== "LoadImage" && name !== "LoadImageMask") continue;
+      let files = references.get(name);
+      if (!files) {
+        files = new Set();
+        references.set(name, files);
+      }
+      if (typeof inputs.image === "string" && !pendingImageNodes?.has(id)) files.add(inputs.image);
+    }
+  }
+  return catalogStamp([...classes].sort(), catalog, references);
+}
+
+export function matchesPlanCatalogStamp(graph: PlanGraph, catalog: Record<string, unknown>, expected: string) {
+  if (planCatalogStamp([graph], catalog) === expected) return true;
+  // Older staged batches recorded full declarations. Retain that stronger
+  // check for those plans rather than silently changing their saved evidence.
+  const classes = [...new Set(Object.values(graph).map(node => node.class_type))].sort();
+  return catalogStamp(classes, catalog) === expected;
 }
 
 /** Determine only the model folders needed to validate a specific API graph against objectInfo. */

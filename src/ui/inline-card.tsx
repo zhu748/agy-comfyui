@@ -35,6 +35,8 @@ const watchGrant = (value: unknown) =>
 const sameJobs = (left: string[], right: string[]) =>
   left.length === right.length && left.every((id,index) => id === right[index]);
 type BatchCard = { ids: string[]; jobs?: ComfyJob[]; timedOut?: boolean };
+const hasPendingBatchJob = (card?: BatchCard) => card?.jobs?.some(job => !isFinalJobStatus(job.status)) === true;
+const batchRefreshMs = 1000;
 function displayableOutput(job?: ComfyJob | null) {
   if (job?.status !== "completed" && !partialTerminal(job)) return;
   return job?.outputs?.find(
@@ -78,7 +80,7 @@ function InlineJobCard() {
     let current: ComfyJob | undefined;
     let proof: string | undefined;
     let progressProof: string | undefined;
-    let batchTarget: { card: BatchCard; proof?: string; revision?: string } | undefined;
+    let batchTarget: { card: BatchCard; proof?: string; observed?: boolean } | undefined;
     let revision: number | undefined;
     let failures = 0;
     let explicitHostTarget: string | undefined;
@@ -107,7 +109,7 @@ function InlineJobCard() {
       if (
         !ready ||
         closed ||
-        (!id && !group?.card.jobs?.some(job=>job.status==="running"||job.status==="queued")) ||
+        (!id && !hasPendingBatchJob(group?.card)) ||
         document.hidden ||
         (current?.id === id && current.status === "unresolved")
       ) {
@@ -118,42 +120,46 @@ function InlineJobCard() {
       const signal = controller.signal;
       const alive = () => epoch === generation && !closed && !signal.aborted;
       if (group) {
-        const watchBatch = async (first: boolean) => {
+        const watchBatch = async () => {
           try {
-            const res = await callServerJson<{ jobs?: ComfyJob[]; batchRevision?: string }>(app, "comfyui_watch_job", {
+            // Short reads leave the host bridge free while wait_job runs in the background.
+            const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(7000)]);
+            const res = await callServerJson<{ jobs?: ComfyJob[] }>(app, "comfyui_ui_batch_progress", {
               jobIds: group.card.ids,
-              waitMs: first ? 0 : 12000,
-              ...(group.revision ? { afterBatchRevision: group.revision } : {}),
               ...(group.proof ? { progressView: group.proof } : {}),
-            }, signal);
+            }, requestSignal);
             if (!alive()) return;
             if (!Array.isArray(res.jobs) || !sameJobs(group.card.ids,res.jobs.map(job=>job?.id)) ||
                 !res.jobs.every(isJobSnapshot))
               throw Error("宿主未返回这组任务的进度。");
-            group.revision = res.batchRevision;
+            group.observed = true;
             failures = 0;
-            group.card = {...group.card,
-              timedOut: group.card.timedOut && !res.jobs.every(job=>isFinalJobStatus(job.status)),
-              jobs:res.jobs.map((job,index)=>({
-              ...job, workflowName:group.card.jobs?.[index]?.workflowName??"",
-            })) };
+            const jobs = res.jobs.map((job, index) => {
+              const prior = group.card.jobs?.[index];
+              if (prior && isFinalJobStatus(prior.status) && prior.status !== job.status) return prior;
+              return { ...job, workflowName: prior?.workflowName ?? "" };
+            });
+            group.card = { ...group.card, jobs,
+              timedOut: group.card.timedOut && !jobs.every(job => isFinalJobStatus(job.status)) };
             setBatch(group.card);
             setErrorMsg(null);
-            if (group.card.jobs!.some(job=>job.status==="running"||job.status==="queued"))
-              timer=window.setTimeout(()=>void watchBatch(false),120);
-          } catch(error) {
+            if (hasPendingBatchJob(group.card)) {
+              const active = jobs.some(job => job.status === "running" || job.status === "queued");
+              timer = window.setTimeout(watchBatch, active ? batchRefreshMs : 5000);
+            }
+          } catch (error) {
             if (!alive()) return;
-            const message=error instanceof Error ? error.message : String(error);
-            if (/permission_denied|无权刷新|上下文没有|宿主没有传递/i.test(message) &&
-                !/MCP_SERVER_STATUS_ERROR.*not ready|not ready.*MCP_SERVER_STATUS_ERROR/i.test(message)) {
-              setErrorMsg("当前卡片无法读取该批任务。可从原对话重新查看进度。");
+            if (error instanceof ServerToolError && resultFields(error.data)?.code === "JOB_PROGRESS_GRANT_INVALID") {
+              setErrorMsg("批量进度凭证无效或已过期。请从原对话重新打开进度。");
               return;
             }
-            setErrorMsg("批量进度暂时不可用，正在重新连接…");
-            timer=window.setTimeout(()=>void watchBatch(true),Math.min(8000,750*2**Math.min(failures++,4)));
+            // AGY may label temporary bridge failures permission_denied. A host
+            // error never discards the snapshot or changes the jobs we read.
+            setErrorMsg("批量进度暂时中断，正在重连…");
+            timer = window.setTimeout(watchBatch, batchRefreshMs * 2 ** Math.min(failures++, 3));
           }
         };
-        void watchBatch(true);
+        void watchBatch();
         return;
       }
       const loadMedia = async (snapshot: ComfyJob) => {
@@ -266,8 +272,10 @@ function InlineJobCard() {
         followingLocalRerun = false;
         explicitBatch = args.jobIds;
         explicitHostTarget = undefined;
+        if (batchTarget && sameJobs(batchTarget.card.ids, explicitBatch)) return;
         targetRef.current = "";
         targetVisit.current++;
+        current = undefined;
         observedByWatch = false;
         batchTarget = {card:{ids:explicitBatch}};
         stopWatch();
@@ -300,7 +308,7 @@ function InlineJobCard() {
           const previous=batchTarget&&sameJobs(batchTarget.card.ids,ids)?batchTarget:undefined;
           const jobs=snapshots.map((item:ComfyJob,index:number)=>{
             const prior=previous?.card.jobs?.[index];
-            return prior&&(isFinalJobStatus(prior.status)||previous?.revision&&!isFinalJobStatus(item.status))
+            return prior&&(isFinalJobStatus(prior.status)||previous?.observed&&!isFinalJobStatus(item.status))
               ? prior : item;
           });
           targetRef.current = "";
@@ -310,7 +318,7 @@ function InlineJobCard() {
           failures=0;
           setErrorMsg(null);
           const card={ids,jobs,timedOut:data.timedOut===true};
-          batchTarget={card,proof:fallbackProof??previous?.proof,revision:previous?.revision};
+          batchTarget={card,proof:fallbackProof??previous?.proof,observed:previous?.observed};
           setBatch(card);
           start();
         }
@@ -355,6 +363,16 @@ function InlineJobCard() {
       setBatch(null);
       select(incoming.id, incoming, nextProof, data?.progressOnly === true,false,fallbackProof);
     };
+    const resumeBatch = () => {
+      if (batchTarget && !document.hidden) start();
+    };
+    const onPageHide = (event: PageTransitionEvent) => {
+      if (event.persisted) stopWatch();
+      else close();
+    };
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) start();
+    };
     const close = () => {
       retireStudioApp(app);
       closed = true;
@@ -363,14 +381,18 @@ function InlineJobCard() {
       stopWatch();
       appRef.current = null;
       document.removeEventListener("visibilitychange", start);
-      window.removeEventListener("pagehide", close);
+      window.removeEventListener("focus", resumeBatch);
+      window.removeEventListener("pagehide", onPageHide);
+      window.removeEventListener("pageshow", onPageShow);
     };
     app.onteardown = async () => {
       close();
       return {};
     };
     document.addEventListener("visibilitychange", start);
-    window.addEventListener("pagehide", close);
+    window.addEventListener("focus", resumeBatch);
+    window.addEventListener("pagehide", onPageHide);
+    window.addEventListener("pageshow", onPageShow);
     void connectStudioApp(app)
       .then(() => {
         if (!closed) {
@@ -474,7 +496,7 @@ function InlineJobCard() {
     <div class="inline-wrap" data-mcp-content="">
       <div class="card inline-card">
         <div class="job-card-name">ComfyUI 批量任务 · {batch.ids.length} 项</div>
-        {errorMsg && <div class="error-callout">{errorMsg}</div>}
+        {errorMsg && <p class="muted" role="status">{errorMsg}</p>}
         {!batch.jobs && !errorMsg && <p class="muted" role="status">正在等待各项结果…</p>}
         {batch.timedOut && <p class="muted" role="status">等待已超时，未完成的任务可能仍在运行。</p>}
         {batch.jobs?.map((item,index) => (
@@ -489,7 +511,9 @@ function InlineJobCard() {
                 style={{width:`${item.progress.percent??0}%`}} />
             </div>
             <div class="job-metrics">
-              <small class="muted">{item.progress.label}</small>
+              <small class="muted">{item.progress.label}
+                {isFinalJobStatus(item.status) && item.durationMs != null && ` · 耗时 ${formatDuration(item.durationMs)}`}
+              </small>
               <small class="muted mono">
                 {item.progress.totalNodes && item.progress.executedNodeCount !== undefined &&
                   <span>{item.progress.executedNodeCount}/{item.progress.totalNodes} 节点 </span>}

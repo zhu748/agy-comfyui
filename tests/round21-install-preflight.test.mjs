@@ -107,16 +107,19 @@ test("release preflight requires manifest tools, both Studio routes and exact se
   await put(root, "mcp_config.json", JSON.stringify(config));
   for (const file of ["studio.html", "inline-card.html"]) await put(root, "dist/ui/" + file, html);
   const makeRuntime = async (mode) => {
-    const card = ["comfyui_run_workflow", "comfyui_wait_job", "comfyui_watch_job"];
+    const batchProgress = "comfyui_ui_batch_progress";
+    const card = ["comfyui_run_workflow", "comfyui_watch_job", batchProgress];
+    if (mode === "extra-completion-card") card.push("comfyui_wait_job");
     const studio = ["comfyui_ui_state", "comfyui_ui_job_media", "comfyui_ui_job_action",
       "comfyui_ui_workflow_action", "comfyui_ui_settings_action"];
     const tools = [...catalog]
       .filter(name => mode !== "missing" || name !== "comfyui_list_workflows")
       .filter(name => mode !== "missing-studio-rpc" || name !== "comfyui_ui_job_action")
+      .filter(name => mode !== "missing-batch-rpc" || name !== batchProgress)
       .filter(name => mode !== "missing-media" || name !== "comfyui_get_media")
       .map(name => {
-        const panel = name === "comfyui_open_panel", appOnly = studio.includes(name);
-        const cardPath = name === "comfyui_wait_job" && mode === "dangling-card" ? "gone.html" : "inline-card.html";
+        const panel = name === "comfyui_open_panel", appOnly = studio.includes(name) || name === batchProgress;
+        const cardPath = name === batchProgress && mode === "dangling-card" ? "gone.html" : "inline-card.html";
         const uri = card.includes(name) ? prefix + cardPath : panel || appOnly ? prefix + "studio.html" : undefined;
         if (name === "comfyui_cancel_job" && mode === "hidden-cancel")
           return { name, _meta: { ui: { visibility: ["app"] } } };
@@ -157,7 +160,9 @@ createInterface({ input: process.stdin }).on("line", line => {
     ["missing", /missing required integration tool: comfyui_list_workflows/],
     ["route", /native navigation entrypoint/],
     ["fallback", /does not match packaged HTML/],
-    ["dangling-card", /binding.*comfyui_wait_job/],
+    ["dangling-card", /binding.*comfyui_ui_batch_progress/],
+    ["extra-completion-card", /binding.*comfyui_wait_job/],
+    ["missing-batch-rpc", /missing required integration tool.*comfyui_ui_batch_progress/],
     ["missing-card", /binding.*comfyui_watch_job/],
     ["stale-legacy", /binding.*comfyui_run_workflow/],
     ["missing-studio-rpc", /missing required integration tool.*comfyui_ui_job_action/],

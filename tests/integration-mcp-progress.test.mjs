@@ -67,6 +67,12 @@ test('original inline card progresses with stripped callback metadata, but its p
  assert.equal(JSON.stringify(submitted.structuredContent??{}).includes(inlineWatch),false);
  const tools=(await server.listTools()).tools;
  assert.equal('inlineWatch' in tools.find(t=>t.name==='comfyui_watch_job').inputSchema.properties,false);
+ const batchTool=tools.find(t=>t.name==='comfyui_ui_batch_progress');
+ assert.deepEqual(batchTool._meta.ui,{resourceUri:'ui://agy-comfyui/inline-card.html',visibility:['app']});
+ assert.equal(batchTool.annotations.readOnlyHint,true);
+ const waitTool=tools.find(t=>t.name==='comfyui_wait_job');
+ assert.equal(waitTool._meta?.ui?.resourceUri,undefined);
+ assert.equal(waitTool._meta?.['ui/resourceUri'],undefined);
  const reopened=await call('watch_job',{jobId,waitMs:0},owner);
  assert.match(reopened._meta?.['agy-comfyui/inline-watch'],/^\d{13}\.[a-f\d]{64}$/);
  const reader=await make(); // A separate host-side MCP connection must verify the same scoped proof.
@@ -115,5 +121,13 @@ test('original inline card progresses with stripped callback metadata, but its p
  assert.equal((await call('watch_job',{...scoped,jobIds:[group.jobIds[0],second.id]},undefined,reader)).isError,true);
  assert.equal((await call('watch_job',scoped,other,reader)).isError,true);
  assert.equal((await call('get_job',{jobId:group.jobIds[0],progressView:group.progressView},undefined,reader)).isError,true);
+ const lookup={jobIds:group.jobIds,progressView:group.progressView};
+ const appRead=(args=lookup,meta)=>call('ui_batch_progress',args,meta,reader);
+ assert.deepEqual(ok(await appRead()).jobs,snapshot.jobs);
+ assert.equal((await appRead({jobIds:group.jobIds})).isError,true);
+ assert.equal((await appRead({...lookup,jobIds:group.jobIds.toReversed()})).structuredContent?.code,'JOB_PROGRESS_GRANT_INVALID');
+ assert.equal((await appRead(lookup,other)).isError,true);
+ assert.equal((await appRead({...lookup,includePreview:true})).isError,true);
+ assert.equal((await appRead({...lookup,waitMs:12000})).isError,true);
  assert.equal(m.posts.length,4,'read-only watches did not submit or rerun a job');
 });

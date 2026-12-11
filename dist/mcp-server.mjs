@@ -47154,18 +47154,50 @@ function modelInput(classType, input2, def, values) {
   }
   return { folders, choices: Array.isArray(options2) ? options2 : void 0 };
 }
-function planNodeClasses(graphs) {
-  const classes = /* @__PURE__ */ new Set();
-  for (const graph2 of graphs) {
-    for (const node2 of Object.values(graph2 ?? {})) classes.add(node2.class_type);
-  }
-  return [...classes].sort();
+function selectedImageDefinition(name, def, selected2) {
+  if (!record3(def) || !record3(def.input) || !record3(def.input.required)) return def;
+  const { custom: custom2, cloud } = nodeTrustMetadata(def, name);
+  if (custom2 || cloud) return def;
+  const spec = def.input.required.image;
+  if (!Array.isArray(spec)) return def;
+  const options2 = record3(spec[1]) ? spec[1] : {};
+  if (options2.remote || options2.image_folder !== void 0 && options2.image_folder !== "input") return def;
+  const choices = spec[0] === "COMBO" ? options2.options : spec[0];
+  if (!Array.isArray(choices) || !choices.every((choice) => typeof choice === "string")) return def;
+  const files = [...new Set(choices.filter((choice) => selected2.has(choice)))].sort();
+  const image = spec[0] === "COMBO" ? ["COMBO", { ...options2, options: files }, ...spec.slice(2)] : [files, ...spec.slice(1)];
+  return { ...def, input: { ...def.input, required: { ...def.input.required, image } } };
 }
-function planCatalogStamp(classes, catalog) {
+function catalogStamp(classes, catalog, imageReferences) {
   const hash2 = createHash5("sha256");
-  for (const name of classes)
-    hash2.update(JSON.stringify([name, Object.hasOwn(catalog, name) ? catalog[name] : null])).update("\n");
+  for (const name of classes) {
+    const def = Object.hasOwn(catalog, name) ? catalog[name] : null;
+    const selected2 = imageReferences?.get(name);
+    hash2.update(JSON.stringify([name, selected2 ? selectedImageDefinition(name, def, selected2) : def])).update("\n");
+  }
   return hash2.digest("hex");
+}
+function planCatalogStamp(graphs, catalog, pendingImageNodes) {
+  const classes = /* @__PURE__ */ new Set();
+  const references = /* @__PURE__ */ new Map();
+  for (const graph2 of graphs) {
+    for (const [id2, { class_type: name, inputs }] of Object.entries(graph2 ?? {})) {
+      classes.add(name);
+      if (name !== "LoadImage" && name !== "LoadImageMask") continue;
+      let files = references.get(name);
+      if (!files) {
+        files = /* @__PURE__ */ new Set();
+        references.set(name, files);
+      }
+      if (typeof inputs.image === "string" && !pendingImageNodes?.has(id2)) files.add(inputs.image);
+    }
+  }
+  return catalogStamp([...classes].sort(), catalog, references);
+}
+function matchesPlanCatalogStamp(graph2, catalog, expected) {
+  if (planCatalogStamp([graph2], catalog) === expected) return true;
+  const classes = [...new Set(Object.values(graph2).map((node2) => node2.class_type))].sort();
+  return catalogStamp(classes, catalog) === expected;
 }
 function neededModelFoldersForGraph(apiPrompt, objectInfo) {
   const folders = /* @__PURE__ */ new Set();
@@ -48505,11 +48537,10 @@ var JobManager = class _JobManager extends EventEmitter3 {
     if (opts.endpoint && comfyUrl !== opts.endpoint) throw Error("\u8BF7\u5148\u8FDE\u63A5\u539F\u4EFB\u52A1\u6240\u7528\u7684 ComfyUI \u7AEF\u70B9\u3002");
     const catalog = await this.client.catalogForSubmit(opts.verifiedCatalog, signal);
     signal?.throwIfAborted();
-    const classes = opts.expectedCatalogStamp === void 0 ? void 0 : planNodeClasses([opts.prompt]);
     const verifyObservedCatalog = () => {
-      if (!classes && !opts.verifyCatalog) return;
+      if (opts.expectedCatalogStamp === void 0 && !opts.verifyCatalog) return;
       const current = this.client.latestObservedCatalog(catalog);
-      if (classes && planCatalogStamp(classes, current) !== opts.expectedCatalogStamp)
+      if (opts.expectedCatalogStamp !== void 0 && !matchesPlanCatalogStamp(opts.prompt, current, opts.expectedCatalogStamp))
         throw Error("\u6279\u6B21\u9879\u7684\u8282\u70B9\u58F0\u660E\u5DF2\u53D8\u5316\uFF0C\u672A\u63D0\u4EA4\u3002\u8BF7\u91CD\u65B0\u6821\u9A8C\u8BE5\u9879\u7684\u5DE5\u4F5C\u6D41\u3002");
       opts.verifyCatalog?.(current);
     };
@@ -51760,6 +51791,33 @@ var PluginStore = class {
       const next = this.state.pendingWakeups.filter((w) => w.jobId !== jobId);
       if (next.length !== this.state.pendingWakeups.length) {
         this.state.pendingWakeups = next;
+        this.save();
+      }
+    });
+  }
+  /** A foreground read has delivered these exact terminal outcomes. Commit the
+   * flag and remove their reminders together so another writer sees both. */
+  acknowledgeJobCompletions(jobs) {
+    const finished = jobs.filter((job2) => ["completed", "failed", "canceled"].includes(job2.status));
+    if (!finished.some((job2) => !job2.notifiedAgent || this.state.pendingWakeups.some((w) => w.jobId === job2.id))) return;
+    this.change(() => {
+      const acknowledged = /* @__PURE__ */ new Map();
+      let changed = false;
+      for (const job2 of finished) {
+        const live = this.getJob(job2.id);
+        if (!live || live.status !== job2.status || live.promptId !== job2.promptId || live.clientId !== job2.clientId || live.comfyUrl !== job2.comfyUrl || live.studioScope !== job2.studioScope || live.conversationId !== job2.conversationId || live.createdAt !== job2.createdAt || live.completedAt !== job2.completedAt) continue;
+        acknowledged.set(job2.id, live);
+        if (!live.notifiedAgent) {
+          live.notifiedAgent = true;
+          changed = true;
+        }
+      }
+      const pending = this.state.pendingWakeups.filter((w) => {
+        const job2 = acknowledged.get(w.jobId);
+        return !job2 || w.promptId !== job2.promptId || w.conversationId !== job2.conversationId || w.status !== job2.status;
+      });
+      if (changed || pending.length !== this.state.pendingWakeups.length) {
+        this.state.pendingWakeups = pending;
         this.save();
       }
     });
@@ -58560,6 +58618,7 @@ var LoadAreaReferenceConflict = class extends Error {
 function planLoadArea(store, base, specs2, requested, retained) {
   const files = /* @__PURE__ */ new Map();
   const slots = /* @__PURE__ */ new Set();
+  const pendingImageNodes = /* @__PURE__ */ new Set();
   const items = [];
   for (const [key2, value] of Object.entries(requested ?? {})) {
     const exact = specs2.find((spec2) => spec2.key === key2);
@@ -58594,11 +58653,13 @@ function planLoadArea(store, base, specs2, requested, retained) {
     }
     if (!entry.media.mime.startsWith(spec.kind + "/") && !(spec.kind === "audio" && entry.media.mime.startsWith("video/")))
       throw Error(`\u6587\u4EF6\u7C7B\u578B\u4E0E\u5A92\u4F53\u69FD\u4F4D ${spec.loadAreaSlot} \u4E0D\u5339\u914D\u3002`);
+    if (spec.kind === "image" && spec.inputName === "image") pendingImageNodes.add(spec.nodeId);
     items.push({ key: spec.key, value: entry.media.relativePath, file: entry });
   }
   return {
     items,
     inputs: [...files.values()].map((file3) => file3.media),
+    pendingImageNodes,
     overrides: Object.fromEntries(items.map((item) => [item.key, item.value]))
   };
 }
@@ -58645,7 +58706,7 @@ function dispatchOptions(args) {
   return { front: !!args.front, managedBatch: !!(args.managedBatch || args.startPaused), startPaused: !!args.startPaused };
 }
 var entries = (record6 = {}) => Object.keys(record6).sort().map((key2) => [key2, record6[key2]]);
-function workflowPlanRevision(key2, selection, base, saved, specs2, args, media, catalogStamp) {
+function workflowPlanRevision(key2, selection, base, saved, specs2, args, media, catalogStamp2) {
   const request = [
     entries(args.params),
     args.paramOverrides?.map(entries) ?? null,
@@ -58674,7 +58735,7 @@ function workflowPlanRevision(key2, selection, base, saved, specs2, args, media,
     aliases,
     request,
     sources,
-    catalogStamp
+    catalogStamp2
   ])).digest("hex");
 }
 
@@ -63011,22 +63072,14 @@ async function foregroundJobReply(store, job2, fields2, signal) {
     }, [], true);
   const imageBlocks = candidates.filter(({ output: output2 }) => sameVisibleOutput(store, job2, output2, current)).map(({ block }) => block);
   const reply = boundedNativeJobReply({ ...fields2, job: summarizeJobForModel(current) }, imageBlocks, current.status === "failed");
-  recordForegroundCompletion(store, current);
+  recordForegroundCompletion(store, [current]);
   return reply;
 }
-function recordForegroundCompletion(store, job2) {
-  if (isTerminal2(job2.status)) {
-    try {
-      store.saveJob({ ...job2, notifiedAgent: true }, {
-        revision: job2.revision ?? 0,
-        promptId: job2.promptId,
-        comfyUrl: job2.comfyUrl
-      });
-      const updated = store.getJob(job2.id);
-      if (updated?.notifiedAgent && sameNativeJobForMedia(job2, updated)) store.consumeWakeup(job2.id);
-    } catch (error62) {
-      logger.warn("wait-job", "Could not record foreground completion", { jobId: job2.id, error: String(error62) });
-    }
+function recordForegroundCompletion(store, jobs) {
+  try {
+    store.acknowledgeJobCompletions(jobs);
+  } catch (error62) {
+    logger.warn("job-readback", "Could not record foreground completion", { jobIds: jobs.map((job2) => job2.id), error: String(error62) });
   }
 }
 function jsonTextResult(payload, extraBlocks = [], isError = false) {
@@ -63185,8 +63238,11 @@ function configuredPrompt(base, specs2, values = {}, options2) {
         const inputs = base[dot[1]]?.inputs;
         if (!inputs || !Object.hasOwn(inputs, dot[2]) || !["string", "number", "boolean"].includes(typeof inputs[dot[2]]))
           throw Error("\u53EA\u80FD\u8986\u76D6\u56FE\u4E2D\u5DF2\u6709\u7684\u6807\u91CF\u8F93\u5165\uFF1A" + key2);
-      } else if (!isWorkflowPromptAlias(key2) && !specs2.some((s) => s.key === key2 || s.loadAreaSlot === key2 || s.inputName === key2))
+      } else if (!isWorkflowPromptAlias(key2) && !specs2.some((s) => s.key === key2 || s.loadAreaSlot === key2 || s.inputName === key2)) {
+        if (/^\\?"[^"\\]+\.[^"\\]+\\?"$/.test(key2))
+          throw Error('\u8282\u70B9\u53C2\u6570\u952E\u4E0D\u80FD\u518D\u5305\u88C5\u4E00\u5C42\u5F15\u53F7\u3002\u8BF7\u6309 get_workflow \u8FD4\u56DE\u7684\u539F\u952E\u4F20\u5165\uFF0C\u4F8B\u5982 {"12.x":64}\u3002');
         throw Error("\u672A\u77E5\u5DE5\u4F5C\u6D41\u53C2\u6570\uFF1A" + key2 + "\u3002\u8BF7\u7528 get_workflow \u67E5\u770B\u53EF\u7528\u53C2\u6570\u3002");
+      }
     }
     return values2;
   };
@@ -63319,7 +63375,7 @@ function prepareWorkflowVariants(base, specs2, args, catalog, media) {
   return { rows: rows.map((row) => effectiveVariant(row, catalog, selection)), count, seedStatus, batchIssue: void 0 };
 }
 var loadAreaSchema = external_exports.record(external_exports.string(), external_exports.string()).optional();
-var loadAreaHelp = "\u6838\u5BF9\u5A92\u4F53\u69FD\u4F4D\u3002\u4F7F\u7528\u5DF2\u6709\u63D2\u4EF6\u4EA7\u7269\u3001ComfyUI input \u5185\u7684\u76F8\u5BF9\u6587\u4EF6\u540D\uFF0C\u6216\u4ECE Studio \u9009\u62E9\u672C\u5730\u6587\u4EF6\u4E0A\u4F20\u540E\u590D\u7528\u8FD4\u56DE\u7684\u8F93\u5165\u5F15\u7528\u3002";
+var loadAreaHelp = "\u5DF2\u4FDD\u5B58\u7684\u6A21\u677F\u7528 get_workflow \u6838\u5BF9\u69FD\u4F4D\uFF0C\u4E34\u65F6 workflowJson \u4F7F\u7528\u8282\u70B9 ID \u52A0\u8F93\u5165\u540D\uFF08\u5982 11.image\uFF09\u3002\u63D2\u4EF6\u5F52\u6863\u53EF\u4F20 outputs/<jobId>/ \u4E0B\u7684\u6587\u4EF6\u7EDD\u5BF9\u8DEF\u5F84\u3002\u8BBE\u5907\u5DF2\u6709\u6587\u4EF6\u8BF7\u4F20 ComfyUI input \u5185\u7684\u76F8\u5BF9\u6587\u4EF6\u540D\uFF08\u5982 mask.png\uFF09\u3002\u5DE5\u4F5C\u533A\u6587\u4EF6\u53EF\u5728 Studio \u9009\u62E9\uFF0C\u6216\u7528 comfyui_upload_media \u4E0A\u4F20\u5DF2\u6388\u6743\u7684\u8DEF\u5F84\uFF08\u4E5F\u53EF\u4F20 base64 \u548C filename\uFF09\uFF0C\u518D\u7528\u8FD4\u56DE\u7684 name \u6216 subfolder/name\u3002";
 function retainedForMedia(base, catalog, targets) {
   if (!catalog || !targets) return;
   try {
@@ -63834,7 +63890,7 @@ function registerComfyTools(server, ctx) {
     }
     return checked;
   }
-  function executionPlanRevision(target, contextId, base, saved, specs2, args, media, catalogStamp) {
+  function executionPlanRevision(target, contextId, base, saved, specs2, args, media, catalogStamp2) {
     return workflowPlanRevision(
       catalogueKey(target.selection),
       { endpoint: target.endpoint, serial: target.serial, contextId },
@@ -63843,7 +63899,7 @@ function registerComfyTools(server, ctx) {
       specs2,
       args,
       media,
-      catalogStamp
+      catalogStamp2
     );
   }
   async function validateNativeWorkflow(args, signal) {
@@ -63982,7 +64038,7 @@ function registerComfyTools(server, ctx) {
       specs2,
       args,
       mediaPlan,
-      planCatalogStamp(planNodeClasses(rows.map((row) => row.effective)), catalog)
+      planCatalogStamp(rows.map((row) => row.effective), catalog, mediaPlan.pendingImageNodes)
     ) : void 0;
     const dispatch = dispatchOptions(args);
     const plan = includePlan ? { executionPlan: {
@@ -65385,12 +65441,12 @@ function registerComfyTools(server, ctx) {
             error: "\u6267\u884C\u8BA1\u5212\u5DF2\u53D8\u5316\u6216\u65E0\u6CD5\u5728\u5F53\u524D\u4E0A\u4E0B\u6587\u590D\u6838\uFF0C\u672A\u6D3E\u53D1\u6B64\u9879\u3002",
             nextStep: "\u8BF7\u91CD\u65B0\u6821\u9A8C\u540C\u4E00\u8BBE\u5907\u53CA\u5B9E\u9645\u53C2\u6570\u3002\u82E5\u5DF2\u6709\u6279\u6B21\u6761\u76EE\u6216\u5A92\u4F53\u4E0A\u4F20\uFF0C\u5148\u6838\u5BF9\u539F\u5E42\u7B49\u952E\u4E0E\u5DF2\u6709\u56DE\u6267\u3002"
           });
-          const classes = planNodeClasses(prepared.rows.map((row) => row.effective));
-          const stamp = planCatalogStamp(classes, catalog);
+          const graphs = prepared.rows.map((row) => row.effective);
+          const stamp = planCatalogStamp(graphs, catalog, uploadPlan.pendingImageNodes);
           if (executionPlanRevision(target, context.contextId, basePrompt, wf, paramSpecs, input2, uploadPlan, stamp) !== expectedPlanRevision)
             throw changedPlan();
           verifyCatalog = (current) => {
-            if (current !== catalog && planCatalogStamp(classes, current) !== stamp) throw changedPlan();
+            if (current !== catalog && planCatalogStamp(graphs, current, uploadPlan.pendingImageNodes) !== stamp) throw changedPlan();
           };
         }
         const verifyObservedPlan = () => verifyCatalog?.(ctx.client.latestObservedCatalog(catalog));
@@ -65417,6 +65473,9 @@ function registerComfyTools(server, ctx) {
           }
         }) : prepared.rows;
         if (dispatchRows !== prepared.rows) await ensureAdmitted(dispatchRows);
+        const batchCatalog = managed && verifyCatalog && uploadPlan.inputs.length ? await ctx.client.catalogForSubmit(void 0, readSignal) : catalog;
+        checkBeforeFirstPrompt();
+        verifyObservedPlan();
         const submittedJobs = [];
         const plans = [];
         const noticePlan = managed ? await captureNativeNoticePlan(
@@ -65472,7 +65531,7 @@ function registerComfyTools(server, ctx) {
           if (managed) {
             delete plan.verifiedCatalog;
             if (expectedPlanRevision !== void 0)
-              plan.expectedCatalogStamp = planCatalogStamp(planNodeClasses([row.effective]), catalog);
+              plan.expectedCatalogStamp = planCatalogStamp([row.effective], batchCatalog);
             plan.noticePlan = noticePlan || null;
             plans.push(plan);
           } else {
@@ -65607,22 +65666,16 @@ function registerComfyTools(server, ctx) {
       }
     }
   );
-  registerAppTool(
-    server,
+  server.registerTool(
     "comfyui_wait_job",
     {
       title: "Wait for ComfyUI Job Completion (WebSocket)",
-      description: "Wait for one original jobId or up to eight native jobIds from a submission in a single call. Batch results preserve request order and report each status separately under one deadline. Pass only recorded jobs, not reservation-only IDs. On timeout or unresolved status keep the IDs and check again; waiting never resubmits or cancels.",
+      description: "Wait for one original jobId or up to eight native jobIds in the background. The existing submission card tracks progress. Results preserve request order and report each status separately under one deadline. Pass only recorded jobs, not reservation-only IDs. On timeout or unresolved status keep the IDs and check again; waiting never resubmits or cancels.",
       inputSchema: external_exports.strictObject({
         jobId: external_exports.string().optional().describe("Single original job ID. Omit when using jobIds."),
         jobIds: external_exports.array(external_exports.string().min(1).max(128)).min(1).max(8).optional().describe("Distinct recorded native job IDs in the desired output order. Omit when using jobId."),
         timeoutSec: external_exports.number().min(0.02).max(3600).optional().describe("Default: Studio wait timeout in settings. Timeout ends waiting only, never resubmits or cancels.")
-      }),
-      _meta: {
-        ui: {
-          resourceUri: INLINE_CARD_RESOURCE_URI
-        }
-      }
+      })
     },
     async ({ jobId, jobIds, timeoutSec }, extra) => {
       if (jobId === void 0 === (jobIds === void 0) || jobId === "")
@@ -65676,7 +65729,7 @@ function registerComfyTools(server, ctx) {
           timedOut,
           nextStep: allTerminal ? "\u7528\u5404\u4EFB\u52A1\u7684 jobId \u8BFB\u53D6\u5BF9\u5E94\u8F93\u51FA\u3002" : "\u4FDD\u7559\u539F\u4EFB\u52A1 ID\uFF0C\u7EE7\u7EED\u7B49\u5F85\u6216\u6838\u5BF9\u672A\u786E\u8BA4\u9879\u3002"
         });
-        for (const job2 of jobs) recordForegroundCompletion(ctx.store, job2);
+        recordForegroundCompletion(ctx.store, jobs);
         return reply;
       }
       if (!ctx.ws.getStatus().connected) {
@@ -65700,11 +65753,35 @@ function registerComfyTools(server, ctx) {
       return foregroundJobReply(ctx.store, done2, { timedOut: false }, extra.signal);
     }
   );
+  const readProgressJobs = (ids) => {
+    ctx.store.syncIfModifiedExternally();
+    return ids.map((id2) => {
+      const job2 = ctx.store.getJob(id2);
+      if (!job2 || !visibleJob(job2)) throw Error("\u5F53\u524D\u4E0A\u4E0B\u6587\u6CA1\u6709\u6B64\u4EFB\u52A1");
+      return job2;
+    });
+  };
+  registerAppTool(
+    server,
+    "comfyui_ui_batch_progress",
+    {
+      title: "Read Inline Batch Progress",
+      description: "Read the latest status and counters for the exact jobs displayed in an inline batch card.",
+      inputSchema: external_exports.strictObject({
+        jobIds: external_exports.array(external_exports.string().min(1).max(128)).min(1).max(8).refine((ids) => new Set(ids).size === ids.length, "jobIds \u4E0D\u80FD\u5305\u542B\u91CD\u590D\u4EFB\u52A1\u3002"),
+        progressView: external_exports.string().regex(/^[1-9][0-9]{12}\.[a-f0-9]{64}$/).optional()
+      }),
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      _meta: { ui: { resourceUri: INLINE_CARD_RESOURCE_URI, visibility: ["app"] } }
+    },
+    ({ jobIds }) => jsonTextResult({ jobs: readProgressJobs(jobIds).map(readOnlyJobProgress) })
+  );
   registerAppTool(
     server,
     "comfyui_watch_job",
     {
       title: "Watch Job Live Progress Snapshot",
+      annotations: { readOnlyHint: true, openWorldHint: false },
       description: "Read live WebSocket progress for jobId or an ordered set of up to eight native jobIds. Set waitMs:0 for an immediate snapshot and live card. For subsequent reads use afterRevision for a single job or afterBatchRevision for the same ordered jobIds. includePreview is available for one authorized native job.",
       inputSchema: external_exports.strictObject({
         jobId: external_exports.string().min(1).optional(),
@@ -65726,14 +65803,7 @@ function registerComfyTools(server, ctx) {
       const selected2 = new Set(ids);
       if (!ids.length || jobId !== void 0 && jobIds !== void 0 || selected2.size !== ids.length || (jobIds ? afterRevision !== void 0 || includePreview : afterBatchRevision !== void 0))
         throw Error("\u8BF7\u4F20\u4E00\u4E2A jobId \u6216\u4E00\u7EC4\u4E92\u4E0D\u91CD\u590D\u7684 jobIds\uFF0C\u5E76\u4F7F\u7528\u5BF9\u5E94\u7684\u7248\u672C\u53C2\u6570\u3002");
-      const read2 = () => {
-        ctx.store.syncIfModifiedExternally();
-        return ids.map((id2) => {
-          const job3 = ctx.store.getJob(id2);
-          if (!job3 || !visibleJob(job3)) throw Error("\u5F53\u524D\u4E0A\u4E0B\u6587\u6CA1\u6709\u6B64\u4EFB\u52A1");
-          return job3;
-        });
-      };
+      const read2 = () => readProgressJobs(ids);
       const stamp = (jobs2) => jobIds ? createHash21("sha256").update(JSON.stringify(jobs2.map((j) => [j.id, j.revision ?? 0]))).digest("hex") : String(jobs2[0].revision ?? 0);
       const initial = read2(), initialStamp = stamp(initial);
       const last = jobIds ? afterBatchRevision ?? initialStamp : String(afterRevision ?? initialStamp);
@@ -65835,7 +65905,10 @@ function registerComfyTools(server, ctx) {
       const presented = { ...summarizeJobForModel(job2), paramsUsed: compactDetailParams(job2.paramsUsed) };
       const issuer = callScope()?.retrySourceRevision;
       const retrySourceRevision = issuer && hasRetrySource(job2) ? await issuer(job2).catch(() => void 0) : void 0;
-      return boundedNativeJobReply({ job: presented, ...readback ? { readback } : {}, ...retrySourceRevision ? { retrySourceRevision } : {} });
+      const reply = boundedNativeJobReply({ job: presented, ...readback ? { readback } : {}, ...retrySourceRevision ? { retrySourceRevision } : {} });
+      extra.signal.throwIfAborted();
+      recordForegroundCompletion(ctx.store, [job2]);
+      return reply;
     }
   );
   server.registerTool(
@@ -65942,7 +66015,7 @@ function registerComfyTools(server, ctx) {
         const read2 = await ctx.client.getObjectInfo(void 0, AbortSignal.any([extra.signal, selection])).catch(() => void 0);
         check2();
         const catalog = read2 && ctx.client.latestObservedCatalog(read2);
-        if (!catalog || pinned.some(({ plan }) => planCatalogStamp(planNodeClasses([plan.prompt]), catalog) !== plan.expectedCatalogStamp))
+        if (!catalog || pinned.some(({ plan }) => !matchesPlanCatalogStamp(plan.prompt, catalog, plan.expectedCatalogStamp)))
           return jsonTextResult({
             code: "BATCH_RETRY_CATALOG_CHANGED",
             batchId,
@@ -67272,21 +67345,25 @@ function combinedRegistry(server, broker, ctx) {
         "WORKFLOW_EDGE_VARIANT_OWNER_REQUIRED",
         "\u5F53\u524D\u533F\u540D\u7A97\u53E3\u6CA1\u6709\u53EF\u4FE1\u5DE5\u4F5C\u5BA4\u8EAB\u4EFD\uFF1B\u8BF7\u5728\u539F\u4F1A\u8BDD\u6216\u5DF2\u6388\u6743\u7A97\u53E3\u91CD\u65B0\u6838\u5BF9\u8FDE\u7EBF\u3002\u672A\u4FDD\u5B58\u6216\u63D0\u4EA4\u3002"
       );
-    const cardProgressCall = k === "watch_job" && (raw.inlineWatch !== void 0 || raw.progressView !== void 0);
+    const inlineBatch = k === "ui_batch_progress";
+    const cardProgressCall = (k === "watch_job" || inlineBatch) && (raw.inlineWatch !== void 0 || raw.progressView !== void 0);
     if (cardProgressCall) {
       const { inlineWatch, progressView, ...watch } = raw;
       raw = watch;
       ctx.store.syncIfModifiedExternally();
       const ids = watch.jobIds ?? (watch.jobId ? [watch.jobId] : []);
       const jobs = ids.map((id2) => ctx.store.getJob(id2));
-      const owner2 = jobs[0]?.studioScope;
+      const owner2 = jobs.find((job2) => job2?.studioScope)?.studioScope;
       if (!trustedConversation && owner2 && owner2 !== scope.contextId) {
         const target = progressView !== void 0 ? ids : watch.jobId;
-        if (!target || jobs.some((job2) => job2?.studioScope !== owner2) || !await contexts.verifyInlineWatch(progressView ?? inlineWatch, target, owner2))
-          throw Error("\u5F53\u524D\u5361\u7247\u65E0\u6743\u5237\u65B0\u6B64\u4EFB\u52A1\u3002");
+        if (!target || !await contexts.verifyInlineWatch(progressView ?? inlineWatch, target, owner2)) {
+          return text2({ code: "JOB_PROGRESS_GRANT_INVALID", error: "\u5F53\u524D\u5361\u7247\u65E0\u6743\u5237\u65B0\u6B64\u4EFB\u52A1\u3002\u8BF7\u4ECE\u539F\u5BF9\u8BDD\u91CD\u65B0\u6253\u5F00\u8FDB\u5EA6\u3002" }, true);
+        }
+        if (jobs.some((job2) => job2?.studioScope !== owner2))
+          return text2({ code: "JOB_VIEW_UNAVAILABLE", error: "\u5F53\u524D\u65E0\u6CD5\u6838\u5BF9\u5361\u7247\u4E2D\u7684\u5168\u90E8\u4EFB\u52A1\u3002" }, true);
         return callScopes.run({ contextId: owner2 }, async () => {
-          const reply = await callback("watch_job", { ...watch, includePreview: false }, e);
-          if (watch.jobIds) return reply;
+          const reply = await callback(k, inlineBatch ? watch : { ...watch, includePreview: false }, e);
+          if (inlineBatch || watch.jobIds || reply.isError) return reply;
           const result3 = unpack(reply);
           return text2({ progressOnly: true, revision: result3.revision, job: readOnlyJobProgress(result3.job) });
         });
@@ -67308,9 +67385,9 @@ function combinedRegistry(server, broker, ctx) {
       "get_job",
       "watch_job",
       "upload_media"
-    ].includes(k) || k === "ui_workflow_action" && ["run", "quick_run", "upload_media"].includes(raw.action) || k === "ui_job_action" && ["retry", "cancel", "delete_asset", "open_dir"].includes(raw.action) || k === "ui_job_media" || k === "get_outputs" && !!raw.jobId;
+    ].includes(k) || inlineBatch || k === "ui_workflow_action" && ["run", "quick_run", "upload_media"].includes(raw.action) || k === "ui_job_action" && ["retry", "cancel", "delete_asset", "open_dir"].includes(raw.action) || k === "ui_job_media" || k === "get_outputs" && !!raw.jobId;
     if (scope.ownerAvailable === false && actionNeedsOwner) {
-      if (k === "watch_job" || k === "wait_job")
+      if (k === "watch_job" || k === "wait_job" || inlineBatch)
         return text2({ code: "JOB_VIEW_UNAVAILABLE", error: "\u5BBF\u4E3B\u6CA1\u6709\u4F20\u9012\u6B64\u4EFB\u52A1\u7684\u4F1A\u8BDD\u8EAB\u4EFD\uFF0C\u5F53\u524D\u5361\u7247\u65E0\u6CD5\u8BFB\u53D6\u8FDB\u5EA6\u3002\u8BF7\u5728\u539F\u5BF9\u8BDD\u6216\u539F Studio \u67E5\u770B\u4EFB\u52A1\u3002" }, true);
       const error62 = "\u5BBF\u4E3B\u6CA1\u6709\u63D0\u4F9B\u53EF\u6062\u590D\u7684\u6240\u5C5E\u4F1A\u8BDD\u3002\u8BF7\u5728\u672C\u5BF9\u8BDD\u6253\u5F00 Studio \u5E76\u5728\u9762\u677F\u5185\u8FD0\u884C\uFF0C\u6216\u7531\u672C\u673A\u7A0B\u5E8F\u5728 _meta \u4E2D\u4F20\u5165\u89C6\u56FE\u6062\u590D\u7801\uFF08agy-comfyui/view-capability\uFF09\u3002";
       if (k === "run_workflow") return text2({ code: "JOB_OWNER_REQUIRED", submitted: false, error: error62 }, true);
@@ -67809,7 +67886,7 @@ function combinedRegistry(server, broker, ctx) {
           const data = unpack(result3);
           const snapshots = Array.isArray(data.jobs) ? data.jobs : data.job ? [data.job] : [];
           const ids = snapshots.map((snapshot) => snapshot?.id);
-          if (ids.length <= 8 && new Set(ids).size === ids.length && snapshots.some((job2) => job2?.status === "queued" || job2?.status === "running") && ids.every((id2) => typeof id2 === "string" && ctx.store.getJob(id2)?.studioScope === scope.contextId)) {
+          if (ids.length <= 8 && new Set(ids).size === ids.length && snapshots.some((job2) => job2?.status === "queued" || job2?.status === "running" || Array.isArray(data.jobs) && job2?.status === "unresolved") && ids.every((id2) => typeof id2 === "string" && ctx.store.getJob(id2)?.studioScope === scope.contextId)) {
             const progressView = await contexts.issueInlineWatch(ids, scope.contextId);
             const reply = { ...data, progressView };
             const inlineWatch = ids.length === 1 ? await contexts.issueInlineWatch(ids[0], scope.contextId) : void 0;
@@ -68119,6 +68196,8 @@ function combinedRegistry(server, broker, ctx) {
       })) : void 0;
       const loadAssetPage = async () => {
         const candidates = nativeAssets();
+        const targetJob = isOutputs && a.jobId && !legacyJob(a.jobId) ? ctx.store.getJob(a.jobId) : void 0;
+        const job3 = visibleJob(targetJob) ? targetJob : void 0;
         const p2 = await mergeCatalogPage(candidates, reader, offset, limit);
         if (!isOutputs) return { p: p2, changed: false };
         const nativeStamp2 = nativeOutputStamp(candidates);
@@ -68134,7 +68213,7 @@ function combinedRegistry(server, broker, ctx) {
         ])).digest("hex") : void 0;
         const changed2 = !!reader && ((await contexts.resolve(e)).sessionKey !== key2 || nativeOutputStamp(nativeAssets().sort(newestFirst)) !== nativeStamp2);
         e.signal.throwIfAborted();
-        return { p: p2, changed: changed2, outputRevision: outputRevision2 };
+        return { p: p2, changed: changed2, outputRevision: outputRevision2, job: job3 };
       };
       let page2;
       try {
@@ -68144,7 +68223,7 @@ function combinedRegistry(server, broker, ctx) {
         if (isOutputs && a.expectedOutputRevision !== void 0) return outputCatalogUnavailable();
         throw error62;
       }
-      const { p, changed, outputRevision } = page2;
+      const { p, changed, outputRevision, job: job2 } = page2;
       if (changed) return outputCatalogChanged();
       if (isOutputs && a.expectedOutputRevision !== void 0) {
         if (outputRevision === void 0) return outputCatalogUnavailable();
@@ -68156,6 +68235,11 @@ function combinedRegistry(server, broker, ctx) {
       if (isOutputs) {
         s.total = p.total;
         s.offset = offset;
+        if (job2) {
+          s.jobId = job2.id;
+          s.jobStatus = job2.status;
+          if (job2.pendingTerminalOutputs) s.pendingTerminalOutputs = true;
+        }
         if (outputRevision !== void 0) s.outputRevision = outputRevision;
         const compactAssets = (rows) => {
           let metadataBytes = 0;
@@ -68209,13 +68293,13 @@ function combinedRegistry(server, broker, ctx) {
               if (checked.kind !== "complete") continue;
               media = checked.media;
             } else {
-              const job2 = ctx.store.getJob(o.jobId);
-              if (!job2 || !visibleJob(job2)) continue;
+              const job3 = ctx.store.getJob(o.jobId);
+              if (!job3 || !visibleJob(job3)) continue;
               fromDevice = !o.localPath;
               if (fromDevice && (!deviceReadSignal || deviceReadSignal.aborted || deviceReads >= 3)) continue;
               attemptedInline = true;
               if (fromDevice) deviceReads++;
-              const verified = fromDevice ? await readNativeDeviceImage(ctx.store, job2, o.outputId ?? o.id, ctx.client, limit2, deviceReadSignal) : await readNativeCatalogImage(ctx.store, job2, o.outputId ?? o.id, limit2, e.signal);
+              const verified = fromDevice ? await readNativeDeviceImage(ctx.store, job3, o.outputId ?? o.id, ctx.client, limit2, deviceReadSignal) : await readNativeCatalogImage(ctx.store, job3, o.outputId ?? o.id, limit2, e.signal);
               if (!verified) continue;
               media = verified;
             }
@@ -68247,6 +68331,8 @@ function combinedRegistry(server, broker, ctx) {
           }
         }
         if (deviceSelection?.aborted) result3.content = result3.content.filter((block) => !deviceBlocks.has(block));
+        e.signal.throwIfAborted();
+        if (job2) recordForegroundCompletion(ctx.store, [job2]);
         if (explicitImages && light.some((row) => row.kind === "image") && result3.content.length === 1)
           return text2({ ...s, inlineImageUnavailable: true, mediaTool: "comfyui_get_media" });
         return result3;
