@@ -151,14 +151,15 @@ agy plugin install .
 ## 对话卡片实时进度与排障
 
 - Antigravity App 的对话卡需要 v2.34.0+ 和 MCP Apps 支持。CLI、IDE 等客户端通过 MCP 工具接收文本结果。 [Antigravity MCP Apps 文档](https://antigravity.google/docs/mcp-apps/)
-- 在 Antigravity 对话中，单张图也默认异步生成（`comfyui_run_workflow` 的 `mode: "async"`）。先返回任务卡，再对原任务 ID 调用 `comfyui_wait_job`。卡片随 WebSocket 事件刷新，显示当前节点的采样步数和进度。没有可量化进度时显示等待或执行状态。显式使用 `mode: "sync"` 时，提交卡在调用返回后显示。
-- 如果宿主转发了原调用的界面元数据，但没有给卡片回调传会话身份，卡片可以凭原调用随附的短期凭据读取同一任务的进度；该凭据不开放预览、输出、重跑或取消，也不会恢复整个 Studio 会话。
+- 在 Antigravity 对话中，单张图也默认异步生成（`comfyui_run_workflow` 的 `mode: "async"`）。提交卡随 WebSocket 刷新；即时批次在同一卡片显示每一项的采样步数和阶段。已有任务可用 `comfyui_watch_job({jobIds,waitMs:0})` 重新打开批量实时卡。再用 `comfyui_wait_job` 等待终态。显式使用 `mode: "sync"` 时，提交卡在调用返回后显示。
+- 如果宿主丢失界面元数据和回调会话身份，卡片仍可凭原结果里的限时 `progressView` 读取对应任务的状态和计数。该字段仅供卡片使用，保持在原对话。媒体、任务控制和 Studio 恢复沿用原会话权限。
 - 如果卡片提示 `MCP_SERVER_STATUS_ERROR` / `not ready`，表示 Antigravity 未能把刷新请求交给插件，并不代表出图失败。卡片会有限速地重试同一任务；看到已完成就不要重提。若一直未恢复，检查 Antigravity 的 MCP 服务启动日志，并在没有其他生成任务需要照看时重载插件。可从原对话或 ComfyUI 历史核对原任务。
 - 如果对话历史只显示终端命令，终端提交或轮询不会创建插件卡片。对插件已有的任务可用原 ID 调用 `comfyui_watch_job` 查看。若提交返回 `JOB_OWNER_REQUIRED`，可打开 Studio 从面板内运行。
 - 原生即时批次可用一次 `comfyui_wait_job({jobIds:[...]})` 等待最多八个已记录的任务。返回的 `jobs` 按请求顺序排列，共用一个等待超时。以各项状态和 `allCompleted` 判断成败，`allTerminal` 也包括失败和取消。托管批次仍可用 `comfyui_batch_control` 读取未派发项目。
 - 如果提交期间收到 `EOF`，重启 AGY 的 ComfyUI MCP 服务后先用原 `idempotencyKey` 调 `comfyui_find_submission`。找到原任务就继续等待，避免把传输中断误报为任务未提交。
 - 若运行回执给出 `pendingConfirmation:true` 和 `job.id`，保留该 ID 等待或用 `comfyui_get_job` 核对。提交后的本机写入错误可能暂时延迟设备确认。
-- 临时 `workflowJson` 也可直接传入本机媒体。先用 `comfyui_validate_workflow({includePlan:true})` 查看 `executionPlan.mediaSlots`，在 `loadArea` 用 `1.image` 这类精确输入键填入工作区内的本机绝对路径。校验只检查路径和槽位，提交时才上传。同一个本机文件可以供多个槽位复用；不同来源收到相同设备引用时，流程会停止在上传阶段。
+- 即时批次若明确在某项停止，原提交键的回查会保留后续未派发项的 `not_attempted` 状态。出现 `reservation_only` 或 `unconfirmed` 时仍要核对原设备。
+- 临时 `workflowJson` 也可直接传入本机媒体。先用 `comfyui_validate_workflow({includePlan:true})` 查看 `executionPlan.mediaSlots`，再在 `loadArea` 用 `1.image` 这类精确输入键填入已授权的本机绝对路径。宿主从其他目录启动时，可使用插件归档路径、只填 ComfyUI `input` 中的文件名，或从 Studio 选择文件上传。校验只检查路径和槽位，提交时才上传待上传文件。同一个本机文件可以供多个槽位复用；不同来源收到相同设备引用时，流程会停止在上传阶段。
 - 要把产物直接写入 ComfyUI 输出目录的指定子目录，在 `SaveImage.filename_prefix` 使用 `project/final/piece` 这样的相对前缀。可按原 `jobId` 和 `outputId` 调用 `comfyui_output_path` 定位产物。直接定位设备路径需要本机已授权 ComfyUI 输出目录。
 
 ---

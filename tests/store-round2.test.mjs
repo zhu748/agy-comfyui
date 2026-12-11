@@ -46,6 +46,18 @@ test('workflow edits are checked against the latest writer; equal time does not 
  assert.throws(()=>b.upsertWorkflow(beforeDelete,{overwrite:true,expectedUpdatedAt:beforeDelete.updatedAt}),/更新或删除/);
  assert.equal(a.getWorkflow('two').id,'two');
 });
+test('legacy workflows without a parameter index expose saved crop and paste coordinates on read', t=>{
+ const store=make(t);
+ store.upsertWorkflow({id:'region',name:'Region',updatedAt:'2026-01-01T00:00:00.000Z',rawWorkflow:{},apiPrompt:{
+  '2':{class_type:'ImageCrop',inputs:{x:17,y:0}},
+  '12':{class_type:'ImageCompositeMasked',inputs:{x:9,y:26}},
+ }});
+ const file=store.paths.storeFile, before=fs.readFileSync(file,'utf8');
+ const reopened=new PluginStore(store.paths.dataDir);
+ assert.deepEqual(reopened.getWorkflow('region').params.map(({key,defaultValue})=>[key,defaultValue]),
+  [['2.x',17],['2.y',0],['12.x',9],['12.y',26]]);
+ assert.equal(fs.readFileSync(file,'utf8'),before);
+});
 test('malformed store dictionaries are preserved instead of accepting writes that JSON would discard', t=>{
  const a=make(t),file=a.paths.storeFile,s=JSON.parse(fs.readFileSync(file,'utf8'));
  const raw=JSON.stringify({...s,jobs:[]});fs.writeFileSync(file,raw);

@@ -11100,7 +11100,7 @@ var require_websocket = __commonJS({
     var net = __require("net");
     var querystring = __require("querystring");
     var tls = __require("tls");
-    var { randomBytes: randomBytes12, createHash: createHash22 } = __require("crypto");
+    var { randomBytes: randomBytes12, createHash: createHash23 } = __require("crypto");
     var { Duplex, Readable } = __require("stream");
     var { URL: URL2 } = __require("url");
     var PerMessageDeflate2 = require_permessage_deflate();
@@ -11797,7 +11797,7 @@ var require_websocket = __commonJS({
           abortHandshake(websocket, socket, "Invalid Upgrade header");
           return;
         }
-        const digest2 = createHash22("sha1").update(key2 + GUID).digest("base64");
+        const digest2 = createHash23("sha1").update(key2 + GUID).digest("base64");
         if (res.headers["sec-websocket-accept"] !== digest2) {
           abortHandshake(websocket, socket, "Invalid Sec-WebSocket-Accept header");
           return;
@@ -12182,7 +12182,7 @@ var require_websocket_server = __commonJS({
     var EventEmitter6 = __require("events");
     var http2 = __require("http");
     var { Duplex } = __require("stream");
-    var { createHash: createHash22 } = __require("crypto");
+    var { createHash: createHash23 } = __require("crypto");
     var extension2 = require_extension();
     var PerMessageDeflate2 = require_permessage_deflate();
     var subprotocol2 = require_subprotocol();
@@ -12492,7 +12492,7 @@ var require_websocket_server = __commonJS({
           );
         }
         if (this._state > RUNNING) return abortHandshake(socket, 503);
-        const digest2 = createHash22("sha1").update(key2 + GUID).digest("base64");
+        const digest2 = createHash23("sha1").update(key2 + GUID).digest("base64");
         const headers = [
           "HTTP/1.1 101 Switching Protocols",
           "Upgrade: websocket",
@@ -13054,7 +13054,17 @@ function atomicWriteFile(targetPath, data) {
   const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   try {
     fs2.writeFileSync(tmpPath, data, { flag: "wx", mode: 384 });
-    fs2.renameSync(tmpPath, targetPath);
+    const delays = process.platform === "win32" ? [10, 20, 30, 40, 50, 50, 50, 50] : [];
+    for (let attempt = 0; ; attempt++) {
+      try {
+        fs2.renameSync(tmpPath, targetPath);
+        break;
+      } catch (error62) {
+        if (attempt >= delays.length || !["EPERM", "EBUSY", "EACCES"].includes(error62.code ?? ""))
+          throw error62;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delays[attempt]);
+      }
+    }
   } finally {
     try {
       fs2.unlinkSync(tmpPath);
@@ -13651,8 +13661,8 @@ var ManagedBatches = class extends EventEmitter {
         continue;
       }
       try {
-        const { job: job2, receipt } = await this.jobs.cancelJobWithReceipt(j.id);
-        results.push({ jobId: j.id, status: job2.status, receipt });
+        const { job: job2, receipt: receipt2 } = await this.jobs.cancelJobWithReceipt(j.id);
+        results.push({ jobId: j.id, status: job2.status, receipt: receipt2 });
       } catch {
         results.push({ jobId: j.id, status: "unconfirmed" });
       }
@@ -43970,14 +43980,14 @@ var ComfyClient = class {
     } catch {
     }
   }
-  async persistUploadReceipt(receipt) {
-    this.deviceUploads = this.mergeUploadReceipts([...this.deviceUploads.values(), receipt]);
+  async persistUploadReceipt(receipt2) {
+    this.deviceUploads = this.mergeUploadReceipts([...this.deviceUploads.values(), receipt2]);
     const file3 = this.uploadReceiptsFile;
     if (!file3) return;
     try {
       const release = await import_proper_lockfile2.default.lock(file3, { realpath: false, retries: { retries: 4, minTimeout: 20 } });
       try {
-        const merged = this.mergeUploadReceipts([...this.readUploadReceipts(file3), receipt]);
+        const merged = this.mergeUploadReceipts([...this.readUploadReceipts(file3), receipt2]);
         atomicWriteJson(file3, [...merged.values()]);
       } finally {
         await release();
@@ -44883,10 +44893,10 @@ var ComfyClient = class {
       throw new UserDataSaveUnconfirmedError(normalizedRel, res.status);
     }
     try {
-      const receipt = JSON.parse((await readBounded(res, 8192)).toString("utf8"));
+      const receipt2 = JSON.parse((await readBounded(res, 8192)).toString("utf8"));
       selection.throwIfAborted();
       options2.signal?.throwIfAborted();
-      if (typeof receipt === "string" && receipt.replace(/\\/g, "/") === normalizedRel) return normalizedRel;
+      if (typeof receipt2 === "string" && receipt2.replace(/\\/g, "/") === normalizedRel) return normalizedRel;
     } catch {
     }
     throw new UserDataSaveUnconfirmedError(normalizedRel, res.status);
@@ -46734,18 +46744,18 @@ function applyOverrides(raw, overrides2 = {}, info, options2 = {}) {
   g = alignInstalledModelOptions(g, info);
   const finalByKey = new Map(normalizedParameters(g, info).map((p) => [p.key, p]));
   for (const k of Object.keys(overrides2)) {
-    const p = finalByKey.get(k) ?? byKey.get(k), n = g[p.nodeId], v = n.inputs[p.input], def = nodeSchema(info, n.class_type), { fields: fields2, unresolvedSelectors } = schemaInputs(def, n.inputs), receipt = managedMedia(n.class_type, p.input, v, options2);
+    const p = finalByKey.get(k) ?? byKey.get(k), n = g[p.nodeId], v = n.inputs[p.input], def = nodeSchema(info, n.class_type), { fields: fields2, unresolvedSelectors } = schemaInputs(def, n.inputs), receipt2 = managedMedia(n.class_type, p.input, v, options2);
     const err2 = checkParam(p, v);
     if (err2)
       throw Error(p.key + "\uFF1A" + err2);
-    if (receipt === false)
+    if (receipt2 === false)
       throw Error(p.key + "\uFF1A\u5F53\u524D\u5DE5\u4F5C\u5BA4\u6CA1\u6709\u8BE5\u5A92\u4F53\u7684\u6709\u6548\u4E0A\u4F20\u56DE\u6267\u3002");
     if (def && !own3(fields2, p.input))
       throw Error(p.key + "\uFF1A\u5F53\u524D\u672C\u673A\u8282\u70B9\u6216\u6240\u9009\u5206\u652F\u672A\u58F0\u660E\u6B64\u8F93\u5165\u3002");
     const choices = getSpec(fields2[p.input]).options;
     if (unresolvedSelectors.has(p.input))
       throw Error(p.key + "\uFF1A\u5F53\u524D\u672C\u673A\u672A\u552F\u4E00\u58F0\u660E\u6240\u9009\u7684\u52A8\u6001\u5206\u652F\u3002");
-    if (!receipt && choices && !choices.includes(v))
+    if (!receipt2 && choices && !choices.includes(v))
       throw Error(p.key + "\uFF1A\u5F53\u524D ComfyUI \u6CA1\u6709\u8BE5\u9009\u9879\u6216\u6A21\u578B\u3002");
   }
   return g;
@@ -46853,14 +46863,14 @@ function validateWorkflow(raw, info, options2 = {}) {
           add(loc + "\uFF1A\u5E38\u91CF\u4E0E\u672C\u673A\u58F0\u660E\u7684\u8054\u5408\u8F93\u5165\u7C7B\u578B\u4E0D\u5339\u914D\uFF1B\u590D\u6742\u5BF9\u8C61\u987B\u4F7F\u7528\u8282\u70B9\u8FDE\u7EBF\u3002");
       } else if (typeof type === "string" && !["INT", "FLOAT", "STRING", "BOOLEAN", "COMBO", "*", "ANY"].includes(type))
         add(loc + "\uFF1A" + type + " \u8F93\u5165\u9700\u8981\u8282\u70B9\u8FDE\u7EBF\u3002");
-      const receipt = managedMedia(cls, k, v, options2);
-      if (receipt === false)
+      const receipt2 = managedMedia(cls, k, v, options2);
+      if (receipt2 === false)
         add(loc + "\uFF1A\u5F53\u524D\u5DE5\u4F5C\u5BA4\u6CA1\u6709\u8BE5\u5A92\u4F53\u7684\u6709\u6548\u4E0A\u4F20\u56DE\u6267\u3002");
-      else if (liveValidated && fileSlot && k !== "filename_prefix" && !receipt && !choice)
+      else if (liveValidated && fileSlot && k !== "filename_prefix" && !receipt2 && !choice)
         add(loc + "\uFF1A\u672C\u673A\u672A\u63D0\u4F9B\u6A21\u578B\u6216\u8F93\u5165\u5A92\u4F53\u6E05\u5355\uFF0C\u65E0\u6CD5\u9A8C\u8BC1\u6B64\u6587\u4EF6\u3002\u8BF7\u9009\u62E9\u53EF\u679A\u4E3E\u6A21\u578B\u6216\u4F7F\u7528\u5F53\u524D\u5DE5\u4F5C\u5BA4\u7684\u5A92\u4F53\u4E0A\u4F20\u56DE\u6267\u3002");
-      else if (!receipt && type === "COMBO" && !choice)
+      else if (!receipt2 && type === "COMBO" && !choice)
         add(loc + "\uFF1A\u7F3A\u5C11\u672C\u673A\u4E0B\u62C9\u9009\u9879\uFF0C\u4E0D\u80FD\u6838\u5BF9\u6B64\u56FA\u5B9A\u503C\u3002");
-      else if (!receipt && choice && !choice.includes(v))
+      else if (!receipt2 && choice && !choice.includes(v))
         add(loc + (fileSlot ? "\uFF1A\u5F53\u524D\u5B9E\u4F8B\u672A\u5217\u51FA\u6B64\u6A21\u578B/\u5A92\u4F53\uFF1B\u8BF7\u4ECE\u5DF2\u5B89\u88C5\u6E05\u5355\u4E2D\u9009\u62E9\u3002" : "\uFF1A\u4E0D\u5728\u672C\u673A\u8282\u70B9\u7684\u53EF\u9009\u503C\u4E2D\u3002"));
       if (typeof v === "number" && (typeof meta3.min === "number" && v < meta3.min || typeof meta3.max === "number" && v > meta3.max))
         add(loc + "\uFF1A\u6570\u503C\u8D85\u51FA\u672C\u673A\u8282\u70B9\u8303\u56F4\u3002");
@@ -47968,8 +47978,8 @@ var JobManager = class _JobManager extends EventEmitter3 {
     return { clearedQueuedJobs: result3.clearedQueuedJobs };
   }
   async clearPendingQueueWithReceipt(signal) {
-    const { clearedQueuedJobs, receipt } = await this.clearPendingQueueResult(signal);
-    return { clearedQueuedJobs, receipt };
+    const { clearedQueuedJobs, receipt: receipt2 } = await this.clearPendingQueueResult(signal);
+    return { clearedQueuedJobs, receipt: receipt2 };
   }
   async clearPendingQueueResult(signal) {
     const endpoint = this.client.getBaseUrl();
@@ -48008,10 +48018,10 @@ var JobManager = class _JobManager extends EventEmitter3 {
     try {
       await this.client.clearPendingQueue(assertBeforeDispatch, signal);
     } catch (error62) {
-      const receipt = mutationWriteFailure(target, error62);
-      if (receipt.requestStatus === "not_sent" && !sameTarget()) receipt.reason = "endpoint_changed";
-      else if (receipt.requestStatus === "not_sent" && signal?.aborted) receipt.reason = "request_aborted";
-      return { clearedQueuedJobs: 0, error: error62, receipt };
+      const receipt2 = mutationWriteFailure(target, error62);
+      if (receipt2.requestStatus === "not_sent" && !sameTarget()) receipt2.reason = "endpoint_changed";
+      else if (receipt2.requestStatus === "not_sent" && signal?.aborted) receipt2.reason = "request_aborted";
+      return { clearedQueuedJobs: 0, error: error62, receipt: receipt2 };
     }
     let clearedQueuedJobs = 0;
     const requestStatus = "acknowledged";
@@ -48115,10 +48125,10 @@ var JobManager = class _JobManager extends EventEmitter3 {
     try {
       await this.client.interruptActive(promptId, assertBeforeDispatch, signal);
     } catch (error62) {
-      const receipt = mutationWriteFailure(target, error62);
-      if (receipt.requestStatus === "not_sent" && !sameTarget()) receipt.reason = "endpoint_changed";
-      else if (receipt.requestStatus === "not_sent" && signal?.aborted) receipt.reason = "request_aborted";
-      return { error: error62, receipt };
+      const receipt2 = mutationWriteFailure(target, error62);
+      if (receipt2.requestStatus === "not_sent" && !sameTarget()) receipt2.reason = "endpoint_changed";
+      else if (receipt2.requestStatus === "not_sent" && signal?.aborted) receipt2.reason = "request_aborted";
+      return { error: error62, receipt: receipt2 };
     }
     try {
       if (!sameTarget()) throw Error("ComfyUI endpoint changed before interrupt readback.");
@@ -48871,8 +48881,8 @@ var JobManager = class _JobManager extends EventEmitter3 {
     return result3.job;
   }
   async cancelJobWithReceipt(jobId, confirmExternal = false, signal) {
-    const { job: job2, receipt } = await this.cancelJobResult(jobId, confirmExternal, signal);
-    return { job: job2, receipt };
+    const { job: job2, receipt: receipt2 } = await this.cancelJobResult(jobId, confirmExternal, signal);
+    return { job: job2, receipt: receipt2 };
   }
   async cancelJobResult(jobId, confirmExternal, signal) {
     this.store.syncIfModifiedExternally();
@@ -48932,14 +48942,14 @@ var JobManager = class _JobManager extends EventEmitter3 {
       }
       return found;
     };
-    const observeUnconfirmedWrite = async (receipt) => {
-      if (receipt.requestStatus !== "unconfirmed" || !sameEndpoint()) return;
+    const observeUnconfirmedWrite = async (receipt2) => {
+      if (receipt2.requestStatus !== "unconfirmed" || !sameEndpoint()) return;
       try {
         assertSame();
         if (!isTerminal2(readLive().status)) await verifyHistory();
         if (isTerminal2(readLive().status)) {
-          receipt.verificationStatus = "confirmed";
-          receipt.reason = "target_terminal";
+          receipt2.verificationStatus = "confirmed";
+          receipt2.reason = "target_terminal";
         }
       } catch {
       }
@@ -48953,11 +48963,11 @@ var JobManager = class _JobManager extends EventEmitter3 {
         readSignal: signal
       });
     } catch (error62) {
-      const receipt = mutationWriteFailure(target, error62);
-      if (receipt.requestStatus === "not_sent" && !sameEndpoint()) receipt.reason = "endpoint_changed";
-      else if (receipt.requestStatus === "not_sent" && signal?.aborted) receipt.reason = "request_aborted";
-      await observeUnconfirmedWrite(receipt);
-      return { job: readLive(), error: error62, receipt };
+      const receipt2 = mutationWriteFailure(target, error62);
+      if (receipt2.requestStatus === "not_sent" && !sameEndpoint()) receipt2.reason = "endpoint_changed";
+      else if (receipt2.requestStatus === "not_sent" && signal?.aborted) receipt2.reason = "request_aborted";
+      await observeUnconfirmedWrite(receipt2);
+      return { job: readLive(), error: error62, receipt: receipt2 };
     }
     const requestStatus = result3.requestStatus ?? (result3.action === "not_found" ? "not_needed" : "acknowledged");
     const observe = (verificationStatus, reason) => ({ job: readLive(), receipt: { ...target, requestStatus, verificationStatus, reason } });
@@ -48988,14 +48998,14 @@ var JobManager = class _JobManager extends EventEmitter3 {
             const canceled = await this.client.cancelRunningPrompt(job2.promptId, beforeDispatch, signal);
             result3 = { action: canceled ? "interrupted_running" : "not_found", requestStatus: "acknowledged" };
           } catch (error62) {
-            const receipt = mutationWriteFailure(target, error62);
-            if (receipt.requestStatus === "not_sent" && signal?.aborted)
+            const receipt2 = mutationWriteFailure(target, error62);
+            if (receipt2.requestStatus === "not_sent" && signal?.aborted)
               return observe("still_active", "target_still_active");
-            if (receipt.requestStatus === "rejected" && [404, 405, 501].includes(receipt.diagnostic?.httpStatus ?? 0))
+            if (receipt2.requestStatus === "rejected" && [404, 405, 501].includes(receipt2.diagnostic?.httpStatus ?? 0))
               return observe("still_active", "target_still_active");
-            if (receipt.requestStatus === "not_sent" && !sameEndpoint()) receipt.reason = "endpoint_changed";
-            await observeUnconfirmedWrite(receipt);
-            return { job: readLive(), error: error62, receipt };
+            if (receipt2.requestStatus === "not_sent" && !sameEndpoint()) receipt2.reason = "endpoint_changed";
+            await observeUnconfirmedWrite(receipt2);
+            return { job: readLive(), error: error62, receipt: receipt2 };
           }
         } else {
           if (active2) return observe("still_active", "target_still_active");
@@ -49851,6 +49861,975 @@ import fs12 from "node:fs";
 import { randomUUID as randomUUID4 } from "node:crypto";
 import { performance as performance2 } from "node:perf_hooks";
 import path11 from "node:path";
+
+// src/workflows/params.ts
+import { randomInt } from "node:crypto";
+var SAMPLER_NODE_TYPES = /* @__PURE__ */ new Set([
+  "KSampler",
+  "KSamplerAdvanced",
+  "SamplerCustom",
+  "SamplerCustomAdvanced",
+  "RandomNoise",
+  "BasicScheduler",
+  "KSamplerSelect",
+  "CFGGuider",
+  "DualCFGGuider",
+  "BasicGuider",
+  "PerpNegGuider",
+  "FluxGuidance",
+  "Flux2Scheduler",
+  "LTXVScheduler",
+  "BetaSamplingScheduler",
+  "AlignYourStepsScheduler",
+  "GITScheduler",
+  "PolyexponentialScheduler",
+  "SDTurboScheduler",
+  "KarrasScheduler",
+  "ExponentialScheduler",
+  "VPScheduler",
+  "LaplaceScheduler",
+  "SplitSigmas",
+  "SplitSigmasDenoise",
+  "SamplingPercentToSigma",
+  "SamplerDPMPP_2M_SDE",
+  "SamplerDPMPP_SDE",
+  "SamplerDPMPP_3M_SDE",
+  "SamplerDPMAdaptative",
+  "SamplerER_SDE",
+  "SamplerEulerAncestral",
+  "SamplerEulerAncestralCFGPP",
+  "SamplerLCMUpscale",
+  "SamplerLMS",
+  "SamplerLCMS",
+  "ModelSamplingFlux",
+  "ModelSamplingSD3",
+  "ModelSamplingAuraFlow",
+  "ModelSamplingDiscrete",
+  "ModelSamplingContinuousEDM",
+  "ModelSamplingContinuousV"
+]);
+var MEDIA_LOAD_NODES = [
+  { types: /^LoadImage(Mask)?$/i, mediaType: "image", inputName: "image", labelZh: "\u8F93\u5165\u56FE\u7247" },
+  { types: /LoadVideo|VHS_LoadVideo/i, mediaType: "video", inputName: "video", labelZh: "\u8F93\u5165\u89C6\u9891" },
+  { types: /LoadAudio|VHS_LoadAudio/i, mediaType: "audio", inputName: "audio", labelZh: "\u8F93\u5165\u97F3\u9891" }
+];
+function promptKey(negative, field2) {
+  return field2 === "text" ? negative ? "negative_prompt" : "positive_prompt" : `${negative ? "negative" : "positive"}_${field2}`;
+}
+var friendlyPromptKeys = /* @__PURE__ */ new Set([
+  "prompt",
+  "positive_prompt",
+  "negative_prompt",
+  ...conditioningPromptInputNames.flatMap((field2) => [promptKey(false, field2), promptKey(true, field2)])
+]);
+var isWorkflowPromptAlias = (key2) => friendlyPromptKeys.has(key2);
+function activePromptBindings(graph2, roles) {
+  const bindings = /* @__PURE__ */ new Map();
+  for (const [nodeId, role] of roles) {
+    const node2 = graph2[nodeId];
+    const primitive = primitiveTextNodes.has(node2.class_type);
+    for (const inputName of primitive ? ["value"] : conditioningTextFields(node2.class_type)) {
+      if (typeof node2.inputs[inputName] !== "string") continue;
+      const target = { nodeId, inputName, shared: role.size === 2 };
+      const keys = [...role].map((active2) => promptKey(active2 === "negative", primitive ? "text" : inputName));
+      if (role.has("positive")) keys.push("prompt");
+      for (const key2 of keys) {
+        const targets = bindings.get(key2) ?? [];
+        targets.push(target);
+        bindings.set(key2, targets);
+      }
+    }
+  }
+  return bindings;
+}
+function resolvePromptAliases(graph2, specs2, overrides2, objectInfo, scopedToOutput = false) {
+  const requested = Object.keys(overrides2).filter(isWorkflowPromptAlias);
+  if (!requested.length) return overrides2;
+  const { roles, outputReachable, suppressed } = promptRoleEvidence(graph2, objectInfo);
+  const bindings = activePromptBindings(graph2, roles);
+  const values = { ...overrides2 };
+  for (const key2 of requested) {
+    const candidates = bindings.get(key2);
+    const storedAlias = specs2.find((spec) => spec.key === key2) ?? (key2 === "prompt" ? specs2.find((spec) => spec.key === "positive_prompt") : void 0);
+    if (!candidates?.length) {
+      if (scopedToOutput) throw Error("\u6240\u9009\u8F93\u51FA\u6CA1\u6709\u53EF\u786E\u8BA4\u7684\u5BF9\u5E94\u63D0\u793A\u8BCD\u8F93\u5165\u3002\u8BF7\u6838\u5BF9\u8FDE\u7EBF\uFF0C\u6216\u4F7F\u7528\u786E\u5207\u7684\u8282\u70B9 ID.\u8F93\u5165\u540D\u3002");
+      const fallback = storedAlias ?? (key2 === "prompt" ? specs2.find((spec) => spec.kind === "positive_prompt") : void 0);
+      const expectedRole = key2.startsWith("negative_") ? "negative" : "positive";
+      const traced = fallback && roles.get(fallback.nodeId);
+      if (fallback && (outputReachable && !outputReachable.has(fallback.nodeId) || suppressed.has(fallback.nodeId) && !traced?.size || traced?.size && !traced.has(expectedRole)))
+        throw Error("\u63D0\u793A\u8BCD\u522B\u540D\u672A\u6307\u5411\u4F5C\u7528\u4E8E\u8F93\u51FA\u7684\u5BF9\u5E94\u63D0\u793A\u8BCD\u8F93\u5165\u3002\u8BF7\u6838\u5BF9\u8FDE\u7EBF\uFF0C\u6216\u4F7F\u7528\u786E\u5207\u7684\u8282\u70B9 ID.\u8F93\u5165\u540D\u3002");
+      continue;
+    }
+    if (candidates.length !== 1)
+      throw Error("\u63D0\u793A\u8BCD\u522B\u540D\u5BF9\u5E94\u4E0D\u552F\u4E00\u7684\u6D3B\u52A8\u8F93\u5165\uFF0C\u8BF7\u4F7F\u7528\u786E\u5207\u7684\u8282\u70B9 ID.\u8F93\u5165\u540D\u3002");
+    const target = candidates[0];
+    const matches = (spec) => spec.nodeId === target.nodeId && spec.inputName === target.inputName;
+    if (storedAlias && !matches(storedAlias))
+      throw Error("\u4FDD\u5B58\u7684\u63D0\u793A\u8BCD\u522B\u540D\u4E0E\u5B9E\u9645\u8FDE\u7EBF\u4E0D\u7B26\u3002\u8BF7\u4F7F\u7528\u786E\u5207\u7684\u8282\u70B9 ID.\u8F93\u5165\u540D\uFF0C\u6216\u91CD\u65B0\u5BFC\u5165\u540E\u6838\u5BF9\u53C2\u6570\u3002");
+    const exact = storedAlias ?? specs2.find(matches);
+    if (!exact)
+      throw Error("\u5DF2\u4FDD\u5B58\u7684\u53C2\u6570\u6CA1\u6709\u5217\u51FA\u8BE5\u63D0\u793A\u8BCD\u8F93\u5165\u3002\u8BF7\u4F7F\u7528\u786E\u5207\u7684\u8282\u70B9 ID.\u8F93\u5165\u540D\uFF0C\u6216\u91CD\u65B0\u5BFC\u5165\u540E\u6838\u5BF9\u53C2\u6570\u3002");
+    if (exact.key === key2) continue;
+    if (Object.hasOwn(values, exact.key) && values[exact.key] !== values[key2])
+      throw Error(target.shared ? "\u6B64\u5DE5\u4F5C\u6D41\u7684\u6B63\u53CD\u63D0\u793A\u8BCD\u8FDE\u63A5\u540C\u4E00\u6587\u672C\u8F93\u5165\uFF0C\u4E0D\u80FD\u5355\u72EC\u8986\u76D6\u4E0D\u540C\u503C\u3002" : "\u540C\u4E00\u63D0\u793A\u8BCD\u8F93\u5165\u6307\u5B9A\u4E86\u51B2\u7A81\u7684\u503C\u3002\u8BF7\u53EA\u4F7F\u7528\u4E00\u4E2A\u53C2\u6570\u952E\u3002");
+    values[exact.key] = values[key2];
+    delete values[key2];
+  }
+  return values;
+}
+function extractWorkflowParams(apiPrompt, objectInfo) {
+  const params = [];
+  const loadArea = [];
+  const { roles, outputReachable, suppressed } = promptRoleEvidence(apiPrompt, objectInfo);
+  const promptBindings = activePromptBindings(apiPrompt, roles);
+  let imgIdx = 0;
+  let vidIdx = 0;
+  let audIdx = 0;
+  const usedKeys = /* @__PURE__ */ new Set();
+  const claimKey = (preferred, nodeId, inputName, qualifiedOnly = false) => {
+    if (!qualifiedOnly && !usedKeys.has(preferred)) {
+      usedKeys.add(preferred);
+      return preferred;
+    }
+    const base = `node_${nodeId}_${inputName}`;
+    let qualified2 = base;
+    for (let n = 2; usedKeys.has(qualified2); n++) qualified2 = `${base}_${n}`;
+    usedKeys.add(qualified2);
+    return qualified2;
+  };
+  for (const [nodeId, node2] of Object.entries(apiPrompt)) {
+    if (!node2 || typeof node2 !== "object") continue;
+    const classType = String(node2.class_type || "");
+    const title = typeof node2._meta?.title === "string" ? node2._meta.title : void 0;
+    const inputs = node2.inputs || {};
+    const samplingSeed = "sampling_mode.seed";
+    if (isTextSamplingSeed(classType, samplingSeed, inputs) && seedInteger(inputs[samplingSeed]) !== void 0) {
+      params.push({
+        key: claimKey("text_sampling_seed", nodeId, samplingSeed),
+        label: "Text Sampling Seed",
+        labelZh: "\u6587\u672C\u91C7\u6837\u79CD\u5B50 (Seed)",
+        kind: "seed",
+        valueType: "integer",
+        nodeId,
+        nodeType: classType,
+        nodeTitle: title,
+        inputName: samplingSeed,
+        defaultValue: inputs[samplingSeed],
+        currentValue: inputs[samplingSeed]
+      });
+    }
+    if (classType === "FluxGuidance" && typeof inputs.guidance === "number") {
+      params.push({
+        key: claimKey("guidance", nodeId, "guidance"),
+        label: "Flux Guidance",
+        labelZh: "\u5F15\u5BFC\u7CFB\u6570 (Flux Guidance)",
+        kind: "cfg",
+        valueType: "number",
+        nodeId,
+        nodeType: classType,
+        nodeTitle: title,
+        inputName: "guidance",
+        defaultValue: inputs.guidance,
+        currentValue: inputs.guidance,
+        min: 0,
+        max: 30,
+        step: 0.5
+      });
+    }
+    const role = roles.get(nodeId);
+    const linkedPrompt = !!role && primitiveTextNodes.has(classType);
+    if (linkedPrompt || textNodes.has(classType) || typeof inputs.text === "string" && /CLIPTextEncode/i.test(classType)) {
+      const titleLower = (title || "").toLowerCase();
+      const isNegative = role?.has("negative") ?? (/(?:^|[^a-z0-9])neg(?:ative)?(?:$|[^a-z0-9])/.test(titleLower) || titleLower.includes("\u8D1F") || titleLower.includes("\u53CD\u5411"));
+      const kind = isNegative ? "negative_prompt" : "positive_prompt";
+      const textFields = linkedPrompt ? ["value"] : conditioningTextFields(classType);
+      for (const field2 of textFields) {
+        if (typeof inputs[field2] !== "string") continue;
+        const preferred = promptKey(isNegative, linkedPrompt ? "text" : field2);
+        params.push({
+          key: claimKey(preferred, nodeId, field2, outputReachable !== void 0 && !outputReachable.has(nodeId) || suppressed.has(nodeId) && !role || (promptBindings.get(preferred)?.length ?? 0) > (role ? 1 : 0)),
+          label: `${role?.size === 2 ? "Shared Positive/Negative" : isNegative ? "Negative" : "Positive"} Prompt (${field2})`,
+          labelZh: role?.size === 2 ? "\u6B63\u53CD\u5171\u7528\u63D0\u793A\u8BCD" : isNegative ? "\u53CD\u5411\u63D0\u793A\u8BCD" : "\u6B63\u5411\u63D0\u793A\u8BCD",
+          kind,
+          valueType: "string",
+          nodeId,
+          nodeType: classType,
+          nodeTitle: title,
+          inputName: field2,
+          defaultValue: inputs[field2],
+          currentValue: inputs[field2]
+        });
+      }
+      if (!linkedPrompt && typeof inputs.guidance === "number") {
+        params.push({
+          key: claimKey("guidance", nodeId, "guidance"),
+          label: "Guidance",
+          labelZh: "\u5F15\u5BFC\u7CFB\u6570 (Guidance)",
+          kind: "cfg",
+          valueType: "number",
+          nodeId,
+          nodeType: classType,
+          nodeTitle: title,
+          inputName: "guidance",
+          defaultValue: inputs.guidance,
+          currentValue: inputs.guidance,
+          min: 0,
+          max: 30,
+          step: 0.5
+        });
+      }
+      continue;
+    }
+    if (SAMPLER_NODE_TYPES.has(classType) || classType === "RandomNoise" || classType === "BasicScheduler" || classType === "CFGGuider") {
+      const specEntries = [
+        { inputName: "seed", preferred: "seed", label: "Seed", labelZh: "\u968F\u673A\u79CD\u5B50 (Seed)", kind: "seed", valueType: "integer", min: -1 },
+        { inputName: "noise_seed", preferred: "seed", label: "Noise Seed", labelZh: "\u968F\u673A\u79CD\u5B50 (Seed)", kind: "seed", valueType: "integer", min: -1 },
+        { inputName: "steps", preferred: "steps", label: "Steps", labelZh: "\u91C7\u6837\u6B65\u6570 (Steps)", kind: "steps", valueType: "integer", min: 1, max: 200, step: 1 },
+        { inputName: "cfg", preferred: "cfg", label: "CFG Scale", labelZh: "\u63D0\u793A\u8BCD\u5F15\u5BFC (CFG)", kind: "cfg", valueType: "number", min: 0, max: 30, step: 0.5 },
+        { inputName: "cfg_conds", preferred: "cfg_conds", label: "CFG Conds", labelZh: "\u4E3B\u5F15\u5BFC\u5F3A\u5EA6 (CFG Conds)", kind: "cfg", valueType: "number", min: 0, max: 100, step: 0.5 },
+        { inputName: "cfg_cond2_negative", preferred: "cfg_cond2_negative", label: "CFG Negative", labelZh: "\u6B21\u5F15\u5BFC\u5F3A\u5EA6 (CFG Neg)", kind: "cfg", valueType: "number", min: 0, max: 100, step: 0.5 },
+        { inputName: "style", preferred: "style", label: "Guider Style", labelZh: "\u5F15\u5BFC\u98CE\u683C (Style)", kind: "string", valueType: "string" },
+        { inputName: "guidance", preferred: "guidance", label: "Guidance", labelZh: "Flux \u5F15\u5BFC\u5F3A\u5EA6 (Guidance)", kind: "cfg", valueType: "number", min: 0, max: 100, step: 0.5 },
+        { inputName: "sampler_name", preferred: "sampler", label: "Sampler", labelZh: "\u91C7\u6837\u5668", kind: "sampler", valueType: "string" },
+        { inputName: "scheduler", preferred: "scheduler", label: "Scheduler", labelZh: "\u8C03\u5EA6\u5668", kind: "scheduler", valueType: "string" },
+        { inputName: "denoise", preferred: "denoise", label: "Denoise", labelZh: "\u91CD\u7ED8\u5E45\u5EA6 (Denoise)", kind: "denoise", valueType: "number", min: 0, max: 1, step: 0.05 },
+        { inputName: "start_at_step", preferred: "start_at_step", label: "Start Step", labelZh: "\u8D77\u59CB\u6B65\u6570", kind: "number", valueType: "integer", min: 0, max: 1e4, step: 1 },
+        { inputName: "end_at_step", preferred: "end_at_step", label: "End Step", labelZh: "\u7ED3\u675F\u6B65\u6570", kind: "number", valueType: "integer", min: 1, max: 1e4, step: 1 },
+        { inputName: "max_shift", preferred: "max_shift", label: "Max Shift", labelZh: "\u6700\u5927\u504F\u79FB (Max Shift)", kind: "number", valueType: "number", min: 0, max: 100, step: 0.01 },
+        { inputName: "base_shift", preferred: "base_shift", label: "Base Shift", labelZh: "\u57FA\u7840\u504F\u79FB (Base Shift)", kind: "number", valueType: "number", min: 0, max: 100, step: 0.01 },
+        { inputName: "shift", preferred: "shift", label: "Shift", labelZh: "\u65F6\u95F4\u6B65\u504F\u79FB (Shift)", kind: "number", valueType: "number", min: 0, max: 100, step: 0.1 },
+        { inputName: "stretch", preferred: "stretch", label: "Stretch", labelZh: "LTXV \u62C9\u4F38", kind: "boolean", valueType: "boolean" },
+        { inputName: "terminal", preferred: "terminal", label: "Terminal", labelZh: "\u7EC8\u6B62\u6B65\u957F (Terminal)", kind: "number", valueType: "number", min: 0, max: 1, step: 0.01 },
+        { inputName: "sampling", preferred: "sampling", label: "Sampling Mode", labelZh: "\u91C7\u6837\u6A21\u5F0F", kind: "string", valueType: "string" },
+        { inputName: "zsnr", preferred: "zsnr", label: "Zero SNR", labelZh: "\u96F6\u7EC8\u7AEF\u4FE1\u566A\u6BD4 (ZSNR)", kind: "boolean", valueType: "boolean" },
+        { inputName: "add_noise", preferred: "add_noise", label: "Add Noise", labelZh: "\u6DFB\u52A0\u566A\u58F0", kind: "string", valueType: "string" },
+        { inputName: "return_with_leftover_noise", preferred: "return_with_leftover_noise", label: "Return Leftover Noise", labelZh: "\u4FDD\u7559\u5269\u4F59\u566A\u58F0", kind: "string", valueType: "string" }
+      ];
+      for (const spec of specEntries) {
+        const val = inputs[spec.inputName];
+        if (val === void 0 || Array.isArray(val)) continue;
+        const valueType = spec.inputName === "add_noise" && typeof val === "boolean" ? "boolean" : spec.valueType;
+        params.push({
+          key: claimKey(spec.preferred, nodeId, spec.inputName),
+          label: spec.label,
+          labelZh: spec.labelZh,
+          kind: spec.kind,
+          valueType,
+          nodeId,
+          nodeType: classType,
+          nodeTitle: title,
+          inputName: spec.inputName,
+          defaultValue: val,
+          currentValue: val,
+          min: spec.min,
+          max: spec.max,
+          step: spec.step
+        });
+      }
+    }
+    if (/Latent|Wan|ImageScale|ImageCrop|EmptyImage/i.test(classType) || typeof inputs.width === "number" || typeof inputs.height === "number" || typeof inputs.length === "number") {
+      for (const dim of [
+        { name: "width", key: "width", label: "Width", labelZh: "\u5BBD\u5EA6 (Width)", kind: "width", min: 64, max: 8192, step: 8 },
+        { name: "height", key: "height", label: "Height", labelZh: "\u9AD8\u5EA6 (Height)", kind: "height", min: 64, max: 8192, step: 8 },
+        { name: "batch_size", key: "batch_size", label: "Batch Size", labelZh: "\u751F\u6210\u6279\u6B21 (Batch Size)", kind: "batch_size", min: 1, max: 64, step: 1 },
+        { name: "length", key: "frames", label: "Frames", labelZh: "\u89C6\u9891\u5E27\u6570 (Length)", kind: "frames", min: 1, max: 4096, step: 1 }
+      ]) {
+        const val = inputs[dim.name];
+        if (typeof val !== "number") continue;
+        params.push({
+          key: claimKey(dim.key, nodeId, dim.name),
+          label: dim.label,
+          labelZh: dim.labelZh,
+          kind: dim.kind,
+          valueType: "integer",
+          nodeId,
+          nodeType: classType,
+          nodeTitle: title,
+          inputName: dim.name,
+          defaultValue: val,
+          currentValue: val,
+          min: dim.min,
+          max: dim.max,
+          step: dim.step
+        });
+      }
+      if (typeof inputs.scale_by === "number") {
+        params.push({
+          key: claimKey("scale_by", nodeId, "scale_by"),
+          label: "Scale Factor",
+          labelZh: "\u7F29\u653E\u500D\u7387",
+          kind: "number",
+          valueType: "number",
+          nodeId,
+          nodeType: classType,
+          nodeTitle: title,
+          inputName: "scale_by",
+          defaultValue: inputs.scale_by,
+          currentValue: inputs.scale_by,
+          min: 0.01,
+          max: 16,
+          step: 0.1
+        });
+      }
+    }
+    if (/Tiled/i.test(classType)) {
+      for (const [field2, pref, label, labelZh, min, max2] of [
+        ["tile_size", "tile_size", "Tile Size", "\u5206\u5757\u5927\u5C0F", 64, 4096],
+        ["overlap", "tile_overlap", "Tile Overlap", "\u5206\u5757\u91CD\u53E0", 0, 1024],
+        ["temporal_size", "temporal_size", "Temporal Tile Size", "\u65F6\u5E8F\u5206\u5757\u5927\u5C0F", 8, 512],
+        ["temporal_overlap", "temporal_overlap", "Temporal Overlap", "\u65F6\u5E8F\u91CD\u53E0", 0, 256]
+      ]) {
+        if (typeof inputs[field2] === "number") {
+          params.push({
+            key: claimKey(pref, nodeId, field2),
+            label,
+            labelZh,
+            kind: "number",
+            valueType: "integer",
+            nodeId,
+            nodeType: classType,
+            nodeTitle: title,
+            inputName: field2,
+            defaultValue: inputs[field2],
+            currentValue: inputs[field2],
+            min,
+            max: max2,
+            step: 8
+          });
+        }
+      }
+    }
+    if (/Audio/i.test(classType)) {
+      for (const [field2, pref, label, labelZh, vt, min, max2] of [
+        ["duration", "duration", "Audio Duration", "\u97F3\u9891\u65F6\u957F (\u79D2)", "number", 0.01, 600],
+        ["seconds", "duration", "Audio Duration", "\u97F3\u9891\u65F6\u957F (\u79D2)", "number", 0.01, 600],
+        ["sample_rate", "sample_rate", "Sample Rate", "\u91C7\u6837\u7387", "integer", 1e3, 192e3],
+        ["channels", "channels", "Channels", "\u58F0\u9053\u6570", "integer", 1, 8],
+        ["seconds_start", "seconds_start", "Start Seconds", "\u8D77\u59CB\u65F6\u95F4 (\u79D2)", "number", 0, 600],
+        ["seconds_total", "seconds_total", "Total Seconds", "\u603B\u65F6\u957F (\u79D2)", "number", 0.01, 600]
+      ]) {
+        if (typeof inputs[field2] === "number") {
+          params.push({
+            key: claimKey(pref, nodeId, field2),
+            label,
+            labelZh,
+            kind: "number",
+            valueType: vt,
+            nodeId,
+            nodeType: classType,
+            nodeTitle: title,
+            inputName: field2,
+            defaultValue: inputs[field2],
+            currentValue: inputs[field2],
+            min,
+            max: max2
+          });
+        }
+      }
+    }
+    for (const [inName, val] of Object.entries(inputs)) {
+      if (typeof val !== "string" || Array.isArray(val)) continue;
+      if (inName === "ckpt_name" || inName === "unet_name" || inName === "diffusion_model") {
+        params.push({
+          key: claimKey("model", nodeId, inName),
+          label: `Model (${inName})`,
+          labelZh: "\u57FA\u7840\u6A21\u578B",
+          kind: "model",
+          valueType: "string",
+          nodeId,
+          nodeType: classType,
+          nodeTitle: title,
+          inputName: inName,
+          defaultValue: val,
+          currentValue: val
+        });
+      } else if (inName === "vae_name") {
+        params.push({
+          key: claimKey("vae", nodeId, inName),
+          label: "VAE",
+          labelZh: "VAE \u6A21\u578B",
+          kind: "vae",
+          valueType: "string",
+          nodeId,
+          nodeType: classType,
+          nodeTitle: title,
+          inputName: inName,
+          defaultValue: val,
+          currentValue: val
+        });
+      } else if (inName === "lora_name") {
+        params.push({
+          key: claimKey("lora", nodeId, inName),
+          label: "LoRA",
+          labelZh: "LoRA \u6A21\u578B",
+          kind: "lora",
+          valueType: "string",
+          nodeId,
+          nodeType: classType,
+          nodeTitle: title,
+          inputName: inName,
+          defaultValue: val,
+          currentValue: val
+        });
+      } else if (inName === "control_net_name") {
+        params.push({
+          key: claimKey("controlnet", nodeId, inName),
+          label: "ControlNet Model",
+          labelZh: "ControlNet \u6A21\u578B",
+          kind: "model",
+          valueType: "string",
+          nodeId,
+          nodeType: classType,
+          nodeTitle: title,
+          inputName: inName,
+          defaultValue: val,
+          currentValue: val
+        });
+      } else if (inName === "model_name" && /Upscale|ModelPatch|Controlnet/i.test(classType)) {
+        params.push({
+          key: claimKey(/Upscale/i.test(classType) ? "upscale_model" : "model_patch", nodeId, inName),
+          label: /Upscale/i.test(classType) ? "Upscale Model" : "Model Patch",
+          labelZh: /Upscale/i.test(classType) ? "\u8D85\u5206\u653E\u5927\u6A21\u578B" : "\u6A21\u578B\u8865\u4E01",
+          kind: "model",
+          valueType: "string",
+          nodeId,
+          nodeType: classType,
+          nodeTitle: title,
+          inputName: inName,
+          defaultValue: val,
+          currentValue: val
+        });
+      } else if (["clip_name", "clip_name1", "clip_name2", "clip_name3", "clip_name4"].includes(inName)) {
+        params.push({
+          key: claimKey(inName, nodeId, inName),
+          label: `CLIP (${inName})`,
+          labelZh: classType === "CLIPVisionLoader" ? "\u89C6\u89C9\u7F16\u7801\u5668" : "\u6587\u672C\u7F16\u7801\u5668",
+          kind: "model",
+          valueType: "string",
+          nodeId,
+          nodeType: classType,
+          nodeTitle: title,
+          inputName: inName,
+          defaultValue: val,
+          currentValue: val
+        });
+      } else if (["audio_encoder_name", "style_model_name", "gligen_name", "hypernetwork_name", "photomaker_model_name", "ipadapter_file"].includes(inName)) {
+        const shortPref = inName.replace(/_name$|_file$/, "");
+        params.push({
+          key: claimKey(shortPref, nodeId, inName),
+          label: `Model (${inName})`,
+          labelZh: inName === "audio_encoder_name" ? "\u97F3\u9891\u7F16\u7801\u5668" : `\u9644\u52A0\u6A21\u578B (${shortPref})`,
+          kind: "model",
+          valueType: "string",
+          nodeId,
+          nodeType: classType,
+          nodeTitle: title,
+          inputName: inName,
+          defaultValue: val,
+          currentValue: val
+        });
+      }
+    }
+    if (classType === "CLIPSetLastLayer" && typeof inputs.stop_at_clip_layer === "number") {
+      params.push({
+        key: claimKey("stop_at_clip_layer", nodeId, "stop_at_clip_layer"),
+        label: "CLIP Stop At Layer",
+        labelZh: "CLIP \u622A\u65AD\u5C42\u6570",
+        kind: "number",
+        valueType: "integer",
+        nodeId,
+        nodeType: classType,
+        nodeTitle: title,
+        inputName: "stop_at_clip_layer",
+        defaultValue: inputs.stop_at_clip_layer,
+        currentValue: inputs.stop_at_clip_layer,
+        min: -24,
+        max: -1,
+        step: 1
+      });
+    }
+    if (/^Primitive(?:Int|Float|String|StringMultiline|Boolean)$/i.test(classType) && inputs.value !== void 0 && !Array.isArray(inputs.value)) {
+      const val = inputs.value;
+      if (typeof val === "string" || typeof val === "number" || typeof val === "boolean") {
+        const vt = typeof val === "boolean" ? "boolean" : typeof val === "string" ? "string" : classType === "PrimitiveInt" ? "integer" : "number";
+        params.push({
+          key: claimKey("primitive_value", nodeId, "value"),
+          label: title || `${classType} #${nodeId}`,
+          labelZh: title || `\u5168\u5C40\u53C2\u6570 #${nodeId}`,
+          kind: vt === "boolean" ? "boolean" : vt === "string" ? "string" : "number",
+          valueType: vt,
+          nodeId,
+          nodeType: classType,
+          nodeTitle: title,
+          inputName: "value",
+          defaultValue: val,
+          currentValue: val
+        });
+      }
+    }
+    if (/LoraLoader/i.test(classType)) {
+      for (const [field2, pref, label, labelZh] of [
+        ["strength_model", "lora_strength_model", "LoRA Model Strength", "LoRA \u6A21\u578B\u6743\u91CD"],
+        ["strength_clip", "lora_strength_clip", "LoRA CLIP Strength", "LoRA CLIP \u6743\u91CD"]
+      ]) {
+        if (typeof inputs[field2] === "number") {
+          params.push({
+            key: claimKey(pref, nodeId, field2),
+            label,
+            labelZh,
+            kind: "number",
+            valueType: "number",
+            nodeId,
+            nodeType: classType,
+            nodeTitle: title,
+            inputName: field2,
+            defaultValue: inputs[field2],
+            currentValue: inputs[field2],
+            min: -10,
+            max: 10,
+            step: 0.05
+          });
+        }
+      }
+    }
+    if (/ControlNetApply/i.test(classType)) {
+      for (const [field2, pref, label, labelZh, maxVal] of [
+        ["strength", "controlnet_strength", "ControlNet Strength", "ControlNet \u5F3A\u5EA6", 2],
+        ["start_percent", "controlnet_start", "ControlNet Start", "ControlNet \u8D77\u59CB\u6BD4\u4F8B", 1],
+        ["end_percent", "controlnet_end", "ControlNet End", "ControlNet \u7ED3\u675F\u6BD4\u4F8B", 1]
+      ]) {
+        if (typeof inputs[field2] === "number") {
+          params.push({
+            key: claimKey(pref, nodeId, field2),
+            label,
+            labelZh,
+            kind: "number",
+            valueType: "number",
+            nodeId,
+            nodeType: classType,
+            nodeTitle: title,
+            inputName: field2,
+            defaultValue: inputs[field2],
+            currentValue: inputs[field2],
+            min: 0,
+            max: maxVal,
+            step: 0.05
+          });
+        }
+      }
+    }
+    for (const rule of MEDIA_LOAD_NODES) {
+      if (!rule.types.test(classType)) continue;
+      const preferredInput = classType === "LoadVideo" ? "file" : rule.inputName;
+      const actualInput = Object.hasOwn(inputs, preferredInput) ? preferredInput : Object.keys(inputs).find((k) => ["image", "video", "audio", "file"].includes(k)) || preferredInput;
+      const val = inputs[actualInput];
+      if (Array.isArray(val)) continue;
+      let slotId = "";
+      if (rule.mediaType === "image") {
+        imgIdx += 1;
+        slotId = `image_${imgIdx}`;
+      } else if (rule.mediaType === "video") {
+        vidIdx += 1;
+        slotId = `video_${vidIdx}`;
+      } else {
+        audIdx += 1;
+        slotId = `audio_${audIdx}`;
+      }
+      const filename = typeof val === "string" ? val : void 0;
+      loadArea.push({
+        slotId,
+        mediaType: rule.mediaType,
+        label: title || `${rule.labelZh} (${slotId})`,
+        nodeId,
+        nodeType: classType,
+        inputName: actualInput,
+        filename
+      });
+      params.push({
+        key: claimKey(slotId, nodeId, actualInput),
+        label: title || `${rule.mediaType} (${slotId})`,
+        labelZh: `${rule.labelZh} (${slotId})`,
+        kind: rule.mediaType,
+        valueType: "string",
+        nodeId,
+        nodeType: classType,
+        nodeTitle: title,
+        inputName: actualInput,
+        defaultValue: filename || "",
+        currentValue: filename || "",
+        loadAreaSlot: slotId
+      });
+      break;
+    }
+    if (typeof inputs.frame_rate === "number" || typeof inputs.fps === "number") {
+      const fpsField = typeof inputs.frame_rate === "number" ? "frame_rate" : "fps";
+      params.push({
+        key: claimKey("fps", nodeId, fpsField),
+        label: "FPS",
+        labelZh: "\u5E27\u7387 (FPS)",
+        kind: "fps",
+        valueType: "number",
+        nodeId,
+        nodeType: classType,
+        nodeTitle: title,
+        inputName: fpsField,
+        defaultValue: inputs[fpsField],
+        currentValue: inputs[fpsField],
+        min: 1,
+        max: 120,
+        step: 1
+      });
+    }
+    if (/SaveVideo|VHS_VideoCombine|SaveWEBM|SaveAnimatedPNG|SaveAnimatedWEBP/i.test(classType)) {
+      if (typeof inputs.crf === "number") {
+        params.push({
+          key: claimKey("crf", nodeId, "crf"),
+          label: "CRF Quality",
+          labelZh: "\u89C6\u9891\u753B\u8D28 (CRF)",
+          kind: "number",
+          valueType: "number",
+          nodeId,
+          nodeType: classType,
+          nodeTitle: title,
+          inputName: "crf",
+          defaultValue: inputs.crf,
+          currentValue: inputs.crf,
+          min: 0,
+          max: 63,
+          step: 1
+        });
+      }
+      if (typeof inputs.format === "string" && !Array.isArray(inputs.format)) {
+        params.push({
+          key: claimKey("video_format", nodeId, "format"),
+          label: "Format",
+          labelZh: "\u8F93\u51FA\u683C\u5F0F",
+          kind: "string",
+          valueType: "string",
+          nodeId,
+          nodeType: classType,
+          nodeTitle: title,
+          inputName: "format",
+          defaultValue: inputs.format,
+          currentValue: inputs.format
+        });
+      }
+      if (typeof inputs.codec === "string" && !Array.isArray(inputs.codec)) {
+        params.push({
+          key: claimKey("video_codec", nodeId, "codec"),
+          label: "Codec",
+          labelZh: "\u89C6\u9891\u7F16\u7801",
+          kind: "string",
+          valueType: "string",
+          nodeId,
+          nodeType: classType,
+          nodeTitle: title,
+          inputName: "codec",
+          defaultValue: inputs.codec,
+          currentValue: inputs.codec
+        });
+      }
+      if (typeof inputs.lossless === "boolean") {
+        params.push({
+          key: claimKey("lossless", nodeId, "lossless"),
+          label: "Lossless",
+          labelZh: "\u65E0\u635F\u538B\u7F29",
+          kind: "boolean",
+          valueType: "boolean",
+          nodeId,
+          nodeType: classType,
+          nodeTitle: title,
+          inputName: "lossless",
+          defaultValue: inputs.lossless,
+          currentValue: inputs.lossless
+        });
+      }
+      for (const [k, v] of Object.entries(inputs)) {
+        if (!/^format\.(?:codec(?:\.encoding(?:\.crf)?)?|quality)$/.test(k) || Array.isArray(v)) continue;
+        if (typeof v === "number") {
+          params.push({
+            key: claimKey("crf", nodeId, k),
+            label: `Video ${k}`,
+            labelZh: `\u7F16\u7801\u53C2\u6570 (${k})`,
+            kind: "number",
+            valueType: "number",
+            nodeId,
+            nodeType: classType,
+            nodeTitle: title,
+            inputName: k,
+            defaultValue: v,
+            currentValue: v,
+            min: 0,
+            max: 63,
+            step: 1
+          });
+        } else if (typeof v === "string") {
+          const last = k.split(".").at(-1) || k;
+          params.push({
+            key: claimKey(last === "codec" ? "video_codec" : last, nodeId, k),
+            label: `Video ${k}`,
+            labelZh: last === "codec" ? "\u89C6\u9891\u7F16\u7801" : `\u683C\u5F0F\u9009\u9879 (${k})`,
+            kind: "string",
+            valueType: "string",
+            nodeId,
+            nodeType: classType,
+            nodeTitle: title,
+            inputName: k,
+            defaultValue: v,
+            currentValue: v
+          });
+        }
+      }
+    }
+    if (/Audio/i.test(classType)) {
+      for (const [k, v] of Object.entries(inputs)) {
+        if (!["format", "quality", "format.quality"].includes(k) || typeof v !== "string" || Array.isArray(v)) continue;
+        params.push({
+          key: claimKey(k === "format" ? "audio_format" : "audio_quality", nodeId, k),
+          label: `Audio ${k}`,
+          labelZh: k === "format" ? "\u97F3\u9891\u683C\u5F0F" : "\u97F3\u9891\u97F3\u8D28",
+          kind: "string",
+          valueType: "string",
+          nodeId,
+          nodeType: classType,
+          nodeTitle: title,
+          inputName: k,
+          defaultValue: v,
+          currentValue: v
+        });
+      }
+    }
+    if (typeof inputs.filename_prefix === "string" && /Save/i.test(classType)) {
+      params.push({
+        key: claimKey("filename_prefix", nodeId, "filename_prefix"),
+        label: "Filename Prefix",
+        labelZh: "\u8F93\u51FA\u6587\u4EF6\u540D\u524D\u7F00",
+        kind: "string",
+        valueType: "string",
+        nodeId,
+        nodeType: classType,
+        nodeTitle: title,
+        inputName: "filename_prefix",
+        defaultValue: inputs.filename_prefix,
+        currentValue: inputs.filename_prefix
+      });
+    }
+  }
+  return { params: withRegionCoordinates(apiPrompt, params), loadArea };
+}
+function withRegionCoordinates(graph2, params) {
+  const extra = [];
+  const keys = new Set(params.map((param) => param.key));
+  for (const [nodeId, node2] of Object.entries(graph2 ?? {})) {
+    const nodeType = node2?.class_type;
+    if (nodeType !== "ImageCrop" && nodeType !== "ImageCompositeMasked" && nodeType !== "CropMask") continue;
+    for (const inputName of ["x", "y"]) {
+      const key2 = `${nodeId}.${inputName}`, value = node2.inputs?.[inputName];
+      if (!Number.isSafeInteger(value) || value < 0 || keys.has(key2) || params.some((param) => param.nodeId === nodeId && param.inputName === inputName)) continue;
+      extra.push({
+        key: key2,
+        inputName,
+        nodeId,
+        nodeType,
+        kind: "number",
+        valueType: "integer",
+        label: `${nodeType} ${inputName.toUpperCase()}`,
+        labelZh: `${nodeType === "ImageCompositeMasked" ? "\u8D34\u56DE" : "\u88C1\u5207"} ${inputName.toUpperCase()} \u5750\u6807`,
+        defaultValue: value,
+        currentValue: value,
+        min: 0,
+        step: 1
+      });
+    }
+  }
+  return extra.length ? [...params, ...extra] : params;
+}
+function resolveChoicesFromObjectInfoSpec(spec) {
+  if (!Array.isArray(spec) || spec.length === 0) return void 0;
+  if (Array.isArray(spec[0])) {
+    return spec[0].slice(0, 500).map((v) => String(v));
+  }
+  const typeStr = String(spec[0] || "").toUpperCase();
+  const opts = spec[1];
+  if (typeStr === "COMBO" && opts && typeof opts === "object" && Array.isArray(opts.options)) {
+    return opts.options.slice(0, 500).map((v) => String(v));
+  }
+  if (typeStr === DYNAMIC_COMBO_V3)
+    return dynamicComboChoiceSlots(spec)?.filter((value) => value !== void 0).slice(0, 500);
+  return void 0;
+}
+function enrichWorkflowParamsLive(params, objectInfo, apiPrompt) {
+  if (!objectInfo) return params;
+  const lookup = parameterInputLookup(params, objectInfo, apiPrompt);
+  return params.map((param) => {
+    const { spec, dynamicPath } = lookup(param);
+    if (!Array.isArray(spec) && !dynamicPath) return param;
+    if (dynamicPath) {
+      const { choices: _choices, min: _min, max: _max, step: _step, ...rest } = param;
+      param = rest;
+    }
+    if (!Array.isArray(spec)) return param;
+    const choices = resolveChoicesFromObjectInfoSpec(spec);
+    const enriched = { ...param };
+    if (spec[0] === DYNAMIC_COMBO_V3) enriched.dynamicSelector = true;
+    else delete enriched.dynamicSelector;
+    if (choices) enriched.choices = choices;
+    else delete enriched.choices;
+    const options2 = spec[1];
+    for (const bound of ["min", "max", "step"]) {
+      const v = options2?.[bound];
+      if (typeof v === "number" && Number.isFinite(v) && (param.kind !== "seed" || Number.isSafeInteger(v)))
+        enriched[bound] = v;
+    }
+    return enriched;
+  });
+}
+function extractWorkflowTopology(apiPrompt, options2 = {}) {
+  const offset = typeof options2.offset === "number" && Number.isFinite(options2.offset) && options2.offset > 0 ? Math.floor(options2.offset) : 0;
+  const limit = typeof options2.limit === "number" && Number.isFinite(options2.limit) && options2.limit > 0 ? Math.min(200, Math.floor(options2.limit)) : 200;
+  const filter = options2.classFilter?.trim().toLowerCase();
+  return Object.entries(apiPrompt || {}).filter(([, n]) => {
+    if (!n || typeof n !== "object") return false;
+    if (filter && !String(n.class_type || "").toLowerCase().includes(filter)) return false;
+    return true;
+  }).slice(offset, offset + limit).map(([id2, node2]) => {
+    const inputs = {};
+    for (const [k, v] of Object.entries(node2.inputs || {})) {
+      if (isApiLink(v)) {
+        inputs[k] = { type: "link", fromNodeId: v[0], fromSlot: v[1] };
+      } else if (Array.isArray(v)) {
+        inputs[k] = { type: "invalid_link" };
+      } else if (typeof v === "string") {
+        inputs[k] = { type: "value", value: v.length > 200 ? `${v.slice(0, 200)}\u2026` : v };
+      } else if (typeof v === "number" || typeof v === "boolean") {
+        inputs[k] = { type: "value", value: v };
+      }
+    }
+    return {
+      id: id2,
+      classType: String(node2.class_type || ""),
+      ...typeof node2._meta?.title === "string" ? { title: node2._meta.title } : {},
+      inputs
+    };
+  });
+}
+var randomSeedRequest = Symbol("random Seed request");
+function normalizeSeed(value) {
+  if (value === -1 || value === "-1" || value === "random") return randomSeedRequest;
+  const integer2 = seedInteger(value);
+  if (integer2 === void 0) throw Error("Seed \u987B\u4E3A\u7CBE\u786E\u7684\u65E0\u7B26\u53F7 64 \u4F4D\u6574\u6570\u3002\u6574\u6570\u8F83\u5927\u65F6\uFF0C\u8BF7\u7528\u5341\u8FDB\u5236\u5B57\u7B26\u4E32\u3002");
+  return seedValue(integer2);
+}
+function generateRandomSeed() {
+  return randomInt(1, 2147483647);
+}
+function applyWorkflowParams(baseApiPrompt, paramSpecs, overrides2 = {}, options2 = {}) {
+  const prompt = structuredClone(baseApiPrompt);
+  const resolvedParams = {};
+  const specByKey = new Map(paramSpecs.map((s) => [s.key, s]));
+  const locationKey = (nodeId, inputName) => JSON.stringify([nodeId, inputName]);
+  const specsByLocation = /* @__PURE__ */ new Map();
+  for (const spec of paramSpecs) {
+    const inputs = prompt[spec.nodeId]?.inputs;
+    const present = inputs && Object.hasOwn(inputs, spec.inputName);
+    const val = present ? inputs[spec.inputName] : spec.loadAreaSlot ? spec.currentValue ?? spec.defaultValue : void 0;
+    if (val !== void 0) resolvedParams[spec.key] = val;
+    const location2 = locationKey(spec.nodeId, spec.inputName);
+    const related = specsByLocation.get(location2) ?? [];
+    related.push(spec);
+    specsByLocation.set(location2, related);
+  }
+  const pending = /* @__PURE__ */ new Map();
+  const roleGraph = options2.promptRoleGraph ?? baseApiPrompt;
+  for (const layer of [overrides2, ...options2.additionalOverrideLayers ?? []]) {
+    const writes = /* @__PURE__ */ new Map();
+    for (const [rawKey, rawVal] of Object.entries(resolvePromptAliases(roleGraph, paramSpecs, layer, options2.promptRoleCatalog, options2.promptRoleGraph !== void 0))) {
+      if (rawVal === void 0) continue;
+      const direct = /^([^.]+)\.(.+)$/.exec(rawKey);
+      let nodeId, inputName, value = rawVal;
+      const keys = /* @__PURE__ */ new Set();
+      if (direct && Object.hasOwn(prompt, direct[1]) && prompt[direct[1]]?.inputs) {
+        [, nodeId, inputName] = direct;
+        const related = specsByLocation.get(locationKey(nodeId, inputName)) ?? [];
+        keys.add(rawKey);
+        for (const spec of related) keys.add(spec.key);
+        if (related.some((s) => s.kind === "seed") || !inputName.includes(".") && isSeedInput(inputName) || isTextSamplingSeed(prompt[nodeId].class_type, inputName, prompt[nodeId].inputs)) value = normalizeSeed(rawVal);
+        else if (related.some((s) => s.valueType === "integer") && typeof rawVal === "number" && Number.isFinite(rawVal))
+          value = Math.round(rawVal);
+      } else {
+        const exact = specByKey.get(rawKey) ?? (rawKey === "prompt" ? specByKey.get("positive_prompt") : void 0);
+        const matches = exact ? [exact] : paramSpecs.filter((s) => s.loadAreaSlot === rawKey || s.inputName === rawKey || rawKey === "prompt" && s.kind === "positive_prompt");
+        if (matches.length > 1)
+          throw Error("\u53C2\u6570 " + rawKey + " \u5BF9\u5E94\u591A\u4E2A\u8F93\u5165\uFF0C\u8BF7\u660E\u786E\u4F7F\u7528 " + matches.slice(0, 6).map((s) => s.nodeId + "." + s.inputName).join(" / ") + "\u3002");
+        const spec = matches[0];
+        if (!spec || !prompt[spec.nodeId]?.inputs) {
+          if (isWorkflowPromptAlias(rawKey)) throw Error("\u672A\u77E5\u5DE5\u4F5C\u6D41\u53C2\u6570\uFF1A" + rawKey + "\u3002\u8BF7\u7528 get_workflow \u67E5\u770B\u53EF\u7528\u53C2\u6570\u3002");
+          continue;
+        }
+        ({ nodeId, inputName } = spec);
+        const target = Object.hasOwn(prompt, nodeId) ? prompt[nodeId] : void 0;
+        const inputs = target?.inputs;
+        const present = inputs && Object.hasOwn(inputs, inputName);
+        if (!inputs || target.class_type !== spec.nodeType || (present ? !["string", "number", "boolean"].includes(typeof inputs[inputName]) : !spec.loadAreaSlot))
+          throw Error("\u4FDD\u5B58\u7684\u53C2\u6570\u4E0E\u56FE\u4E2D\u53EF\u7F16\u8F91\u7684\u6807\u91CF\u8F93\u5165\u4E0D\u7B26\uFF1A" + rawKey + "\u3002\u8BF7\u91CD\u65B0\u6838\u5BF9\u5DE5\u4F5C\u6D41\u3002");
+        for (const related of specsByLocation.get(locationKey(nodeId, inputName)) ?? []) keys.add(related.key);
+        if (spec.kind === "seed") value = normalizeSeed(rawVal);
+        else if (spec.valueType === "integer" || spec.valueType === "number") {
+          const n = typeof rawVal === "number" || typeof rawVal === "string" && rawVal.trim() !== "" ? Number(rawVal) : NaN;
+          if (!Number.isFinite(n)) throw Error("\u53C2\u6570\u5FC5\u987B\u662F\u6709\u9650\u6570\u503C\uFF1A" + rawKey);
+          value = spec.valueType === "integer" ? Math.round(n) : n;
+        } else if (spec.valueType === "boolean") {
+          if (![true, false, "true", "false", 0, 1].includes(rawVal)) throw Error("\u53C2\u6570\u5FC5\u987B\u662F\u5E03\u5C14\u503C\uFF1A" + rawKey);
+          value = rawVal === true || rawVal === "true" || rawVal === 1;
+        } else if (spec.valueType === "string" && typeof rawVal !== "string") {
+          throw Error("\u53C2\u6570\u5FC5\u987B\u662F\u5B57\u7B26\u4E32\uFF1A" + rawKey);
+        }
+      }
+      const location2 = locationKey(nodeId, inputName);
+      const prior = writes.get(location2);
+      if (prior) {
+        if (prior.value !== value)
+          throw Error("\u540C\u4E00\u53C2\u6570\u5C42\u7ED9\u5DE5\u4F5C\u6D41\u8F93\u5165 " + nodeId + "." + inputName + " \u6307\u5B9A\u4E86\u51B2\u7A81\u7684\u503C\u3002\u8BF7\u53EA\u4F7F\u7528\u4E00\u4E2A\u53C2\u6570\u952E\u3002");
+        for (const key2 of keys) prior.keys.add(key2);
+      } else {
+        writes.set(location2, { nodeId, inputName, value, keys });
+      }
+    }
+    for (const [location2, write] of writes) {
+      for (const key2 of pending.get(location2)?.keys ?? []) write.keys.add(key2);
+      pending.set(location2, write);
+    }
+  }
+  for (const { nodeId, inputName, value } of pending.values()) {
+    if (value !== randomSeedRequest) prompt[nodeId].inputs[inputName] = value;
+  }
+  const byNode = /* @__PURE__ */ new Map();
+  for (const { nodeId, inputName } of pending.values()) {
+    const keys = byNode.get(nodeId) ?? /* @__PURE__ */ new Set();
+    keys.add(inputName);
+    byNode.set(nodeId, keys);
+  }
+  const catalog = options2.promptRoleCatalog;
+  if (catalog) {
+    for (const [nodeId, keys] of byNode) {
+      const { class_type, inputs } = prompt[nodeId];
+      if (!Object.hasOwn(catalog, class_type)) continue;
+      const removed = displacedDynamicWidgets(catalog[class_type], baseApiPrompt[nodeId].inputs, inputs, keys);
+      for (const key2 of removed) {
+        delete inputs[key2];
+        for (const spec of specsByLocation.get(locationKey(nodeId, key2)) ?? []) delete resolvedParams[spec.key];
+      }
+    }
+  }
+  for (const { nodeId, inputName, value, keys } of pending.values()) {
+    const resolved = value === randomSeedRequest ? options2.randomSeed ? options2.randomSeed({ nodeId, nodeType: prompt[nodeId].class_type, inputName }, prompt[nodeId].inputs) : generateRandomSeed() : value;
+    prompt[nodeId].inputs[inputName] = resolved;
+    for (const key2 of keys) resolvedParams[key2] = resolved;
+  }
+  return { prompt, resolvedParams, writtenInputs: byNode };
+}
+
+// src/store/store.ts
 var MAX_WORKFLOW_TIME = Date.parse("9999-12-31T23:59:59.999Z");
 var workflowTime = (v) => {
   const n = typeof v === "string" ? Date.parse(v) : NaN;
@@ -50084,15 +51063,22 @@ var PluginStore = class {
     return Object.hasOwn(this.state.workflows, exactId) && this.state.workflows[exactId].id === exactId;
   }
   getWorkflow(idOrName, editable = false) {
+    const present = (workflow2) => {
+      if (!workflow2) return;
+      const storedParams = Array.isArray(workflow2.params) ? workflow2.params : [];
+      const params = withRegionCoordinates(workflow2.apiPrompt, storedParams);
+      const record6 = params === storedParams ? workflow2 : { ...workflow2, params };
+      return editable ? structuredClone(record6) : record6;
+    };
     if (Object.hasOwn(this.state.workflows, idOrName)) {
-      return editable ? structuredClone(this.state.workflows[idOrName]) : this.state.workflows[idOrName];
+      return present(this.state.workflows[idOrName]);
     }
     const lower = idOrName.trim().toLowerCase();
     const matches = Object.values(this.state.workflows).filter(
       (w) => w.id.toLowerCase() === lower || w.name.toLowerCase() === lower
     );
     if (matches.length > 1) throw Error("\u5DE5\u4F5C\u6D41\u540D\u79F0\u6709\u591A\u4E2A\u5339\u914D\uFF1B\u8BF7\u4F7F\u7528\u5217\u8868\u4E2D\u51C6\u786E\u7684\u5DE5\u4F5C\u6D41 ID\u3002");
-    return editable && matches[0] ? structuredClone(matches[0]) : matches[0];
+    return present(matches[0]);
   }
   /** Refresh from disk if changed and look up one exact ID, without cloning its graph.
    * Unlike opportunistic background sync, version fences fail closed on a read error. */
@@ -53761,8 +54747,8 @@ var Runtime = class {
       throw e;
     });
     const secret = await this.receiptSecret;
-    const now = Date.now(), day = Math.floor(now / 864e5), expiresAt = (day + 2) * 864e5, receipt = createHmac("sha256", secret).update(s.key + ":" + id2 + ":" + day).digest("hex").slice(0, 48);
-    await atomic(path12.join(dir, h(receipt) + ".json"), { key: s.key, id: id2, expiresAt });
+    const now = Date.now(), day = Math.floor(now / 864e5), expiresAt = (day + 2) * 864e5, receipt2 = createHmac("sha256", secret).update(s.key + ":" + id2 + ":" + day).digest("hex").slice(0, 48);
+    await atomic(path12.join(dir, h(receipt2) + ".json"), { key: s.key, id: id2, expiresAt });
     if (now - this.pruneAt > 36e5) {
       this.pruneAt = now;
       for (const name of (await fs13.readdir(dir).catch(() => [])).slice(0, 5e3)) {
@@ -53774,7 +54760,7 @@ var Runtime = class {
           });
       }
     }
-    return { receipt, expiresAt };
+    return { receipt: receipt2, expiresAt };
   }
   async redemption(a, signal) {
     if (typeof a.receipt !== "string" || !/^[a-f0-9]{48}$/.test(a.receipt)) fail("\u56DE\u6267\u65E0\u6548\u6216\u5DF2\u8FC7\u671F\u3002");
@@ -53864,9 +54850,9 @@ var Runtime = class {
             continue;
           }
           if (!terminal(status2)) continue;
-          let receipt;
+          let receipt2;
           try {
-            ({ receipt } = await this.issue(s, id2));
+            ({ receipt: receipt2 } = await this.issue(s, id2));
           } catch {
             continue;
           }
@@ -53902,7 +54888,7 @@ var Runtime = class {
               jobId: id2,
               status: status2,
               mode,
-              receipt,
+              receipt: receipt2,
               claimId,
               conversation: policy.conversation,
               projectId: policy.projectId
@@ -54828,7 +55814,7 @@ function qualifyWorkflowReply(out2, collisions) {
 }
 
 // src/mcp/scoped-registry.ts
-import { createHash as createHash21, createHmac as createHmac12, randomBytes as randomBytes11, randomUUID as randomUUID13 } from "node:crypto";
+import { createHash as createHash22, createHmac as createHmac12, randomBytes as randomBytes11, randomUUID as randomUUID13 } from "node:crypto";
 import fs27 from "node:fs";
 import path28 from "node:path";
 
@@ -55221,6 +56207,7 @@ var rootMeta = "antigravity.google/root_conversation_id";
 var viewMeta = "agy-comfyui/view-capability";
 var inlineWatchMeta = "agy-comfyui/inline-watch";
 var inlineWatchTtlMs = 4 * 60 * 60 * 1e3 + 60 * 1e3;
+var resultProgressTtlMs = 61 * 60 * 1e3;
 var inlineWatchPattern = /^([1-9][0-9]{12})\.([a-f0-9]{64})$/;
 var privateKey = () => randomBytes6(32);
 var mac3 = (key2, label) => createHmac2("sha256", key2).update(label).digest("hex");
@@ -55239,19 +56226,19 @@ var StudioContexts = class {
     const cid = extra?._meta?.[rootMeta];
     return this.nativeHost && validHostId(cid) ? cid : void 0;
   }
-  // The originating tool result may delegate progress for exactly one job to its
-  // iframe. This is not a Studio identity, legacy key, or authorization to mutate.
-  async issueInlineWatch(jobId, owner2, now = Date.now()) {
-    const expiry = now + inlineWatchTtlMs;
-    const signature = mac3(await this.signingSeed(), JSON.stringify([inlineWatchMeta, jobId, owner2, expiry]));
+  // The originating result can delegate progress for one exact job or ordered
+  // job set. Keep the private single-job token distinct from a result fallback.
+  async issueInlineWatch(target, owner2, now = Date.now()) {
+    const expiry = now + (typeof target === "string" ? inlineWatchTtlMs : resultProgressTtlMs);
+    const signature = mac3(await this.signingSeed(), JSON.stringify([inlineWatchMeta, target, owner2, expiry]));
     return `${expiry}.${signature}`;
   }
-  async verifyInlineWatch(token, jobId, owner2, now = Date.now()) {
+  async verifyInlineWatch(token, target, owner2, now = Date.now()) {
     const match = typeof token === "string" && inlineWatchPattern.exec(token);
     if (!match) return false;
     const expiry = Number(match[1]);
-    if (expiry <= now || expiry > now + inlineWatchTtlMs) return false;
-    const expected = mac3(await this.signingSeed(), JSON.stringify([inlineWatchMeta, jobId, owner2, expiry]));
+    if (expiry <= now || expiry > now + (typeof target === "string" ? inlineWatchTtlMs : resultProgressTtlMs)) return false;
+    const expected = mac3(await this.signingSeed(), JSON.stringify([inlineWatchMeta, target, owner2, expiry]));
     return timingSafeEqual2(Buffer.from(match[2], "hex"), Buffer.from(expected, "hex"));
   }
   // Equality evidence for an already authorized archival read. Never use
@@ -55345,6 +56332,26 @@ var StudioContexts = class {
     return { contextId: c.id, ...c.implicit ? {} : { ownerAvailable: false } };
   }
 };
+
+// src/mcp/job-progress.ts
+var labels2 = {
+  queued: "\u7B49\u5F85 GPU / \u6392\u961F\u4E2D\u2026",
+  running: "\u751F\u6210\u4E2D\u2026",
+  completed: "\u5DF2\u5B8C\u6210",
+  failed: "\u751F\u6210\u5931\u8D25",
+  canceled: "\u5DF2\u53D6\u6D88",
+  unresolved: "\u7ED3\u679C\u5F85\u786E\u8BA4"
+};
+function readOnlyJobProgress({ id: id2, status: status2, durationMs, progress }) {
+  const { percent, isDeterminate, step, maxSteps, queuePosition, executedNodeCount, totalNodes } = progress;
+  const label = status2 === "running" && maxSteps && step !== void 0 ? `\u5F53\u524D\u8282\u70B9 \xB7 ${step}/${maxSteps} \u6B65` : labels2[status2];
+  return {
+    id: id2,
+    status: status2,
+    durationMs,
+    progress: { percent, isDeterminate, step, maxSteps, queuePosition, executedNodeCount, totalNodes, label }
+  };
+}
 
 // src/mcp/job-text-preview.ts
 function studioTextPreview(entries2) {
@@ -55478,13 +56485,17 @@ function canonical(v) {
   throw Error("Generation requests must contain only JSON values.");
 }
 var ID = /^job_[0-9a-f]{32}$/;
+var receipt = ({ jobIds, stoppedIndex }) => ({
+  jobIds,
+  ...stoppedIndex === void 0 ? {} : { stoppedIndex }
+});
 function fingerprintFor(request, count) {
   if (!Number.isInteger(count) || count < 1 || count > 8) throw Error("Invalid idempotent batch size.");
   return sha(canonical([count, request]));
 }
 function matchReservation(v, fingerprint2) {
   if (v.fingerprint !== fingerprint2) throw Error("This submission key was already used with different generation parameters; nothing was submitted.");
-  return { fresh: false, jobIds: v.jobIds };
+  return { fresh: false, ...receipt(v) };
 }
 function keyFile(root, context, key2) {
   if (typeof context !== "string" || !context || context.length > 1024 || typeof key2 !== "string" || !key2.trim() || key2.length > 128) throw Error("Invalid Studio context or idempotency key.");
@@ -55496,6 +56507,8 @@ async function read(file3) {
     if (!st.isFile() || st.size > 2e3) throw Error("Submission registry is unreadable; refusing to repeat generation.");
     const v = JSON.parse(await readFile2(file3, "utf8"));
     if (v.version !== 1 || !/^[0-9a-f]{64}$/.test(v.fingerprint) || !Array.isArray(v.jobIds) || v.jobIds.length < 1 || v.jobIds.length > 8 || v.jobIds.some((id2) => !ID.test(id2))) throw Error("Invalid submission reservation; refusing to repeat generation.");
+    if (v.stoppedIndex !== void 0 && (!Number.isInteger(v.stoppedIndex) || v.stoppedIndex < 0 || v.stoppedIndex >= v.jobIds.length - 1))
+      throw Error("Invalid batch dispatch boundary.");
     return v;
   } catch (e) {
     if (e.code === "ENOENT") return null;
@@ -55504,7 +56517,13 @@ async function read(file3) {
 }
 async function findSubmission(root, contextId, key2) {
   const v = await read(keyFile(root, contextId, key2));
-  return v ? { jobIds: v.jobIds } : null;
+  return v ? receipt(v) : null;
+}
+async function recordSubmissionStop(root, contextId, key2, jobIds, index) {
+  if (index < 0 || index >= jobIds.length - 1) return;
+  const file3 = keyFile(root, contextId, key2), row = await read(file3);
+  if (!row || row.stoppedIndex !== void 0 || row.jobIds.length !== jobIds.length || row.jobIds.some((id2, i) => id2 !== jobIds[i])) return;
+  atomicWriteJson(file3, { ...row, stoppedIndex: index });
 }
 async function replaySubmission(root, contextId, key2, request, count) {
   const existing = await read(keyFile(root, contextId, key2));
@@ -57284,7 +58303,7 @@ async function reap(dir, now) {
 async function issueNativeReceipt(store, jobId, scope) {
   const j = ownJob(store, jobId, scope);
   if (!terminal3(j)) throw Error("\u4EC5\u53EF\u4E3A\u5DF2\u786E\u8BA4\u7EC8\u6001\u7684\u4EFB\u52A1\u7B7E\u53D1\u56DE\u6267\u3002");
-  const now = Date.now(), expiresAt = now + LIFETIME, dir = location(store), receipt = randomBytes7(24).toString("hex");
+  const now = Date.now(), expiresAt = now + LIFETIME, dir = location(store), receipt2 = randomBytes7(24).toString("hex");
   await fs17.mkdir(dir, { recursive: true, mode: 448 });
   await checkPrivateDir(dir);
   const record6 = {
@@ -57295,22 +58314,22 @@ async function issueNativeReceipt(store, jobId, scope) {
   };
   if (!store.retainForReceipt(j, expiresAt)) return denied();
   await fs17.writeFile(
-    path17.join(dir, "r-" + hex3(receipt) + ".json"),
+    path17.join(dir, "r-" + hex3(receipt2) + ".json"),
     JSON.stringify(record6),
     { flag: "wx", mode: 384 }
   );
   await reap(dir, now).catch(() => {
   });
-  return { receipt, expiresAt };
+  return { receipt: receipt2, expiresAt };
 }
-async function readNativeCompletion(store, receipt, includeImage = false) {
-  if (typeof receipt !== "string" || !/^[a-f0-9]{48}$/.test(receipt))
+async function readNativeCompletion(store, receipt2, includeImage = false) {
+  if (typeof receipt2 !== "string" || !/^[a-f0-9]{48}$/.test(receipt2))
     return noReceipt();
   const dir = location(store);
   let r;
   try {
     await checkPrivateDir(dir);
-    const file3 = path17.join(dir, "r-" + hex3(receipt) + ".json"), st = await fs17.lstat(file3);
+    const file3 = path17.join(dir, "r-" + hex3(receipt2) + ".json"), st = await fs17.lstat(file3);
     if (!st.isFile() || st.size > 1024) return noReceipt();
     r = JSON.parse(await fs17.readFile(file3, "utf8"));
   } catch (e) {
@@ -57337,7 +58356,7 @@ async function readNativeCompletion(store, receipt, includeImage = false) {
 }
 
 // src/mcp/tools.ts
-import { createHmac as createHmac11, randomBytes as randomBytes10, randomUUID as randomUUID12 } from "node:crypto";
+import { createHash as createHash21, createHmac as createHmac11, randomBytes as randomBytes10, randomUUID as randomUUID12 } from "node:crypto";
 
 // src/workflows/saved-defaults.ts
 function isKnownStockSelector(node2, key2) {
@@ -57685,8 +58704,8 @@ function queueAttachReceipts() {
     issue(target) {
       return target.connection.aborted ? void 0 : `qar1.${sign(target)}`;
     },
-    verify(target, receipt) {
-      const parsed = pattern.exec(receipt);
+    verify(target, receipt2) {
+      const parsed = pattern.exec(receipt2);
       return !!parsed && !target.connection.aborted && timingSafeEqual3(Buffer.from(parsed[1], "hex"), Buffer.from(sign(target), "hex"));
     }
   };
@@ -58056,10 +59075,10 @@ var retrySourceFingerprint = (job2) => createHash16("sha256").update(JSON.string
 ])).digest("hex");
 
 // src/mcp/submission-readback.ts
-function localReservationEntries(jobIds, evidence) {
+function localReservationEntries(jobIds, evidence, stoppedIndex) {
   return jobIds.map((jobId, index) => {
     const job2 = evidence[index], identity2 = { jobId, index };
-    if (job2?.id !== jobId) return { ...identity2, submissionStatus: "reservation_only" };
+    if (job2?.id !== jobId) return { ...identity2, submissionStatus: stoppedIndex !== void 0 && index > stoppedIndex ? "not_attempted" : "reservation_only" };
     if (job2.pendingPromptAck && job2.submissionStatus !== "rejected")
       return { ...identity2, submissionStatus: "unconfirmed" };
     return {
@@ -58909,946 +59928,6 @@ function convertWorkflowToApi(rawWorkflow, objectInfo) {
     };
   }
   return { format: "ui", apiPrompt };
-}
-
-// src/workflows/params.ts
-import { randomInt } from "node:crypto";
-var SAMPLER_NODE_TYPES = /* @__PURE__ */ new Set([
-  "KSampler",
-  "KSamplerAdvanced",
-  "SamplerCustom",
-  "SamplerCustomAdvanced",
-  "RandomNoise",
-  "BasicScheduler",
-  "KSamplerSelect",
-  "CFGGuider",
-  "DualCFGGuider",
-  "BasicGuider",
-  "PerpNegGuider",
-  "FluxGuidance",
-  "Flux2Scheduler",
-  "LTXVScheduler",
-  "BetaSamplingScheduler",
-  "AlignYourStepsScheduler",
-  "GITScheduler",
-  "PolyexponentialScheduler",
-  "SDTurboScheduler",
-  "KarrasScheduler",
-  "ExponentialScheduler",
-  "VPScheduler",
-  "LaplaceScheduler",
-  "SplitSigmas",
-  "SplitSigmasDenoise",
-  "SamplingPercentToSigma",
-  "SamplerDPMPP_2M_SDE",
-  "SamplerDPMPP_SDE",
-  "SamplerDPMPP_3M_SDE",
-  "SamplerDPMAdaptative",
-  "SamplerER_SDE",
-  "SamplerEulerAncestral",
-  "SamplerEulerAncestralCFGPP",
-  "SamplerLCMUpscale",
-  "SamplerLMS",
-  "SamplerLCMS",
-  "ModelSamplingFlux",
-  "ModelSamplingSD3",
-  "ModelSamplingAuraFlow",
-  "ModelSamplingDiscrete",
-  "ModelSamplingContinuousEDM",
-  "ModelSamplingContinuousV"
-]);
-var MEDIA_LOAD_NODES = [
-  { types: /^LoadImage(Mask)?$/i, mediaType: "image", inputName: "image", labelZh: "\u8F93\u5165\u56FE\u7247" },
-  { types: /LoadVideo|VHS_LoadVideo/i, mediaType: "video", inputName: "video", labelZh: "\u8F93\u5165\u89C6\u9891" },
-  { types: /LoadAudio|VHS_LoadAudio/i, mediaType: "audio", inputName: "audio", labelZh: "\u8F93\u5165\u97F3\u9891" }
-];
-function promptKey(negative, field2) {
-  return field2 === "text" ? negative ? "negative_prompt" : "positive_prompt" : `${negative ? "negative" : "positive"}_${field2}`;
-}
-var friendlyPromptKeys = /* @__PURE__ */ new Set([
-  "prompt",
-  "positive_prompt",
-  "negative_prompt",
-  ...conditioningPromptInputNames.flatMap((field2) => [promptKey(false, field2), promptKey(true, field2)])
-]);
-var isWorkflowPromptAlias = (key2) => friendlyPromptKeys.has(key2);
-function activePromptBindings(graph2, roles) {
-  const bindings = /* @__PURE__ */ new Map();
-  for (const [nodeId, role] of roles) {
-    const node2 = graph2[nodeId];
-    const primitive = primitiveTextNodes.has(node2.class_type);
-    for (const inputName of primitive ? ["value"] : conditioningTextFields(node2.class_type)) {
-      if (typeof node2.inputs[inputName] !== "string") continue;
-      const target = { nodeId, inputName, shared: role.size === 2 };
-      const keys = [...role].map((active2) => promptKey(active2 === "negative", primitive ? "text" : inputName));
-      if (role.has("positive")) keys.push("prompt");
-      for (const key2 of keys) {
-        const targets = bindings.get(key2) ?? [];
-        targets.push(target);
-        bindings.set(key2, targets);
-      }
-    }
-  }
-  return bindings;
-}
-function resolvePromptAliases(graph2, specs2, overrides2, objectInfo, scopedToOutput = false) {
-  const requested = Object.keys(overrides2).filter(isWorkflowPromptAlias);
-  if (!requested.length) return overrides2;
-  const { roles, outputReachable, suppressed } = promptRoleEvidence(graph2, objectInfo);
-  const bindings = activePromptBindings(graph2, roles);
-  const values = { ...overrides2 };
-  for (const key2 of requested) {
-    const candidates = bindings.get(key2);
-    const storedAlias = specs2.find((spec) => spec.key === key2) ?? (key2 === "prompt" ? specs2.find((spec) => spec.key === "positive_prompt") : void 0);
-    if (!candidates?.length) {
-      if (scopedToOutput) throw Error("\u6240\u9009\u8F93\u51FA\u6CA1\u6709\u53EF\u786E\u8BA4\u7684\u5BF9\u5E94\u63D0\u793A\u8BCD\u8F93\u5165\u3002\u8BF7\u6838\u5BF9\u8FDE\u7EBF\uFF0C\u6216\u4F7F\u7528\u786E\u5207\u7684\u8282\u70B9 ID.\u8F93\u5165\u540D\u3002");
-      const fallback = storedAlias ?? (key2 === "prompt" ? specs2.find((spec) => spec.kind === "positive_prompt") : void 0);
-      const expectedRole = key2.startsWith("negative_") ? "negative" : "positive";
-      const traced = fallback && roles.get(fallback.nodeId);
-      if (fallback && (outputReachable && !outputReachable.has(fallback.nodeId) || suppressed.has(fallback.nodeId) && !traced?.size || traced?.size && !traced.has(expectedRole)))
-        throw Error("\u63D0\u793A\u8BCD\u522B\u540D\u672A\u6307\u5411\u4F5C\u7528\u4E8E\u8F93\u51FA\u7684\u5BF9\u5E94\u63D0\u793A\u8BCD\u8F93\u5165\u3002\u8BF7\u6838\u5BF9\u8FDE\u7EBF\uFF0C\u6216\u4F7F\u7528\u786E\u5207\u7684\u8282\u70B9 ID.\u8F93\u5165\u540D\u3002");
-      continue;
-    }
-    if (candidates.length !== 1)
-      throw Error("\u63D0\u793A\u8BCD\u522B\u540D\u5BF9\u5E94\u4E0D\u552F\u4E00\u7684\u6D3B\u52A8\u8F93\u5165\uFF0C\u8BF7\u4F7F\u7528\u786E\u5207\u7684\u8282\u70B9 ID.\u8F93\u5165\u540D\u3002");
-    const target = candidates[0];
-    const matches = (spec) => spec.nodeId === target.nodeId && spec.inputName === target.inputName;
-    if (storedAlias && !matches(storedAlias))
-      throw Error("\u4FDD\u5B58\u7684\u63D0\u793A\u8BCD\u522B\u540D\u4E0E\u5B9E\u9645\u8FDE\u7EBF\u4E0D\u7B26\u3002\u8BF7\u4F7F\u7528\u786E\u5207\u7684\u8282\u70B9 ID.\u8F93\u5165\u540D\uFF0C\u6216\u91CD\u65B0\u5BFC\u5165\u540E\u6838\u5BF9\u53C2\u6570\u3002");
-    const exact = storedAlias ?? specs2.find(matches);
-    if (!exact)
-      throw Error("\u5DF2\u4FDD\u5B58\u7684\u53C2\u6570\u6CA1\u6709\u5217\u51FA\u8BE5\u63D0\u793A\u8BCD\u8F93\u5165\u3002\u8BF7\u4F7F\u7528\u786E\u5207\u7684\u8282\u70B9 ID.\u8F93\u5165\u540D\uFF0C\u6216\u91CD\u65B0\u5BFC\u5165\u540E\u6838\u5BF9\u53C2\u6570\u3002");
-    if (exact.key === key2) continue;
-    if (Object.hasOwn(values, exact.key) && values[exact.key] !== values[key2])
-      throw Error(target.shared ? "\u6B64\u5DE5\u4F5C\u6D41\u7684\u6B63\u53CD\u63D0\u793A\u8BCD\u8FDE\u63A5\u540C\u4E00\u6587\u672C\u8F93\u5165\uFF0C\u4E0D\u80FD\u5355\u72EC\u8986\u76D6\u4E0D\u540C\u503C\u3002" : "\u540C\u4E00\u63D0\u793A\u8BCD\u8F93\u5165\u6307\u5B9A\u4E86\u51B2\u7A81\u7684\u503C\u3002\u8BF7\u53EA\u4F7F\u7528\u4E00\u4E2A\u53C2\u6570\u952E\u3002");
-    values[exact.key] = values[key2];
-    delete values[key2];
-  }
-  return values;
-}
-function extractWorkflowParams(apiPrompt, objectInfo) {
-  const params = [];
-  const loadArea = [];
-  const { roles, outputReachable, suppressed } = promptRoleEvidence(apiPrompt, objectInfo);
-  const promptBindings = activePromptBindings(apiPrompt, roles);
-  let imgIdx = 0;
-  let vidIdx = 0;
-  let audIdx = 0;
-  const usedKeys = /* @__PURE__ */ new Set();
-  const claimKey = (preferred, nodeId, inputName, qualifiedOnly = false) => {
-    if (!qualifiedOnly && !usedKeys.has(preferred)) {
-      usedKeys.add(preferred);
-      return preferred;
-    }
-    const base = `node_${nodeId}_${inputName}`;
-    let qualified2 = base;
-    for (let n = 2; usedKeys.has(qualified2); n++) qualified2 = `${base}_${n}`;
-    usedKeys.add(qualified2);
-    return qualified2;
-  };
-  for (const [nodeId, node2] of Object.entries(apiPrompt)) {
-    if (!node2 || typeof node2 !== "object") continue;
-    const classType = String(node2.class_type || "");
-    const title = typeof node2._meta?.title === "string" ? node2._meta.title : void 0;
-    const inputs = node2.inputs || {};
-    const samplingSeed = "sampling_mode.seed";
-    if (isTextSamplingSeed(classType, samplingSeed, inputs) && seedInteger(inputs[samplingSeed]) !== void 0) {
-      params.push({
-        key: claimKey("text_sampling_seed", nodeId, samplingSeed),
-        label: "Text Sampling Seed",
-        labelZh: "\u6587\u672C\u91C7\u6837\u79CD\u5B50 (Seed)",
-        kind: "seed",
-        valueType: "integer",
-        nodeId,
-        nodeType: classType,
-        nodeTitle: title,
-        inputName: samplingSeed,
-        defaultValue: inputs[samplingSeed],
-        currentValue: inputs[samplingSeed]
-      });
-    }
-    if (classType === "FluxGuidance" && typeof inputs.guidance === "number") {
-      params.push({
-        key: claimKey("guidance", nodeId, "guidance"),
-        label: "Flux Guidance",
-        labelZh: "\u5F15\u5BFC\u7CFB\u6570 (Flux Guidance)",
-        kind: "cfg",
-        valueType: "number",
-        nodeId,
-        nodeType: classType,
-        nodeTitle: title,
-        inputName: "guidance",
-        defaultValue: inputs.guidance,
-        currentValue: inputs.guidance,
-        min: 0,
-        max: 30,
-        step: 0.5
-      });
-    }
-    const role = roles.get(nodeId);
-    const linkedPrompt = !!role && primitiveTextNodes.has(classType);
-    if (linkedPrompt || textNodes.has(classType) || typeof inputs.text === "string" && /CLIPTextEncode/i.test(classType)) {
-      const titleLower = (title || "").toLowerCase();
-      const isNegative = role?.has("negative") ?? (/(?:^|[^a-z0-9])neg(?:ative)?(?:$|[^a-z0-9])/.test(titleLower) || titleLower.includes("\u8D1F") || titleLower.includes("\u53CD\u5411"));
-      const kind = isNegative ? "negative_prompt" : "positive_prompt";
-      const textFields = linkedPrompt ? ["value"] : conditioningTextFields(classType);
-      for (const field2 of textFields) {
-        if (typeof inputs[field2] !== "string") continue;
-        const preferred = promptKey(isNegative, linkedPrompt ? "text" : field2);
-        params.push({
-          key: claimKey(preferred, nodeId, field2, outputReachable !== void 0 && !outputReachable.has(nodeId) || suppressed.has(nodeId) && !role || (promptBindings.get(preferred)?.length ?? 0) > (role ? 1 : 0)),
-          label: `${role?.size === 2 ? "Shared Positive/Negative" : isNegative ? "Negative" : "Positive"} Prompt (${field2})`,
-          labelZh: role?.size === 2 ? "\u6B63\u53CD\u5171\u7528\u63D0\u793A\u8BCD" : isNegative ? "\u53CD\u5411\u63D0\u793A\u8BCD" : "\u6B63\u5411\u63D0\u793A\u8BCD",
-          kind,
-          valueType: "string",
-          nodeId,
-          nodeType: classType,
-          nodeTitle: title,
-          inputName: field2,
-          defaultValue: inputs[field2],
-          currentValue: inputs[field2]
-        });
-      }
-      if (!linkedPrompt && typeof inputs.guidance === "number") {
-        params.push({
-          key: claimKey("guidance", nodeId, "guidance"),
-          label: "Guidance",
-          labelZh: "\u5F15\u5BFC\u7CFB\u6570 (Guidance)",
-          kind: "cfg",
-          valueType: "number",
-          nodeId,
-          nodeType: classType,
-          nodeTitle: title,
-          inputName: "guidance",
-          defaultValue: inputs.guidance,
-          currentValue: inputs.guidance,
-          min: 0,
-          max: 30,
-          step: 0.5
-        });
-      }
-      continue;
-    }
-    if (SAMPLER_NODE_TYPES.has(classType) || classType === "RandomNoise" || classType === "BasicScheduler" || classType === "CFGGuider") {
-      const specEntries = [
-        { inputName: "seed", preferred: "seed", label: "Seed", labelZh: "\u968F\u673A\u79CD\u5B50 (Seed)", kind: "seed", valueType: "integer", min: -1 },
-        { inputName: "noise_seed", preferred: "seed", label: "Noise Seed", labelZh: "\u968F\u673A\u79CD\u5B50 (Seed)", kind: "seed", valueType: "integer", min: -1 },
-        { inputName: "steps", preferred: "steps", label: "Steps", labelZh: "\u91C7\u6837\u6B65\u6570 (Steps)", kind: "steps", valueType: "integer", min: 1, max: 200, step: 1 },
-        { inputName: "cfg", preferred: "cfg", label: "CFG Scale", labelZh: "\u63D0\u793A\u8BCD\u5F15\u5BFC (CFG)", kind: "cfg", valueType: "number", min: 0, max: 30, step: 0.5 },
-        { inputName: "cfg_conds", preferred: "cfg_conds", label: "CFG Conds", labelZh: "\u4E3B\u5F15\u5BFC\u5F3A\u5EA6 (CFG Conds)", kind: "cfg", valueType: "number", min: 0, max: 100, step: 0.5 },
-        { inputName: "cfg_cond2_negative", preferred: "cfg_cond2_negative", label: "CFG Negative", labelZh: "\u6B21\u5F15\u5BFC\u5F3A\u5EA6 (CFG Neg)", kind: "cfg", valueType: "number", min: 0, max: 100, step: 0.5 },
-        { inputName: "style", preferred: "style", label: "Guider Style", labelZh: "\u5F15\u5BFC\u98CE\u683C (Style)", kind: "string", valueType: "string" },
-        { inputName: "guidance", preferred: "guidance", label: "Guidance", labelZh: "Flux \u5F15\u5BFC\u5F3A\u5EA6 (Guidance)", kind: "cfg", valueType: "number", min: 0, max: 100, step: 0.5 },
-        { inputName: "sampler_name", preferred: "sampler", label: "Sampler", labelZh: "\u91C7\u6837\u5668", kind: "sampler", valueType: "string" },
-        { inputName: "scheduler", preferred: "scheduler", label: "Scheduler", labelZh: "\u8C03\u5EA6\u5668", kind: "scheduler", valueType: "string" },
-        { inputName: "denoise", preferred: "denoise", label: "Denoise", labelZh: "\u91CD\u7ED8\u5E45\u5EA6 (Denoise)", kind: "denoise", valueType: "number", min: 0, max: 1, step: 0.05 },
-        { inputName: "start_at_step", preferred: "start_at_step", label: "Start Step", labelZh: "\u8D77\u59CB\u6B65\u6570", kind: "number", valueType: "integer", min: 0, max: 1e4, step: 1 },
-        { inputName: "end_at_step", preferred: "end_at_step", label: "End Step", labelZh: "\u7ED3\u675F\u6B65\u6570", kind: "number", valueType: "integer", min: 1, max: 1e4, step: 1 },
-        { inputName: "max_shift", preferred: "max_shift", label: "Max Shift", labelZh: "\u6700\u5927\u504F\u79FB (Max Shift)", kind: "number", valueType: "number", min: 0, max: 100, step: 0.01 },
-        { inputName: "base_shift", preferred: "base_shift", label: "Base Shift", labelZh: "\u57FA\u7840\u504F\u79FB (Base Shift)", kind: "number", valueType: "number", min: 0, max: 100, step: 0.01 },
-        { inputName: "shift", preferred: "shift", label: "Shift", labelZh: "\u65F6\u95F4\u6B65\u504F\u79FB (Shift)", kind: "number", valueType: "number", min: 0, max: 100, step: 0.1 },
-        { inputName: "stretch", preferred: "stretch", label: "Stretch", labelZh: "LTXV \u62C9\u4F38", kind: "boolean", valueType: "boolean" },
-        { inputName: "terminal", preferred: "terminal", label: "Terminal", labelZh: "\u7EC8\u6B62\u6B65\u957F (Terminal)", kind: "number", valueType: "number", min: 0, max: 1, step: 0.01 },
-        { inputName: "sampling", preferred: "sampling", label: "Sampling Mode", labelZh: "\u91C7\u6837\u6A21\u5F0F", kind: "string", valueType: "string" },
-        { inputName: "zsnr", preferred: "zsnr", label: "Zero SNR", labelZh: "\u96F6\u7EC8\u7AEF\u4FE1\u566A\u6BD4 (ZSNR)", kind: "boolean", valueType: "boolean" },
-        { inputName: "add_noise", preferred: "add_noise", label: "Add Noise", labelZh: "\u6DFB\u52A0\u566A\u58F0", kind: "string", valueType: "string" },
-        { inputName: "return_with_leftover_noise", preferred: "return_with_leftover_noise", label: "Return Leftover Noise", labelZh: "\u4FDD\u7559\u5269\u4F59\u566A\u58F0", kind: "string", valueType: "string" }
-      ];
-      for (const spec of specEntries) {
-        const val = inputs[spec.inputName];
-        if (val === void 0 || Array.isArray(val)) continue;
-        const valueType = spec.inputName === "add_noise" && typeof val === "boolean" ? "boolean" : spec.valueType;
-        params.push({
-          key: claimKey(spec.preferred, nodeId, spec.inputName),
-          label: spec.label,
-          labelZh: spec.labelZh,
-          kind: spec.kind,
-          valueType,
-          nodeId,
-          nodeType: classType,
-          nodeTitle: title,
-          inputName: spec.inputName,
-          defaultValue: val,
-          currentValue: val,
-          min: spec.min,
-          max: spec.max,
-          step: spec.step
-        });
-      }
-    }
-    if (/Latent|Wan|ImageScale|ImageCrop|EmptyImage/i.test(classType) || typeof inputs.width === "number" || typeof inputs.height === "number" || typeof inputs.length === "number") {
-      for (const dim of [
-        { name: "width", key: "width", label: "Width", labelZh: "\u5BBD\u5EA6 (Width)", kind: "width", min: 64, max: 8192, step: 8 },
-        { name: "height", key: "height", label: "Height", labelZh: "\u9AD8\u5EA6 (Height)", kind: "height", min: 64, max: 8192, step: 8 },
-        { name: "batch_size", key: "batch_size", label: "Batch Size", labelZh: "\u751F\u6210\u6279\u6B21 (Batch Size)", kind: "batch_size", min: 1, max: 64, step: 1 },
-        { name: "length", key: "frames", label: "Frames", labelZh: "\u89C6\u9891\u5E27\u6570 (Length)", kind: "frames", min: 1, max: 4096, step: 1 }
-      ]) {
-        const val = inputs[dim.name];
-        if (typeof val !== "number") continue;
-        params.push({
-          key: claimKey(dim.key, nodeId, dim.name),
-          label: dim.label,
-          labelZh: dim.labelZh,
-          kind: dim.kind,
-          valueType: "integer",
-          nodeId,
-          nodeType: classType,
-          nodeTitle: title,
-          inputName: dim.name,
-          defaultValue: val,
-          currentValue: val,
-          min: dim.min,
-          max: dim.max,
-          step: dim.step
-        });
-      }
-      if (typeof inputs.scale_by === "number") {
-        params.push({
-          key: claimKey("scale_by", nodeId, "scale_by"),
-          label: "Scale Factor",
-          labelZh: "\u7F29\u653E\u500D\u7387",
-          kind: "number",
-          valueType: "number",
-          nodeId,
-          nodeType: classType,
-          nodeTitle: title,
-          inputName: "scale_by",
-          defaultValue: inputs.scale_by,
-          currentValue: inputs.scale_by,
-          min: 0.01,
-          max: 16,
-          step: 0.1
-        });
-      }
-    }
-    if (/Tiled/i.test(classType)) {
-      for (const [field2, pref, label, labelZh, min, max2] of [
-        ["tile_size", "tile_size", "Tile Size", "\u5206\u5757\u5927\u5C0F", 64, 4096],
-        ["overlap", "tile_overlap", "Tile Overlap", "\u5206\u5757\u91CD\u53E0", 0, 1024],
-        ["temporal_size", "temporal_size", "Temporal Tile Size", "\u65F6\u5E8F\u5206\u5757\u5927\u5C0F", 8, 512],
-        ["temporal_overlap", "temporal_overlap", "Temporal Overlap", "\u65F6\u5E8F\u91CD\u53E0", 0, 256]
-      ]) {
-        if (typeof inputs[field2] === "number") {
-          params.push({
-            key: claimKey(pref, nodeId, field2),
-            label,
-            labelZh,
-            kind: "number",
-            valueType: "integer",
-            nodeId,
-            nodeType: classType,
-            nodeTitle: title,
-            inputName: field2,
-            defaultValue: inputs[field2],
-            currentValue: inputs[field2],
-            min,
-            max: max2,
-            step: 8
-          });
-        }
-      }
-    }
-    if (/Audio/i.test(classType)) {
-      for (const [field2, pref, label, labelZh, vt, min, max2] of [
-        ["duration", "duration", "Audio Duration", "\u97F3\u9891\u65F6\u957F (\u79D2)", "number", 0.01, 600],
-        ["seconds", "duration", "Audio Duration", "\u97F3\u9891\u65F6\u957F (\u79D2)", "number", 0.01, 600],
-        ["sample_rate", "sample_rate", "Sample Rate", "\u91C7\u6837\u7387", "integer", 1e3, 192e3],
-        ["channels", "channels", "Channels", "\u58F0\u9053\u6570", "integer", 1, 8],
-        ["seconds_start", "seconds_start", "Start Seconds", "\u8D77\u59CB\u65F6\u95F4 (\u79D2)", "number", 0, 600],
-        ["seconds_total", "seconds_total", "Total Seconds", "\u603B\u65F6\u957F (\u79D2)", "number", 0.01, 600]
-      ]) {
-        if (typeof inputs[field2] === "number") {
-          params.push({
-            key: claimKey(pref, nodeId, field2),
-            label,
-            labelZh,
-            kind: "number",
-            valueType: vt,
-            nodeId,
-            nodeType: classType,
-            nodeTitle: title,
-            inputName: field2,
-            defaultValue: inputs[field2],
-            currentValue: inputs[field2],
-            min,
-            max: max2
-          });
-        }
-      }
-    }
-    for (const [inName, val] of Object.entries(inputs)) {
-      if (typeof val !== "string" || Array.isArray(val)) continue;
-      if (inName === "ckpt_name" || inName === "unet_name" || inName === "diffusion_model") {
-        params.push({
-          key: claimKey("model", nodeId, inName),
-          label: `Model (${inName})`,
-          labelZh: "\u57FA\u7840\u6A21\u578B",
-          kind: "model",
-          valueType: "string",
-          nodeId,
-          nodeType: classType,
-          nodeTitle: title,
-          inputName: inName,
-          defaultValue: val,
-          currentValue: val
-        });
-      } else if (inName === "vae_name") {
-        params.push({
-          key: claimKey("vae", nodeId, inName),
-          label: "VAE",
-          labelZh: "VAE \u6A21\u578B",
-          kind: "vae",
-          valueType: "string",
-          nodeId,
-          nodeType: classType,
-          nodeTitle: title,
-          inputName: inName,
-          defaultValue: val,
-          currentValue: val
-        });
-      } else if (inName === "lora_name") {
-        params.push({
-          key: claimKey("lora", nodeId, inName),
-          label: "LoRA",
-          labelZh: "LoRA \u6A21\u578B",
-          kind: "lora",
-          valueType: "string",
-          nodeId,
-          nodeType: classType,
-          nodeTitle: title,
-          inputName: inName,
-          defaultValue: val,
-          currentValue: val
-        });
-      } else if (inName === "control_net_name") {
-        params.push({
-          key: claimKey("controlnet", nodeId, inName),
-          label: "ControlNet Model",
-          labelZh: "ControlNet \u6A21\u578B",
-          kind: "model",
-          valueType: "string",
-          nodeId,
-          nodeType: classType,
-          nodeTitle: title,
-          inputName: inName,
-          defaultValue: val,
-          currentValue: val
-        });
-      } else if (inName === "model_name" && /Upscale|ModelPatch|Controlnet/i.test(classType)) {
-        params.push({
-          key: claimKey(/Upscale/i.test(classType) ? "upscale_model" : "model_patch", nodeId, inName),
-          label: /Upscale/i.test(classType) ? "Upscale Model" : "Model Patch",
-          labelZh: /Upscale/i.test(classType) ? "\u8D85\u5206\u653E\u5927\u6A21\u578B" : "\u6A21\u578B\u8865\u4E01",
-          kind: "model",
-          valueType: "string",
-          nodeId,
-          nodeType: classType,
-          nodeTitle: title,
-          inputName: inName,
-          defaultValue: val,
-          currentValue: val
-        });
-      } else if (["clip_name", "clip_name1", "clip_name2", "clip_name3", "clip_name4"].includes(inName)) {
-        params.push({
-          key: claimKey(inName, nodeId, inName),
-          label: `CLIP (${inName})`,
-          labelZh: classType === "CLIPVisionLoader" ? "\u89C6\u89C9\u7F16\u7801\u5668" : "\u6587\u672C\u7F16\u7801\u5668",
-          kind: "model",
-          valueType: "string",
-          nodeId,
-          nodeType: classType,
-          nodeTitle: title,
-          inputName: inName,
-          defaultValue: val,
-          currentValue: val
-        });
-      } else if (["audio_encoder_name", "style_model_name", "gligen_name", "hypernetwork_name", "photomaker_model_name", "ipadapter_file"].includes(inName)) {
-        const shortPref = inName.replace(/_name$|_file$/, "");
-        params.push({
-          key: claimKey(shortPref, nodeId, inName),
-          label: `Model (${inName})`,
-          labelZh: inName === "audio_encoder_name" ? "\u97F3\u9891\u7F16\u7801\u5668" : `\u9644\u52A0\u6A21\u578B (${shortPref})`,
-          kind: "model",
-          valueType: "string",
-          nodeId,
-          nodeType: classType,
-          nodeTitle: title,
-          inputName: inName,
-          defaultValue: val,
-          currentValue: val
-        });
-      }
-    }
-    if (classType === "CLIPSetLastLayer" && typeof inputs.stop_at_clip_layer === "number") {
-      params.push({
-        key: claimKey("stop_at_clip_layer", nodeId, "stop_at_clip_layer"),
-        label: "CLIP Stop At Layer",
-        labelZh: "CLIP \u622A\u65AD\u5C42\u6570",
-        kind: "number",
-        valueType: "integer",
-        nodeId,
-        nodeType: classType,
-        nodeTitle: title,
-        inputName: "stop_at_clip_layer",
-        defaultValue: inputs.stop_at_clip_layer,
-        currentValue: inputs.stop_at_clip_layer,
-        min: -24,
-        max: -1,
-        step: 1
-      });
-    }
-    if (/^Primitive(?:Int|Float|String|StringMultiline|Boolean)$/i.test(classType) && inputs.value !== void 0 && !Array.isArray(inputs.value)) {
-      const val = inputs.value;
-      if (typeof val === "string" || typeof val === "number" || typeof val === "boolean") {
-        const vt = typeof val === "boolean" ? "boolean" : typeof val === "string" ? "string" : classType === "PrimitiveInt" ? "integer" : "number";
-        params.push({
-          key: claimKey("primitive_value", nodeId, "value"),
-          label: title || `${classType} #${nodeId}`,
-          labelZh: title || `\u5168\u5C40\u53C2\u6570 #${nodeId}`,
-          kind: vt === "boolean" ? "boolean" : vt === "string" ? "string" : "number",
-          valueType: vt,
-          nodeId,
-          nodeType: classType,
-          nodeTitle: title,
-          inputName: "value",
-          defaultValue: val,
-          currentValue: val
-        });
-      }
-    }
-    if (/LoraLoader/i.test(classType)) {
-      for (const [field2, pref, label, labelZh] of [
-        ["strength_model", "lora_strength_model", "LoRA Model Strength", "LoRA \u6A21\u578B\u6743\u91CD"],
-        ["strength_clip", "lora_strength_clip", "LoRA CLIP Strength", "LoRA CLIP \u6743\u91CD"]
-      ]) {
-        if (typeof inputs[field2] === "number") {
-          params.push({
-            key: claimKey(pref, nodeId, field2),
-            label,
-            labelZh,
-            kind: "number",
-            valueType: "number",
-            nodeId,
-            nodeType: classType,
-            nodeTitle: title,
-            inputName: field2,
-            defaultValue: inputs[field2],
-            currentValue: inputs[field2],
-            min: -10,
-            max: 10,
-            step: 0.05
-          });
-        }
-      }
-    }
-    if (/ControlNetApply/i.test(classType)) {
-      for (const [field2, pref, label, labelZh, maxVal] of [
-        ["strength", "controlnet_strength", "ControlNet Strength", "ControlNet \u5F3A\u5EA6", 2],
-        ["start_percent", "controlnet_start", "ControlNet Start", "ControlNet \u8D77\u59CB\u6BD4\u4F8B", 1],
-        ["end_percent", "controlnet_end", "ControlNet End", "ControlNet \u7ED3\u675F\u6BD4\u4F8B", 1]
-      ]) {
-        if (typeof inputs[field2] === "number") {
-          params.push({
-            key: claimKey(pref, nodeId, field2),
-            label,
-            labelZh,
-            kind: "number",
-            valueType: "number",
-            nodeId,
-            nodeType: classType,
-            nodeTitle: title,
-            inputName: field2,
-            defaultValue: inputs[field2],
-            currentValue: inputs[field2],
-            min: 0,
-            max: maxVal,
-            step: 0.05
-          });
-        }
-      }
-    }
-    for (const rule of MEDIA_LOAD_NODES) {
-      if (!rule.types.test(classType)) continue;
-      const preferredInput = classType === "LoadVideo" ? "file" : rule.inputName;
-      const actualInput = Object.hasOwn(inputs, preferredInput) ? preferredInput : Object.keys(inputs).find((k) => ["image", "video", "audio", "file"].includes(k)) || preferredInput;
-      const val = inputs[actualInput];
-      if (Array.isArray(val)) continue;
-      let slotId = "";
-      if (rule.mediaType === "image") {
-        imgIdx += 1;
-        slotId = `image_${imgIdx}`;
-      } else if (rule.mediaType === "video") {
-        vidIdx += 1;
-        slotId = `video_${vidIdx}`;
-      } else {
-        audIdx += 1;
-        slotId = `audio_${audIdx}`;
-      }
-      const filename = typeof val === "string" ? val : void 0;
-      loadArea.push({
-        slotId,
-        mediaType: rule.mediaType,
-        label: title || `${rule.labelZh} (${slotId})`,
-        nodeId,
-        nodeType: classType,
-        inputName: actualInput,
-        filename
-      });
-      params.push({
-        key: claimKey(slotId, nodeId, actualInput),
-        label: title || `${rule.mediaType} (${slotId})`,
-        labelZh: `${rule.labelZh} (${slotId})`,
-        kind: rule.mediaType,
-        valueType: "string",
-        nodeId,
-        nodeType: classType,
-        nodeTitle: title,
-        inputName: actualInput,
-        defaultValue: filename || "",
-        currentValue: filename || "",
-        loadAreaSlot: slotId
-      });
-      break;
-    }
-    if (typeof inputs.frame_rate === "number" || typeof inputs.fps === "number") {
-      const fpsField = typeof inputs.frame_rate === "number" ? "frame_rate" : "fps";
-      params.push({
-        key: claimKey("fps", nodeId, fpsField),
-        label: "FPS",
-        labelZh: "\u5E27\u7387 (FPS)",
-        kind: "fps",
-        valueType: "number",
-        nodeId,
-        nodeType: classType,
-        nodeTitle: title,
-        inputName: fpsField,
-        defaultValue: inputs[fpsField],
-        currentValue: inputs[fpsField],
-        min: 1,
-        max: 120,
-        step: 1
-      });
-    }
-    if (/SaveVideo|VHS_VideoCombine|SaveWEBM|SaveAnimatedPNG|SaveAnimatedWEBP/i.test(classType)) {
-      if (typeof inputs.crf === "number") {
-        params.push({
-          key: claimKey("crf", nodeId, "crf"),
-          label: "CRF Quality",
-          labelZh: "\u89C6\u9891\u753B\u8D28 (CRF)",
-          kind: "number",
-          valueType: "number",
-          nodeId,
-          nodeType: classType,
-          nodeTitle: title,
-          inputName: "crf",
-          defaultValue: inputs.crf,
-          currentValue: inputs.crf,
-          min: 0,
-          max: 63,
-          step: 1
-        });
-      }
-      if (typeof inputs.format === "string" && !Array.isArray(inputs.format)) {
-        params.push({
-          key: claimKey("video_format", nodeId, "format"),
-          label: "Format",
-          labelZh: "\u8F93\u51FA\u683C\u5F0F",
-          kind: "string",
-          valueType: "string",
-          nodeId,
-          nodeType: classType,
-          nodeTitle: title,
-          inputName: "format",
-          defaultValue: inputs.format,
-          currentValue: inputs.format
-        });
-      }
-      if (typeof inputs.codec === "string" && !Array.isArray(inputs.codec)) {
-        params.push({
-          key: claimKey("video_codec", nodeId, "codec"),
-          label: "Codec",
-          labelZh: "\u89C6\u9891\u7F16\u7801",
-          kind: "string",
-          valueType: "string",
-          nodeId,
-          nodeType: classType,
-          nodeTitle: title,
-          inputName: "codec",
-          defaultValue: inputs.codec,
-          currentValue: inputs.codec
-        });
-      }
-      if (typeof inputs.lossless === "boolean") {
-        params.push({
-          key: claimKey("lossless", nodeId, "lossless"),
-          label: "Lossless",
-          labelZh: "\u65E0\u635F\u538B\u7F29",
-          kind: "boolean",
-          valueType: "boolean",
-          nodeId,
-          nodeType: classType,
-          nodeTitle: title,
-          inputName: "lossless",
-          defaultValue: inputs.lossless,
-          currentValue: inputs.lossless
-        });
-      }
-      for (const [k, v] of Object.entries(inputs)) {
-        if (!/^format\.(?:codec(?:\.encoding(?:\.crf)?)?|quality)$/.test(k) || Array.isArray(v)) continue;
-        if (typeof v === "number") {
-          params.push({
-            key: claimKey("crf", nodeId, k),
-            label: `Video ${k}`,
-            labelZh: `\u7F16\u7801\u53C2\u6570 (${k})`,
-            kind: "number",
-            valueType: "number",
-            nodeId,
-            nodeType: classType,
-            nodeTitle: title,
-            inputName: k,
-            defaultValue: v,
-            currentValue: v,
-            min: 0,
-            max: 63,
-            step: 1
-          });
-        } else if (typeof v === "string") {
-          const last = k.split(".").at(-1) || k;
-          params.push({
-            key: claimKey(last === "codec" ? "video_codec" : last, nodeId, k),
-            label: `Video ${k}`,
-            labelZh: last === "codec" ? "\u89C6\u9891\u7F16\u7801" : `\u683C\u5F0F\u9009\u9879 (${k})`,
-            kind: "string",
-            valueType: "string",
-            nodeId,
-            nodeType: classType,
-            nodeTitle: title,
-            inputName: k,
-            defaultValue: v,
-            currentValue: v
-          });
-        }
-      }
-    }
-    if (/Audio/i.test(classType)) {
-      for (const [k, v] of Object.entries(inputs)) {
-        if (!["format", "quality", "format.quality"].includes(k) || typeof v !== "string" || Array.isArray(v)) continue;
-        params.push({
-          key: claimKey(k === "format" ? "audio_format" : "audio_quality", nodeId, k),
-          label: `Audio ${k}`,
-          labelZh: k === "format" ? "\u97F3\u9891\u683C\u5F0F" : "\u97F3\u9891\u97F3\u8D28",
-          kind: "string",
-          valueType: "string",
-          nodeId,
-          nodeType: classType,
-          nodeTitle: title,
-          inputName: k,
-          defaultValue: v,
-          currentValue: v
-        });
-      }
-    }
-    if (typeof inputs.filename_prefix === "string" && /Save/i.test(classType)) {
-      params.push({
-        key: claimKey("filename_prefix", nodeId, "filename_prefix"),
-        label: "Filename Prefix",
-        labelZh: "\u8F93\u51FA\u6587\u4EF6\u540D\u524D\u7F00",
-        kind: "string",
-        valueType: "string",
-        nodeId,
-        nodeType: classType,
-        nodeTitle: title,
-        inputName: "filename_prefix",
-        defaultValue: inputs.filename_prefix,
-        currentValue: inputs.filename_prefix
-      });
-    }
-  }
-  return { params, loadArea };
-}
-function resolveChoicesFromObjectInfoSpec(spec) {
-  if (!Array.isArray(spec) || spec.length === 0) return void 0;
-  if (Array.isArray(spec[0])) {
-    return spec[0].slice(0, 500).map((v) => String(v));
-  }
-  const typeStr = String(spec[0] || "").toUpperCase();
-  const opts = spec[1];
-  if (typeStr === "COMBO" && opts && typeof opts === "object" && Array.isArray(opts.options)) {
-    return opts.options.slice(0, 500).map((v) => String(v));
-  }
-  if (typeStr === DYNAMIC_COMBO_V3)
-    return dynamicComboChoiceSlots(spec)?.filter((value) => value !== void 0).slice(0, 500);
-  return void 0;
-}
-function enrichWorkflowParamsLive(params, objectInfo, apiPrompt) {
-  if (!objectInfo) return params;
-  const lookup = parameterInputLookup(params, objectInfo, apiPrompt);
-  return params.map((param) => {
-    const { spec, dynamicPath } = lookup(param);
-    if (!Array.isArray(spec) && !dynamicPath) return param;
-    if (dynamicPath) {
-      const { choices: _choices, min: _min, max: _max, step: _step, ...rest } = param;
-      param = rest;
-    }
-    if (!Array.isArray(spec)) return param;
-    const choices = resolveChoicesFromObjectInfoSpec(spec);
-    const enriched = { ...param };
-    if (spec[0] === DYNAMIC_COMBO_V3) enriched.dynamicSelector = true;
-    else delete enriched.dynamicSelector;
-    if (choices) enriched.choices = choices;
-    else delete enriched.choices;
-    const options2 = spec[1];
-    for (const bound of ["min", "max", "step"]) {
-      const v = options2?.[bound];
-      if (typeof v === "number" && Number.isFinite(v) && (param.kind !== "seed" || Number.isSafeInteger(v)))
-        enriched[bound] = v;
-    }
-    return enriched;
-  });
-}
-function extractWorkflowTopology(apiPrompt, options2 = {}) {
-  const offset = typeof options2.offset === "number" && Number.isFinite(options2.offset) && options2.offset > 0 ? Math.floor(options2.offset) : 0;
-  const limit = typeof options2.limit === "number" && Number.isFinite(options2.limit) && options2.limit > 0 ? Math.min(200, Math.floor(options2.limit)) : 200;
-  const filter = options2.classFilter?.trim().toLowerCase();
-  return Object.entries(apiPrompt || {}).filter(([, n]) => {
-    if (!n || typeof n !== "object") return false;
-    if (filter && !String(n.class_type || "").toLowerCase().includes(filter)) return false;
-    return true;
-  }).slice(offset, offset + limit).map(([id2, node2]) => {
-    const inputs = {};
-    for (const [k, v] of Object.entries(node2.inputs || {})) {
-      if (isApiLink(v)) {
-        inputs[k] = { type: "link", fromNodeId: v[0], fromSlot: v[1] };
-      } else if (Array.isArray(v)) {
-        inputs[k] = { type: "invalid_link" };
-      } else if (typeof v === "string") {
-        inputs[k] = { type: "value", value: v.length > 200 ? `${v.slice(0, 200)}\u2026` : v };
-      } else if (typeof v === "number" || typeof v === "boolean") {
-        inputs[k] = { type: "value", value: v };
-      }
-    }
-    return {
-      id: id2,
-      classType: String(node2.class_type || ""),
-      ...typeof node2._meta?.title === "string" ? { title: node2._meta.title } : {},
-      inputs
-    };
-  });
-}
-var randomSeedRequest = Symbol("random Seed request");
-function normalizeSeed(value) {
-  if (value === -1 || value === "-1" || value === "random") return randomSeedRequest;
-  const integer2 = seedInteger(value);
-  if (integer2 === void 0) throw Error("Seed \u987B\u4E3A\u7CBE\u786E\u7684\u65E0\u7B26\u53F7 64 \u4F4D\u6574\u6570\u3002\u6574\u6570\u8F83\u5927\u65F6\uFF0C\u8BF7\u7528\u5341\u8FDB\u5236\u5B57\u7B26\u4E32\u3002");
-  return seedValue(integer2);
-}
-function generateRandomSeed() {
-  return randomInt(1, 2147483647);
-}
-function applyWorkflowParams(baseApiPrompt, paramSpecs, overrides2 = {}, options2 = {}) {
-  const prompt = structuredClone(baseApiPrompt);
-  const resolvedParams = {};
-  const specByKey = new Map(paramSpecs.map((s) => [s.key, s]));
-  const locationKey = (nodeId, inputName) => JSON.stringify([nodeId, inputName]);
-  const specsByLocation = /* @__PURE__ */ new Map();
-  for (const spec of paramSpecs) {
-    const inputs = prompt[spec.nodeId]?.inputs;
-    const present = inputs && Object.hasOwn(inputs, spec.inputName);
-    const val = present ? inputs[spec.inputName] : spec.loadAreaSlot ? spec.currentValue ?? spec.defaultValue : void 0;
-    if (val !== void 0) resolvedParams[spec.key] = val;
-    const location2 = locationKey(spec.nodeId, spec.inputName);
-    const related = specsByLocation.get(location2) ?? [];
-    related.push(spec);
-    specsByLocation.set(location2, related);
-  }
-  const pending = /* @__PURE__ */ new Map();
-  const roleGraph = options2.promptRoleGraph ?? baseApiPrompt;
-  for (const layer of [overrides2, ...options2.additionalOverrideLayers ?? []]) {
-    const writes = /* @__PURE__ */ new Map();
-    for (const [rawKey, rawVal] of Object.entries(resolvePromptAliases(roleGraph, paramSpecs, layer, options2.promptRoleCatalog, options2.promptRoleGraph !== void 0))) {
-      if (rawVal === void 0) continue;
-      const direct = /^([^.]+)\.(.+)$/.exec(rawKey);
-      let nodeId, inputName, value = rawVal;
-      const keys = /* @__PURE__ */ new Set();
-      if (direct && Object.hasOwn(prompt, direct[1]) && prompt[direct[1]]?.inputs) {
-        [, nodeId, inputName] = direct;
-        const related = specsByLocation.get(locationKey(nodeId, inputName)) ?? [];
-        keys.add(rawKey);
-        for (const spec of related) keys.add(spec.key);
-        if (related.some((s) => s.kind === "seed") || !inputName.includes(".") && isSeedInput(inputName) || isTextSamplingSeed(prompt[nodeId].class_type, inputName, prompt[nodeId].inputs)) value = normalizeSeed(rawVal);
-        else if (related.some((s) => s.valueType === "integer") && typeof rawVal === "number" && Number.isFinite(rawVal))
-          value = Math.round(rawVal);
-      } else {
-        const exact = specByKey.get(rawKey) ?? (rawKey === "prompt" ? specByKey.get("positive_prompt") : void 0);
-        const matches = exact ? [exact] : paramSpecs.filter((s) => s.loadAreaSlot === rawKey || s.inputName === rawKey || rawKey === "prompt" && s.kind === "positive_prompt");
-        if (matches.length > 1)
-          throw Error("\u53C2\u6570 " + rawKey + " \u5BF9\u5E94\u591A\u4E2A\u8F93\u5165\uFF0C\u8BF7\u660E\u786E\u4F7F\u7528 " + matches.slice(0, 6).map((s) => s.nodeId + "." + s.inputName).join(" / ") + "\u3002");
-        const spec = matches[0];
-        if (!spec || !prompt[spec.nodeId]?.inputs) {
-          if (isWorkflowPromptAlias(rawKey)) throw Error("\u672A\u77E5\u5DE5\u4F5C\u6D41\u53C2\u6570\uFF1A" + rawKey + "\u3002\u8BF7\u7528 get_workflow \u67E5\u770B\u53EF\u7528\u53C2\u6570\u3002");
-          continue;
-        }
-        ({ nodeId, inputName } = spec);
-        const target = Object.hasOwn(prompt, nodeId) ? prompt[nodeId] : void 0;
-        const inputs = target?.inputs;
-        const present = inputs && Object.hasOwn(inputs, inputName);
-        if (!inputs || target.class_type !== spec.nodeType || (present ? !["string", "number", "boolean"].includes(typeof inputs[inputName]) : !spec.loadAreaSlot))
-          throw Error("\u4FDD\u5B58\u7684\u53C2\u6570\u4E0E\u56FE\u4E2D\u53EF\u7F16\u8F91\u7684\u6807\u91CF\u8F93\u5165\u4E0D\u7B26\uFF1A" + rawKey + "\u3002\u8BF7\u91CD\u65B0\u6838\u5BF9\u5DE5\u4F5C\u6D41\u3002");
-        for (const related of specsByLocation.get(locationKey(nodeId, inputName)) ?? []) keys.add(related.key);
-        if (spec.kind === "seed") value = normalizeSeed(rawVal);
-        else if (spec.valueType === "integer" || spec.valueType === "number") {
-          const n = typeof rawVal === "number" || typeof rawVal === "string" && rawVal.trim() !== "" ? Number(rawVal) : NaN;
-          if (!Number.isFinite(n)) throw Error("\u53C2\u6570\u5FC5\u987B\u662F\u6709\u9650\u6570\u503C\uFF1A" + rawKey);
-          value = spec.valueType === "integer" ? Math.round(n) : n;
-        } else if (spec.valueType === "boolean") {
-          if (![true, false, "true", "false", 0, 1].includes(rawVal)) throw Error("\u53C2\u6570\u5FC5\u987B\u662F\u5E03\u5C14\u503C\uFF1A" + rawKey);
-          value = rawVal === true || rawVal === "true" || rawVal === 1;
-        } else if (spec.valueType === "string" && typeof rawVal !== "string") {
-          throw Error("\u53C2\u6570\u5FC5\u987B\u662F\u5B57\u7B26\u4E32\uFF1A" + rawKey);
-        }
-      }
-      const location2 = locationKey(nodeId, inputName);
-      const prior = writes.get(location2);
-      if (prior) {
-        if (prior.value !== value)
-          throw Error("\u540C\u4E00\u53C2\u6570\u5C42\u7ED9\u5DE5\u4F5C\u6D41\u8F93\u5165 " + nodeId + "." + inputName + " \u6307\u5B9A\u4E86\u51B2\u7A81\u7684\u503C\u3002\u8BF7\u53EA\u4F7F\u7528\u4E00\u4E2A\u53C2\u6570\u952E\u3002");
-        for (const key2 of keys) prior.keys.add(key2);
-      } else {
-        writes.set(location2, { nodeId, inputName, value, keys });
-      }
-    }
-    for (const [location2, write] of writes) {
-      for (const key2 of pending.get(location2)?.keys ?? []) write.keys.add(key2);
-      pending.set(location2, write);
-    }
-  }
-  for (const { nodeId, inputName, value } of pending.values()) {
-    if (value !== randomSeedRequest) prompt[nodeId].inputs[inputName] = value;
-  }
-  const byNode = /* @__PURE__ */ new Map();
-  for (const { nodeId, inputName } of pending.values()) {
-    const keys = byNode.get(nodeId) ?? /* @__PURE__ */ new Set();
-    keys.add(inputName);
-    byNode.set(nodeId, keys);
-  }
-  const catalog = options2.promptRoleCatalog;
-  if (catalog) {
-    for (const [nodeId, keys] of byNode) {
-      const { class_type, inputs } = prompt[nodeId];
-      if (!Object.hasOwn(catalog, class_type)) continue;
-      const removed = displacedDynamicWidgets(catalog[class_type], baseApiPrompt[nodeId].inputs, inputs, keys);
-      for (const key2 of removed) {
-        delete inputs[key2];
-        for (const spec of specsByLocation.get(locationKey(nodeId, key2)) ?? []) delete resolvedParams[spec.key];
-      }
-    }
-  }
-  for (const { nodeId, inputName, value, keys } of pending.values()) {
-    const resolved = value === randomSeedRequest ? options2.randomSeed ? options2.randomSeed({ nodeId, nodeType: prompt[nodeId].class_type, inputName }, prompt[nodeId].inputs) : generateRandomSeed() : value;
-    prompt[nodeId].inputs[inputName] = resolved;
-    for (const key2 of keys) resolvedParams[key2] = resolved;
-  }
-  return { prompt, resolvedParams, writtenInputs: byNode };
 }
 
 // src/workflows/analyze.ts
@@ -61477,8 +61556,8 @@ function snapshotManagedInstall(root, updates) {
   const stat2 = fs24.lstatSync(receiptPath);
   if (!stat2.isFile() || stat2.size > 16 * 1024 * 1024) throw Error("\u5F53\u524D\u5B89\u88C5\u6536\u636E\u4E0D\u53EF\u6838\u9A8C\uFF0C\u672A\u5378\u8F7D\u3002");
   const bytes = fs24.readFileSync(receiptPath);
-  const receipt = JSON.parse(bytes.toString("utf8"));
-  if (receipt.id !== "agy-comfyui" || !receipt.files || typeof receipt.files !== "object" || Array.isArray(receipt.files))
+  const receipt2 = JSON.parse(bytes.toString("utf8"));
+  if (receipt2.id !== "agy-comfyui" || !receipt2.files || typeof receipt2.files !== "object" || Array.isArray(receipt2.files))
     throw Error("\u5F53\u524D\u5B89\u88C5\u6536\u636E\u65E0\u6548\uFF0C\u672A\u5378\u8F7D\u3002");
   fs24.mkdirSync(updates, { recursive: true, mode: 448 });
   const backup = fs24.mkdtempSync(path25.join(updates, "rollback-"));
@@ -61491,8 +61570,8 @@ function snapshotManagedInstall(root, updates) {
         if (r === receiptName) continue;
         const inPath = path25.join(source, leaf), out2 = path25.join(target, leaf), s = fs24.lstatSync(inPath);
         const key2 = s.isDirectory() ? r + "/" : r;
-        if (!Object.hasOwn(receipt.files, key2)) throw Error("\u5B89\u88C5\u5185\u5BB9\u4E0E\u539F\u6536\u636E\u4E0D\u4E00\u81F4\uFF0C\u672A\u5378\u8F7D\u3002");
-        const expected = receipt.files[key2];
+        if (!Object.hasOwn(receipt2.files, key2)) throw Error("\u5B89\u88C5\u5185\u5BB9\u4E0E\u539F\u6536\u636E\u4E0D\u4E00\u81F4\uFF0C\u672A\u5378\u8F7D\u3002");
+        const expected = receipt2.files[key2];
         if (s.isDirectory() && expected === "directory") {
           fs24.mkdirSync(out2, { mode: 448 });
           count++;
@@ -61506,7 +61585,7 @@ function snapshotManagedInstall(root, updates) {
       }
     };
     copy("");
-    if (count !== Object.keys(receipt.files).length) throw Error("\u5B89\u88C5\u5907\u4EFD\u7F3A\u5C11\u539F\u6536\u636E\u6761\u76EE\uFF0C\u672A\u5378\u8F7D\u3002");
+    if (count !== Object.keys(receipt2.files).length) throw Error("\u5B89\u88C5\u5907\u4EFD\u7F3A\u5C11\u539F\u6536\u636E\u6761\u76EE\uFF0C\u672A\u5378\u8F7D\u3002");
     fs24.writeFileSync(path25.join(backup, receiptName), bytes, { flag: "wx", mode: 384 });
     return backup;
   } catch (error62) {
@@ -61870,8 +61949,8 @@ function inspectPluginRoot(pluginRoot, dataDir) {
   if (fs25.existsSync(receiptFile)) {
     let receiptSidecar = false;
     try {
-      const receipt = JSON.parse(fs25.readFileSync(receiptFile, "utf8"));
-      receiptSidecar = typeof receipt.sidecarDefinition === "boolean" ? receipt.sidecarDefinition : fs25.existsSync(path26.join(pluginRoot, "sidecars"));
+      const receipt2 = JSON.parse(fs25.readFileSync(receiptFile, "utf8"));
+      receiptSidecar = typeof receipt2.sidecarDefinition === "boolean" ? receipt2.sidecarDefinition : fs25.existsSync(path26.join(pluginRoot, "sidecars"));
     } catch {
     }
     return {
@@ -62504,8 +62583,8 @@ async function applyCheckedUpdate(options2, root) {
         }, () => {
           execFileSync2(agyCli, ["plugin", "install", backup], { ...common, cwd: stageDir });
           const restored = backupInspect();
-          const receipt = "agy-comfyui.install-receipt.json";
-          if (restored.version !== info.currentVersion || restored.installed !== true || restored.integrity !== "verified" || restored.pluginEnabled !== true || restored.sidecarDefinition !== info.receiptSidecar || fingerprint2(info.pluginRoot, receipt) !== fingerprint2(backup, receipt)) {
+          const receipt2 = "agy-comfyui.install-receipt.json";
+          if (restored.version !== info.currentVersion || restored.installed !== true || restored.integrity !== "verified" || restored.pluginEnabled !== true || restored.sidecarDefinition !== info.receiptSidecar || fingerprint2(info.pluginRoot, receipt2) !== fingerprint2(backup, receipt2)) {
             throw Error("\u6CA1\u6709\u539F\u7248\u6062\u590D\u6210\u529F\u7684\u6536\u636E\u3002");
           }
         });
@@ -62869,7 +62948,8 @@ function submissionState(jobs, expectedCount = jobs.length) {
     pendingConfirmation: jobs.length !== expectedCount || jobs.some((j) => j.pendingPromptAck)
   };
 }
-function summarizeWorkflowForUi(wf, skillFiles) {
+function summarizeWorkflowForUi(wf, skillFiles, importPreview = false) {
+  let choiceBudget = 24;
   return {
     id: wf.id,
     name: wf.name,
@@ -62878,7 +62958,18 @@ function summarizeWorkflowForUi(wf, skillFiles) {
     description: wf.description,
     sourceFormat: wf.sourceFormat,
     nodeCount: Object.keys(wf.apiPrompt).length,
-    params: wf.params,
+    params: importPreview ? wf.params.map((param) => {
+      const { choices, ...fields2 } = param;
+      if (!choices?.length) return param;
+      const preview = choices.slice(0, Math.min(8, choiceBudget)).filter((choice) => choice.length <= 256);
+      choiceBudget -= preview.length;
+      return {
+        ...fields2,
+        ...preview.length ? { choices: preview } : {},
+        choicesCount: choices.length,
+        ...preview.length < choices.length ? { choicesTruncated: true } : {}
+      };
+    }) : wf.params,
     loadArea: wf.loadArea,
     skillId: wf.skillId,
     skillFiles,
@@ -63012,8 +63103,8 @@ function boundedNativeJobReply(fields2, blocks = [], isError = false, serialize 
   }
   return render(body, 0);
 }
-function queueControlResult(fields2, receipt) {
-  const { requestStatus, verificationStatus, diagnostic, ...detail } = receipt;
+function queueControlResult(fields2, receipt2) {
+  const { requestStatus, verificationStatus, diagnostic, ...detail } = receipt2;
   const refused = requestStatus === "not_sent" || requestStatus === "rejected";
   const verified = verificationStatus === "confirmed";
   const ok = (requestStatus === "acknowledged" || requestStatus === "not_needed") && verified;
@@ -63228,6 +63319,7 @@ function prepareWorkflowVariants(base, specs2, args, catalog, media) {
   return { rows: rows.map((row) => effectiveVariant(row, catalog, selection)), count, seedStatus, batchIssue: void 0 };
 }
 var loadAreaSchema = external_exports.record(external_exports.string(), external_exports.string()).optional();
+var loadAreaHelp = "\u6838\u5BF9\u5A92\u4F53\u69FD\u4F4D\u3002\u4F7F\u7528\u5DF2\u6709\u63D2\u4EF6\u4EA7\u7269\u3001ComfyUI input \u5185\u7684\u76F8\u5BF9\u6587\u4EF6\u540D\uFF0C\u6216\u4ECE Studio \u9009\u62E9\u672C\u5730\u6587\u4EF6\u4E0A\u4F20\u540E\u590D\u7528\u8FD4\u56DE\u7684\u8F93\u5165\u5F15\u7528\u3002";
 function retainedForMedia(base, catalog, targets) {
   if (!catalog || !targets) return;
   try {
@@ -63376,21 +63468,21 @@ function registerComfyTools(server, ctx) {
     return jsonTextResult({ ok: true, action: "reconnect_ws", reconnectRequested: true, comfyUrl: target.endpoint, ws: ctx.ws.getStatus() });
   }
   async function requestMemoryControl(action, unload, free, target, signal) {
-    const receipt = await ctx.client.freeMemory(unload, free, {
+    const receipt2 = await ctx.client.freeMemory(unload, free, {
       signal,
       beforeDispatch: () => {
         if (target.changed()) throw Error("The original ComfyUI device is no longer selected.");
       }
     });
     signal.throwIfAborted();
-    const ok = receipt.requestStatus === "acknowledged";
-    const message = ok ? "ComfyUI \u5DF2\u54CD\u5E94\u5185\u5B58\u64CD\u4F5C\u8BF7\u6C42\uFF1B\u672A\u9A8C\u8BC1\u663E\u5B58\u6216\u5185\u5B58\u5B9E\u9645\u91CA\u653E\u3002" : receipt.requestStatus === "not_sent" ? "\u5185\u5B58\u64CD\u4F5C\u5C1A\u672A\u53D1\u9001\uFF1B\u8BF7\u6838\u5BF9\u5F53\u524D\u8BBE\u5907\u3002" : receipt.requestStatus === "rejected" ? "\u8BBE\u5907\u62D2\u7EDD\u4E86\u5185\u5B58\u64CD\u4F5C\u8BF7\u6C42\u3002" : "\u8BBE\u5907\u662F\u5426\u6536\u5230\u5185\u5B58\u64CD\u4F5C\u5C1A\u672A\u786E\u8BA4\u3002\u8BF7\u6838\u5BF9\u539F\u8BBE\u5907\uFF0C\u4E0D\u8981\u76F4\u63A5\u91CD\u53D1\u3002";
+    const ok = receipt2.requestStatus === "acknowledged";
+    const message = ok ? "ComfyUI \u5DF2\u54CD\u5E94\u5185\u5B58\u64CD\u4F5C\u8BF7\u6C42\uFF1B\u672A\u9A8C\u8BC1\u663E\u5B58\u6216\u5185\u5B58\u5B9E\u9645\u91CA\u653E\u3002" : receipt2.requestStatus === "not_sent" ? "\u5185\u5B58\u64CD\u4F5C\u5C1A\u672A\u53D1\u9001\uFF1B\u8BF7\u6838\u5BF9\u5F53\u524D\u8BBE\u5907\u3002" : receipt2.requestStatus === "rejected" ? "\u8BBE\u5907\u62D2\u7EDD\u4E86\u5185\u5B58\u64CD\u4F5C\u8BF7\u6C42\u3002" : "\u8BBE\u5907\u662F\u5426\u6536\u5230\u5185\u5B58\u64CD\u4F5C\u5C1A\u672A\u786E\u8BA4\u3002\u8BF7\u6838\u5BF9\u539F\u8BBE\u5907\uFF0C\u4E0D\u8981\u76F4\u63A5\u91CD\u53D1\u3002";
     const payload = {
       ok,
       action,
       comfyUrl: target.endpoint,
       message,
-      receipt: { ...receipt, verificationStatus: "not_checked" },
+      receipt: { ...receipt2, verificationStatus: "not_checked" },
       ...!ok ? { error: message } : {}
     };
     return { ...jsonTextResult(payload, [], !ok), structuredContent: payload };
@@ -63644,8 +63736,8 @@ function registerComfyTools(server, ctx) {
       return failEdgeSave("WORKFLOW_EDGE_VARIANT_OWNER_REQUIRED", "\u6B64\u4E0A\u4E0B\u6587\u6CA1\u6709\u5DF2\u6388\u6743\u7684\u5DE5\u4F5C\u6D41\u4FDD\u5B58\u8EAB\u4EFD\u3002");
     const target = readbackSelection(), { serial, endpoint } = target;
     const intent = { ...args, contextId: scope.contextId, endpoint, epoch: serial, lifetime: target.selection };
-    const receipt = edgeReceipts.authenticate(args.proof, intent);
-    if (!receipt) return failEdgeSave("WORKFLOW_EDGE_VARIANT_PROOF_INVALID", "\u9884\u6F14\u51ED\u636E\u5DF2\u8FC7\u671F\u3001\u4E0D\u5C5E\u4E8E\u5F53\u524D\u4E0A\u4E0B\u6587\u6216\u4E0E\u6B64\u8BF7\u6C42\u4E0D\u7B26\uFF1B\u8BF7\u91CD\u65B0\u9884\u6F14\u8BE5\u8FDE\u7EBF\u3002");
+    const receipt2 = edgeReceipts.authenticate(args.proof, intent);
+    if (!receipt2) return failEdgeSave("WORKFLOW_EDGE_VARIANT_PROOF_INVALID", "\u9884\u6F14\u51ED\u636E\u5DF2\u8FC7\u671F\u3001\u4E0D\u5C5E\u4E8E\u5F53\u524D\u4E0A\u4E0B\u6587\u6216\u4E0E\u6B64\u8BF7\u6C42\u4E0D\u7B26\uFF1B\u8BF7\u91CD\u65B0\u9884\u6F14\u8BE5\u8FDE\u7EBF\u3002");
     let deviceChanged = false, expired = false, commitStarted = false;
     const fence = () => {
       signal.throwIfAborted();
@@ -63653,7 +63745,7 @@ function registerComfyTools(server, ctx) {
         deviceChanged = true;
         throw Error("edge save device changed");
       }
-      if (receipt.expires <= Date.now()) {
+      if (receipt2.expires <= Date.now()) {
         expired = true;
         throw Error("edge save proof expired");
       }
@@ -63678,7 +63770,7 @@ function registerComfyTools(server, ctx) {
       fence();
       assertWorkflowRevision(ctx.store, saved.updatedAt, saved.id);
       if (checked.status === "check_unavailable") return failEdgeSave("WORKFLOW_EDGE_VARIANT_CHECK_UNAVAILABLE", "\u5F53\u524D\u65E0\u6CD5\u5B8C\u6210\u672C\u673A\u4FDD\u5B58\u68C0\u67E5\uFF1B\u8BF7\u91CD\u65B0\u9884\u6F14\u3002");
-      if (checked.status !== "eligible" || !edgeReceipts.matches(receipt, checked.hash))
+      if (checked.status !== "eligible" || !edgeReceipts.matches(receipt2, checked.hash))
         return failEdgeSave("WORKFLOW_EDGE_VARIANT_EVIDENCE_CHANGED", "\u5019\u9009\u8FDE\u7EBF\u3001\u8BBE\u5907\u58F0\u660E\u6216\u672C\u673A\u7B56\u7565\u68C0\u67E5\u5DF2\u53D8\u5316\uFF1B\u8BF7\u91CD\u65B0\u9884\u6F14\u3002");
       commitStarted = true;
       const created = ctx.store.createWorkflowIfSourceRevision(checked.draft, saved.id, saved.updatedAt, fence);
@@ -63820,7 +63912,13 @@ function registerComfyTools(server, ctx) {
     try {
       mediaPlan = planLoadArea(ctx.store, base, specs2, args.loadArea, dependenciesForMedia || void 0);
     } catch (error62) {
-      return { valid: false, staticValid: false, liveValidated: false, issues: [variantIssue("INVALID_LOAD_AREA", error62)] };
+      return {
+        valid: false,
+        staticValid: false,
+        liveValidated: false,
+        nextStep: loadAreaHelp,
+        issues: [variantIssue("INVALID_LOAD_AREA", error62)]
+      };
     }
     const prepared = prepareWorkflowVariants(base, specs2, args, catalog, mediaPlan.overrides);
     const rows = await (async () => {
@@ -64993,8 +65091,13 @@ function registerComfyTools(server, ctx) {
         ...fromComfyUserData !== void 0 ? { comfyUrl: url2 } : {},
         workflow: summarizeWorkflowForUi(
           saved,
-          listSkillPackFiles(ctx.store.paths.skillsDir, saved.id)
+          listSkillPackFiles(ctx.store.paths.skillsDir, saved.id),
+          true
         ),
+        ...saved.params.some((param) => (param.choices?.length ?? 0) > 0) ? {
+          parameterChoicesTool: "comfyui_get_workflow",
+          parameterChoicesNextStep: "\u5019\u9009\u9879\u4E3A\u6458\u8981\u3002\u7528 parameterView \u5206\u9875\u67E5\u770B\u6307\u5B9A\u53C2\u6570\u7684\u5B9E\u65F6\u9009\u9879\u3002"
+        } : {},
         ...validation ? {
           validation: {
             valid: validation.valid,
@@ -65053,13 +65156,13 @@ function registerComfyTools(server, ctx) {
         return requestMemoryControl(action, action !== "free_memory_only", action !== "unload_models", target, extra.signal);
       }
       if (action === "clear_pending_queue") {
-        const { receipt, ...res } = await ctx.jobManager.clearPendingQueueWithReceipt(extra.signal);
-        return queueControlResult({ action, ...res }, receipt);
+        const { receipt: receipt2, ...res } = await ctx.jobManager.clearPendingQueueWithReceipt(extra.signal);
+        return queueControlResult({ action, ...res }, receipt2);
       }
       if (action === "clear_history") return clearDeviceHistory(target, promptId, extra.signal);
       if (action === "interrupt_current") {
-        const { receipt, ...res } = await ctx.jobManager.interruptActiveWithReceipt(extra.signal);
-        return queueControlResult({ action, ...res }, receipt);
+        const { receipt: receipt2, ...res } = await ctx.jobManager.interruptActiveWithReceipt(extra.signal);
+        return queueControlResult({ action, ...res }, receipt2);
       }
       if (action === "reconnect_ws") {
         return requestWebSocketReconnect(target, extra.signal);
@@ -65142,7 +65245,7 @@ function registerComfyTools(server, ctx) {
           ...expectedComfyUrl === void 0 ? {} : { expectedComfyUrl },
           ...expectedWorkflowUpdatedAt === void 0 ? {} : { expectedWorkflowUpdatedAt }
         };
-        const replay = (jobIds) => {
+        const replay = (jobIds, stoppedIndex) => {
           ctx.store.syncIfModifiedExternally();
           if (managed) {
             const batchId2 = "batch_" + jobIds[0].slice(4);
@@ -65166,13 +65269,19 @@ function registerComfyTools(server, ctx) {
             ...revisionEvidence,
             job: evidence[0] ? summarizeJobForModel(evidence[0]) : void 0,
             jobs: records.map((j) => summarizeJobForModel(j)),
-            ...jobIds.length > 1 ? { batchCount: jobIds.length, entries: localReservationEntries(jobIds, evidence), entryEvidence: "local_records_only" } : {},
+            ...jobIds.length > 1 ? {
+              batchCount: jobIds.length,
+              entries: localReservationEntries(jobIds, evidence, stoppedIndex),
+              ...records.length > 1 ? { jobs: records.map((job2) => summarizeJobForModel(job2)) } : {},
+              ...stoppedIndex !== void 0 ? { failedBatchIndex: stoppedIndex, remainingUnattempted: jobIds.length - stoppedIndex - 1 } : {},
+              entryEvidence: stoppedIndex === void 0 ? "local_records_only" : "local_dispatch_boundary"
+            } : {},
             nextStep: rejected ? "\u672A\u91CD\u65B0\u63D0\u4EA4\uFF1B\u8BF7\u67E5\u770B\u539F\u4EFB\u52A1\u7684\u8282\u70B9\u9519\u8BEF\u3002" : "\u4E0D\u8981\u518D\u63D0\u4EA4\uFF1B\u6309\u540C\u4E00\u5E42\u7B49\u952E find_submission\uFF0C\u6216\u62FF\u5DF2\u6709 jobId \u8C03\u7528 wait_job\u3002"
           }, [], rejected);
         };
         if (idempotencyKey) {
           const existing = await replaySubmission(reservationRoot, context.contextId, idempotencyKey, request, count);
-          if (existing) return replay(existing.jobIds);
+          if (existing) return replay(existing.jobIds, existing.stoppedIndex);
         }
         const mismatch = endpointMismatch(expectedComfyUrl, ctx.client.getBaseUrl());
         if (mismatch) return jsonTextResult(mismatch, [], true);
@@ -65225,7 +65334,7 @@ function registerComfyTools(server, ctx) {
             submitted: false,
             code: "INVALID_LOAD_AREA",
             error: variantIssue("INVALID_LOAD_AREA", error62).message,
-            nextStep: "\u8BF7\u7528 get_workflow \u6838\u5BF9\u6240\u9009\u8F93\u51FA\u5206\u652F\u5185\u7684\u5A92\u4F53\u69FD\u4F4D\u3002"
+            nextStep: loadAreaHelp
           });
         }
         const prepared = prepareWorkflowVariants(basePrompt, paramSpecs, input2, catalog, uploadPlan.overrides);
@@ -65290,7 +65399,7 @@ function registerComfyTools(server, ctx) {
         if (managed && !ctx.batches) throw Error("\u672C\u673A\u6279\u6B21\u7BA1\u7406\u5668\u4E0D\u53EF\u7528\u3002");
         const reservation = key2 ? await reserveSubmission(reservationRoot, context.contextId, key2, request, count) : null;
         const batchId = managed && reservation ? "batch_" + reservation.jobIds[0].slice(4) : void 0;
-        if (reservation && !reservation.fresh) return replay(reservation.jobIds);
+        if (reservation && !reservation.fresh) return replay(reservation.jobIds, reservation.stoppedIndex);
         reservedJobIds = reservation?.jobIds;
         checkBeforeFirstPrompt();
         const resolvedLoadArea = await uploadLoadArea(ctx.store, ctx.client, uploadPlan, context.contextId, checkBeforeWrite, () => {
@@ -65317,22 +65426,33 @@ function registerComfyTools(server, ctx) {
           (/* @__PURE__ */ new Date()).toISOString(),
           context.contextId
         ) : void 0;
-        const interruptedBatch = (knownJobs, index, stopReason, error62) => boundedNativeJobReply({
-          ...submissionState(knownJobs),
-          ...revisionEvidence,
-          code: "BATCH_DISPATCH_INTERRUPTED",
-          stopReason,
-          batchCount: count,
-          failedBatchIndex: index,
-          remainingUnattempted: count - index - 1,
-          jobIds: reservation?.jobIds ?? knownJobs.map((job2) => job2.id),
-          entries: immediateBatchEntries(count, knownJobs, reservation?.jobIds, index),
-          entryEvidence: "this_dispatch",
-          job: summarizeJobForModel(knownJobs[0]),
-          jobs: knownJobs.map((job2) => summarizeJobForModel(job2)),
-          error: error62,
-          nextStep: index + 1 < count ? "\u6279\u6B21\u5DF2\u505C\u6B62\u6D3E\u53D1\u3002\u6309\u5DF2\u8FD4\u56DE\u7684\u4EFB\u52A1 ID \u6216\u539F\u5E42\u7B49\u952E\u6838\u5BF9\uFF0C\u518D\u51B3\u5B9A\u662F\u5426\u5355\u72EC\u63D0\u4EA4\u540E\u7EED\u672A\u5C1D\u8BD5\u7684\u6761\u76EE\u3002" : "\u6700\u540E\u4E00\u9879\u7684\u6D3E\u53D1\u672A\u83B7\u786E\u8BA4\u6216\u5DF2\u88AB\u62D2\u7EDD\u3002\u8BF7\u6309\u5DF2\u8FD4\u56DE\u7684\u4EFB\u52A1 ID \u6216\u539F\u5E42\u7B49\u952E\u6838\u5BF9\uFF0C\u4E0D\u8981\u91CD\u8DD1\u6574\u4E2A\u6279\u6B21\u3002"
-        });
+        const rememberStop = async (index) => {
+          if (!key2 || !reservation || index >= count - 1) return;
+          try {
+            await recordSubmissionStop(reservationRoot, context.contextId, key2, reservation.jobIds, index);
+          } catch (error62) {
+            logger.warn("batch-dispatch", "Could not persist the dispatch boundary: " + String(error62));
+          }
+        };
+        const interruptedBatch = async (knownJobs, index, stopReason, error62) => {
+          await rememberStop(index);
+          return boundedNativeJobReply({
+            ...submissionState(knownJobs),
+            ...revisionEvidence,
+            code: "BATCH_DISPATCH_INTERRUPTED",
+            stopReason,
+            batchCount: count,
+            failedBatchIndex: index,
+            remainingUnattempted: count - index - 1,
+            jobIds: reservation?.jobIds ?? knownJobs.map((job2) => job2.id),
+            entries: immediateBatchEntries(count, knownJobs, reservation?.jobIds, index),
+            entryEvidence: "this_dispatch",
+            job: summarizeJobForModel(knownJobs[0]),
+            jobs: knownJobs.map((job2) => summarizeJobForModel(job2)),
+            error: error62,
+            nextStep: index + 1 < count ? "\u6279\u6B21\u5DF2\u505C\u6B62\u6D3E\u53D1\u3002\u6309\u5DF2\u8FD4\u56DE\u7684\u4EFB\u52A1 ID \u6216\u539F\u5E42\u7B49\u952E\u6838\u5BF9\uFF0C\u518D\u51B3\u5B9A\u662F\u5426\u5355\u72EC\u63D0\u4EA4\u540E\u7EED\u672A\u5C1D\u8BD5\u7684\u6761\u76EE\u3002" : "\u6700\u540E\u4E00\u9879\u7684\u6D3E\u53D1\u672A\u83B7\u786E\u8BA4\u6216\u5DF2\u88AB\u62D2\u7EDD\u3002\u8BF7\u6309\u5DF2\u8FD4\u56DE\u7684\u4EFB\u52A1 ID \u6216\u539F\u5E42\u7B49\u952E\u6838\u5BF9\uFF0C\u4E0D\u8981\u91CD\u8DD1\u6574\u4E2A\u6279\u6B21\u3002"
+          });
+        };
         for (const row of dispatchRows) {
           const i = row.index;
           const plan = {
@@ -65365,7 +65485,10 @@ function registerComfyTools(server, ctx) {
                 verifyCatalog
               }));
             } catch (error62) {
-              if (!submittedJobs.length || extra.signal.aborted) throw error62;
+              if (!submittedJobs.length || extra.signal.aborted) {
+                await rememberStop(i);
+                throw error62;
+              }
               const interrupted = plan.reservedJobId ? ctx.store.getJob(plan.reservedJobId) : void 0;
               const knownJobs = interrupted ? [...submittedJobs, interrupted] : submittedJobs;
               return interruptedBatch(knownJobs, i, "dispatch_interrupted", variantIssue("BATCH_DISPATCH_INTERRUPTED", error62).message);
@@ -65582,10 +65705,13 @@ function registerComfyTools(server, ctx) {
     "comfyui_watch_job",
     {
       title: "Watch Job Live Progress Snapshot",
-      description: "Get immediate live WebSocket progress snapshot or wait briefly (default 2.5s) for the next progress tick/preview/completion. includePreview is native-only and bounded by the host result limit. If omitted for size, use the returned previewTool (also available for restored jobs).",
+      description: "Read live WebSocket progress for jobId or an ordered set of up to eight native jobIds. Set waitMs:0 for an immediate snapshot and live card. For subsequent reads use afterRevision for a single job or afterBatchRevision for the same ordered jobIds. includePreview is available for one authorized native job.",
       inputSchema: external_exports.strictObject({
-        jobId: external_exports.string(),
+        jobId: external_exports.string().min(1).optional(),
+        jobIds: external_exports.array(external_exports.string().min(1).max(128)).min(1).max(8).optional(),
         afterRevision: external_exports.number().int().min(0).optional().describe("Last seen revision. Return immediately on change including previews."),
+        afterBatchRevision: external_exports.string().regex(/^[a-f0-9]{64}$/).optional(),
+        progressView: external_exports.string().regex(/^[1-9][0-9]{12}\.[a-f0-9]{64}$/).optional().describe("Short-lived receipt from the originating result for the same job or ordered jobIds. Grants progress counts only when the host omits the conversation identity."),
         waitMs: external_exports.number().min(0).max(15e3).optional().default(2500),
         includePreview: external_exports.boolean().optional().default(false)
       }),
@@ -65595,26 +65721,34 @@ function registerComfyTools(server, ctx) {
         }
       }
     },
-    async ({ jobId, waitMs, includePreview, afterRevision }, extra) => {
+    async ({ jobId, jobIds, waitMs, includePreview, afterRevision, afterBatchRevision }, extra) => {
+      const ids = jobIds ?? (jobId ? [jobId] : []);
+      const selected2 = new Set(ids);
+      if (!ids.length || jobId !== void 0 && jobIds !== void 0 || selected2.size !== ids.length || (jobIds ? afterRevision !== void 0 || includePreview : afterBatchRevision !== void 0))
+        throw Error("\u8BF7\u4F20\u4E00\u4E2A jobId \u6216\u4E00\u7EC4\u4E92\u4E0D\u91CD\u590D\u7684 jobIds\uFF0C\u5E76\u4F7F\u7528\u5BF9\u5E94\u7684\u7248\u672C\u53C2\u6570\u3002");
       const read2 = () => {
         ctx.store.syncIfModifiedExternally();
-        const j = ctx.store.getJob(jobId);
-        if (!j || !visibleJob(j)) throw Error("\u5F53\u524D\u4E0A\u4E0B\u6587\u6CA1\u6709\u6B64\u4EFB\u52A1");
-        return j;
+        return ids.map((id2) => {
+          const job3 = ctx.store.getJob(id2);
+          if (!job3 || !visibleJob(job3)) throw Error("\u5F53\u524D\u4E0A\u4E0B\u6587\u6CA1\u6709\u6B64\u4EFB\u52A1");
+          return job3;
+        });
       };
-      const initial = read2(), last = afterRevision ?? initial.revision ?? 0;
-      if (waitMs > 0 && !isTerminal2(initial.status) && initial.status !== "unresolved" && last === (initial.revision ?? 0)) {
+      const stamp = (jobs2) => jobIds ? createHash21("sha256").update(JSON.stringify(jobs2.map((j) => [j.id, j.revision ?? 0]))).digest("hex") : String(jobs2[0].revision ?? 0);
+      const initial = read2(), initialStamp = stamp(initial);
+      const last = jobIds ? afterBatchRevision ?? initialStamp : String(afterRevision ?? initialStamp);
+      if (waitMs > 0 && last === initialStamp && initial.some((job3) => job3.status === "queued" || job3.status === "running")) {
         await waitForStudioChange({
-          previousRevision: String(last),
+          previousRevision: last,
           watchMs: waitMs,
           signal: extra.signal,
-          readRevision: () => String(read2().revision ?? 0),
+          readRevision: () => stamp(read2()),
           onNativeChange: (wake) => {
             const closeWatch = watchDirectory("job-watch", ctx.store.paths.dataDir, (file3) => {
               if (!file3 || file3 === "store.json") wake();
             });
             const listener = (j) => {
-              if (j.id === jobId) wake();
+              if (selected2.has(j.id)) wake();
             };
             ctx.jobManager.on("job_updated", listener);
             return () => {
@@ -65624,8 +65758,18 @@ function registerComfyTools(server, ctx) {
           }
         });
       }
-      const job2 = read2(), revision = job2.revision ?? 0;
-      const fields2 = { ws: ctx.ws.getStatus(), revision, changed: revision !== last };
+      const jobs = read2();
+      const currentStamp = stamp(jobs);
+      if (jobIds) return jsonTextResult({
+        jobIds,
+        jobs: jobs.map(readOnlyJobProgress),
+        progressOnly: true,
+        batchRevision: currentStamp,
+        changed: currentStamp !== last,
+        allTerminal: jobs.every((job3) => isTerminal2(job3.status))
+      });
+      const job2 = jobs[0], revision = job2.revision ?? 0;
+      const fields2 = { ws: ctx.ws.getStatus(), revision, changed: currentStamp !== last };
       const fits = fitsJobReply;
       const full = jsonTextResult({ job: summarizeJobForModel(job2, includePreview), ...fields2 });
       if (fits(full)) return full;
@@ -65904,8 +66048,8 @@ function registerComfyTools(server, ctx) {
       })
     },
     async ({ jobId, confirmExternal }, extra) => {
-      const { job: job2, receipt } = await ctx.jobManager.cancelJobWithReceipt(jobId, confirmExternal, extra.signal);
-      return queueControlResult({ job: summarizeJobForModel(job2) }, receipt);
+      const { job: job2, receipt: receipt2 } = await ctx.jobManager.cancelJobWithReceipt(jobId, confirmExternal, extra.signal);
+      return queueControlResult({ job: summarizeJobForModel(job2) }, receipt2);
     }
   );
   server.registerTool(
@@ -66363,21 +66507,21 @@ function registerComfyTools(server, ctx) {
       const mismatch = endpointMismatch(expectedComfyUrl, target.endpoint);
       if (mismatch) return jsonTextResult({ ok: false, action, ...mismatch }, [], true);
       if (action === "cancel" && jobId) {
-        const { job: job2, receipt } = await ctx.jobManager.cancelJobWithReceipt(jobId, confirm, extra.signal);
-        return queueControlResult({ job: summarizeJobForModel(job2) }, receipt);
+        const { job: job2, receipt: receipt2 } = await ctx.jobManager.cancelJobWithReceipt(jobId, confirm, extra.signal);
+        return queueControlResult({ job: summarizeJobForModel(job2) }, receipt2);
       }
       if (action === "retry" && jobId) {
         const job2 = await ctx.jobManager.retryJob(jobId, getRootConversationId(extra));
         return jsonTextResult({ ok: true, job: summarizeJobForModel(job2) });
       }
       if (action === "clear_pending_queue") {
-        const { receipt, ...res } = await ctx.jobManager.clearPendingQueueWithReceipt(extra.signal);
-        return queueControlResult(res, receipt);
+        const { receipt: receipt2, ...res } = await ctx.jobManager.clearPendingQueueWithReceipt(extra.signal);
+        return queueControlResult(res, receipt2);
       }
       if (action === "clear_history") return clearDeviceHistory(target, void 0, extra.signal);
       if (action === "interrupt_current") {
-        const { receipt, ...res } = await ctx.jobManager.interruptActiveWithReceipt(extra.signal);
-        return queueControlResult(res, receipt);
+        const { receipt: receipt2, ...res } = await ctx.jobManager.interruptActiveWithReceipt(extra.signal);
+        return queueControlResult(res, receipt2);
       }
       if (action === "delete_asset" && assetId) {
         const ok = ctx.store.deleteAsset(assetId, {
@@ -66979,10 +67123,14 @@ function combinedRegistry(server, broker, ctx) {
         ...config2.annotations ? { annotations: config2.annotations } : {}
       });
     }
-    return server.registerTool(full, config2, (a, e) => {
-      e.signal.throwIfAborted();
-      return handler(a, e);
-    });
+    return server.registerTool(
+      full,
+      { ...config2, inputSchema: input2.extend({ toolSummary: external_exports.string().max(500).optional() }) },
+      ({ toolSummary: _summary, ...args }, e) => {
+        e.signal.throwIfAborted();
+        return handler(args, e);
+      }
+    );
   }
   async function route(k, raw, e) {
     const explicit = Object.hasOwn(raw, "sessionKey");
@@ -67057,6 +67205,8 @@ function combinedRegistry(server, broker, ctx) {
       if (explicit || raw.jobIds.some(legacyJob))
         return text2({ code: "BATCH_WAIT_NATIVE_ONLY", error: "\u6279\u91CF\u7B49\u5F85\u63A5\u53D7\u539F\u751F\u4EFB\u52A1 ID\uFF1B\u65E7\u5DE5\u4F5C\u533A\u8BF7\u6309\u539F jobId \u5206\u522B\u7B49\u5F85\u3002" }, true);
     }
+    if (k === "watch_job" && raw.jobIds !== void 0 && (explicit || raw.jobIds.some(legacyJob)))
+      return text2({ code: "BATCH_WATCH_NATIVE_ONLY", error: "\u6279\u91CF\u8FDB\u5EA6\u63A5\u53D7\u539F\u751F\u4EFB\u52A1 ID\uFF1B\u65E7\u5DE5\u4F5C\u533A\u8BF7\u6309\u5355\u4E2A\u4EFB\u52A1\u67E5\u8BE2\u3002" }, true);
     if (k === "get_media" && raw.mediaRevision !== void 0 && (explicit || legacyJob(raw.jobId)))
       return text2({ code: "MEDIA_REVISION_UNSUPPORTED", error: "\u65E7\u5DE5\u4F5C\u533A\u4E0D\u63D0\u4F9B\u5F52\u6863\u5A92\u4F53\u7248\u672C\u3002" }, true);
     if (k === "upload_media" && explicit && raw.expectedComfyUrl !== void 0)
@@ -67122,34 +67272,23 @@ function combinedRegistry(server, broker, ctx) {
         "WORKFLOW_EDGE_VARIANT_OWNER_REQUIRED",
         "\u5F53\u524D\u533F\u540D\u7A97\u53E3\u6CA1\u6709\u53EF\u4FE1\u5DE5\u4F5C\u5BA4\u8EAB\u4EFD\uFF1B\u8BF7\u5728\u539F\u4F1A\u8BDD\u6216\u5DF2\u6388\u6743\u7A97\u53E3\u91CD\u65B0\u6838\u5BF9\u8FDE\u7EBF\u3002\u672A\u4FDD\u5B58\u6216\u63D0\u4EA4\u3002"
       );
-    if (k === "watch_job" && raw.inlineWatch !== void 0) {
-      const { inlineWatch, ...watch } = raw;
+    const cardProgressCall = k === "watch_job" && (raw.inlineWatch !== void 0 || raw.progressView !== void 0);
+    if (cardProgressCall) {
+      const { inlineWatch, progressView, ...watch } = raw;
       raw = watch;
       ctx.store.syncIfModifiedExternally();
-      const job2 = ctx.store.getJob(watch.jobId);
-      if (!trustedConversation && job2?.studioScope && job2.studioScope !== scope.contextId) {
-        const owner2 = job2.studioScope;
-        if (!await contexts.verifyInlineWatch(inlineWatch, job2.id, owner2)) throw Error("\u5F53\u524D\u5361\u7247\u65E0\u6743\u5237\u65B0\u6B64\u4EFB\u52A1\u3002");
+      const ids = watch.jobIds ?? (watch.jobId ? [watch.jobId] : []);
+      const jobs = ids.map((id2) => ctx.store.getJob(id2));
+      const owner2 = jobs[0]?.studioScope;
+      if (!trustedConversation && owner2 && owner2 !== scope.contextId) {
+        const target = progressView !== void 0 ? ids : watch.jobId;
+        if (!target || jobs.some((job2) => job2?.studioScope !== owner2) || !await contexts.verifyInlineWatch(progressView ?? inlineWatch, target, owner2))
+          throw Error("\u5F53\u524D\u5361\u7247\u65E0\u6743\u5237\u65B0\u6B64\u4EFB\u52A1\u3002");
         return callScopes.run({ contextId: owner2 }, async () => {
-          const result3 = unpack(await callback("watch_job", { ...watch, includePreview: false }, e));
-          const { id: id2, status: status2, durationMs, progress } = result3.job;
-          const { percent, isDeterminate, step, maxSteps, queuePosition, executedNodeCount, totalNodes } = progress;
-          const labels2 = { queued: "\u7B49\u5F85 GPU / \u6392\u961F\u4E2D\u2026", running: "\u751F\u6210\u4E2D\u2026", completed: "\u5DF2\u5B8C\u6210", failed: "\u751F\u6210\u5931\u8D25", canceled: "\u5DF2\u53D6\u6D88", unresolved: "\u7ED3\u679C\u5F85\u786E\u8BA4" };
-          return text2({ progressOnly: true, revision: result3.revision, job: {
-            id: id2,
-            status: status2,
-            durationMs,
-            progress: {
-              percent,
-              isDeterminate,
-              step,
-              maxSteps,
-              queuePosition,
-              executedNodeCount,
-              totalNodes,
-              label: status2 === "running" && maxSteps && step !== void 0 ? `\u5F53\u524D\u8282\u70B9 \xB7 ${step}/${maxSteps} \u6B65` : labels2[status2]
-            }
-          } });
+          const reply = await callback("watch_job", { ...watch, includePreview: false }, e);
+          if (watch.jobIds) return reply;
+          const result3 = unpack(reply);
+          return text2({ progressOnly: true, revision: result3.revision, job: readOnlyJobProgress(result3.job) });
         });
       }
     }
@@ -67236,9 +67375,10 @@ function combinedRegistry(server, broker, ctx) {
             ...firstIndex > 0 ? { jobIndex: firstIndex } : {},
             ...submissionState(jobs, r.jobIds.length),
             ...r.jobIds.length > 1 ? {
-              entries: localReservationEntries(r.jobIds, evidence),
-              entryEvidence: "local_records_only",
-              nextStep: "\u4EC5\u4E3A\u672C\u5730\u4FDD\u7559\u8BB0\u5F55\uFF0C\u4E0D\u662F\u5B9E\u65F6\u961F\u5217\u3002reservation_only \u6216 unconfirmed \u4E0D\u80FD\u8BC1\u660E\u672A\u63D0\u4EA4\uFF1B\u8BF7\u4FDD\u7559\u539F\u952E\u548C\u4EFB\u52A1 ID\uFF0C\u4E0D\u8981\u81EA\u52A8\u91CD\u8DD1\u3002"
+              entries: localReservationEntries(r.jobIds, evidence, r.stoppedIndex),
+              ...r.stoppedIndex !== void 0 ? { failedBatchIndex: r.stoppedIndex, remainingUnattempted: r.jobIds.length - r.stoppedIndex - 1 } : {},
+              entryEvidence: r.stoppedIndex === void 0 ? "local_records_only" : "local_dispatch_boundary",
+              nextStep: "reservation_only \u6216 unconfirmed \u8BF7\u5148\u6838\u5BF9\u539F\u8BBE\u5907\u7684\u961F\u5217\u548C\u5386\u53F2\uFF0C\u4E0D\u8981\u81EA\u52A8\u91CD\u8DD1\u3002not_attempted \u8868\u793A\u539F\u8C03\u7528\u660E\u786E\u672A\u6D3E\u53D1\u8BE5\u9879\uFF0C\u53EF\u6309\u9700\u5355\u72EC\u63D0\u4EA4\u3002"
             } : {},
             ...partial2
           }, [], false, (data) => text2(data));
@@ -67664,13 +67804,22 @@ function combinedRegistry(server, broker, ctx) {
         submitted: false,
         error: "\u5F53\u524D\u5DF2\u5173\u8054\u89C6\u56FE\u6B63\u5728\u5904\u7406\u6B64\u63D0\u4EA4\u952E\uFF1B\u672C\u6B21\u6CA1\u6709\u518D\u6B21\u63D0\u4EA4\u3002\u8BF7\u7B49\u539F\u8BF7\u6C42\u7ED3\u675F\u540E\u4F7F\u7528 find_submission \u6838\u5BF9\u539F\u952E\u3002"
       }, true);
-      if ((k === "run_workflow" || k === "wait_job" || k === "watch_job") && !result3.isError) {
+      if ((k === "run_workflow" || k === "wait_job" || k === "watch_job") && !result3.isError && !cardProgressCall) {
         try {
-          const snapshot = unpack(result3)?.job;
-          const job2 = typeof snapshot?.id === "string" ? ctx.store.getJob(snapshot.id) : void 0;
-          if (job2?.studioScope === scope.contextId && (snapshot.status === "queued" || snapshot.status === "running")) {
-            const inlineWatch = await contexts.issueInlineWatch(job2.id, scope.contextId);
-            result3 = { ...result3, _meta: { ...result3._meta, [inlineWatchMeta]: inlineWatch } };
+          const data = unpack(result3);
+          const snapshots = Array.isArray(data.jobs) ? data.jobs : data.job ? [data.job] : [];
+          const ids = snapshots.map((snapshot) => snapshot?.id);
+          if (ids.length <= 8 && new Set(ids).size === ids.length && snapshots.some((job2) => job2?.status === "queued" || job2?.status === "running") && ids.every((id2) => typeof id2 === "string" && ctx.store.getJob(id2)?.studioScope === scope.contextId)) {
+            const progressView = await contexts.issueInlineWatch(ids, scope.contextId);
+            const reply = { ...data, progressView };
+            const inlineWatch = ids.length === 1 ? await contexts.issueInlineWatch(ids[0], scope.contextId) : void 0;
+            const first = result3.content.find((block) => block.type === "text");
+            result3 = {
+              ...result3,
+              ...result3.structuredContent ? { structuredContent: reply } : {},
+              content: result3.content.map((block) => block === first ? { type: "text", text: JSON.stringify(reply) } : block),
+              ...inlineWatch ? { _meta: { ...result3._meta, [inlineWatchMeta]: inlineWatch } } : {}
+            };
           }
         } catch {
         }
@@ -67744,7 +67893,7 @@ function combinedRegistry(server, broker, ctx) {
         return batchStamp;
       }
     }
-    const hash2 = (prev) => createHash21("sha256").update([instance, scopeId, key2 ?? "", nativeStamp(), JSON.stringify(ctx.ws.getStatus()), prev?.serverInstanceId, prev?.revision].join("|")).digest("hex");
+    const hash2 = (prev) => createHash22("sha256").update([instance, scopeId, key2 ?? "", nativeStamp(), JSON.stringify(ctx.ws.getStatus()), prev?.serverInstanceId, prev?.revision].join("|")).digest("hex");
     if (app && afterRevision && watchMs && afterRevision === hash2(old2)) {
       const before = old2;
       await waitForStudioChange({
@@ -67956,7 +68105,7 @@ function combinedRegistry(server, broker, ctx) {
         return ctx.store.listAssets({ kind, search }).filter((asset) => visibleAsset(asset, ctx.store.getJob(asset.jobId))).filter((row) => !a.jobId || a.jobId === row.jobId);
       };
       const nativeOutputStamp = (rows) => {
-        const h2 = createHash21("sha256").update("native-output-catalog/v1");
+        const h2 = createHash22("sha256").update("native-output-catalog/v1");
         for (const row of rows) {
           h2.update("\n").update(JSON.stringify([row.id, row.jobId, row.createdAt]));
         }
@@ -68124,7 +68273,8 @@ function combinedRegistry(server, broker, ctx) {
       const schema = config2.inputSchema;
       handlers.set(k, { schema, cb: handler });
       const unionSchema = has(k) ? graft(schema, definitions[k][0]) : schema;
-      const mergedSchema = k === "watch_job" ? unionSchema.extend({ inlineWatch: external_exports.string().regex(/^[1-9][0-9]{12}\.[a-f0-9]{64}$/).optional() }) : unionSchema;
+      const cardGrant = external_exports.string().regex(/^[1-9][0-9]{12}\.[a-f0-9]{64}$/).optional();
+      const mergedSchema = k === "watch_job" ? unionSchema.extend({ inlineWatch: cardGrant }) : unionSchema;
       const publicSchema = k === "get_outputs" ? schema.extend({ includeImage: external_exports.boolean().optional() }) : schema;
       return publish(k, { ...config2, inputSchema: mergedSchema }, (a, e) => route(k, a, e), false, publicSchema);
     }

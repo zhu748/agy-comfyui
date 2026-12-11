@@ -185,7 +185,7 @@ test('release 单工作台真实链路：显式恢复旧档、与 GitHub 工作�
     inline.setDefaultTimeout(7000);
     inline.on('pageerror', e => errors.push(e.message));
     await inline.route('**/studio', route => route.fulfill({ contentType: 'text/html; charset=utf-8', body: cardHtml }));
-    await inline.exposeFunction('initialScene', () => submission);
+    await inline.exposeFunction('initialScene', () => ({content:submission.content}));
     await inline.exposeFunction('abortRelay', () => {});
     await inline.exposeFunction('proxyTool', async (_id, { name, arguments: args }) => {
       assert.equal(name, 'comfyui_watch_job');
@@ -211,6 +211,42 @@ test('release 单工作台真实链路：显式恢复旧档、与 GitHub 工作�
     await inlineCard.locator('.pill.completed').waitFor();
     assert.equal(await inlineCard.getByRole('progressbar').getAttribute('aria-valuenow'), '100');
     assert.equal(sim.posts.length, 2, 'inline watch never submits a new generation');
+
+    const sweep=await client.callTool({name:'comfyui_run_workflow',
+      arguments:{workflowId:'GitHub 本地工作流',mode:'async',paramOverrides:[71,72,73,74].map(seed=>({seed}))},_meta:paneMeta});
+    const {jobIds}=un(sweep);
+    assert.equal(jobIds.length,4);
+    const batchPage=await browser.newPage();
+    batchPage.setDefaultTimeout(7000);
+    batchPage.on('pageerror',e=>errors.push(e.message));
+    await batchPage.route('**/studio',route=>route.fulfill({contentType:'text/html; charset=utf-8',body:cardHtml}));
+    await batchPage.exposeFunction('initialScene',()=>({content:sweep.content}));
+    await batchPage.exposeFunction('abortRelay',()=>{});
+    await batchPage.exposeFunction('proxyTool',async(_id,{name,arguments:args})=>{
+      assert.equal(name,'comfyui_watch_job');
+      assert.deepEqual(args.jobIds,jobIds);
+      assert.match(args.progressView,/^\d{13}\.[a-f0-9]{64}$/);
+      return reader.callTool({name,arguments:args},undefined,{timeout:20000});
+    });
+    await batchPage.goto('http://127.0.0.1:'+server.address().port);
+    const group=batchPage.frameLocator('iframe');
+    await t.waitFor(async()=>assert.equal(await group.locator('.pill.queued').count(),4));
+    const posts=sim.posts.slice(2);
+    const tick=(index,value)=>sim.event(posts[index].id,'progress',{node:'5',value,max:28});
+    const bar=index=>group.getByRole('progressbar',{name:`任务 ${index} 进度`});
+    tick(0,7);
+    await t.waitFor(async()=>assert.equal(await bar(1).getAttribute('aria-valuenow'),'25'));
+    tick(0,21);
+    await t.waitFor(async()=>assert.equal(await bar(1).getAttribute('aria-valuenow'),'75'));
+    await group.getByText('75%', {exact:true}).waitFor();
+    sim.finish(posts[0].id,{outputs:{}});
+    await t.waitFor(async()=>assert.equal(await group.locator('.pill.completed').count(),1));
+    tick(1,14);
+    await t.waitFor(async()=>assert.equal(await bar(2).getAttribute('aria-valuenow'),'50'));
+    await group.getByText('50%', {exact:true}).waitFor();
+    for(const post of posts.slice(1))sim.finish(post.id,{outputs:{}});
+    await t.waitFor(async()=>assert.equal(await group.locator('.pill.completed').count(),4));
+    assert.equal(sim.posts.length,6);
 
     assert.deepEqual(errors,[]);
     t.diagnostic('真实 Chromium '+browser.version()+' + 发布 stdio + 旧档 + Mock ComfyUI WS：采样到 DOM '+progressMs+' ms，完成到 DOM '+finishMs+' ms；非 Antigravity/Windows GPU 实机。');

@@ -120,7 +120,20 @@ export function atomicWriteFile(
   const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   try {
     fs.writeFileSync(tmpPath, data, { flag: "wx", mode: 0o600 });
-    fs.renameSync(tmpPath, targetPath);
+    // On Windows, a short-lived reader or scanner can prevent replacement.
+    // Retry only the rename of the already complete file under the caller's
+    // existing writer lock. A permanent failure leaves the old file intact.
+    const delays = process.platform === "win32" ? [10, 20, 30, 40, 50, 50, 50, 50] : [];
+    for (let attempt = 0; ; attempt++) {
+      try {
+        fs.renameSync(tmpPath, targetPath);
+        break;
+      } catch (error) {
+        if (attempt >= delays.length || !["EPERM", "EBUSY", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? ""))
+          throw error;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delays[attempt]);
+      }
+    }
   } finally {
     try {
       fs.unlinkSync(tmpPath);

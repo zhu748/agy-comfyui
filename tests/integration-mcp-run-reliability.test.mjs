@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import fs, { existsSync } from 'node:fs';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -10,6 +10,7 @@ import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { mock, PNG, until } from './scoped/engine/mock.mjs';
+import { atomicWriteFile } from '../.test-dist/config/paths.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const bundle = resolve(process.env.AGY_RELIABILITY_BUNDLE ?? process.env.AGY_BUNDLE_DIR ?? root);
@@ -54,13 +55,13 @@ fs.renameSync = function (from, to) {
     const attempts = Number(fs.readFileSync(ackMarker, 'utf8'));
     if (attempts === 1) fs.unlinkSync(ackMarker);
     else fs.writeFileSync(ackMarker, String(attempts - 1));
-    throw Object.assign(Error('fixture: acknowledged prompt store write denied'), { code:'EPERM' });
+    throw Object.assign(Error('fixture: acknowledged prompt store write denied'), { code:'EIO' });
   }
   if (to === path.join(process.env.AGY_COMFYUI_DATA_DIR, 'store.json') && fs.existsSync(marker)) {
     const next = JSON.parse(fs.readFileSync(from, 'utf8'));
     if (Object.values(next.jobs).some(job => job.progress?.step === 2)) {
       fs.unlinkSync(marker);
-      throw Object.assign(Error('fixture: progress store rename denied'), { code:'EPERM' });
+      throw Object.assign(Error('fixture: progress store rename denied'), { code:'EIO' });
     }
   }
   return renameSync(from, to);
@@ -112,6 +113,33 @@ function ok(reply) {
   assert.ok(!reply.isError, reply.content[0]?.text);
   return reply.structuredContent ?? JSON.parse(reply.content[0].text);
 }
+
+test('atomic Windows replacement retries transient sharing errors and preserves the old file on permanent failure', async t=>{
+  const directory=await mkdtemp(join(tmpdir(),'agy-atomic-retry-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const file=join(directory,'store.json');
+  await writeFile(file,'old');
+  const platform=Object.getOwnPropertyDescriptor(process,'platform'),rename=fs.renameSync;
+  let attempts=0,persistent=false;
+  try {
+    Object.defineProperty(process,'platform',{...platform,value:'win32'});
+    fs.renameSync=(from,to)=>{
+      if(to===file&&(++attempts<=2||persistent))
+        throw Object.assign(Error('fixture: Windows sharing violation'),{code:'EPERM'});
+      return rename(from,to);
+    };
+    atomicWriteFile(file,'new');
+    assert.equal(attempts,3);
+    persistent=true;
+    assert.throws(()=>atomicWriteFile(file,'uncommitted'),{code:'EPERM'});
+    assert.equal(attempts,12);
+  }finally{
+    fs.renameSync=rename;
+    Object.defineProperty(process,'platform',platform);
+  }
+  assert.equal(await readFile(file,'utf8'),'new');
+  assert.deepEqual(await fs.promises.readdir(directory),['store.json']);
+});
 
 test('sync submission survives a progress write failure after POST and still returns the original result', {timeout:25000}, async t => {
   const f = await fixture(t, baseCatalog, true);
@@ -239,10 +267,11 @@ test('three overrides, filesystem watcher failure, and one ordered wait with mix
 });
 
 test('raw region-repair template discovers and uploads both local inputs, with device-only storage and exact output path', {timeout:25000}, async t => {
+  const namedInputs=Array.from({length:60},(_,index)=>`fixture-${index}.png`);
   const catalog = {
     ...baseCatalog,
-    LoadImage: node({image:[[]]},image),
-    LoadImageMask: node({image:[[]],channel:[['red']]},['MASK']),
+    LoadImage: node({image:[namedInputs]},image),
+    LoadImageMask: node({image:[namedInputs],channel:[['red']]},['MASK']),
     ImageCrop: node({image,width:integer,height:integer,x:integer,y:integer},image),
     ImageScale: node({image,width:integer,height:integer,upscale_method:[['lanczos']],crop:[['disabled']]},image),
     ImageScaleBy: node({image,upscale_method:[['lanczos']],scale_by:floating},image),
@@ -264,12 +293,31 @@ test('raw region-repair template discovers and uploads both local inputs, with d
   await promisify(execFile)(process.execPath,[cli,'--output-dir',outputDir],{env:f.env});
   await promisify(execFile)(process.execPath,[cli,'--archive-outputs','device'],{env:f.env});
   const workflowJson = JSON.parse(await readFile(join(root,'examples/06-local-region-repair.api.json'),'utf8'));
+  const installed=structuredClone(workflowJson);
+  installed['1'].inputs.image=namedInputs[0];
+  installed['11'].inputs.image=namedInputs[1];
+  installed['4'].inputs.ckpt_name='fixture.safetensors';
+  const imported=ok(await f.call('import_workflow',{workflowJson:installed,name:'Region coordinates'}));
+  const coordinates=imported.workflow.params.filter(param=>['2.x','2.y','12.x','12.y'].includes(param.key));
+  assert.deepEqual(new Set(coordinates.map(param=>param.key)),new Set(['2.x','2.y','12.x','12.y']));
+  for(const param of coordinates)assert.deepEqual([param.valueType,param.min,param.step],['integer',0,1]);
+  const previews=imported.workflow.params.filter(param=>param.loadAreaSlot);
+  assert.equal(previews.length,2);
+  assert.ok(previews.every(param=>param.choicesTruncated&&param.choicesCount===60&&param.choices.length<=8));
+  assert.ok(!JSON.stringify(imported).includes(namedInputs.at(-1)));
+  assert.ok((await f.call('get_queue',{toolSummary:'Check queue'})).content.length);
+  assert.equal((await f.call('get_queue',{unexpectedArgument:true})).isError,true);
   const source = join(f.data,'source.png'), mask = join(f.data,'soft-mask.png');
   await writeFile(source,PNG);
   await writeFile(mask,await readFile(join(root,'examples/06-region-mask.png')));
   const params = {'4.ckpt_name':'fixture.safetensors','2.x':64,'12.x':64,'13.filename_prefix':'project/final/piece','14.scale_by':2};
   const loadArea = {'1.image':source,'11.image':mask};
   const requested = {workflowJson,params,loadArea};
+  const outside=join(f.home,'ungranted.png');
+  await writeFile(outside,PNG);
+  const denied=ok(await f.call('validate_workflow',{...requested,loadArea:{...loadArea,'1.image':outside},includePlan:true}));
+  assert.equal(denied.issues[0].code,'INVALID_LOAD_AREA');
+  assert.match(denied.nextStep,/ComfyUI input.*Studio/);
   const plan = ok(await f.call('validate_workflow',{...requested,includePlan:true,outputNodes:['13']}));
   assert.equal(plan.valid,true,JSON.stringify(plan.issues));
   assert.deepEqual(plan.executionPlan.mediaSlots.map(slot=>[slot.input,slot.inOutputBranch]),[['1.image',true],['11.image',true]]);

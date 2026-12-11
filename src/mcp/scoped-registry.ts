@@ -14,6 +14,7 @@ import { callScoped, type ScopedCallContext } from './scoped-calls.js';
 import { checkNativeTicket } from '../scoped/service/classic-route.js';
 import { callScopes, visibleJob, visibleAsset } from './call-scope.js';
 import { StudioContexts, inlineWatchMeta } from '../merged/context.js';
+import { readOnlyJobProgress } from './job-progress.js';
 import { projectJob,projectJobStatus,projectFlow,parseAsset } from '../merged/projection.js';
 import { studioTextPreview } from './job-text-preview.js';
 import { boundWorkflowPage, guardedWorkflowIndex, nativeWorkflowCatalogStamp, savedWorkflowCatalogChanged,
@@ -141,7 +142,10 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       advertised.push({name:full,title:config.title,description:config.description,inputSchema:schema as Tool['inputSchema'],
         ...(config._meta?{_meta:config._meta}:{}), ...(config.annotations?{annotations:config.annotations}:{})});
     }
-    return server.registerTool(full,config as {inputSchema:Shape},(a,e)=>{e.signal.throwIfAborted();return handler(a,e);});
+    // Lazy AGY invocations can forward their display summary as an argument.
+    // Accept only that wrapper field and discard it before any tool routing.
+    return server.registerTool(full,{...config,inputSchema:input.extend({toolSummary:z.string().max(500).optional()})},
+      ({toolSummary:_summary,...args},e)=>{e.signal.throwIfAborted();return handler(args,e);});
   }
   async function route(k:string,raw:Obj,e:Extra):Promise<CallToolResult>{
     const explicit=Object.hasOwn(raw,'sessionKey');
@@ -202,6 +206,8 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       if(explicit || raw.jobIds.some(legacyJob))
         return text({code:'BATCH_WAIT_NATIVE_ONLY',error:'批量等待接受原生任务 ID；旧工作区请按原 jobId 分别等待。'},true);
     }
+    if(k==='watch_job' && raw.jobIds!==undefined && (explicit || raw.jobIds.some(legacyJob)))
+      return text({code:'BATCH_WATCH_NATIVE_ONLY',error:'批量进度接受原生任务 ID；旧工作区请按单个任务查询。'},true);
     if(k==='get_media' && raw.mediaRevision!==undefined && (explicit || legacyJob(raw.jobId)))
       return text({code:'MEDIA_REVISION_UNSUPPORTED',error:'旧工作区不提供归档媒体版本。'},true);
     if(k==='upload_media' && explicit && raw.expectedComfyUrl!==undefined)
@@ -264,25 +270,27 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
     if(edgeVariantImport&&scope.ownerAvailable===false)
       return edgeVariantRefusal('WORKFLOW_EDGE_VARIANT_OWNER_REQUIRED',
         '当前匿名窗口没有可信工作室身份；请在原会话或已授权窗口重新核对连线。未保存或提交。');
-    if(k==='watch_job' && raw.inlineWatch!==undefined){
-      const {inlineWatch,...watch}=raw;
+    const cardProgressCall=k==='watch_job' && (raw.inlineWatch!==undefined || raw.progressView!==undefined);
+    if(cardProgressCall){
+      const {inlineWatch,progressView,...watch}=raw;
       raw=watch;
       ctx.store.syncIfModifiedExternally();
-      const job=ctx.store.getJob(watch.jobId);
+      const ids:string[]=watch.jobIds??(watch.jobId?[watch.jobId]:[]);
+      const jobs=ids.map(id=>ctx.store.getJob(id));
+      const owner=jobs[0]?.studioScope;
       // A trusted but different chat must never receive another chat's state.
       // Without a trusted chat, exact possession of the originating UI result
       // grants only counters/status for its native job, not preview or outputs.
-      if(!trustedConversation && job?.studioScope && job.studioScope!==scope.contextId){
-        const owner=job.studioScope;
-        if(!(await contexts.verifyInlineWatch(inlineWatch,job.id,owner)))throw Error('当前卡片无权刷新此任务。');
+      if(!trustedConversation && owner && owner!==scope.contextId){
+        const target=progressView!==undefined?ids:watch.jobId;
+        if(!target || jobs.some(job=>job?.studioScope!==owner) ||
+            !(await contexts.verifyInlineWatch(progressView??inlineWatch,target,owner)))
+          throw Error('当前卡片无权刷新此任务。');
         return callScopes.run({contextId:owner},async()=>{
-          const result=unpack(await callback('watch_job',{...watch,includePreview:false},e));
-          const {id,status,durationMs,progress}=result.job as ComfyJob;
-          const {percent,isDeterminate,step,maxSteps,queuePosition,executedNodeCount,totalNodes}=progress;
-          const labels:Record<string,string>={queued:'等待 GPU / 排队中…',running:'生成中…',completed:'已完成',failed:'生成失败',canceled:'已取消',unresolved:'结果待确认'};
-          return text({progressOnly:true,revision:result.revision,job:{id,status,durationMs,
-            progress:{percent,isDeterminate,step,maxSteps,queuePosition,executedNodeCount,totalNodes,
-              label:status==='running'&&maxSteps&&step!==undefined?`当前节点 · ${step}/${maxSteps} 步`:labels[status]}}});
+          const reply=await callback('watch_job',{...watch,includePreview:false},e);
+          if(watch.jobIds)return reply;
+          const result=unpack(reply);
+          return text({progressOnly:true,revision:result.revision,job:readOnlyJobProgress(result.job)});
         });
       }
     }
@@ -347,9 +355,10 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
             if(qualify)job.workflowId='native:'+workflowId;
           }
           return boundedNativeJobReply({found:true,jobIds:r.jobIds,job,...(firstIndex>0?{jobIndex:firstIndex}:{}),...submissionState(jobs,r.jobIds.length),
-            ...(r.jobIds.length>1?{entries:localReservationEntries(r.jobIds,evidence),
-              entryEvidence:'local_records_only',
-              nextStep:'仅为本地保留记录，不是实时队列。reservation_only 或 unconfirmed 不能证明未提交；请保留原键和任务 ID，不要自动重跑。'}:{}),
+            ...(r.jobIds.length>1?{entries:localReservationEntries(r.jobIds,evidence,r.stoppedIndex),
+              ...(r.stoppedIndex!==undefined?{failedBatchIndex:r.stoppedIndex,remainingUnattempted:r.jobIds.length-r.stoppedIndex-1}:{}),
+              entryEvidence:r.stoppedIndex===undefined?'local_records_only':'local_dispatch_boundary',
+              nextStep:'reservation_only 或 unconfirmed 请先核对原设备的队列和历史，不要自动重跑。not_attempted 表示原调用明确未派发该项，可按需单独提交。'}:{}),
             ...partial},[],false,data=>text(data));
         }
         if(legacyUnavailable)return text({code:'SUBMISSION_LOOKUP_INCOMPLETE',...partial,
@@ -706,17 +715,26 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
         : await dispatch();
       if(!result)return text({code:'SUBMISSION_KEY_IN_FLIGHT',submitted:false,
         error:'当前已关联视图正在处理此提交键；本次没有再次提交。请等原请求结束后使用 find_submission 核对原键。'},true);
-      if((k==='run_workflow'||k==='wait_job'||k==='watch_job')&&!result.isError){
+      if((k==='run_workflow'||k==='wait_job'||k==='watch_job')&&!result.isError&&!cardProgressCall){
         try{
-          const snapshot=unpack(result)?.job;
-          const job=typeof snapshot?.id==='string'?ctx.store.getJob(snapshot.id):undefined;
+          const data=unpack(result);
+          const snapshots:Obj[]=Array.isArray(data.jobs)?data.jobs:data.job?[data.job]:[];
+          const ids=snapshots.map(snapshot=>snapshot?.id);
           // The returned snapshot can still be active after the stored job has
           // finished. Its card needs the grant to observe that transition too.
-          if(job?.studioScope===scope.contextId && (snapshot.status==='queued'||snapshot.status==='running')){
-            const inlineWatch=await contexts.issueInlineWatch(job.id,scope.contextId);
-            // Result metadata is for the host/iframe, never text or structured
-            // content sent to the model. No token is stored with the job.
-            result={...result,_meta:{...result._meta,[inlineWatchMeta]:inlineWatch}};
+          if(ids.length<=8 && new Set(ids).size===ids.length &&
+             snapshots.some(job=>job?.status==='queued'||job?.status==='running') &&
+             ids.every(id=>typeof id==='string'&&ctx.store.getJob(id)?.studioScope===scope.contextId)){
+            // Some AGY versions rehydrate the tool's ordinary result and
+            // discard _meta. This fallback grants only exact job counters.
+            const progressView=await contexts.issueInlineWatch(ids,scope.contextId);
+            const reply={...data,progressView};
+            const inlineWatch=ids.length===1?await contexts.issueInlineWatch(ids[0],scope.contextId):undefined;
+            const first=result.content.find(block=>block.type==='text');
+            result={...result,
+              ...(result.structuredContent?{structuredContent:reply}:{}),
+              content:result.content.map(block=>block===first?{type:'text',text:JSON.stringify(reply)}:block),
+              ...(inlineWatch?{_meta:{...result._meta,[inlineWatchMeta]:inlineWatch}}:{})};
           }
         }catch{/* A watch grant failure must not turn a committed submission into a tool failure. */}
       }
@@ -1095,7 +1113,8 @@ export function combinedRegistry(server:McpServer, broker:Broker,ctx:ToolRuntime
       const unionSchema=has(k)?graft(schema,definitions[k][0] as Shape):schema;
       // Some hosts strip request metadata on iframe callbacks. Keep the
       // narrowly scoped bearer in the private wire schema, not model schema.
-      const mergedSchema=k==='watch_job'?unionSchema.extend({inlineWatch:z.string().regex(/^[1-9][0-9]{12}\.[a-f0-9]{64}$/).optional()}):unionSchema;
+      const cardGrant=z.string().regex(/^[1-9][0-9]{12}\.[a-f0-9]{64}$/).optional();
+      const mergedSchema=k==='watch_job'?unionSchema.extend({inlineWatch:cardGrant}):unionSchema;
       // The public schema is the native contract; explicit old wire arguments remain a
       // private compatibility adapter, not a second public calling convention.
       const publicSchema = k==='get_outputs'?schema.extend({includeImage:z.boolean().optional()}):schema;

@@ -7,6 +7,7 @@ import { logger } from "../shared/logger.js";
 import { assertAllowedComfyUrl } from "../comfyui/discovery.js";
 import { persistBatchTerminal } from "../jobs/batch-terminal.js";
 import { archiveJobText } from "../jobs/text-retention.js";
+import { withRegionCoordinates } from "../workflows/params.js";
 import type {
   AssetRecord,
   ComfyJob,
@@ -327,15 +328,22 @@ export class PluginStore {
   }
 
   getWorkflow(idOrName: string, editable = false): WorkflowRecord | undefined {
+    const present=(workflow?:WorkflowRecord)=>{
+      if(!workflow)return;
+      const storedParams=Array.isArray(workflow.params)?workflow.params:[];
+      const params=withRegionCoordinates(workflow.apiPrompt,storedParams);
+      const record=params===storedParams?workflow:{...workflow,params};
+      return editable?structuredClone(record):record;
+    };
     if (Object.hasOwn(this.state.workflows, idOrName)) {
-      return editable ? structuredClone(this.state.workflows[idOrName]) : this.state.workflows[idOrName];
+      return present(this.state.workflows[idOrName]);
     }
     const lower = idOrName.trim().toLowerCase();
     const matches = Object.values(this.state.workflows).filter(
       (w) => w.id.toLowerCase() === lower || w.name.toLowerCase() === lower,
     );
     if (matches.length > 1) throw Error("工作流名称有多个匹配；请使用列表中准确的工作流 ID。");
-    return editable && matches[0] ? structuredClone(matches[0]) : matches[0];
+    return present(matches[0]);
   }
 
   /** Refresh from disk if changed and look up one exact ID, without cloning its graph.

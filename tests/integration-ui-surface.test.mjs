@@ -620,27 +620,33 @@ test('a late terminal receipt finishes the restricted card without exposing medi
 });
 
 test('batch wait card shows only the selected jobs with their individual outcomes',opts,async t=>{
-  const {page,frame:f,calls,errors}=await fixture(t,'inline-card.html',()=>{throw Error('Unexpected tool');});
+  const jobIds=['A','B','C'];
+  const jobs=jobIds.map(id=>sharedJob(id,id==='B'?'running':'completed'));
+  const {page,frame:f,calls,errors}=await fixture(t,'inline-card.html',(name,args)=>{
+    assert.equal(name,'comfyui_watch_job');
+    assert.deepEqual(args.jobIds,jobIds);
+    return {jobs,batchRevision:'a'.repeat(64)};
+  });
   const notify=(method,params)=>page.evaluate(({method,params})=>{
     document.querySelector('iframe').contentWindow.postMessage({jsonrpc:'2.0',method,params},'*');
   },{method,params});
   await f.getByText('ComfyUI 生成任务',{exact:true}).waitFor();
-  const jobIds=['A','B','C'];
   await notify('ui/notifications/tool-input',{arguments:{jobIds}});
   await f.getByText('正在等待各项结果…').waitFor();
   const result=jobs=>({content:[],structuredContent:{jobIds,allTerminal:true,allCompleted:false,jobs}});
   await notify('ui/notifications/tool-result',result(jobIds.map(id=>sharedJob(id==='B'?'foreign':id,'completed'))));
-  const partial=result(jobIds.map(id=>sharedJob(id,id==='B'?'running':'completed')));
+  const partial=result(jobs);
   Object.assign(partial.structuredContent,{allTerminal:false,timedOut:true});
   await notify('ui/notifications/tool-result',partial);
   await f.getByText('等待已超时，未完成的任务可能仍在运行。').waitFor();
+  await t.waitFor(()=>assert.ok(calls.length>=1));
   await notify('ui/notifications/tool-result',result(jobIds.map(id=>sharedJob(id,id==='B'?'failed':'completed'))));
   await f.getByText('已失败',{exact:true}).waitFor();
   assert.equal(await f.getByText('已完成',{exact:true}).count(),2);
   assert.equal(await f.getByText('foreign',{exact:true}).count(),0);
   assert.equal(await f.getByText(/等待已超时/).count(),0);
-  assert.equal(await f.getByRole('progressbar').count(),0);
-  assert.deepEqual(calls,[]);
+  assert.equal(await f.getByRole('progressbar').count(),3);
+  assert.ok(calls.every(call=>call.name==='comfyui_watch_job'));
   assert.deepEqual(errors,[]);
 });
 

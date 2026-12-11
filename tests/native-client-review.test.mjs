@@ -292,7 +292,7 @@ test("a lost prompt acknowledgement stops a batch with an exact recovery key", a
   assert.equal(result.jobIds.length, 4);
   assert.deepEqual((await call("run_workflow", args)).jobIds, result.jobIds);
   const found = await call("find_submission", { idempotencyKey: args.idempotencyKey });
-  assert.deepEqual(found.entries.slice(2).map(row => row.submissionStatus), ["reservation_only", "reservation_only"]);
+  assert.deepEqual(found.entries.slice(2).map(row => row.submissionStatus), ["not_attempted", "not_attempted"]);
   assert.equal(device.wirePrompts.length, 2);
 });
 

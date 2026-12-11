@@ -2,10 +2,11 @@ import { isTerminal } from "../jobs/job-manager.js";
 import type { ComfyJob } from "../shared/types.js";
 
 /** A reservation says which IDs belong to the request, not whether each POST reached ComfyUI. */
-export function localReservationEntries(jobIds: readonly string[], evidence: readonly (ComfyJob | undefined)[]) {
+export function localReservationEntries(jobIds: readonly string[], evidence: readonly (ComfyJob | undefined)[], stoppedIndex?: number) {
   return jobIds.map((jobId, index) => {
     const job = evidence[index], identity = { jobId, index };
-    if (job?.id !== jobId) return { ...identity, submissionStatus: "reservation_only" as const };
+    if (job?.id !== jobId) return { ...identity, submissionStatus:
+      stoppedIndex!==undefined&&index>stoppedIndex ? "not_attempted" as const : "reservation_only" as const };
     if (job.pendingPromptAck && job.submissionStatus !== "rejected")
       return { ...identity, submissionStatus: "unconfirmed" as const };
     return {

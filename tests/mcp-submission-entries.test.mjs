@@ -90,10 +90,12 @@ test('MCP finds ordered local evidence for all entries of a partly dispatched re
   const stopped = await generation;
   assert.equal(stopped.stopReason, 'prompt_rejected');
   const after = await call('find_submission', { idempotencyKey });
+  assert.equal(after.entryEvidence,'local_dispatch_boundary');
+  assert.equal(after.failedBatchIndex,1);
   assert.deepEqual(after.entries, [
     seen.entries[0],
     { index: 1, jobId: ids[1], submissionStatus: 'rejected', lastRecordedStatus: 'failed', terminal: true, submissionIssueCount: 1 },
-    ...seen.entries.slice(2),
+    ...seen.entries.slice(2).map(entry=>({...entry,submissionStatus:'not_attempted'})),
   ]);
   assert.ok(!JSON.stringify(after.entries).includes(rejectionMarker));
   assert.ok(!JSON.stringify(after.entries).includes(valueMarker));

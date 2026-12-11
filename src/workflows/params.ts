@@ -836,7 +836,27 @@ export function extractWorkflowParams(apiPrompt: Record<string, any>, objectInfo
     }
   }
 
-  return { params, loadArea };
+  return { params: withRegionCoordinates(apiPrompt,params), loadArea };
+}
+
+/** Add the editable scalar coordinates also for templates saved before they
+ * were included in the parameter index. Existing keys and defaults win. */
+export function withRegionCoordinates(graph:Record<string,any>,params:WorkflowParamSpec[]):WorkflowParamSpec[] {
+  const extra:WorkflowParamSpec[]=[];
+  const keys=new Set(params.map(param=>param.key));
+  for(const [nodeId,node] of Object.entries(graph??{})){
+    const nodeType=node?.class_type;
+    if(nodeType!=="ImageCrop"&&nodeType!=="ImageCompositeMasked"&&nodeType!=="CropMask")continue;
+    for(const inputName of ["x","y"]){
+      const key=`${nodeId}.${inputName}`,value=node.inputs?.[inputName];
+      if(!Number.isSafeInteger(value)||value<0||keys.has(key)||
+         params.some(param=>param.nodeId===nodeId&&param.inputName===inputName))continue;
+      extra.push({key,inputName,nodeId,nodeType,kind:"number",valueType:"integer",
+        label:`${nodeType} ${inputName.toUpperCase()}`,labelZh:`${nodeType==="ImageCompositeMasked"?"贴回":"裁切"} ${inputName.toUpperCase()} 坐标`,
+        defaultValue:value,currentValue:value,min:0,step:1});
+    }
+  }
+  return extra.length?[...params,...extra]:params;
 }
 
 function resolveChoicesFromObjectInfoSpec(spec: unknown): string[] | undefined {

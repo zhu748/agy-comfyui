@@ -1,4 +1,4 @@
-import { createHmac, randomBytes, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { captureNativeNoticePlan } from "../scoped/service/classic-route.js";
 import type { ManagedBatches } from "../jobs/managed-batches.js";
 import { managedJobIdPattern } from "../jobs/batch-terminal.js";
@@ -21,6 +21,7 @@ import { nativeOutputPath, readNativeArchiveInlineMedia, readNativeCatalogImage,
 import { waitForStudioChange } from '../merged/ui-events.js';
 import { studioWorkflowRow } from "./studio-workflow-summary.js";
 import { studioTextPreview } from "./job-text-preview.js";
+import { readOnlyJobProgress } from "./job-progress.js";
 import { savedWorkflowCatalogRevisionPattern, userDataCatalogChanged, userDataWorkflowPage, workflowCatalogRow } from "./workflow-catalog.js";
 import { workflowParameterRevision } from "./workflow-parameter-revision.js";
 import { LoadAreaReferenceConflict, MAX_LOCAL_LOAD_BYTES, planLoadArea, uploadLoadArea, type LocalMedia } from "./workflow-load-area.js";
@@ -35,7 +36,7 @@ import { hasRetrySource } from "./retry-source.js";
 import { immediateBatchEntries, localReservationEntries } from "./submission-readback.js";
 import { callScope,visibleAsset,visibleJob } from "./call-scope.js";
 import { checkNativeNodePolicy } from "../merged/node-policy.js";
-import { findSubmission, replaySubmission, reserveSubmission } from "../merged/submissions.js";
+import { findSubmission, recordSubmissionStop, replaySubmission, reserveSubmission } from "../merged/submissions.js";
 import { ComfyClient, ComfyClientError, ComfyResponseTooLargeError, MAX_USERDATA_WORKFLOWS, UserDataSaveUnconfirmedError } from "../comfyui/client.js";
 import { assertAllowedComfyUrl, selectBestComfyEndpoint } from "../comfyui/discovery.js";
 import type { ComfyWsMonitor } from "../comfyui/ws-monitor.js";
@@ -428,7 +429,8 @@ export function submissionState(jobs: ComfyJob[], expectedCount = jobs.length) {
   };
 }
 
-function summarizeWorkflowForUi(wf: WorkflowRecord, skillFiles: string[]) {
+function summarizeWorkflowForUi(wf: WorkflowRecord, skillFiles: string[], importPreview = false) {
+  let choiceBudget=24;
   return {
     id: wf.id,
     name: wf.name,
@@ -437,7 +439,14 @@ function summarizeWorkflowForUi(wf: WorkflowRecord, skillFiles: string[]) {
     description: wf.description,
     sourceFormat: wf.sourceFormat,
     nodeCount: Object.keys(wf.apiPrompt).length,
-    params: wf.params,
+    params: importPreview ? wf.params.map(param=>{
+      const {choices,...fields}=param;
+      if(!choices?.length)return param;
+      const preview=choices.slice(0,Math.min(8,choiceBudget)).filter(choice=>choice.length<=256);
+      choiceBudget-=preview.length;
+      return {...fields,...(preview.length?{choices:preview}:{}),
+        choicesCount:choices.length,...(preview.length<choices.length?{choicesTruncated:true}:{})};
+    }) : wf.params,
     loadArea: wf.loadArea,
     skillId: wf.skillId,
     skillFiles,
@@ -773,6 +782,7 @@ function prepareWorkflowVariants(base: Record<string, any>, specs: WorkflowRecor
 }
 
 const loadAreaSchema = z.record(z.string(), z.string()).optional();
+const loadAreaHelp="核对媒体槽位。使用已有插件产物、ComfyUI input 内的相对文件名，或从 Studio 选择本地文件上传后复用返回的输入引用。";
 
 function retainedForMedia(base: Record<string, any>, catalog?: Record<string, any>, targets?: string[]) {
   if (!catalog || !targets) return;
@@ -1330,7 +1340,8 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     const dependenciesForMedia=(args.loadArea || mediaSlots.length) && retainedForMedia(base,catalog,outputNodes);
     let mediaPlan: ReturnType<typeof planLoadArea>;
     try { mediaPlan=planLoadArea(ctx.store,base,specs,args.loadArea,dependenciesForMedia || undefined); }
-    catch(error) { return{valid:false,staticValid:false,liveValidated:false,issues:[variantIssue('INVALID_LOAD_AREA',error)]}; }
+    catch(error) { return{valid:false,staticValid:false,liveValidated:false,nextStep:loadAreaHelp,
+      issues:[variantIssue('INVALID_LOAD_AREA',error)]}; }
     const prepared=prepareWorkflowVariants(base,specs,args,catalog,mediaPlan.overrides);
     const rows=await (async () => {
       const info = await variantModelContext(prepared.rows,catalog,readSignal);
@@ -2512,7 +2523,10 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         workflow: summarizeWorkflowForUi(
           saved,
           listSkillPackFiles(ctx.store.paths.skillsDir, saved.id),
+          true,
         ),
+        ...(saved.params.some(param=>(param.choices?.length??0)>0)?{ parameterChoicesTool:"comfyui_get_workflow",
+          parameterChoicesNextStep:"候选项为摘要。用 parameterView 分页查看指定参数的实时选项。" }:{}),
         ...(validation
           ? {
               validation: {
@@ -2665,7 +2679,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           ...(seedStrategy ? {seedStrategy} : {}), ...(seedKey ? {seedKey} : {}),
           ...(expectedComfyUrl === undefined ? {} : { expectedComfyUrl }),
           ...(expectedWorkflowUpdatedAt===undefined?{}:{expectedWorkflowUpdatedAt})};
-        const replay = (jobIds:string[]) => {
+        const replay = (jobIds:string[],stoppedIndex?:number) => {
           ctx.store.syncIfModifiedExternally();
           if (managed) {
             const batchId = "batch_" + jobIds[0].slice(4);
@@ -2681,13 +2695,16 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           const rejected = !state.submitted && !state.pendingConfirmation && records.some(j => j.submissionStatus === "rejected");
           return boundedNativeJobReply({replayed:true,...state,jobIds,...revisionEvidence,
             job:evidence[0] ? summarizeJobForModel(evidence[0]):undefined,jobs:records.map(j=>summarizeJobForModel(j)),
-            ...(jobIds.length > 1 ? { batchCount:jobIds.length,entries:localReservationEntries(jobIds,evidence),entryEvidence:"local_records_only" } : {}),
+            ...(jobIds.length > 1 ? { batchCount:jobIds.length,entries:localReservationEntries(jobIds,evidence,stoppedIndex),
+              ...(records.length>1?{jobs:records.map(job=>summarizeJobForModel(job))}:{}),
+              ...(stoppedIndex!==undefined?{failedBatchIndex:stoppedIndex,remainingUnattempted:jobIds.length-stoppedIndex-1}:{}),
+              entryEvidence:stoppedIndex===undefined?"local_records_only":"local_dispatch_boundary" } : {}),
             nextStep:rejected ? "未重新提交；请查看原任务的节点错误。" :
               "不要再提交；按同一幂等键 find_submission，或拿已有 jobId 调用 wait_job。"}, [], rejected);
         };
         if (idempotencyKey) {
           const existing = await replaySubmission(reservationRoot,context.contextId,idempotencyKey,request,count);
-          if (existing) return replay(existing.jobIds);
+          if (existing) return replay(existing.jobIds,existing.stoppedIndex);
         }
         const mismatch = endpointMismatch(expectedComfyUrl, ctx.client.getBaseUrl());
         if (mismatch) return jsonTextResult(mismatch, [], true);
@@ -2739,7 +2756,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         try { uploadPlan=planLoadArea(ctx.store,basePrompt,paramSpecs,loadArea,loadArea&&retainedForMedia(basePrompt,catalog,outputNodes)); }
         catch(error) {
           throw new WorkflowPreflightError({submitted:false,code:"INVALID_LOAD_AREA",
-            error:variantIssue("INVALID_LOAD_AREA",error).message,nextStep:"请用 get_workflow 核对所选输出分支内的媒体槽位。"});
+            error:variantIssue("INVALID_LOAD_AREA",error).message,nextStep:loadAreaHelp});
         }
         const prepared=prepareWorkflowVariants(basePrompt,paramSpecs,input,catalog,uploadPlan.overrides);
         const info = await variantModelContext(prepared.rows,catalog,readSignal);
@@ -2811,7 +2828,7 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         if (managed && !ctx.batches) throw Error("本机批次管理器不可用。");
         const reservation = key ? await reserveSubmission(reservationRoot,context.contextId,key,request,count) : null;
         const batchId = managed && reservation ? "batch_" + reservation.jobIds[0].slice(4) : undefined;
-        if (reservation && !reservation.fresh) return replay(reservation.jobIds);
+        if (reservation && !reservation.fresh) return replay(reservation.jobIds,reservation.stoppedIndex);
         reservedJobIds=reservation?.jobIds;
         checkBeforeFirstPrompt();
         const resolvedLoadArea = await uploadLoadArea(ctx.store,ctx.client,uploadPlan,context.contextId,checkBeforeWrite,()=>{
@@ -2831,8 +2848,15 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         const noticePlan = managed ? await captureNativeNoticePlan(ctx.store.getSettings().notifyMode,
           ctx.store.getNotificationEpoch(), conversationId, new Date().toISOString(), context.contextId) : undefined;
 
-        const interruptedBatch = (knownJobs: ComfyJob[], index: number,
-          stopReason: "dispatch_interrupted" | "prompt_rejected" | "prompt_unconfirmed", error: string) => boundedNativeJobReply({
+        const rememberStop=async(index:number)=>{
+          if(!key||!reservation||index>=count-1)return;
+          try{await recordSubmissionStop(reservationRoot,context.contextId,key,reservation.jobIds,index);}
+          catch(error){logger.warn("batch-dispatch","Could not persist the dispatch boundary: "+String(error));}
+        };
+        const interruptedBatch = async (knownJobs: ComfyJob[], index: number,
+          stopReason: "dispatch_interrupted" | "prompt_rejected" | "prompt_unconfirmed", error: string) => {
+          await rememberStop(index);
+          return boundedNativeJobReply({
           ...submissionState(knownJobs), ...revisionEvidence,
           code: "BATCH_DISPATCH_INTERRUPTED", stopReason, batchCount: count,
           failedBatchIndex: index, remainingUnattempted: count - index - 1,
@@ -2843,7 +2867,8 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
           nextStep: index + 1 < count
             ? "批次已停止派发。按已返回的任务 ID 或原幂等键核对，再决定是否单独提交后续未尝试的条目。"
             : "最后一项的派发未获确认或已被拒绝。请按已返回的任务 ID 或原幂等键核对，不要重跑整个批次。",
-        });
+          });
+        };
 
         for (const row of dispatchRows) {
           const i=row.index;
@@ -2869,7 +2894,10 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
                 ...plan, signal:extra.signal, beforeDispatch:checkBeforeFirstPrompt, verifyCatalog,
               }));
             } catch (error) {
-              if (!submittedJobs.length || extra.signal.aborted) throw error;
+              if (!submittedJobs.length || extra.signal.aborted) {
+                await rememberStop(i);
+                throw error;
+              }
               const interrupted = plan.reservedJobId ? ctx.store.getJob(plan.reservedJobId) : undefined;
               const knownJobs = interrupted ? [...submittedJobs, interrupted] : submittedJobs;
               return interruptedBatch(knownJobs, i, "dispatch_interrupted", variantIssue("BATCH_DISPATCH_INTERRUPTED", error).message);
@@ -3071,10 +3099,14 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
     {
       title: "Watch Job Live Progress Snapshot",
       description:
-        "Get immediate live WebSocket progress snapshot or wait briefly (default 2.5s) for the next progress tick/preview/completion. includePreview is native-only and bounded by the host result limit. If omitted for size, use the returned previewTool (also available for restored jobs).",
+        "Read live WebSocket progress for jobId or an ordered set of up to eight native jobIds. Set waitMs:0 for an immediate snapshot and live card. For subsequent reads use afterRevision for a single job or afterBatchRevision for the same ordered jobIds. includePreview is available for one authorized native job.",
       inputSchema: z.strictObject({
-        jobId: z.string(),
+        jobId: z.string().min(1).optional(),
+        jobIds: z.array(z.string().min(1).max(128)).min(1).max(8).optional(),
         afterRevision:z.number().int().min(0).optional().describe("Last seen revision. Return immediately on change including previews."),
+        afterBatchRevision:z.string().regex(/^[a-f0-9]{64}$/).optional(),
+        progressView:z.string().regex(/^[1-9][0-9]{12}\.[a-f0-9]{64}$/).optional()
+          .describe("Short-lived receipt from the originating result for the same job or ordered jobIds. Grants progress counts only when the host omits the conversation identity."),
         waitMs: z.number().min(0).max(15000).optional().default(2500),
         includePreview: z.boolean().optional().default(false),
       }),
@@ -3084,20 +3116,40 @@ export function registerComfyTools(server: Pick<McpServer,"registerTool"|"regist
         },
       },
     },
-    async ({jobId,waitMs,includePreview,afterRevision},extra)=>{
-      const read=()=>{ctx.store.syncIfModifiedExternally();const j=ctx.store.getJob(jobId);if(!j||!visibleJob(j))throw Error('当前上下文没有此任务');return j;};
-      const initial=read(), last=afterRevision??initial.revision??0;
-      if(waitMs>0&&!isTerminal(initial.status)&&initial.status!=='unresolved'&&last===(initial.revision??0)){
-        await waitForStudioChange({previousRevision:String(last),watchMs:waitMs,signal:extra.signal,
-          readRevision:()=>String(read().revision??0),
+    async ({jobId,jobIds,waitMs,includePreview,afterRevision,afterBatchRevision},extra)=>{
+      const ids=jobIds??(jobId?[jobId]:[]);
+      const selected=new Set(ids);
+      if (!ids.length || (jobId!==undefined&&jobIds!==undefined) || selected.size!==ids.length ||
+          (jobIds ? afterRevision!==undefined || includePreview : afterBatchRevision!==undefined))
+        throw Error("请传一个 jobId 或一组互不重复的 jobIds，并使用对应的版本参数。");
+      const read=()=>{
+        ctx.store.syncIfModifiedExternally();
+        return ids.map(id=>{
+          const job=ctx.store.getJob(id);
+          if(!job||!visibleJob(job))throw Error('当前上下文没有此任务');
+          return job;
+        });
+      };
+      const stamp=(jobs:ComfyJob[])=> jobIds
+        ? createHash("sha256").update(JSON.stringify(jobs.map(j=>[j.id,j.revision??0]))).digest("hex")
+        : String(jobs[0].revision??0);
+      const initial=read(), initialStamp=stamp(initial);
+      const last=jobIds ? afterBatchRevision??initialStamp : String(afterRevision??initialStamp);
+      if(waitMs>0&&last===initialStamp&&initial.some(job=>job.status==="queued"||job.status==="running")){
+        await waitForStudioChange({previousRevision:last,watchMs:waitMs,signal:extra.signal,
+          readRevision:()=>stamp(read()),
           onNativeChange:wake=>{
             const closeWatch=watchDirectory("job-watch",ctx.store.paths.dataDir,file=>{if(!file||file==='store.json')wake();});
-            const listener=(j:ComfyJob)=>{if(j.id===jobId)wake();};ctx.jobManager.on('job_updated',listener);
+            const listener=(j:ComfyJob)=>{if(selected.has(j.id))wake();};ctx.jobManager.on('job_updated',listener);
             return ()=>{closeWatch();ctx.jobManager.off('job_updated',listener);};
           }});
       }
-      const job=read(),revision=job.revision??0;
-      const fields={ws:ctx.ws.getStatus(),revision,changed:revision!==last};
+      const jobs=read();
+      const currentStamp=stamp(jobs);
+      if(jobIds)return jsonTextResult({jobIds,jobs:jobs.map(readOnlyJobProgress),progressOnly:true,
+        batchRevision:currentStamp,changed:currentStamp!==last, allTerminal:jobs.every(job=>isTerminal(job.status))});
+      const job=jobs[0],revision=job.revision??0;
+      const fields={ws:ctx.ws.getStatus(),revision,changed:currentStamp!==last};
       const fits=fitsJobReply;
       const full=jsonTextResult({job:summarizeJobForModel(job,includePreview),...fields});
       if(fits(full))return full;

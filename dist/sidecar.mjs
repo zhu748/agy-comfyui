@@ -5796,7 +5796,17 @@ function atomicWriteFile(targetPath, data) {
   const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   try {
     fs2.writeFileSync(tmpPath, data, { flag: "wx", mode: 384 });
-    fs2.renameSync(tmpPath, targetPath);
+    const delays = process.platform === "win32" ? [10, 20, 30, 40, 50, 50, 50, 50] : [];
+    for (let attempt = 0; ; attempt++) {
+      try {
+        fs2.renameSync(tmpPath, targetPath);
+        break;
+      } catch (error) {
+        if (attempt >= delays.length || !["EPERM", "EBUSY", "EACCES"].includes(error.code ?? ""))
+          throw error;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delays[attempt]);
+      }
+    }
   } finally {
     try {
       fs2.unlinkSync(tmpPath);
@@ -16711,6 +16721,47 @@ import fs15 from "node:fs";
 import { randomUUID as randomUUID8 } from "node:crypto";
 import { performance as performance2 } from "node:perf_hooks";
 import path14 from "node:path";
+
+// src/workflows/params.ts
+function promptKey(negative, field2) {
+  return field2 === "text" ? negative ? "negative_prompt" : "positive_prompt" : `${negative ? "negative" : "positive"}_${field2}`;
+}
+var friendlyPromptKeys = /* @__PURE__ */ new Set([
+  "prompt",
+  "positive_prompt",
+  "negative_prompt",
+  ...conditioningPromptInputNames.flatMap((field2) => [promptKey(false, field2), promptKey(true, field2)])
+]);
+function withRegionCoordinates(graph, params) {
+  const extra = [];
+  const keys = new Set(params.map((param) => param.key));
+  for (const [nodeId, node] of Object.entries(graph ?? {})) {
+    const nodeType = node?.class_type;
+    if (nodeType !== "ImageCrop" && nodeType !== "ImageCompositeMasked" && nodeType !== "CropMask") continue;
+    for (const inputName of ["x", "y"]) {
+      const key = `${nodeId}.${inputName}`, value = node.inputs?.[inputName];
+      if (!Number.isSafeInteger(value) || value < 0 || keys.has(key) || params.some((param) => param.nodeId === nodeId && param.inputName === inputName)) continue;
+      extra.push({
+        key,
+        inputName,
+        nodeId,
+        nodeType,
+        kind: "number",
+        valueType: "integer",
+        label: `${nodeType} ${inputName.toUpperCase()}`,
+        labelZh: `${nodeType === "ImageCompositeMasked" ? "\u8D34\u56DE" : "\u88C1\u5207"} ${inputName.toUpperCase()} \u5750\u6807`,
+        defaultValue: value,
+        currentValue: value,
+        min: 0,
+        step: 1
+      });
+    }
+  }
+  return extra.length ? [...params, ...extra] : params;
+}
+var randomSeedRequest = Symbol("random Seed request");
+
+// src/store/store.ts
 var MAX_WORKFLOW_TIME = Date.parse("9999-12-31T23:59:59.999Z");
 var workflowTime = (v) => {
   const n = typeof v === "string" ? Date.parse(v) : NaN;
@@ -16944,15 +16995,22 @@ var PluginStore = class {
     return Object.hasOwn(this.state.workflows, exactId) && this.state.workflows[exactId].id === exactId;
   }
   getWorkflow(idOrName, editable = false) {
+    const present = (workflow) => {
+      if (!workflow) return;
+      const storedParams = Array.isArray(workflow.params) ? workflow.params : [];
+      const params = withRegionCoordinates(workflow.apiPrompt, storedParams);
+      const record4 = params === storedParams ? workflow : { ...workflow, params };
+      return editable ? structuredClone(record4) : record4;
+    };
     if (Object.hasOwn(this.state.workflows, idOrName)) {
-      return editable ? structuredClone(this.state.workflows[idOrName]) : this.state.workflows[idOrName];
+      return present(this.state.workflows[idOrName]);
     }
     const lower = idOrName.trim().toLowerCase();
     const matches = Object.values(this.state.workflows).filter(
       (w) => w.id.toLowerCase() === lower || w.name.toLowerCase() === lower
     );
     if (matches.length > 1) throw Error("\u5DE5\u4F5C\u6D41\u540D\u79F0\u6709\u591A\u4E2A\u5339\u914D\uFF1B\u8BF7\u4F7F\u7528\u5217\u8868\u4E2D\u51C6\u786E\u7684\u5DE5\u4F5C\u6D41 ID\u3002");
-    return editable && matches[0] ? structuredClone(matches[0]) : matches[0];
+    return present(matches[0]);
   }
   /** Refresh from disk if changed and look up one exact ID, without cloning its graph.
    * Unlike opportunistic background sync, version fences fail closed on a read error. */

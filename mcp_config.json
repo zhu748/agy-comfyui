@@ -33,6 +33,9 @@
           "eager": true,
           "background": "always"
         },
+        "comfyui_watch_job": {
+          "eager": true
+        },
         "comfyui_get_outputs": {
           "eager": true
         },

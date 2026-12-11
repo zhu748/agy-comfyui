@@ -1248,7 +1248,17 @@ function atomicWriteFile(targetPath, data) {
   fs2.mkdirSync(dir, { recursive: !0 });
   let tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   try {
-    fs2.writeFileSync(tmpPath, data, { flag: "wx", mode: 384 }), fs2.renameSync(tmpPath, targetPath);
+    fs2.writeFileSync(tmpPath, data, { flag: "wx", mode: 384 });
+    let delays = process.platform === "win32" ? [10, 20, 30, 40, 50, 50, 50, 50] : [];
+    for (let attempt = 0; ; attempt++)
+      try {
+        fs2.renameSync(tmpPath, targetPath);
+        break;
+      } catch (error) {
+        if (attempt >= delays.length || !["EPERM", "EBUSY", "EACCES"].includes(error.code ?? ""))
+          throw error;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delays[attempt]);
+      }
   } finally {
     try {
       fs2.unlinkSync(tmpPath);
@@ -1363,6 +1373,130 @@ function archiveJobText(job) {
     recordEviction(state, entry.nodeId);
   return (job.textOutputs?.length ?? 0) > TEXT_OUTPUT_LIMITS.maxNodes && (state.olderEvictions = !0), state;
 }
+
+// src/workflows/conditioning.ts
+var ZERO_CONDITIONING = "ConditioningZeroOut", conditioningRoutes = new Map([
+  [ZERO_CONDITIONING, [["conditioning"]]],
+  ["ConditioningCombine", [["conditioning_1", "conditioning_2"]]],
+  ["ConditioningConcat", [["conditioning_to", "conditioning_from"]]],
+  ["ConditioningAverage", [["conditioning_to", "conditioning_from"]]],
+  ...[
+    "ConditioningMultiply",
+    "ConditioningSetArea",
+    "ConditioningSetAreaPercentage",
+    "ConditioningSetAreaStrength",
+    "ConditioningSetMask",
+    "ConditioningSetTimestepRange",
+    "FluxGuidance",
+    "ControlNetApply",
+    "StyleModelApply",
+    "ReferenceLatent",
+    "FluxKontextMultiReferenceLatentMethod",
+    "ConditioningSetAreaPercentageVideo",
+    "FluxDisableGuidance"
+  ].map((name) => [name, [["conditioning"]]]),
+  ["ConditioningSetProperties", [["cond_NEW"]]],
+  ["ConditioningSetPropertiesAndCombine", [["cond", "cond_NEW"]]],
+  ["ConditioningSetDefaultCombine", [["cond", "cond_DEFAULT"]]],
+  ["PairConditioningSetProperties", [["positive_NEW"], ["negative_NEW"]]],
+  ["PairConditioningSetPropertiesAndCombine", [["positive", "positive_NEW"], ["negative", "negative_NEW"]]],
+  ["PairConditioningCombine", [["positive_A", "positive_B"], ["negative_A", "negative_B"]]],
+  ["PairConditioningSetDefaultCombine", [["positive", "positive_DEFAULT"], ["negative", "negative_DEFAULT"]]],
+  // The negative output of ReferenceMultiLatent falls back to positive when its optional input is absent.
+  ["ReferenceMultiLatent", [["positive"], ["negative"]]],
+  ...[
+    "ControlNetApplyAdvanced",
+    "ControlNetApplySD3",
+    "InpaintModelConditioning",
+    "InstructPixToPixConditioning",
+    "SD_4XUpscale_Conditioning",
+    "LTXVConditioning",
+    "LTXVAddGuide",
+    "LTXVAddLatentGuide",
+    "LTXVCropGuides",
+    "WanImageToVideo",
+    "WanFirstLastFrameToVideo",
+    "WanVaceToVideo",
+    "WanCameraImageToVideo",
+    "ConditioningStableAudio",
+    "ConditioningStableAudioSeconds",
+    "ControlNetInpaintingAliMamaApply",
+    "LTXVImgToVideo",
+    "WanFunControlToVideo",
+    "Wan22FunControlToVideo",
+    "WanFunInpaintToVideo",
+    "Kandinsky5ImageToVideo"
+  ].map((name) => [name, [["positive"], ["negative"]]]),
+  // The first output is the patched MODEL. It does not carry either prompt.
+  ["LTXVReferenceAudio", [[], ["positive"], ["negative"]]],
+  ["WanPhantomSubjectToVideo", [["positive"], ["negative"], ["negative"]]]
+]), textFieldsByNode = /* @__PURE__ */ new Map([
+  ["CLIPTextEncode", ["text"]],
+  ["CLIPTextEncodeSDXL", ["text_g", "text_l"]],
+  ["CLIPTextEncodeSDXLRefiner", ["text"]],
+  ["CLIPTextEncodeFlux", ["clip_l", "t5xxl"]],
+  ["CLIPTextEncodeSD3", ["clip_l", "clip_g", "t5xxl"]],
+  ["CLIPTextEncodeHiDream", ["clip_l", "clip_g", "t5xxl", "llama"]],
+  ["CLIPTextEncodeHunyuanDiT", ["bert", "mt5xl"]],
+  ["CLIPTextEncodeKandinsky5", ["clip_l", "qwen25_7b"]],
+  ["CLIPTextEncodeLumina2", ["user_prompt"]],
+  ["CLIPTextEncodePixArtAlpha", ["text"]]
+]), textNodes = new Set(textFieldsByNode.keys()), conditioningPromptInputNames = [...new Set([...textFieldsByNode.values()].flat())], primitiveTextNodes = /* @__PURE__ */ new Set(["PrimitiveString", "PrimitiveStringMultiline"]);
+var coreNonOutput = /* @__PURE__ */ new Set([
+  ...textNodes,
+  ...primitiveTextNodes,
+  ...conditioningRoutes.keys(),
+  "KSampler",
+  "KSamplerAdvanced",
+  "SamplerCustom",
+  "SamplerCustomAdvanced",
+  "BasicGuider",
+  "CFGGuider",
+  "DualCFGGuider",
+  "PerpNegGuider",
+  "VAEDecode",
+  "VAEDecodeTiled"
+]);
+
+// src/workflows/seed.ts
+var MAX_SEED = (1n << 64n) - 1n;
+
+// src/workflows/params.ts
+function promptKey(negative, field) {
+  return field === "text" ? negative ? "negative_prompt" : "positive_prompt" : `${negative ? "negative" : "positive"}_${field}`;
+}
+var friendlyPromptKeys = /* @__PURE__ */ new Set([
+  "prompt",
+  "positive_prompt",
+  "negative_prompt",
+  ...conditioningPromptInputNames.flatMap((field) => [promptKey(!1, field), promptKey(!0, field)])
+]);
+function withRegionCoordinates(graph, params) {
+  let extra = [], keys = new Set(params.map((param) => param.key));
+  for (let [nodeId, node] of Object.entries(graph ?? {})) {
+    let nodeType = node?.class_type;
+    if (!(nodeType !== "ImageCrop" && nodeType !== "ImageCompositeMasked" && nodeType !== "CropMask"))
+      for (let inputName of ["x", "y"]) {
+        let key = `${nodeId}.${inputName}`, value = node.inputs?.[inputName];
+        !Number.isSafeInteger(value) || value < 0 || keys.has(key) || params.some((param) => param.nodeId === nodeId && param.inputName === inputName) || extra.push({
+          key,
+          inputName,
+          nodeId,
+          nodeType,
+          kind: "number",
+          valueType: "integer",
+          label: `${nodeType} ${inputName.toUpperCase()}`,
+          labelZh: `${nodeType === "ImageCompositeMasked" ? "\u8D34\u56DE" : "\u88C1\u5207"} ${inputName.toUpperCase()} \u5750\u6807`,
+          defaultValue: value,
+          currentValue: value,
+          min: 0,
+          step: 1
+        });
+      }
+  }
+  return extra.length ? [...params, ...extra] : params;
+}
+var randomSeedRequest = Symbol("random Seed request");
 
 // src/store/store.ts
 var MAX_WORKFLOW_TIME = Date.parse("9999-12-31T23:59:59.999Z"), workflowTime = (v) => {
@@ -1556,13 +1690,18 @@ var PluginStore = class {
     return Object.hasOwn(this.state.workflows, exactId) && this.state.workflows[exactId].id === exactId;
   }
   getWorkflow(idOrName, editable = !1) {
+    let present = (workflow) => {
+      if (!workflow) return;
+      let storedParams = Array.isArray(workflow.params) ? workflow.params : [], params = withRegionCoordinates(workflow.apiPrompt, storedParams), record2 = params === storedParams ? workflow : { ...workflow, params };
+      return editable ? structuredClone(record2) : record2;
+    };
     if (Object.hasOwn(this.state.workflows, idOrName))
-      return editable ? structuredClone(this.state.workflows[idOrName]) : this.state.workflows[idOrName];
+      return present(this.state.workflows[idOrName]);
     let lower = idOrName.trim().toLowerCase(), matches = Object.values(this.state.workflows).filter(
       (w) => w.id.toLowerCase() === lower || w.name.toLowerCase() === lower
     );
     if (matches.length > 1) throw Error("\u5DE5\u4F5C\u6D41\u540D\u79F0\u6709\u591A\u4E2A\u5339\u914D\uFF1B\u8BF7\u4F7F\u7528\u5217\u8868\u4E2D\u51C6\u786E\u7684\u5DE5\u4F5C\u6D41 ID\u3002");
-    return editable && matches[0] ? structuredClone(matches[0]) : matches[0];
+    return present(matches[0]);
   }
   /** Refresh from disk if changed and look up one exact ID, without cloning its graph.
    * Unlike opportunistic background sync, version fences fail closed on a read error. */
@@ -2130,93 +2269,6 @@ async function withOperator(k, action) {
     return await atomic(path6.join(dir, "operator.json"), o), result;
   });
 }
-
-// src/workflows/conditioning.ts
-var ZERO_CONDITIONING = "ConditioningZeroOut", conditioningRoutes = new Map([
-  [ZERO_CONDITIONING, [["conditioning"]]],
-  ["ConditioningCombine", [["conditioning_1", "conditioning_2"]]],
-  ["ConditioningConcat", [["conditioning_to", "conditioning_from"]]],
-  ["ConditioningAverage", [["conditioning_to", "conditioning_from"]]],
-  ...[
-    "ConditioningMultiply",
-    "ConditioningSetArea",
-    "ConditioningSetAreaPercentage",
-    "ConditioningSetAreaStrength",
-    "ConditioningSetMask",
-    "ConditioningSetTimestepRange",
-    "FluxGuidance",
-    "ControlNetApply",
-    "StyleModelApply",
-    "ReferenceLatent",
-    "FluxKontextMultiReferenceLatentMethod",
-    "ConditioningSetAreaPercentageVideo",
-    "FluxDisableGuidance"
-  ].map((name) => [name, [["conditioning"]]]),
-  ["ConditioningSetProperties", [["cond_NEW"]]],
-  ["ConditioningSetPropertiesAndCombine", [["cond", "cond_NEW"]]],
-  ["ConditioningSetDefaultCombine", [["cond", "cond_DEFAULT"]]],
-  ["PairConditioningSetProperties", [["positive_NEW"], ["negative_NEW"]]],
-  ["PairConditioningSetPropertiesAndCombine", [["positive", "positive_NEW"], ["negative", "negative_NEW"]]],
-  ["PairConditioningCombine", [["positive_A", "positive_B"], ["negative_A", "negative_B"]]],
-  ["PairConditioningSetDefaultCombine", [["positive", "positive_DEFAULT"], ["negative", "negative_DEFAULT"]]],
-  // The negative output of ReferenceMultiLatent falls back to positive when its optional input is absent.
-  ["ReferenceMultiLatent", [["positive"], ["negative"]]],
-  ...[
-    "ControlNetApplyAdvanced",
-    "ControlNetApplySD3",
-    "InpaintModelConditioning",
-    "InstructPixToPixConditioning",
-    "SD_4XUpscale_Conditioning",
-    "LTXVConditioning",
-    "LTXVAddGuide",
-    "LTXVAddLatentGuide",
-    "LTXVCropGuides",
-    "WanImageToVideo",
-    "WanFirstLastFrameToVideo",
-    "WanVaceToVideo",
-    "WanCameraImageToVideo",
-    "ConditioningStableAudio",
-    "ConditioningStableAudioSeconds",
-    "ControlNetInpaintingAliMamaApply",
-    "LTXVImgToVideo",
-    "WanFunControlToVideo",
-    "Wan22FunControlToVideo",
-    "WanFunInpaintToVideo",
-    "Kandinsky5ImageToVideo"
-  ].map((name) => [name, [["positive"], ["negative"]]]),
-  // The first output is the patched MODEL. It does not carry either prompt.
-  ["LTXVReferenceAudio", [[], ["positive"], ["negative"]]],
-  ["WanPhantomSubjectToVideo", [["positive"], ["negative"], ["negative"]]]
-]), textFieldsByNode = /* @__PURE__ */ new Map([
-  ["CLIPTextEncode", ["text"]],
-  ["CLIPTextEncodeSDXL", ["text_g", "text_l"]],
-  ["CLIPTextEncodeSDXLRefiner", ["text"]],
-  ["CLIPTextEncodeFlux", ["clip_l", "t5xxl"]],
-  ["CLIPTextEncodeSD3", ["clip_l", "clip_g", "t5xxl"]],
-  ["CLIPTextEncodeHiDream", ["clip_l", "clip_g", "t5xxl", "llama"]],
-  ["CLIPTextEncodeHunyuanDiT", ["bert", "mt5xl"]],
-  ["CLIPTextEncodeKandinsky5", ["clip_l", "qwen25_7b"]],
-  ["CLIPTextEncodeLumina2", ["user_prompt"]],
-  ["CLIPTextEncodePixArtAlpha", ["text"]]
-]), textNodes = new Set(textFieldsByNode.keys()), conditioningPromptInputNames = [...new Set([...textFieldsByNode.values()].flat())], primitiveTextNodes = /* @__PURE__ */ new Set(["PrimitiveString", "PrimitiveStringMultiline"]);
-var coreNonOutput = /* @__PURE__ */ new Set([
-  ...textNodes,
-  ...primitiveTextNodes,
-  ...conditioningRoutes.keys(),
-  "KSampler",
-  "KSamplerAdvanced",
-  "SamplerCustom",
-  "SamplerCustomAdvanced",
-  "BasicGuider",
-  "CFGGuider",
-  "DualCFGGuider",
-  "PerpNegGuider",
-  "VAEDecode",
-  "VAEDecodeTiled"
-]);
-
-// src/workflows/seed.ts
-var MAX_SEED = (1n << 64n) - 1n;
 
 // src/scoped/library/graph.ts
 var MAX_GRAPH_BYTES = 1024 * 1024;

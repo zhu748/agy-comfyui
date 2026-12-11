@@ -43,16 +43,18 @@ test('sidecar stale-job maintenance is scoped to the selected ComfyUI device', {
   persist('activeElsewhere','http://127.0.0.1:8989','another-process');
   persist('sidecarOwned',device.base,daemon.ws.getClientId());
   await daemon.start();
-  await waitUntil(()=>daemon.ws.getStatus().connected && device.requests.some(r=>r==='GET /queue'));
-  await delay(150);
-  const before = device.requests.filter(r=>r==='GET /queue').length;
+  const queueReads = () => device.requests.filter(r=>r==='GET /queue').length;
+  // Startup and the first WebSocket open each reconcile once. Start measuring
+  // stale-job activity only after both reads have reached the device.
+  await waitUntil(()=>daemon.ws.getStatus().connected && queueReads()>=2);
+  const before = queueReads();
   advanced = 17_000;
   await delay(120);
-  assert.equal(device.requests.filter(r=>r==='GET /queue').length,before,
+  assert.equal(queueReads(),before,
     'stale foreign work from a different device must not trigger reconciliation of healthy local work');
   persist('activeHere',device.base,'another-process');
   await delay(120);
   advanced = 34_000;
-  await waitUntil(()=>device.requests.filter(r=>r==='GET /queue').length>before);
+  await waitUntil(()=>queueReads()>before);
   assert.equal(device.posts.length,0,'maintenance has no admission side effect');
 });

@@ -3,6 +3,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import {mkdir,link,readFile,writeFile,unlink,lstat} from 'node:fs/promises';
 import path from 'node:path';
 import locks from 'proper-lockfile';
+import { atomicWriteJson } from '../config/paths.js';
 const sha=(s:string)=>createHash('sha256').update(s).digest('hex');
 function canonical(v:unknown):string {
   if(v===null || typeof v==='boolean' || typeof v==='string' || typeof v==='number' && Number.isFinite(v)) return JSON.stringify(v);
@@ -10,15 +11,19 @@ function canonical(v:unknown):string {
   if(v && typeof v==='object') return '{'+Object.keys(v).sort().filter(k=>(v as Record<string,unknown>)[k]!==undefined).map(k=>JSON.stringify(k)+':'+canonical((v as Record<string,unknown>)[k])).join(',')+'}';
   throw Error('Generation requests must contain only JSON values.');
 }
-type Row={version:1;fingerprint:string;jobIds:string[]};
+type Reservation={jobIds:string[];stoppedIndex?:number};
+type Row=Reservation&{version:1;fingerprint:string};
 const ID=/^job_[0-9a-f]{32}$/;
+const receipt=({jobIds,stoppedIndex}:Reservation):Reservation=>({
+  jobIds,...(stoppedIndex===undefined?{}:{stoppedIndex}),
+});
 function fingerprintFor(request:unknown,count:number) {
   if(!Number.isInteger(count)||count<1||count>8)throw Error('Invalid idempotent batch size.');
   return sha(canonical([count,request]));
 }
 function matchReservation(v:Row,fingerprint:string) {
   if(v.fingerprint!==fingerprint)throw Error('This submission key was already used with different generation parameters; nothing was submitted.');
-  return {fresh:false,jobIds:v.jobIds};
+  return {fresh:false,...receipt(v)};
 }
 function keyFile(root:string,context:string,key:string) {
   if(typeof context!=='string'||!context||context.length>1024 || typeof key!=='string'||!key.trim()||key.length>128) throw Error('Invalid Studio context or idempotency key.');
@@ -29,18 +34,28 @@ async function read(file:string):Promise<Row|null>{
     const st=await lstat(file);if(!st.isFile()||st.size>2000)throw Error('Submission registry is unreadable; refusing to repeat generation.');
     const v=JSON.parse(await readFile(file,'utf8')) as Row;
     if(v.version!==1||!/^[0-9a-f]{64}$/.test(v.fingerprint)||!Array.isArray(v.jobIds)||v.jobIds.length<1||v.jobIds.length>8||v.jobIds.some(id=>!ID.test(id)))throw Error('Invalid submission reservation; refusing to repeat generation.');
+    if(v.stoppedIndex!==undefined&&(!Number.isInteger(v.stoppedIndex)||v.stoppedIndex<0||v.stoppedIndex>=v.jobIds.length-1))
+      throw Error('Invalid batch dispatch boundary.');
     return v;
   }catch(e){if((e as NodeJS.ErrnoException).code==='ENOENT')return null;throw e;}
 }
-export async function findSubmission(root:string,contextId:string,key:string):Promise<{jobIds:string[]}|null>{
-  const v=await read(keyFile(root,contextId,key));return v?{jobIds:v.jobIds}:null;
+export async function findSubmission(root:string,contextId:string,key:string):Promise<Reservation|null>{
+  const v=await read(keyFile(root,contextId,key));return v?receipt(v):null;
+}
+/** Only the fresh immediate dispatcher can publish its stopped index. */
+export async function recordSubmissionStop(root:string,contextId:string,key:string,jobIds:string[],index:number) {
+  if(index<0||index>=jobIds.length-1)return;
+  const file=keyFile(root,contextId,key),row=await read(file);
+  if(!row||row.stoppedIndex!==undefined||row.jobIds.length!==jobIds.length||
+     row.jobIds.some((id,i)=>id!==jobIds[i]))return;
+  atomicWriteJson(file,{...row,stoppedIndex:index});
 }
 /** Read-only replay check. Missing keys must still pass live preflight before reserving. */
-export async function replaySubmission(root:string,contextId:string,key:string,request:unknown,count:number):Promise<{jobIds:string[]}|null>{
+export async function replaySubmission(root:string,contextId:string,key:string,request:unknown,count:number):Promise<Reservation|null>{
   const existing=await read(keyFile(root,contextId,key));
   return existing?matchReservation(existing,fingerprintFor(request,count)):null;
 }
-export async function reserveSubmission(root:string,contextId:string,key:string,request:unknown,count:number):Promise<{fresh:boolean;jobIds:string[]}> {
+export async function reserveSubmission(root:string,contextId:string,key:string,request:unknown,count:number):Promise<Reservation&{fresh:boolean}> {
   const file=keyFile(root,contextId,key),dir=path.dirname(file),fingerprint=fingerprintFor(request,count);
   await mkdir(dir,{recursive:true,mode:0o700});if(!(await lstat(dir)).isDirectory())throw Error('Invalid submission directory.');
   const same=(v:Row)=>matchReservation(v,fingerprint);

@@ -36,7 +36,7 @@ description: 使用 agy-comfyui 插件操作本地 Windows ComfyUI Desktop 生�
 
 3. **在对话中生成并跟踪**
    - 单图和耗时任务都用 `comfyui_run_workflow({ workflowId, params, idempotencyKey, mode: "async" })`。收到任务 ID 后，对同一 ID 调用一次 `comfyui_wait_job({ jobId })`。提交卡随 WebSocket 事件刷新，等待由 Antigravity 在后台处理。只有明确需要同步结果时才用 `mode:"sync"`，此模式的提交卡在调用返回后显示。紧急任务可设 `front: true` 排入队列前端。
-   - **批量与参数扫描**：传 `batchCount: 2..8` 或 `paramOverrides: [...]` 逐项覆盖多组参数。对原生即时批次用一次 `comfyui_wait_job({ jobIds })` 等待最多八个已记录任务，按请求顺序读 `jobs` 和各自状态。只有 `allCompleted:true` 才表示全部成功。多采样器工作流可传 `seedKey: "__ALL__"` 统一协调所有采样种子。
+   - **批量与参数扫描**：传 `batchCount: 2..8` 或 `paramOverrides: [...]` 逐项覆盖多组参数。原生即时批次的提交卡同时跟踪各项；可用 `comfyui_watch_job({jobIds,waitMs:0})` 重新打开实时卡。用一次 `comfyui_wait_job({ jobIds })` 等待最多八个已记录任务，按请求顺序读 `jobs` 和各自状态。只有 `allCompleted:true` 才表示全部成功。多采样器工作流可传 `seedKey: "__ALL__"` 统一协调所有采样种子。
    - 宿主缺少会话身份并返回 `JOB_OWNER_REQUIRED` 时，可在 Studio 面板内运行。已有任务按原 ID 核对，终端轮询无法创建对话进度卡。
    - 引导用户点击 Antigravity 左侧栏 **Plugins > ComfyUI Studio**（或调用 `comfyui_open_panel()`）随时打开全屏/侧边栏实时面板。
 

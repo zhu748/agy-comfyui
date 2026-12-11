@@ -1746,3 +1746,9 @@ input[type="checkbox"] {
     gap: 2px;
   }
 }
+.batch-progress-row + .batch-progress-row {
+  margin-top: 10px;
+}
+.batch-progress-row .progress-track {
+  margin: 4px 0 2px;
+}

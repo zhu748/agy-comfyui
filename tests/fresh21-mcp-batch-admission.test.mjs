@@ -74,7 +74,7 @@ for(const rejectedIndex of [0,1,2]){
     const found=await call('find_submission',{idempotencyKey:args.idempotencyKey});
     assert.deepEqual(found.jobIds,stopped.jobIds);
     assert.deepEqual(found.entries.map(x=>x.submissionStatus),[
-      ...Array(rejectedIndex).fill('accepted'),'rejected',...Array(2-rejectedIndex).fill('reservation_only')]);
+      ...Array(rejectedIndex).fill('accepted'),'rejected',...Array(2-rejectedIndex).fill('not_attempted')]);
     const replay=data(await raw('run_workflow',args));
     assert.equal(replay.replayed,true);
     assert.deepEqual(replay.jobIds,stopped.jobIds);
@@ -123,7 +123,7 @@ test('native batch stops at a deferred prompt reply and recovers the original id
   const original=device.posts[1].id;
   assert.equal(result.jobs[1].promptId,original);
   assert.deepEqual((await call('find_submission',{idempotencyKey:args.idempotencyKey})).entries.map(row=>row.submissionStatus),
-    ['accepted','unconfirmed','reservation_only']);
+    ['accepted','unconfirmed','not_attempted']);
   device.finish(original,{notify:false,outputs:{2:{images:[{filename:'recovered.png',type:'output',subfolder:''}]}}});
   const checked=await call('get_job',{jobId:result.jobIds[1],reconcile:true});
   assert.equal(checked.job.status,'completed');

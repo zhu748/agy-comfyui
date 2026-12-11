@@ -104,5 +104,16 @@ test('original inline card progresses with stripped callback metadata, but its p
  const authorized=ok(await watch({},owner));
  assert.equal(authorized.progressOnly,undefined);
  assert.equal(authorized.job.workflowName,'inline progress');
- assert.equal(m.posts.length,2,'read-only watches did not submit or rerun either job');
+ const group=ok(await call('run_workflow',{workflowId:wf.id,mode:'async',batchCount:2},owner));
+ const scoped={jobIds:group.jobIds,progressView:group.progressView,waitMs:0};
+ assert.match(group.progressView,/^\d{13}\.[a-f\d]{64}$/);
+ const snapshot=ok(await call('watch_job',scoped,undefined,reader));
+ assert.ok(snapshot.progressOnly);
+ assert.deepEqual(snapshot.jobs.map(j=>j.id),group.jobIds);
+ assert.ok(snapshot.jobs.every(j=>!j.workflowName&&!j.outputs&&!j.preview));
+ assert.equal((await call('watch_job',{...scoped,jobIds:group.jobIds.toReversed()},undefined,reader)).isError,true);
+ assert.equal((await call('watch_job',{...scoped,jobIds:[group.jobIds[0],second.id]},undefined,reader)).isError,true);
+ assert.equal((await call('watch_job',scoped,other,reader)).isError,true);
+ assert.equal((await call('get_job',{jobId:group.jobIds[0],progressView:group.progressView},undefined,reader)).isError,true);
+ assert.equal(m.posts.length,4,'read-only watches did not submit or rerun a job');
 });

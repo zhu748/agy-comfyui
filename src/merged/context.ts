@@ -12,6 +12,7 @@ const rootMeta = "antigravity.google/root_conversation_id";
 const viewMeta = "agy-comfyui/view-capability";
 export const inlineWatchMeta = "agy-comfyui/inline-watch";
 const inlineWatchTtlMs = 4 * 60 * 60 * 1000 + 60 * 1000;
+const resultProgressTtlMs = 61 * 60 * 1000;
 const inlineWatchPattern = /^([1-9][0-9]{12})\.([a-f0-9]{64})$/;
 const privateKey = () => randomBytes(32);
 const mac = (key: Buffer, label: string) => createHmac("sha256", key).update(label).digest("hex");
@@ -32,20 +33,20 @@ export class StudioContexts {
     const cid = extra?._meta?.[rootMeta];
     return this.nativeHost && validHostId(cid) ? cid : undefined;
   }
-  // The originating tool result may delegate progress for exactly one job to its
-  // iframe. This is not a Studio identity, legacy key, or authorization to mutate.
-  async issueInlineWatch(jobId: string, owner: string, now = Date.now()) {
-    const expiry = now + inlineWatchTtlMs;
-    const signature = mac(await this.signingSeed(), JSON.stringify([inlineWatchMeta, jobId, owner, expiry]));
+  // The originating result can delegate progress for one exact job or ordered
+  // job set. Keep the private single-job token distinct from a result fallback.
+  async issueInlineWatch(target: string | readonly string[], owner: string, now = Date.now()) {
+    const expiry = now + (typeof target==="string"?inlineWatchTtlMs:resultProgressTtlMs);
+    const signature = mac(await this.signingSeed(), JSON.stringify([inlineWatchMeta, target, owner, expiry]));
     return `${expiry}.${signature}`;
   }
 
-  async verifyInlineWatch(token: unknown, jobId: string, owner: string, now = Date.now()) {
+  async verifyInlineWatch(token: unknown, target: string | readonly string[], owner: string, now = Date.now()) {
     const match = typeof token === "string" && inlineWatchPattern.exec(token);
     if (!match) return false;
     const expiry = Number(match[1]);
-    if (expiry <= now || expiry > now + inlineWatchTtlMs) return false;
-    const expected = mac(await this.signingSeed(), JSON.stringify([inlineWatchMeta, jobId, owner, expiry]));
+    if (expiry <= now || expiry > now + (typeof target==="string"?inlineWatchTtlMs:resultProgressTtlMs)) return false;
+    const expected = mac(await this.signingSeed(), JSON.stringify([inlineWatchMeta, target, owner, expiry]));
     return timingSafeEqual(Buffer.from(match[2], "hex"), Buffer.from(expected, "hex"));
   }
   // Equality evidence for an already authorized archival read. Never use
